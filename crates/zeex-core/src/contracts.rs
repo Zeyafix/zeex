@@ -1,0 +1,401 @@
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use ts_rs::TS;
+
+pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
+    major: 0,
+    minor: 1,
+    patch: 0,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl ContractVersion {
+    #[must_use]
+    pub const fn current() -> Self {
+        CURRENT_CONTRACT_VERSION
+    }
+}
+
+impl fmt::Display for ContractVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn new(value: impl Into<String>) -> Result<Self, ZeexError> {
+        let candidate = value.into();
+        if candidate.trim().is_empty() {
+            return Err(ZeexError::InvalidIdentifier {
+                field: String::from("sessionId"),
+                reason: String::from("identifier must not be empty"),
+            });
+        }
+        Ok(Self(candidate))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub struct TabId(String);
+
+impl TabId {
+    pub fn new(value: impl Into<String>) -> Result<Self, ZeexError> {
+        let candidate = value.into();
+        if candidate.trim().is_empty() {
+            return Err(ZeexError::InvalidIdentifier {
+                field: String::from("tabId"),
+                reason: String::from("identifier must not be empty"),
+            });
+        }
+        Ok(Self(candidate))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for TabId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageEntryKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictResolution {
+    pub policy: ConflictPolicy,
+    pub apply_to_all: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportSecurityMode {
+    Tls,
+    HttpTrustedNetwork,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PcAccessTransportSettings {
+    pub security_mode: TransportSecurityMode,
+    pub bind_host: String,
+    pub port: u16,
+    pub allow_http_override_acknowledged: bool,
+}
+
+impl PcAccessTransportSettings {
+    #[must_use]
+    pub fn secure_default() -> Self {
+        Self {
+            security_mode: TransportSecurityMode::Tls,
+            bind_host: String::from("127.0.0.1"),
+            port: 8443,
+            allow_http_override_acknowledged: false,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ZeexError> {
+        if self.bind_host.trim().is_empty() {
+            return Err(ZeexError::TransportSecurityViolation {
+                mode: self.security_mode,
+                reason: String::from("bindHost must not be empty"),
+            });
+        }
+        if self.port == 0 {
+            return Err(ZeexError::TransportSecurityViolation {
+                mode: self.security_mode,
+                reason: String::from("port must be greater than zero"),
+            });
+        }
+        if self.security_mode == TransportSecurityMode::HttpTrustedNetwork
+            && !self.allow_http_override_acknowledged
+        {
+            return Err(ZeexError::TransportSecurityViolation {
+                mode: self.security_mode,
+                reason: String::from(
+                    "plain HTTP in a trusted network requires explicit acknowledgement",
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextAction {
+    Open,
+    CreateDirectory,
+    CreateFile,
+    Copy,
+    Move,
+    Rename,
+    Delete,
+    EditText,
+    EditImage,
+    OpenInNewTab,
+    CloseTab,
+    Restore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS, Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ZeexError {
+    #[error("invalid identifier for {field}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidIdentifier { field: String, reason: String },
+
+    #[error("invalid path {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidPath { path: String, reason: String },
+
+    #[error("path not found: {path}")]
+    #[serde(rename_all = "camelCase")]
+    NotFound { path: String },
+
+    #[error("path already exists: {path}")]
+    #[serde(rename_all = "camelCase")]
+    AlreadyExists { path: String },
+
+    #[error("permission denied: {path}")]
+    #[serde(rename_all = "camelCase")]
+    PermissionDenied { path: String },
+
+    #[error("conflict at {path} with policy {policy:?}")]
+    #[serde(rename_all = "camelCase")]
+    Conflict {
+        path: String,
+        policy: ConflictPolicy,
+    },
+
+    #[error("unsupported context action: {action:?}")]
+    #[serde(rename_all = "camelCase")]
+    UnsupportedAction { action: ContextAction },
+
+    #[error("transport security violation for {mode:?}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    TransportSecurityViolation {
+        mode: TransportSecurityMode,
+        reason: String,
+    },
+
+    #[error("internal error: {detail}")]
+    #[serde(rename_all = "camelCase")]
+    Internal { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CoreCommand {
+    GetContractVersion,
+
+    #[serde(rename_all = "camelCase")]
+    OpenTab {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CloseTab {
+        session_id: SessionId,
+        tab_id: TabId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ListDirectory {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ResolveConflict {
+        session_id: SessionId,
+        resolution: ConflictResolution,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    UpdatePcAccessTransport {
+        session_id: SessionId,
+        settings: PcAccessTransportSettings,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ResetPcAccessTransport {
+        session_id: SessionId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CoreEvent {
+    #[serde(rename_all = "camelCase")]
+    ContractVersionReported { version: ContractVersion },
+
+    #[serde(rename_all = "camelCase")]
+    TabOpened {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TabClosed {
+        session_id: SessionId,
+        tab_id: TabId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    DirectoryListed {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        entry_kinds: Vec<StorageEntryKind>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ConflictResolved {
+        session_id: SessionId,
+        resolution: ConflictResolution,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcAccessTransportUpdated {
+        session_id: SessionId,
+        settings: PcAccessTransportSettings,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CommandFailed {
+        session_id: Option<SessionId>,
+        error: ZeexError,
+    },
+}
+
+fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
+    if path.trim().is_empty() {
+        return Err(ZeexError::InvalidPath {
+            path: path.to_owned(),
+            reason: String::from("path must not be empty"),
+        });
+    }
+    Ok(())
+}
+
+pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError> {
+    match command {
+        CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {
+            version: ContractVersion::current(),
+        }),
+        CoreCommand::OpenTab { session_id, path } => {
+            SessionId::new(session_id.as_str())?;
+            validate_non_empty_path(&path)?;
+            let tab_id = TabId::new(format!("tab-{}", session_id.as_str()))?;
+            Ok(CoreEvent::TabOpened {
+                session_id,
+                tab_id,
+                path,
+            })
+        }
+        CoreCommand::CloseTab { session_id, tab_id } => {
+            SessionId::new(session_id.as_str())?;
+            TabId::new(tab_id.as_str())?;
+            Ok(CoreEvent::TabClosed { session_id, tab_id })
+        }
+        CoreCommand::ListDirectory {
+            session_id,
+            tab_id,
+            path,
+        } => {
+            SessionId::new(session_id.as_str())?;
+            TabId::new(tab_id.as_str())?;
+            validate_non_empty_path(&path)?;
+            Ok(CoreEvent::DirectoryListed {
+                session_id,
+                tab_id,
+                path,
+                entry_kinds: Vec::new(),
+            })
+        }
+        CoreCommand::ResolveConflict {
+            session_id,
+            resolution,
+        } => {
+            SessionId::new(session_id.as_str())?;
+            Ok(CoreEvent::ConflictResolved {
+                session_id,
+                resolution,
+            })
+        }
+        CoreCommand::UpdatePcAccessTransport {
+            session_id,
+            settings,
+        } => {
+            SessionId::new(session_id.as_str())?;
+            settings.validate()?;
+            Ok(CoreEvent::PcAccessTransportUpdated {
+                session_id,
+                settings,
+            })
+        }
+        CoreCommand::ResetPcAccessTransport { session_id } => {
+            SessionId::new(session_id.as_str())?;
+            Ok(CoreEvent::PcAccessTransportUpdated {
+                session_id,
+                settings: PcAccessTransportSettings::secure_default(),
+            })
+        }
+    }
+}

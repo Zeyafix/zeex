@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConflictResolution",
+  "type": "object",
+  "properties": {
+    "applyToAll": {
+      "type": "boolean"
+    },
+    "policy": {
+      "$ref": "#/$defs/ConflictPolicy"
+    }
+  },
+  "required": [
+    "policy",
+    "applyToAll"
+  ],
+  "$defs": {
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "overwrite",
+        "skip",
+        "rename"
+      ]
+    }
+  }
+}

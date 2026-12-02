@@ -1,0 +1,441 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CoreEvent",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "contract_version_reported"
+        },
+        "version": {
+          "$ref": "#/$defs/ContractVersion"
+        }
+      },
+      "required": [
+        "type",
+        "version"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "tab_opened"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "tab_closed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "entryKinds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageEntryKind"
+          }
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "directory_listed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path",
+        "entryKinds"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "resolution": {
+          "$ref": "#/$defs/ConflictResolution"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "conflict_resolved"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "resolution"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "settings": {
+          "$ref": "#/$defs/PcAccessTransportSettings"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_access_transport_updated"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "settings"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ZeexError"
+        },
+        "sessionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "command_failed"
+        }
+      },
+      "required": [
+        "type",
+        "error"
+      ]
+    }
+  ],
+  "$defs": {
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "overwrite",
+        "skip",
+        "rename"
+      ]
+    },
+    "ConflictResolution": {
+      "type": "object",
+      "properties": {
+        "applyToAll": {
+          "type": "boolean"
+        },
+        "policy": {
+          "$ref": "#/$defs/ConflictPolicy"
+        }
+      },
+      "required": [
+        "policy",
+        "applyToAll"
+      ]
+    },
+    "ContextAction": {
+      "type": "string",
+      "enum": [
+        "open",
+        "create_directory",
+        "create_file",
+        "copy",
+        "move",
+        "rename",
+        "delete",
+        "edit_text",
+        "edit_image",
+        "open_in_new_tab",
+        "close_tab",
+        "restore"
+      ]
+    },
+    "ContractVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "patch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor",
+        "patch"
+      ]
+    },
+    "PcAccessTransportSettings": {
+      "type": "object",
+      "properties": {
+        "allowHttpOverrideAcknowledged": {
+          "type": "boolean"
+        },
+        "bindHost": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "securityMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        }
+      },
+      "required": [
+        "securityMode",
+        "bindHost",
+        "port",
+        "allowHttpOverrideAcknowledged"
+      ]
+    },
+    "SessionId": {
+      "type": "string"
+    },
+    "StorageEntryKind": {
+      "type": "string",
+      "enum": [
+        "file",
+        "directory",
+        "symlink"
+      ]
+    },
+    "TabId": {
+      "type": "string"
+    },
+    "TransportSecurityMode": {
+      "type": "string",
+      "enum": [
+        "tls",
+        "http_trusted_network"
+      ]
+    },
+    "ZeexError": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "invalid_identifier"
+            },
+            "field": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "field",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "invalid_path"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "not_found"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "already_exists"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "permission_denied"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "conflict"
+            },
+            "path": {
+              "type": "string"
+            },
+            "policy": {
+              "$ref": "#/$defs/ConflictPolicy"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "policy"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/ContextAction"
+            },
+            "code": {
+              "type": "string",
+              "const": "unsupported_action"
+            }
+          },
+          "required": [
+            "code",
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "transport_security_violation"
+            },
+            "mode": {
+              "$ref": "#/$defs/TransportSecurityMode"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "mode",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "internal"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "detail"
+          ]
+        }
+      ]
+    }
+  }
+}
