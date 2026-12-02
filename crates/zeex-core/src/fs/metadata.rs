@@ -5,9 +5,9 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{StorageEntryKind, ZeexError};
-use crate::fs::INTERNAL_TEMP_DIR_NAME;
 use crate::fs::error::map_io_error;
 use crate::fs::path::{StorageRoot, ValidatedPath};
+use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +20,7 @@ pub struct StorageEntryMetadata {
     pub readonly: bool,
 }
 
-fn kind_from_metadata(metadata: &fs::Metadata) -> StorageEntryKind {
+pub(crate) fn kind_from_metadata(metadata: &fs::Metadata) -> StorageEntryKind {
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
         StorageEntryKind::Symlink
@@ -122,7 +122,10 @@ impl StorageRoot {
                 reason: String::from("directory contains an entry with a non-UTF-8 name"),
             })?;
 
-            if is_root && name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME) {
+            if is_root
+                && (name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
+                    || name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME))
+            {
                 continue;
             }
 

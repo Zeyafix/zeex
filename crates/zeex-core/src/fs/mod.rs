@@ -1,11 +1,12 @@
-mod atomic;
-mod error;
-mod metadata;
-mod operations;
-mod path;
+pub(crate) mod atomic;
+pub(crate) mod error;
+pub(crate) mod metadata;
+pub(crate) mod operations;
+pub(crate) mod path;
 
 pub const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
 pub const INTERNAL_TEMP_DIR_NAME: &str = ".zeex-temp";
+pub const INTERNAL_TRASH_DIR_NAME: &str = ".zeex-trash";
 
 pub use metadata::StorageEntryMetadata;
 pub use operations::{CopyReport, MoveReport};
