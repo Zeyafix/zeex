@@ -1,0 +1,925 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use zeex_core::fs::{
+    INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot, validate_entry_name,
+};
+use zeex_core::{StorageEntryKind, ZeexError};
+
+type TestResult = Result<(), Box<dyn Error>>;
+static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn create(name: &str) -> Result<Self, Box<dyn Error>> {
+        let root = repo_root()?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = root.join("temp").join(format!(
+            "zeex-fs-{name}-{}-{nanos}-{sequence}",
+            process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("failed to resolve workspace root")?;
+    Ok(root.to_path_buf())
+}
+
+struct BoundedPatternReader {
+    remaining: usize,
+    offset: usize,
+    max_observed_chunk: usize,
+}
+
+impl BoundedPatternReader {
+    fn new(total_bytes: usize) -> Self {
+        Self {
+            remaining: total_bytes,
+            offset: 0,
+            max_observed_chunk: 0,
+        }
+    }
+
+    fn max_observed_chunk(&self) -> usize {
+        self.max_observed_chunk
+    }
+}
+
+impl Read for BoundedPatternReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.len() > self.max_observed_chunk {
+            self.max_observed_chunk = buf.len();
+        }
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let to_write = buf.len().min(self.remaining);
+        let Some(slice) = buf.get_mut(..to_write) else {
+            return Err(io::Error::other(
+                "unexpected slice bounds in pattern reader",
+            ));
+        };
+        for byte in slice {
+            let value = u8::try_from(self.offset % 251).unwrap_or(0);
+            *byte = value;
+            self.offset = self.offset.saturating_add(1);
+        }
+        self.remaining = self.remaining.saturating_sub(to_write);
+        Ok(to_write)
+    }
+}
+
+struct FailingStreamReader {
+    bytes_before_failure: usize,
+    failed: bool,
+}
+
+impl FailingStreamReader {
+    fn new(bytes_before_failure: usize) -> Self {
+        Self {
+            bytes_before_failure,
+            failed: false,
+        }
+    }
+}
+
+impl Read for FailingStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.bytes_before_failure == 0 {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated stream failure",
+            ));
+        }
+        let to_write = buf.len().min(self.bytes_before_failure);
+        let Some(slice) = buf.get_mut(..to_write) else {
+            return Err(io::Error::other(
+                "unexpected slice bounds in failing reader",
+            ));
+        };
+        slice.fill(b'X');
+        self.bytes_before_failure = self.bytes_before_failure.saturating_sub(to_write);
+        Ok(to_write)
+    }
+}
+
+fn count_entries_in_dir(dir: &Path) -> Result<usize, Box<dyn Error>> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let _ = entry?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[test]
+fn rejects_path_traversal_and_absolute_escape_attempts() -> TestResult {
+    let temp = TempTestDir::create("path-traversal")?;
+    let missing_root = temp.path().join("does-not-exist");
+    assert!(matches!(
+        StorageRoot::new(&missing_root),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let file_as_root = temp.path().join("not-a-dir.txt");
+    fs::write(&file_as_root, b"plain-file")?;
+    assert!(matches!(
+        StorageRoot::new(&file_as_root),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+
+    let storage_dir = temp.path().join("storage");
+    fs::create_dir(&storage_dir)?;
+    let root = StorageRoot::new(&storage_dir)?;
+
+    let invalid_paths = [
+        "   ",
+        "/",
+        "/etc/passwd",
+        "\\",
+        "\\Windows\\System32",
+        "\\\\server\\share\\file.txt",
+        "C:secret.txt",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+        "..",
+        "../outside.txt",
+        "sub/../../outside.txt",
+        "sub/../sibling.txt",
+        ".",
+        "./file.txt",
+        "sub/./file.txt",
+        "sub\\file.txt",
+        "a//b",
+        "a/",
+        "a/   /b",
+        "bad\0name.txt",
+        "bad\nname.txt",
+        "bad\rname.txt",
+        "bad\x1fname.txt",
+        "file:stream",
+        "star*.txt",
+        "question?.txt",
+        "pipe|name.txt",
+        "angle<name>.txt",
+        "quote\"name.txt",
+        "trailing.",
+        "trailing ",
+        "CON",
+        "nul.txt",
+        "COM1",
+        "lpt9.log",
+        INTERNAL_TEMP_DIR_NAME,
+        ".zeex-temp/injected.tmp",
+        ".ZEEX-TEMP/injected.tmp",
+    ];
+
+    for candidate in invalid_paths {
+        assert!(
+            matches!(root.resolve(candidate), Err(ZeexError::InvalidPath { .. })),
+            "expected InvalidPath for candidate {candidate:?}"
+        );
+    }
+
+    assert!(matches!(
+        validate_entry_name("a/b"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_entry_name("a\\b"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_entry_name(".."),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_entry_name("."),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    validate_entry_name("notes-2026.txt")?;
+    validate_entry_name("документ (1).txt")?;
+
+    let valid = root.resolve("folder/notes.txt")?;
+    assert_eq!(valid.relative_path(), "folder/notes.txt");
+    assert_eq!(valid.file_name(), Some("notes.txt"));
+    assert_eq!(valid.parent_relative_path(), Some("folder"));
+    assert!(!valid.is_root());
+    assert!(valid.resolved_path().starts_with(root.root_path()));
+
+    root.create_file("regular.txt")?;
+    assert!(matches!(
+        root.resolve("regular.txt/child.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_unix_symlink_escapes(
+    root: &StorageRoot,
+    storage_dir: &Path,
+    outside_dir: &Path,
+) -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    symlink(outside_dir, storage_dir.join("escape_dir"))?;
+    symlink(
+        outside_dir.join("secret.txt"),
+        storage_dir.join("escape_file"),
+    )?;
+    symlink(
+        outside_dir.join("dangling-target.txt"),
+        storage_dir.join("dangling_link"),
+    )?;
+    fs::create_dir(storage_dir.join("bag"))?;
+    symlink(
+        outside_dir.join("secret.txt"),
+        storage_dir.join("bag").join("nested_escape"),
+    )?;
+
+    let listing = root.list_directory("")?;
+    let escape_entry = listing
+        .iter()
+        .find(|entry| entry.name == "escape_dir")
+        .ok_or("expected escape_dir in directory listing")?;
+    assert_eq!(escape_entry.kind, StorageEntryKind::Symlink);
+
+    let escape_file_entry = listing
+        .iter()
+        .find(|entry| entry.name == "escape_file")
+        .ok_or("expected escape_file in directory listing")?;
+    assert_eq!(escape_file_entry.kind, StorageEntryKind::Symlink);
+
+    assert!(matches!(
+        root.resolve("escape_dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("escape_dir/secret.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("escape_dir/new-file.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.list_directory("escape_dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_file("escape_dir/injected.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_directory("escape_dir/injected-dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("escape_file"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("dangling_link"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_file("dangling_link"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("escape_file", "copied.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("bag", "bag_copy"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!storage_dir.join("bag_copy").exists());
+    assert!(matches!(
+        root.move_entry("escape_file", "moved.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.rename_entry("escape_dir", "renamed_escape"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("injected.txt").exists());
+    assert!(!outside_dir.join("dangling-target.txt").exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+struct RemoveDirOnDrop(PathBuf);
+
+#[cfg(windows)]
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(windows)]
+struct RemoveFileOnDrop(PathBuf);
+
+#[cfg(windows)]
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(windows)]
+fn create_windows_junction(link_path: &Path, target_path: &Path) -> Result<(), Box<dyn Error>> {
+    let output = process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link_path)
+        .arg(target_path)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("failed to create NTFS junction: {stderr}").into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_junction_escapes(
+    root: &StorageRoot,
+    storage_dir: &Path,
+    outside_dir: &Path,
+) -> TestResult {
+    let junction_path = storage_dir.join("escape_junction");
+    create_windows_junction(&junction_path, outside_dir)?;
+    let _junction_guard = RemoveDirOnDrop(junction_path);
+
+    fs::create_dir(storage_dir.join("bag"))?;
+    let nested_junction = storage_dir.join("bag").join("nested_junction");
+    create_windows_junction(&nested_junction, outside_dir)?;
+    let _nested_guard = RemoveDirOnDrop(nested_junction);
+
+    assert!(matches!(
+        root.resolve("escape_junction"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("escape_junction/secret.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("escape_junction/new-file.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.list_directory("escape_junction"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_file("escape_junction/injected.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_directory("escape_junction/injected-dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("escape_junction", "copied_junction"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("bag", "bag_copy"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!storage_dir.join("bag_copy").exists());
+    assert!(matches!(
+        root.move_entry("escape_junction", "moved_junction"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.rename_entry("escape_junction", "renamed_junction"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("injected.txt").exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_optional_symlinks(
+    root: &StorageRoot,
+    storage_dir: &Path,
+    outside_dir: &Path,
+) -> TestResult {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let symlink_dir_path = storage_dir.join("escape_symlink_dir");
+    if symlink_dir(outside_dir, &symlink_dir_path).is_err() {
+        return Ok(());
+    }
+    let _dir_guard = RemoveDirOnDrop(symlink_dir_path);
+
+    let symlink_file_path = storage_dir.join("escape_symlink_file");
+    let _ = symlink_file(outside_dir.join("secret.txt"), &symlink_file_path);
+    let _file_guard = RemoveFileOnDrop(symlink_file_path);
+
+    let dangling_path = storage_dir.join("dangling_symlink");
+    let _ = symlink_file(outside_dir.join("dangling-target.txt"), &dangling_path);
+    let _dangling_guard = RemoveFileOnDrop(dangling_path);
+
+    let listing = root.list_directory("")?;
+    let dir_entry = listing
+        .iter()
+        .find(|entry| entry.name == "escape_symlink_dir")
+        .ok_or("expected escape_symlink_dir in listing")?;
+    assert_eq!(dir_entry.kind, StorageEntryKind::Symlink);
+
+    assert!(matches!(
+        root.resolve("escape_symlink_dir/new.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("escape_symlink_file"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.resolve("dangling_symlink"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_symlink_escape_outside_storage_root() -> TestResult {
+    let temp = TempTestDir::create("symlink-escape")?;
+    let storage_dir = temp.path().join("storage");
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir(&storage_dir)?;
+    fs::create_dir(&outside_dir)?;
+    fs::write(outside_dir.join("secret.txt"), b"outside-secret")?;
+
+    let root = StorageRoot::new(&storage_dir)?;
+
+    #[cfg(unix)]
+    verify_unix_symlink_escapes(&root, &storage_dir, &outside_dir)?;
+
+    #[cfg(windows)]
+    {
+        verify_windows_junction_escapes(&root, &storage_dir, &outside_dir)?;
+        verify_windows_optional_symlinks(&root, &storage_dir, &outside_dir)?;
+    }
+
+    assert_eq!(fs::read(outside_dir.join("secret.txt"))?, b"outside-secret");
+    Ok(())
+}
+
+#[test]
+fn rejects_copying_or_moving_directory_into_itself_or_descendant() -> TestResult {
+    let temp = TempTestDir::create("self-containment")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    root.create_directory("alpha")?;
+    root.create_directory("alpha/beta")?;
+    let file_path = root.resolve_non_root("alpha/beta/note.txt")?;
+    root.atomic_write_bytes(&file_path, b"hello")?;
+
+    assert!(matches!(
+        root.copy_entry("alpha", "alpha"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("alpha", "alpha/copy"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("alpha", "alpha/beta/copy"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry("alpha", "alpha"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry("alpha", "alpha/moved"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry("alpha", "alpha/beta/moved"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.rename_entry("alpha", "alpha/renamed"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+
+    let sibling_report = root.copy_entry("alpha", "alpha_backup")?;
+    assert_eq!(sibling_report.files_copied, 1);
+    assert_eq!(sibling_report.directories_created, 2);
+    assert_eq!(sibling_report.bytes_copied, 5);
+    Ok(())
+}
+
+#[test]
+fn rejects_renaming_or_moving_storage_root_itself() -> TestResult {
+    let temp = TempTestDir::create("protect-root")?;
+    let primary_dir = temp.path().join("primary");
+    let secondary_dir = temp.path().join("secondary");
+    fs::create_dir(&primary_dir)?;
+    fs::create_dir(&secondary_dir)?;
+
+    let root = StorageRoot::new(&primary_dir)?;
+    let other_root = StorageRoot::new(&secondary_dir)?;
+    root.create_file("sample.txt")?;
+
+    assert!(matches!(
+        root.resolve_non_root(""),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_file(""),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_directory(""),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.rename_entry("", "renamed"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.rename_entry("sample.txt", ""),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry("", "moved"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry("sample.txt", ""),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("", "copied"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("sample.txt", ""),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.atomic_write_bytes(&root.root_validated_path(), b"forbidden"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+
+    let foreign_path = other_root.resolve_non_root("sample.txt")?;
+    assert!(matches!(
+        root.atomic_write_bytes(&foreign_path, b"cross-root"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!foreign_path.resolved_path().exists());
+    Ok(())
+}
+
+#[test]
+fn lists_large_directory_with_ten_thousand_entries_deterministically() -> TestResult {
+    let temp = TempTestDir::create("ten-thousand-entries")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    let probe = root.resolve_non_root("probe.txt")?;
+    root.atomic_write_bytes(&probe, b"ensure-temp-dir-exists")?;
+    assert!(root.internal_temp_dir().is_dir());
+
+    let root_entries = root.list_directory("")?;
+    assert!(
+        !root_entries
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME))
+    );
+
+    root.create_directory("bulk")?;
+    let bulk_abs = root.resolve("bulk")?.resolved_path().to_path_buf();
+
+    for dir_name in ["Zeta", "alpha", "Beta", "delta"] {
+        fs::create_dir(bulk_abs.join(dir_name))?;
+    }
+
+    let file_count: usize = 10_000;
+    for index in 0..file_count {
+        let file = File::create(bulk_abs.join(format!("item-{index:05}.txt")))?;
+        drop(file);
+    }
+
+    let entries = root.list_directory("bulk")?;
+    assert_eq!(entries.len(), file_count + 4);
+
+    let first_four_names: Vec<&str> = entries
+        .iter()
+        .take(4)
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(first_four_names, vec!["alpha", "Beta", "delta", "Zeta"]);
+    for dir_entry in entries.iter().take(4) {
+        assert_eq!(dir_entry.kind, StorageEntryKind::Directory);
+        assert_eq!(dir_entry.size_bytes, 0);
+    }
+
+    let first_file = entries.get(4).ok_or("missing first file entry")?;
+    assert_eq!(first_file.name, "item-00000.txt");
+    assert_eq!(first_file.relative_path, "bulk/item-00000.txt");
+    assert_eq!(first_file.kind, StorageEntryKind::File);
+
+    let last_file = entries.last().ok_or("missing last file entry")?;
+    assert_eq!(last_file.name, "item-09999.txt");
+    assert_eq!(last_file.relative_path, "bulk/item-09999.txt");
+    assert_eq!(last_file.kind, StorageEntryKind::File);
+
+    let second_pass = root.list_directory("bulk")?;
+    assert_eq!(entries, second_pass);
+
+    #[cfg(unix)]
+    {
+        root.create_directory("tiebreak")?;
+        root.create_file("tiebreak/alpha.txt")?;
+        root.create_file("tiebreak/Alpha.txt")?;
+        let tiebreak_entries = root.list_directory("tiebreak")?;
+        let names: Vec<&str> = tiebreak_entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Alpha.txt", "alpha.txt"]);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn creates_renames_copies_and_moves_files_and_nested_directories_streaming() -> TestResult {
+    let temp = TempTestDir::create("streaming-ops")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    let created_dir = root.create_directory("workspace")?;
+    assert_eq!(created_dir.name, "workspace");
+    assert_eq!(created_dir.relative_path, "workspace");
+    assert_eq!(created_dir.kind, StorageEntryKind::Directory);
+
+    let created_file = root.create_file("workspace/empty.txt")?;
+    assert_eq!(created_file.name, "empty.txt");
+    assert_eq!(created_file.relative_path, "workspace/empty.txt");
+    assert_eq!(created_file.kind, StorageEntryKind::File);
+    assert_eq!(created_file.size_bytes, 0);
+    assert!(created_file.modified_unix_secs.is_some());
+
+    let renamed = root.rename_entry("workspace/empty.txt", "workspace/renamed.txt")?;
+    assert_eq!(renamed.relative_path, "workspace/renamed.txt");
+    assert!(matches!(
+        root.entry_metadata("workspace/empty.txt"),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let restored_name = root.rename_entry("workspace/renamed.txt", "workspace/empty.txt")?;
+    assert_eq!(restored_name.relative_path, "workspace/empty.txt");
+
+    let case_renamed = root.rename_entry("workspace/empty.txt", "workspace/Empty.txt")?;
+    assert_eq!(case_renamed.relative_path, "workspace/Empty.txt");
+    let case_restored = root.rename_entry("workspace/Empty.txt", "workspace/empty.txt")?;
+    assert_eq!(case_restored.relative_path, "workspace/empty.txt");
+
+    let large_size = STREAM_COPY_BUFFER_BYTES * 9 + 4_321;
+    let large_target = root.resolve_non_root("workspace/large.bin")?;
+    let mut reader = BoundedPatternReader::new(large_size);
+    let written = root.atomic_write_stream(&large_target, &mut reader)?;
+    assert_eq!(written, u64::try_from(large_size)?);
+    assert!(reader.max_observed_chunk() <= STREAM_COPY_BUFFER_BYTES);
+    assert!(reader.max_observed_chunk() > 0);
+
+    let file_copy = root.copy_entry("workspace/large.bin", "workspace/large-copy.bin")?;
+    assert_eq!(file_copy.files_copied, 1);
+    assert_eq!(file_copy.directories_created, 0);
+    assert_eq!(file_copy.bytes_copied, u64::try_from(large_size)?);
+    assert_eq!(
+        fs::read(root.resolve("workspace/large.bin")?.resolved_path())?,
+        fs::read(root.resolve("workspace/large-copy.bin")?.resolved_path())?
+    );
+
+    let mut deep_rel = String::from("deep");
+    root.create_directory(&deep_rel)?;
+    for depth in 0..24 {
+        write!(deep_rel, "/lvl-{depth:02}")?;
+        root.create_directory(&deep_rel)?;
+    }
+    let deep_leaf_rel = format!("{deep_rel}/leaf.bin");
+    let deep_leaf = root.resolve_non_root(&deep_leaf_rel)?;
+    let leaf_bytes = vec![0xAB_u8; STREAM_COPY_BUFFER_BYTES * 2 + 99];
+    root.atomic_write_bytes(&deep_leaf, &leaf_bytes)?;
+
+    let dir_copy = root.copy_entry("deep", "deep_copy")?;
+    assert_eq!(dir_copy.files_copied, 1);
+    assert_eq!(dir_copy.directories_created, 25);
+    assert_eq!(dir_copy.bytes_copied, u64::try_from(leaf_bytes.len())?);
+
+    let copied_leaf_rel = deep_leaf_rel.replacen("deep/", "deep_copy/", 1);
+    assert_eq!(
+        fs::read(root.resolve(&copied_leaf_rel)?.resolved_path())?,
+        leaf_bytes
+    );
+
+    let moved_file = root.move_entry("workspace/large-copy.bin", "large-moved.bin")?;
+    assert_eq!(moved_file.source_relative_path, "workspace/large-copy.bin");
+    assert_eq!(moved_file.destination_relative_path, "large-moved.bin");
+    assert!(!moved_file.used_streaming_fallback);
+    assert_eq!(moved_file.files_moved, 1);
+    assert_eq!(moved_file.bytes_moved, u64::try_from(large_size)?);
+    assert!(matches!(
+        root.entry_metadata("workspace/large-copy.bin"),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let moved_back = root.move_entry("large-moved.bin", "workspace/large-copy.bin")?;
+    assert_eq!(
+        moved_back.destination_relative_path,
+        "workspace/large-copy.bin"
+    );
+
+    let moved_dir = root.move_entry("deep_copy", "deep_moved")?;
+    assert_eq!(moved_dir.destination_relative_path, "deep_moved");
+    assert!(matches!(
+        root.entry_metadata("deep_copy"),
+        Err(ZeexError::NotFound { .. })
+    ));
+    let moved_leaf_rel = deep_leaf_rel.replacen("deep/", "deep_moved/", 1);
+    assert_eq!(
+        fs::read(root.resolve(&moved_leaf_rel)?.resolved_path())?,
+        leaf_bytes
+    );
+
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    Ok(())
+}
+
+#[test]
+fn atomic_write_replaces_target_cleanly_and_cleans_up_temp_on_failure() -> TestResult {
+    let temp = TempTestDir::create("atomic-write")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    let doc = root.resolve_non_root("document.txt")?;
+    root.atomic_write_bytes(&doc, b"version-1-initial-content")?;
+    assert_eq!(fs::read(doc.resolved_path())?, b"version-1-initial-content");
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+
+    root.atomic_write_bytes(&doc, b"version-2-atomic-replacement")?;
+    assert_eq!(
+        fs::read(doc.resolved_path())?,
+        b"version-2-atomic-replacement"
+    );
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+
+    let mut failing_reader = FailingStreamReader::new(STREAM_COPY_BUFFER_BYTES * 2 + 512);
+    let failed_result = root.atomic_write_stream(&doc, &mut failing_reader);
+    assert!(failed_result.is_err());
+    assert_eq!(
+        fs::read(doc.resolved_path())?,
+        b"version-2-atomic-replacement"
+    );
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+
+    root.create_directory("folder")?;
+    let folder_path = root.resolve_non_root("folder")?;
+    assert!(matches!(
+        root.atomic_write_bytes(&folder_path, b"cannot-replace-dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+
+    let missing_parent = root.resolve_non_root("missing-parent/file.txt")?;
+    assert!(matches!(
+        root.atomic_write_bytes(&missing_parent, b"no-parent"),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let tampered_dir = TempTestDir::create("tampered-temp")?;
+    fs::write(
+        tampered_dir.path().join(INTERNAL_TEMP_DIR_NAME),
+        b"not-a-dir",
+    )?;
+    let tampered_root = StorageRoot::new(tampered_dir.path())?;
+    let tampered_target = tampered_root.resolve_non_root("report.txt")?;
+    assert!(matches!(
+        tampered_root.atomic_write_bytes(&tampered_target, b"blocked"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!tampered_target.resolved_path().exists());
+
+    Ok(())
+}
+
+#[test]
+fn rejects_silent_overwrite_on_create_rename_copy_and_move() -> TestResult {
+    let temp = TempTestDir::create("no-silent-overwrite")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    let a_path = root.resolve_non_root("a.txt")?;
+    let b_path = root.resolve_non_root("b.txt")?;
+    root.atomic_write_bytes(&a_path, b"alpha")?;
+    root.atomic_write_bytes(&b_path, b"beta")?;
+
+    root.create_directory("dir_a")?;
+    root.create_directory("dir_b")?;
+    let source_dir_file = root.resolve_non_root("dir_a/x.txt")?;
+    let target_dir_file = root.resolve_non_root("dir_b/y.txt")?;
+    root.atomic_write_bytes(&source_dir_file, b"from-a")?;
+    root.atomic_write_bytes(&target_dir_file, b"from-b")?;
+
+    assert!(matches!(
+        root.create_file("a.txt"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.create_file("dir_a"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.create_directory("dir_a"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.create_directory("a.txt"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+
+    assert!(matches!(
+        root.rename_entry("a.txt", "b.txt"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.rename_entry("a.txt", "a.txt"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.rename_entry("dir_a", "dir_b"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+
+    assert!(matches!(
+        root.copy_entry("a.txt", "b.txt"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("a.txt", "a.txt"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry("dir_a", "dir_b"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+
+    assert!(matches!(
+        root.move_entry("a.txt", "b.txt"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        root.move_entry("dir_a", "dir_b"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+
+    assert_eq!(fs::read(a_path.resolved_path())?, b"alpha");
+    assert_eq!(fs::read(b_path.resolved_path())?, b"beta");
+    assert_eq!(fs::read(source_dir_file.resolved_path())?, b"from-a");
+    assert_eq!(fs::read(target_dir_file.resolved_path())?, b"from-b");
+    Ok(())
+}
