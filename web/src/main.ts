@@ -38,7 +38,7 @@ const DEFAULT_ACTIONS: readonly ContextAction[] = [
 ];
 
 function formatContractVersion(version: ContractVersion): string {
-  return `${version.major}.${version.minor}.${version.patch}`;
+  return `${String(version.major)}.${String(version.minor)}.${String(version.patch)}`;
 }
 
 function buildInitialState(): WorkspaceSeedState {
@@ -144,8 +144,8 @@ function render(root: HTMLElement, state: WorkspaceSeedState, onAction: (action:
   const grid = document.createElement("dl");
   grid.className = "status-grid";
 
-  const rows: ReadonlyArray<readonly [string, string]> = [
-    ["Transport", `${state.transport.securityMode} ${state.transport.bindHost}:${state.transport.port}`],
+  const rows: readonly (readonly [string, string])[] = [
+    ["Transport", `${state.transport.securityMode} ${state.transport.bindHost}:${String(state.transport.port)}`],
     ["Active tab", state.activeTabId ?? "None"],
     ["Folder path", state.activePath],
     ["Last event", state.lastEvent.type]

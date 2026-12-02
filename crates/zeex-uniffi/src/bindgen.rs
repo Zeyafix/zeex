@@ -92,15 +92,35 @@ fn collect_library_candidates(directory: &Path, candidates: &mut Vec<PathBuf>) {
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        let is_cdylib = name == "zeex_uniffi.dll"
-            || name == "libzeex_uniffi.so"
-            || name == "libzeex_uniffi.dylib";
+        let is_cdylib = (name.starts_with("zeex_uniffi")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
+            || (name.starts_with("libzeex_uniffi")
+                && Path::new(name).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib")
+                }));
         let is_rlib = name.starts_with("libzeex_uniffi")
             && Path::new(name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"));
         if is_cdylib || is_rlib {
             candidates.push(path);
+        }
+    }
+}
+
+fn collect_build_out_dirs(profile_dir: &Path, search_dirs: &mut Vec<PathBuf>) {
+    for crate_dir_name in ["zeex-uniffi", "zeex_uniffi"] {
+        let crate_build_dir = profile_dir.join("build").join(crate_dir_name);
+        let Ok(entries) = fs::read_dir(&crate_build_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let out_dir = entry.path().join("out");
+            if out_dir.is_dir() {
+                search_dirs.push(out_dir);
+            }
         }
     }
 }
@@ -117,10 +137,14 @@ pub fn discover_library_path(repo_root: &Path) -> Result<PathBuf, BindgenError> 
             search_dirs.push(parent.join("deps"));
         }
     }
-    search_dirs.push(repo_root.join("target").join("debug"));
-    search_dirs.push(repo_root.join("target").join("debug").join("deps"));
-    search_dirs.push(repo_root.join("target").join("release"));
-    search_dirs.push(repo_root.join("target").join("release").join("deps"));
+    let debug_dir = repo_root.join("target").join("debug");
+    let release_dir = repo_root.join("target").join("release");
+    search_dirs.push(debug_dir.clone());
+    search_dirs.push(debug_dir.join("deps"));
+    collect_build_out_dirs(&debug_dir, &mut search_dirs);
+    search_dirs.push(release_dir.clone());
+    search_dirs.push(release_dir.join("deps"));
+    collect_build_out_dirs(&release_dir, &mut search_dirs);
 
     let mut candidates = Vec::new();
     for dir in search_dirs {
