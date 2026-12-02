@@ -5,6 +5,7 @@ members = [
     "crates/zeex-server",
     "crates/zeex-cli",
     "crates/zeex-uniffi",
+    "crates/zeex-lint",
 ]
 
 [workspace.package]
