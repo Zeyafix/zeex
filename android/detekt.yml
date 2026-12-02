@@ -1,0 +1,82 @@
+config:
+  validation: true
+  warningsAsErrors: true
+
+comments:
+  active: false
+
+complexity:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+
+coroutines:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+
+empty-blocks:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+
+exceptions:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+
+naming:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+  FunctionNaming:
+    active: true
+    ignoreAnnotated:
+      - "Composable"
+
+performance:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+
+potential-bugs:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+  UnsafeCallOnNullableType:
+    active: true
+    excludes: []
+  UnsafeCast:
+    active: true
+  UnnecessaryNotNullOperator:
+    active: true
+
+standard-library:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+
+style:
+  active: true
+  excludes:
+    - "**/com/zeex/core/uniffi/**"
+  MagicNumber:
+    active: true
+    ignoreNumbers:
+      - "-1"
+      - "0"
+      - "1"
+      - "2"
+    ignoreHashCodeFunction: true
+    ignorePropertyDeclaration: true
+    ignoreLocalVariableDeclaration: false
+    ignoreConstantDeclaration: true
+    ignoreCompanionObjectPropertyDeclaration: true
+    ignoreAnnotation: true
+    ignoreNamedArgument: true
+    ignoreEnums: true
+    ignoreRanges: true
+    ignoreExtensionFunctions: true
+  MaxLineLength:
+    active: true
+    maxLineLength: 120
