@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CoreCommand",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "get_contract_version"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "open_tab"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "close_tab"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "list_directory"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "resolution": {
+          "$ref": "#/$defs/ConflictResolution"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "resolve_conflict"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "resolution"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "settings": {
+          "$ref": "#/$defs/PcAccessTransportSettings"
+        },
+        "type": {
+          "type": "string",
+          "const": "update_pc_access_transport"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "settings"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "reset_pc_access_transport"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    }
+  ],
+  "$defs": {
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "overwrite",
+        "skip",
+        "rename"
+      ]
+    },
+    "ConflictResolution": {
+      "type": "object",
+      "properties": {
+        "applyToAll": {
+          "type": "boolean"
+        },
+        "policy": {
+          "$ref": "#/$defs/ConflictPolicy"
+        }
+      },
+      "required": [
+        "policy",
+        "applyToAll"
+      ]
+    },
+    "PcAccessTransportSettings": {
+      "type": "object",
+      "properties": {
+        "allowHttpOverrideAcknowledged": {
+          "type": "boolean"
+        },
+        "bindHost": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "securityMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        }
+      },
+      "required": [
+        "securityMode",
+        "bindHost",
+        "port",
+        "allowHttpOverrideAcknowledged"
+      ]
+    },
+    "SessionId": {
+      "type": "string"
+    },
+    "TabId": {
+      "type": "string"
+    },
+    "TransportSecurityMode": {
+      "type": "string",
+      "enum": [
+        "tls",
+        "http_trusted_network"
+      ]
+    }
+  }
+}

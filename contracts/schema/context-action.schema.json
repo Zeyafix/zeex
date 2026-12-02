@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ContextAction",
+  "type": "string",
+  "enum": [
+    "open",
+    "create_directory",
+    "create_file",
+    "copy",
+    "move",
+    "rename",
+    "delete",
+    "edit_text",
+    "edit_image",
+    "open_in_new_tab",
+    "close_tab",
+    "restore"
+  ]
+}

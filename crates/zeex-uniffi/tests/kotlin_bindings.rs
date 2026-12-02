@@ -1,0 +1,139 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::time::SystemTime;
+
+use zeex_uniffi::bindgen::{
+    BindgenError, KOTLIN_BINDINGS_FILE_NAME, KOTLIN_PACKAGE_REL_DIR, check_kotlin_bindings,
+    default_repo_root, discover_library_path, sanitize_kotlin_source, write_kotlin_bindings,
+};
+use zeex_uniffi::{
+    ContractVersion, CoreCommand, CoreEvent, PcAccessTransportSettings, SessionId,
+    TransportSecurityMode, ZeexError, contract_version, default_pc_access_transport_settings,
+    dispatch_core_command, validate_pc_access_transport_settings,
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn create(repo_root: &Path, name: &str) -> Result<Self, Box<dyn Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = repo_root
+            .join("temp")
+            .join(format!("{name}-{}-{nanos}", process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn uniffi_entrypoints_mirror_core_behavior() -> TestResult {
+    let version = contract_version();
+    assert_eq!(
+        version,
+        ContractVersion::from(zeex_core::ContractVersion::current())
+    );
+
+    let defaults = default_pc_access_transport_settings();
+    assert_eq!(defaults.security_mode, TransportSecurityMode::Tls);
+    validate_pc_access_transport_settings(defaults)?;
+
+    let invalid = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("192.168.1.5"),
+        port: 8080,
+        allow_http_override_acknowledged: false,
+    };
+    assert!(matches!(
+        validate_pc_access_transport_settings(invalid),
+        Err(ZeexError::TransportSecurityViolation { .. })
+    ));
+
+    let session_id = SessionId {
+        value: String::from("android-session"),
+    };
+    let opened = dispatch_core_command(CoreCommand::OpenTab {
+        session_id: session_id.clone(),
+        path: String::from("/storage/emulated/0"),
+    })?;
+    let CoreEvent::TabOpened { tab_id, .. } = opened else {
+        return Err("expected TabOpened event".into());
+    };
+    let closed = dispatch_core_command(CoreCommand::CloseTab { session_id, tab_id })?;
+    assert!(matches!(closed, CoreEvent::TabClosed { .. }));
+    Ok(())
+}
+
+#[test]
+fn kotlin_sanitizer_strips_comments_and_keeps_string_literals() -> TestResult {
+    let sample = concat!(
+        "// header comment\n",
+        "/* outer /* nested */ comment */\n",
+        "val url = \"https://example.com/a//b\"\n",
+        "val msg = \"something is very wrong!!\"\n",
+        "val raw = \"\"\"https://raw//path /* keep */ !!\"\"\"\n",
+        "val buf = rbuf.asByteBuffer()!!\n",
+    );
+
+    let sanitized = sanitize_kotlin_source(sample)?;
+    assert!(sanitized.contains("val url = \"https://example.com/a//b\""));
+    assert!(sanitized.contains("val msg = \"something is very wrong!!\""));
+    assert!(sanitized.contains("val raw = \"\"\"https://raw//path /* keep */ !!\"\"\""));
+    assert!(sanitized.contains("val buf = checkNotNull(rbuf.asByteBuffer())"));
+    assert!(!sanitized.contains("header comment"));
+    assert!(!sanitized.contains("nested"));
+
+    let unreplaced_bang = "val broken = unknownValue!!\n";
+    assert!(matches!(
+        sanitize_kotlin_source(unreplaced_bang),
+        Err(BindgenError::ForbiddenKotlinToken { token: "!!", .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn generated_kotlin_bindings_have_no_drift() -> TestResult {
+    let root = default_repo_root();
+    let library = discover_library_path(&root)?;
+    check_kotlin_bindings(&root, &library)?;
+    Ok(())
+}
+
+#[test]
+fn kotlin_drift_check_fails_when_bindings_are_modified() -> TestResult {
+    let root = default_repo_root();
+    let library = discover_library_path(&root)?;
+    let temp_root = TempTestDir::create(&root, "zeex-uniffi-drift")?;
+
+    write_kotlin_bindings(temp_root.path(), &library)?;
+    check_kotlin_bindings(temp_root.path(), &library)?;
+
+    let generated_file = temp_root
+        .path()
+        .join(KOTLIN_PACKAGE_REL_DIR)
+        .join(KOTLIN_BINDINGS_FILE_NAME);
+    fs::write(&generated_file, "package com.zeex.core.uniffi\n")?;
+
+    let result = check_kotlin_bindings(temp_root.path(), &library);
+    assert!(matches!(result, Err(BindgenError::DriftDetected { .. })));
+    Ok(())
+}

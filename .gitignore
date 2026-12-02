@@ -1,2 +1,9 @@
-# Temporary working files (see AGENTS.md)
 /temp/
+/target/
+/web/node_modules/
+/web/dist/
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties

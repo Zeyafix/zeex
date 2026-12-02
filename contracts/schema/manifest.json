@@ -1,0 +1,21 @@
+{
+  "contractVersion": {
+    "major": 0,
+    "minor": 1,
+    "patch": 0
+  },
+  "schemas": [
+    "conflict-policy.schema.json",
+    "conflict-resolution.schema.json",
+    "context-action.schema.json",
+    "contract-version.schema.json",
+    "core-command.schema.json",
+    "core-event.schema.json",
+    "pc-access-transport-settings.schema.json",
+    "session-id.schema.json",
+    "storage-entry-kind.schema.json",
+    "tab-id.schema.json",
+    "transport-security-mode.schema.json",
+    "zeex-error.schema.json"
+  ]
+}
