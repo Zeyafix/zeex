@@ -30,14 +30,14 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build zeex-uniffi library
+        run: cargo build -p zeex-uniffi --lib
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Check TypeScript and JSON Schema contract drift
         run: cargo run -p zeex-core --bin zeex-contracts -- check
       - name: Check Kotlin UniFFI binding drift
-        run: |
-          cargo build -p zeex-uniffi --lib
-          cargo run -p zeex-uniffi --bin uniffi-bindgen -- check
+        run: cargo run -p zeex-uniffi --bin uniffi-bindgen -- check
       - name: Check Android Rust target compilation
         run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-server -p zeex-uniffi --lib
 

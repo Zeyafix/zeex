@@ -122,6 +122,13 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
         &[],
     )?;
     run_command(
+        "build zeex-uniffi library",
+        cargo,
+        &["build", "-p", "zeex-uniffi", "--lib"],
+        repo_root,
+        &[],
+    )?;
+    run_command(
         "cargo test",
         cargo,
         &["test", "--workspace"],
@@ -140,13 +147,6 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
             "--",
             "check",
         ],
-        repo_root,
-        &[],
-    )?;
-    run_command(
-        "build zeex-uniffi library",
-        cargo,
-        &["build", "-p", "zeex-uniffi", "--lib"],
         repo_root,
         &[],
     )?;
