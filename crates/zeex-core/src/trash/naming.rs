@@ -1,4 +1,3 @@
-use std::fs;
 use std::io;
 
 use crate::contracts::{StorageEntryKind, ZeexError};
@@ -56,22 +55,18 @@ impl StorageRoot {
     ) -> Result<String, ZeexError> {
         validate_entry_name(original_name)?;
         let parent = self.resolve(parent_relative)?;
-        let parent_meta = fs::metadata(parent.resolved_path())
-            .map_err(|error| map_io_error(parent.relative_path(), &error))?;
-        if !parent_meta.is_dir() {
-            return Err(ZeexError::InvalidPath {
-                path: parent.relative_path().to_owned(),
-                reason: String::from("target parent path is not a directory"),
-            });
-        }
+        let parent_dir = self.open_confined_dir_for_relative(
+            parent.relative_path(),
+            "target parent path is not a directory",
+        )?;
 
         let (stem, extension) = split_name_for_rename(original_name, kind);
         for counter in 1..=MAX_RENAME_ATTEMPTS {
             let candidate_name = format_renamed_candidate(stem, extension, counter);
             validate_entry_name(&candidate_name)?;
             let candidate_relative = join_relative_path(parent.relative_path(), &candidate_name);
-            let resolved = self.resolve_non_root(&candidate_relative)?;
-            match fs::symlink_metadata(resolved.resolved_path()) {
+            let _ = self.resolve_non_root(&candidate_relative)?;
+            match parent_dir.symlink_metadata(&candidate_name) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(candidate_name);

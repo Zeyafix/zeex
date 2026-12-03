@@ -1,4 +1,5 @@
 pub(crate) mod atomic;
+pub(crate) mod confined;
 pub(crate) mod error;
 pub(crate) mod metadata;
 pub(crate) mod operations;

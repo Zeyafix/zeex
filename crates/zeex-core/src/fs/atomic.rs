@@ -1,13 +1,18 @@
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cap_std::fs::{Dir, File as CapFile, OpenOptions as CapOpenOptions};
+
 use crate::contracts::ZeexError;
+use crate::fs::confined::{
+    clone_dir, ensure_regular_subdir, is_symlink_or_reparse_point, open_parent_for_segments,
+    sync_dir_handle,
+};
 use crate::fs::error::map_io_error;
-use crate::fs::path::{StorageRoot, ValidatedPath};
+use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -21,17 +26,26 @@ pub(crate) enum PublishMode {
 
 #[derive(Debug)]
 struct TempFileGuard {
-    path: PathBuf,
+    temp_dir: Dir,
+    file_name: String,
     armed: bool,
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+    fn new(temp_dir: Dir, file_name: String) -> Self {
+        Self {
+            temp_dir,
+            file_name,
+            armed: true,
+        }
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn temp_dir(&self) -> &Dir {
+        &self.temp_dir
+    }
+
+    fn file_name(&self) -> &str {
+        &self.file_name
     }
 
     fn disarm(&mut self) {
@@ -42,7 +56,7 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            let _ = self.temp_dir.remove_file(&self.file_name);
         }
     }
 }
@@ -73,36 +87,7 @@ pub(crate) fn stream_copy_with_buffer<R: Read, W: Write>(
     }
 }
 
-pub(crate) fn ensure_parent_directory(target: &ValidatedPath) -> Result<&Path, ZeexError> {
-    let parent = target
-        .resolved_path()
-        .parent()
-        .ok_or_else(|| ZeexError::InvalidPath {
-            path: target.relative_path().to_owned(),
-            reason: String::from("target path has no parent directory"),
-        })?;
-    let parent_meta =
-        fs::metadata(parent).map_err(|error| map_io_error(target.relative_path(), &error))?;
-    if !parent_meta.is_dir() {
-        return Err(ZeexError::InvalidPath {
-            path: target.relative_path().to_owned(),
-            reason: String::from("parent path is not a directory"),
-        });
-    }
-    Ok(parent)
-}
-
-#[cfg(unix)]
-fn sync_parent_directory(parent: &Path) {
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_parent_directory(_parent: &Path) {}
-
-fn create_unique_temp_file(temp_dir: &Path) -> Result<(TempFileGuard, File), ZeexError> {
+fn create_unique_temp_file(temp_dir: &Dir) -> Result<(TempFileGuard, CapFile), ZeexError> {
     let pid = process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,13 +95,14 @@ fn create_unique_temp_file(temp_dir: &Path) -> Result<(TempFileGuard, File), Zee
 
     for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = temp_dir.join(format!("atomic-{pid}-{nanos}-{sequence}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((TempFileGuard::new(candidate), file)),
+        let file_name = format!("atomic-{pid}-{nanos}-{sequence}.tmp");
+        let mut options = CapOpenOptions::new();
+        options.write(true).create_new(true);
+        match temp_dir.open_with(&file_name, &options) {
+            Ok(file) => {
+                let guard_dir = clone_dir(temp_dir, INTERNAL_TEMP_DIR_NAME)?;
+                return Ok((TempFileGuard::new(guard_dir, file_name), file));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(map_io_error(INTERNAL_TEMP_DIR_NAME, &error)),
         }
@@ -127,77 +113,130 @@ fn create_unique_temp_file(temp_dir: &Path) -> Result<(TempFileGuard, File), Zee
     })
 }
 
-fn publish_temp_file(
-    guard: &mut TempFileGuard,
-    target_path: &Path,
+fn validate_publish_target_entry(
+    target_parent: &Dir,
+    target_leaf: &str,
     reported_path: &str,
     mode: PublishMode,
 ) -> Result<(), ZeexError> {
-    match mode {
-        PublishMode::ReplaceExisting => {
-            fs::rename(guard.path(), target_path)
-                .map_err(|error| map_io_error(reported_path, &error))?;
-            guard.disarm();
-            Ok(())
-        }
-        PublishMode::CreateNewOnly => match fs::hard_link(guard.path(), target_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(guard.path());
-                guard.disarm();
+    match target_parent.symlink_metadata(target_leaf) {
+        Ok(meta) => match mode {
+            PublishMode::ReplaceExisting => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("cannot atomically overwrite a symlink"),
+                    });
+                }
+                if meta.is_dir() {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("cannot atomically overwrite a directory"),
+                    });
+                }
                 Ok(())
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            PublishMode::CreateNewOnly => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("path escapes storage root through symlink or mount"),
+                    });
+                }
                 Err(ZeexError::AlreadyExists {
                     path: reported_path.to_owned(),
                 })
             }
-            Err(_) => {
-                if fs::symlink_metadata(target_path).is_ok() {
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(map_io_error(reported_path, &error)),
+    }
+}
+
+fn publish_temp_file_into_dir(
+    guard: &mut TempFileGuard,
+    target_parent: &Dir,
+    target_leaf: &str,
+    reported_path: &str,
+    mode: PublishMode,
+) -> Result<(), ZeexError> {
+    validate_publish_target_entry(target_parent, target_leaf, reported_path, mode)?;
+
+    match mode {
+        PublishMode::ReplaceExisting => {
+            guard
+                .temp_dir()
+                .rename(guard.file_name(), target_parent, target_leaf)
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            guard.disarm();
+        }
+        PublishMode::CreateNewOnly => {
+            match guard
+                .temp_dir()
+                .hard_link(guard.file_name(), target_parent, target_leaf)
+            {
+                Ok(()) => {
+                    let _ = guard.temp_dir().remove_file(guard.file_name());
+                    guard.disarm();
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(ZeexError::AlreadyExists {
                         path: reported_path.to_owned(),
                     });
                 }
-                fs::rename(guard.path(), target_path)
-                    .map_err(|rename_error| map_io_error(reported_path, &rename_error))?;
-                guard.disarm();
-                Ok(())
+                Err(_) => {
+                    if target_parent.symlink_metadata(target_leaf).is_ok() {
+                        return Err(ZeexError::AlreadyExists {
+                            path: reported_path.to_owned(),
+                        });
+                    }
+                    guard
+                        .temp_dir()
+                        .rename(guard.file_name(), target_parent, target_leaf)
+                        .map_err(|rename_error| map_io_error(reported_path, &rename_error))?;
+                    guard.disarm();
+                }
             }
-        },
+        }
     }
+
+    sync_dir_handle(target_parent);
+    Ok(())
 }
 
 impl StorageRoot {
+    pub(crate) fn ensure_parent_directory_confined(
+        &self,
+        target: &ValidatedPath,
+    ) -> Result<(Dir, String), ZeexError> {
+        let fresh_target = self.ensure_owned_non_root(target)?;
+        self.open_parent_for_relative(fresh_target.relative_path())
+    }
+
     pub fn atomic_write_stream<R: Read>(
         &self,
         target: &ValidatedPath,
         reader: &mut R,
     ) -> Result<u64, ZeexError> {
         let fresh_target = self.ensure_owned_non_root(target)?;
-        let _ = ensure_parent_directory(&fresh_target)?;
+        let relative = fresh_target.relative_path();
+        let segments = parse_non_root_segments(relative)?;
 
-        match fs::symlink_metadata(fresh_target.resolved_path()) {
-            Ok(meta) => {
-                if meta.file_type().is_dir() {
-                    return Err(ZeexError::InvalidPath {
-                        path: fresh_target.relative_path().to_owned(),
-                        reason: String::from("cannot atomically overwrite a directory"),
-                    });
-                }
-                if meta.file_type().is_symlink() {
-                    return Err(ZeexError::InvalidPath {
-                        path: fresh_target.relative_path().to_owned(),
-                        reason: String::from("cannot atomically overwrite a symlink"),
-                    });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(map_io_error(fresh_target.relative_path(), &error)),
+        {
+            let (precheck_parent, leaf) =
+                open_parent_for_segments(self.root_dir(), &segments, relative)?;
+            validate_publish_target_entry(
+                &precheck_parent,
+                &leaf,
+                relative,
+                PublishMode::ReplaceExisting,
+            )?;
         }
 
         let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
-        self.atomic_write_to_resolved_path(
-            fresh_target.resolved_path(),
-            fresh_target.relative_path(),
+        self.atomic_write_to_segments_reopening(
+            &segments,
+            relative,
             reader,
             &mut buffer,
             PublishMode::ReplaceExisting,
@@ -214,15 +253,15 @@ impl StorageRoot {
         Ok(())
     }
 
-    pub(crate) fn atomic_write_to_resolved_path<R: Read>(
+    pub(crate) fn atomic_write_to_segments_reopening<R: Read>(
         &self,
-        target_path: &Path,
+        segments: &[&str],
         reported_path: &str,
         reader: &mut R,
         buffer: &mut [u8],
         mode: PublishMode,
     ) -> Result<u64, ZeexError> {
-        let temp_dir = self.ensure_internal_temp_dir()?;
+        let temp_dir = self.ensure_internal_temp_dir_handle()?;
         let (mut guard, file) = create_unique_temp_file(&temp_dir)?;
 
         let bytes_written = {
@@ -235,47 +274,83 @@ impl StorageRoot {
             written
         };
 
-        publish_temp_file(&mut guard, target_path, reported_path, mode)?;
-        if let Some(parent) = target_path.parent() {
-            sync_parent_directory(parent);
-        }
+        let (target_parent, target_leaf) =
+            open_parent_for_segments(self.root_dir(), segments, reported_path)?;
+        publish_temp_file_into_dir(
+            &mut guard,
+            &target_parent,
+            &target_leaf,
+            reported_path,
+            mode,
+        )?;
         Ok(bytes_written)
     }
 
-    pub(crate) fn ensure_internal_temp_dir(&self) -> Result<PathBuf, ZeexError> {
-        let temp_dir = self.internal_temp_dir();
-        match fs::symlink_metadata(&temp_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(ZeexError::InvalidPath {
-                        path: INTERNAL_TEMP_DIR_NAME.to_owned(),
-                        reason: String::from("internal temp path is not a regular directory"),
-                    });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                match fs::create_dir(&temp_dir) {
-                    Ok(()) => {}
-                    Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&temp_dir)
-                            .map_err(|meta_err| map_io_error(INTERNAL_TEMP_DIR_NAME, &meta_err))?;
-                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                            return Err(ZeexError::InvalidPath {
-                                path: INTERNAL_TEMP_DIR_NAME.to_owned(),
-                                reason: String::from(
-                                    "internal temp path is not a regular directory",
-                                ),
-                            });
-                        }
-                    }
-                    Err(create_error) => {
-                        return Err(map_io_error(INTERNAL_TEMP_DIR_NAME, &create_error));
-                    }
-                }
-            }
-            Err(error) => return Err(map_io_error(INTERNAL_TEMP_DIR_NAME, &error)),
-        }
+    pub(crate) fn atomic_write_into_dir<R: Read>(
+        &self,
+        target_parent: &Dir,
+        target_leaf: &str,
+        reported_path: &str,
+        reader: &mut R,
+        buffer: &mut [u8],
+        mode: PublishMode,
+    ) -> Result<u64, ZeexError> {
+        let temp_dir = self.ensure_internal_temp_dir_handle()?;
+        let (mut guard, file) = create_unique_temp_file(&temp_dir)?;
 
-        self.canonicalize_within_root(&temp_dir, INTERNAL_TEMP_DIR_NAME)
+        let bytes_written = {
+            let mut temp_file = file;
+            let written = stream_copy_with_buffer(reader, &mut temp_file, buffer)
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            temp_file
+                .sync_all()
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            written
+        };
+
+        publish_temp_file_into_dir(&mut guard, target_parent, target_leaf, reported_path, mode)?;
+        Ok(bytes_written)
+    }
+
+    pub(crate) fn atomic_write_to_resolved_path<R: Read>(
+        &self,
+        target_path: &Path,
+        reported_path: &str,
+        reader: &mut R,
+        buffer: &mut [u8],
+        mode: PublishMode,
+    ) -> Result<u64, ZeexError> {
+        let temp_dir = self.ensure_internal_temp_dir_handle()?;
+        let (mut guard, file) = create_unique_temp_file(&temp_dir)?;
+
+        let bytes_written = {
+            let mut temp_file = file;
+            let written = stream_copy_with_buffer(reader, &mut temp_file, buffer)
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            temp_file
+                .sync_all()
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            written
+        };
+
+        let (target_parent, target_leaf) =
+            self.open_internal_parent_for_resolved_path(target_path, reported_path)?;
+        publish_temp_file_into_dir(
+            &mut guard,
+            &target_parent,
+            &target_leaf,
+            reported_path,
+            mode,
+        )?;
+        Ok(bytes_written)
+    }
+
+    pub(crate) fn ensure_internal_temp_dir_handle(&self) -> Result<Dir, ZeexError> {
+        ensure_regular_subdir(
+            self.root_dir(),
+            INTERNAL_TEMP_DIR_NAME,
+            INTERNAL_TEMP_DIR_NAME,
+            "internal temp path is not a regular directory",
+        )
     }
 }
