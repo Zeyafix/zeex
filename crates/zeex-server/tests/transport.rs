@@ -735,6 +735,228 @@ fn controller_auto_resets_http_to_tls_and_reissues_leaf_on_network_change() -> T
     assert_same_ip_reset_and_opt_out_netchange(&mut controller, &mut auth, now)
 }
 
+fn assert_controller_same_key_add_remove_reset(
+    controller: &mut TransportController,
+    auth: &mut PcAuthManager,
+    now: u64,
+) -> TestResult {
+    let base_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50));
+    let extra_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 51));
+    let http_auto_reset = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("127.0.0.1"),
+        port: 8080,
+        allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
+    };
+
+    let _ = controller.update_settings(http_auto_reset.clone(), auth)?;
+    let added_ip_session = pair_session_via_qr(
+        auth,
+        "Added IP HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let added_reset = controller.on_network_changed(
+        NetworkIdentity::new("wifi:home", vec![base_ip, extra_ip])?,
+        auth,
+    )?;
+    assert_eq!(added_reset.effective_mode, TransportSecurityMode::Tls);
+    assert!(added_reset.revoked_http_sessions);
+    assert_eq!(
+        added_reset.revoked_http_session_ids,
+        vec![added_ip_session.summary.session_id]
+    );
+    assert!(added_reset.certificate_reissued);
+
+    let _ = controller.update_settings(http_auto_reset, auth)?;
+    let removed_ip_session = pair_session_via_qr(
+        auth,
+        "Removed IP HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let removed_reset =
+        controller.on_network_changed(NetworkIdentity::new("wifi:home", vec![base_ip])?, auth)?;
+    assert_eq!(removed_reset.effective_mode, TransportSecurityMode::Tls);
+    assert!(removed_reset.revoked_http_sessions);
+    assert_eq!(
+        removed_reset.revoked_http_session_ids,
+        vec![removed_ip_session.summary.session_id]
+    );
+    assert!(removed_reset.certificate_reissued);
+    Ok(())
+}
+
+fn assert_controller_same_key_reenable_and_opt_out(
+    controller: &mut TransportController,
+    auth: &mut PcAuthManager,
+    now: u64,
+) -> TestResult {
+    let base_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50));
+    let extra_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 51));
+    let keep_on_disable_http = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("127.0.0.1"),
+        port: 8080,
+        allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: false,
+        auto_reset_http_to_tls_on_network_change: true,
+    };
+    let _ = controller.update_settings(keep_on_disable_http, auth)?;
+    let _ = controller.disable(auth);
+    let reenabled_same_ips = controller.enable(
+        NetworkIdentity::new("wifi:home", vec![base_ip, base_ip])?,
+        auth,
+    )?;
+    assert_eq!(
+        reenabled_same_ips.effective_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    let _ = controller.disable(auth);
+    let reenabled_changed_ip =
+        controller.enable(NetworkIdentity::new("wifi:home", vec![extra_ip])?, auth)?;
+    assert_eq!(
+        reenabled_changed_ip.effective_mode,
+        TransportSecurityMode::Tls
+    );
+    assert!(
+        !reenabled_changed_ip
+            .settings
+            .allow_http_override_acknowledged
+    );
+    assert!(reenabled_changed_ip.revoked_http_sessions);
+    assert!(reenabled_changed_ip.certificate_reissued);
+
+    let opt_out_http = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("127.0.0.1"),
+        port: 8080,
+        allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: false,
+    };
+    let _ = controller.update_settings(opt_out_http, auth)?;
+    let opt_out_session = pair_session_via_qr(
+        auth,
+        "Opt-Out Same-Key HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let opt_out_change =
+        controller.on_network_changed(NetworkIdentity::new("wifi:home", vec![base_ip])?, auth)?;
+    assert_eq!(
+        opt_out_change.effective_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert!(!opt_out_change.revoked_http_sessions);
+    assert!(!opt_out_change.certificate_reissued);
+    assert!(
+        auth.authenticate_bearer(&opt_out_session.bearer_token, now)
+            .is_ok()
+    );
+    let updated_policy = controller.perimeter_policy()?;
+    updated_policy.validate_host_header(Some("10.0.0.50:8080"))?;
+    assert!(
+        updated_policy
+            .validate_host_header(Some("10.0.0.51:8080"))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn controller_auto_resets_http_on_same_key_ip_change_and_ignores_duplicate_ip_sets() -> TestResult {
+    let temp = TempTestDir::create("zeex-controller-same-key-ip")?;
+    let mut controller = TransportController::with_state_dir(temp.path())?;
+    let mut auth = PcAuthManager::new();
+    let now = PcAccessServer::now_unix_secs();
+
+    let ip_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+    let ip_v6 = "fd12:3456::50".parse::<IpAddr>()?;
+    let initial = controller.enable(
+        NetworkIdentity::new("wifi:home", vec![ip_v4, ip_v6])?,
+        &mut auth,
+    )?;
+    let initial_fingerprint = initial
+        .leaf_fingerprint_sha256
+        .ok_or("expected initial TLS leaf fingerprint")?;
+
+    let http_settings = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("127.0.0.1"),
+        port: 8080,
+        allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
+    };
+    let _ = controller.update_settings(http_settings, &mut auth)?;
+
+    let http_session = pair_session_via_qr(
+        &mut auth,
+        "Same-Key HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let download_token =
+        auth.issue_download_token(&http_session.bearer_token, "docs/a.txt", false, now)?;
+    let pending_qr = auth.create_qr_challenge(
+        "Same-Key Pending QR",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+
+    let duplicate = controller.on_network_changed(
+        NetworkIdentity::new("wifi:home", vec![ip_v6, ip_v4, ip_v4])?,
+        &mut auth,
+    )?;
+    assert_eq!(
+        duplicate.effective_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert!(duplicate.settings.allow_http_override_acknowledged);
+    assert!(!duplicate.revoked_http_sessions);
+    assert_eq!(duplicate.revoked_http_session_ids.len(), 0);
+    assert!(!duplicate.certificate_reissued);
+    assert!(
+        auth.authenticate_bearer(&http_session.bearer_token, now)
+            .is_ok()
+    );
+
+    let new_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50));
+    let changed = controller
+        .on_network_changed(NetworkIdentity::new("wifi:home", vec![new_ip])?, &mut auth)?;
+    assert_eq!(changed.effective_mode, TransportSecurityMode::Tls);
+    assert!(!changed.settings.allow_http_override_acknowledged);
+    assert!(changed.revoked_http_sessions);
+    assert_eq!(
+        changed.revoked_http_session_ids,
+        vec![http_session.summary.session_id]
+    );
+    assert!(changed.certificate_reissued);
+    let new_fingerprint = changed
+        .leaf_fingerprint_sha256
+        .ok_or("expected reissued TLS leaf fingerprint after same-key IP change")?;
+    assert_ne!(new_fingerprint, initial_fingerprint);
+    assert!(controller.server_config().is_some());
+    assert_eq!(
+        auth.authenticate_bearer(&http_session.bearer_token, now),
+        Err(AuthError::UnauthorizedSession)
+    );
+    assert_eq!(
+        auth.consume_download_token(&download_token.token, "docs/a.txt", false, now),
+        Err(AuthError::InvalidDownloadToken)
+    );
+    assert_eq!(
+        auth.claim_qr_challenge(&pending_qr.challenge_id, &pending_qr.claim_secret, now),
+        Err(AuthError::ChallengeNotFound)
+    );
+
+    assert_controller_same_key_add_remove_reset(&mut controller, &mut auth, now)?;
+    assert_controller_same_key_reenable_and_opt_out(&mut controller, &mut auth, now)
+}
+
 #[test]
 fn perimeter_policy_validates_local_bind_hosts() -> TestResult {
     let allowed_ips = [
@@ -1377,7 +1599,7 @@ async fn assert_post_network_change_tls_enforcement(
     old_http_bearer: &str,
 ) -> TestResult {
     let loopback_host = format!("127.0.0.1:{}", addr.port());
-    let cafe_host = format!("10.0.5.14:{}", addr.port());
+    let cafe_host = format!("{cafe_ip}:{}", addr.port());
     let cafe_health_req =
         format!("GET /api/health HTTP/1.1\r\nHost: {cafe_host}\r\nConnection: close\r\n\r\n");
 
@@ -1407,7 +1629,7 @@ async fn assert_post_network_change_tls_enforcement(
     );
 
     let old_ip_host_req = format!(
-        "GET /api/health HTTP/1.1\r\nHost: 192.168.1.30:{}\r\nConnection: close\r\n\r\n",
+        "GET /api/health HTTP/1.1\r\nHost: {home_ip}:{}\r\nConnection: close\r\n\r\n",
         addr.port()
     );
     assert_eq!(
@@ -1600,6 +1822,263 @@ async fn live_server_auto_resets_to_tls_reissues_cert_and_revokes_http_sessions_
         &http_session.bearer_token,
     )
     .await?;
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_server_auto_resets_to_tls_on_same_key_ip_change_with_revocation_and_cert_reissue()
+-> TestResult {
+    let temp = TempTestDir::create("zeex-live-same-key-ip-reset")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+
+    let home_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+    let initial = server
+        .enable_with_ephemeral_port(NetworkIdentity::new("wifi:home", vec![home_ip])?)
+        .await?;
+    let initial_fingerprint = initial
+        .leaf_fingerprint_sha256
+        .ok_or("expected initial TLS leaf fingerprint")?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let loopback_host = format!("127.0.0.1:{}", addr.port());
+    let ca_der = server.ca_cert_der().await;
+
+    let _ = server
+        .update_settings(loopback_http_settings(addr.port(), true))
+        .await?;
+
+    let now = PcAccessServer::now_unix_secs();
+    let http_session = pair_server_session(
+        &server,
+        "Same-Key HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+    )
+    .await?;
+    let http_download_token = server
+        .with_auth_mut(|auth| {
+            auth.issue_download_token(&http_session.bearer_token, "docs/note.txt", false, now)
+        })
+        .await?;
+    let pending_http_qr = server
+        .with_auth_mut(|auth| {
+            auth.create_qr_challenge(
+                "Same-Key Pending HTTP QR",
+                TransportSecurityMode::HttpTrustedNetwork,
+                now,
+            )
+        })
+        .await?;
+
+    let keep_alive_request =
+        status_request(&loopback_host, &http_session.bearer_token, "keep-alive");
+    let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
+    assert_eq!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_request)
+            .await?
+            .status,
+        200
+    );
+
+    let new_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50));
+    let changed = server
+        .on_network_changed(NetworkIdentity::new("wifi:home", vec![new_ip])?)
+        .await?;
+    assert!(changed.enabled);
+    assert_eq!(changed.effective_mode, TransportSecurityMode::Tls);
+    assert!(!changed.settings.allow_http_override_acknowledged);
+    assert!(changed.revoked_http_sessions);
+    assert_eq!(
+        changed.revoked_http_session_ids,
+        vec![http_session.summary.session_id]
+    );
+    assert!(changed.certificate_reissued);
+    let new_fingerprint = changed
+        .leaf_fingerprint_sha256
+        .ok_or("expected reissued TLS leaf fingerprint after same-key IP change")?;
+    assert_ne!(new_fingerprint, initial_fingerprint);
+
+    assert_http_auth_artifacts_revoked(
+        &server,
+        &http_session.bearer_token,
+        &http_download_token.token,
+        &pending_http_qr.challenge_id,
+        &pending_http_qr.claim_secret,
+    )
+    .await;
+    assert!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_request)
+            .await
+            .is_err()
+    );
+    assert!(
+        send_plain_http_once(addr, &keep_alive_request)
+            .await
+            .is_err()
+    );
+
+    assert_post_network_change_tls_enforcement(
+        &server,
+        addr,
+        ca_der,
+        home_ip,
+        new_ip,
+        &http_session.bearer_token,
+    )
+    .await?;
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_server_preserves_http_on_harmless_duplicate_network_callback() -> TestResult {
+    let temp = TempTestDir::create("zeex-live-duplicate-callback")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+
+    let home_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+    let home_v6 = "fd12:3456::50".parse::<IpAddr>()?;
+    let _ = server
+        .enable_with_ephemeral_port(NetworkIdentity::new("wifi:home", vec![home_v4, home_v6])?)
+        .await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let port = addr.port();
+    let home_host = format!("{home_v4}:{port}");
+
+    let _ = server
+        .update_settings(loopback_http_settings(port, true))
+        .await?;
+
+    let http_session = pair_server_session(
+        &server,
+        "Duplicate Callback HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+    )
+    .await?;
+    let keep_alive_req = status_request(&home_host, &http_session.bearer_token, "keep-alive");
+    let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
+    assert_eq!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_req)
+            .await?
+            .status,
+        200
+    );
+
+    let duplicate = server
+        .on_network_changed(NetworkIdentity::new(
+            "wifi:home",
+            vec![home_v6, home_v4, home_v4],
+        )?)
+        .await?;
+    assert_eq!(
+        duplicate.effective_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert!(duplicate.settings.allow_http_override_acknowledged);
+    assert!(!duplicate.revoked_http_sessions);
+    assert_eq!(duplicate.revoked_http_session_ids.len(), 0);
+    assert!(!duplicate.certificate_reissued);
+    assert!(
+        server
+            .authenticate_bearer(&http_session.bearer_token, PcAccessServer::now_unix_secs())
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_req)
+            .await?
+            .status,
+        200
+    );
+    let fresh_home_req = status_request(&home_host, &http_session.bearer_token, "close");
+    assert_eq!(
+        send_plain_http_once(addr, &fresh_home_req).await?.status,
+        200
+    );
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_server_preserves_http_and_updates_perimeter_on_opt_out_same_key_ip_change()
+-> TestResult {
+    let temp = TempTestDir::create("zeex-live-same-key-opt-out")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+
+    let home_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+    let _ = server
+        .enable_with_ephemeral_port(NetworkIdentity::new("wifi:home", vec![home_ip])?)
+        .await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let port = addr.port();
+    let home_host = format!("{home_ip}:{port}");
+
+    let opt_out_settings = PcAccessTransportSettings {
+        auto_reset_http_to_tls_on_network_change: false,
+        ..loopback_http_settings(port, true)
+    };
+    let _ = server.update_settings(opt_out_settings).await?;
+
+    let http_session = pair_server_session(
+        &server,
+        "Opt-Out Same-Key HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+    )
+    .await?;
+    let keep_alive_req = status_request(&home_host, &http_session.bearer_token, "keep-alive");
+    let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
+    assert_eq!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_req)
+            .await?
+            .status,
+        200
+    );
+
+    let new_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 50));
+    let opt_out_transition = server
+        .on_network_changed(NetworkIdentity::new("wifi:home", vec![new_ip])?)
+        .await?;
+    assert_eq!(
+        opt_out_transition.effective_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert!(opt_out_transition.settings.allow_http_override_acknowledged);
+    assert!(!opt_out_transition.revoked_http_sessions);
+    assert_eq!(opt_out_transition.revoked_http_session_ids.len(), 0);
+    assert!(!opt_out_transition.certificate_reissued);
+    assert!(
+        server
+            .authenticate_bearer(&http_session.bearer_token, PcAccessServer::now_unix_secs())
+            .await
+            .is_ok()
+    );
+    assert!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_req)
+            .await
+            .is_err()
+    );
+
+    let new_host = format!("{new_ip}:{port}");
+    let fresh_new_ip_req = status_request(&new_host, &http_session.bearer_token, "close");
+    assert_eq!(
+        send_plain_http_once(addr, &fresh_new_ip_req).await?.status,
+        200
+    );
+    let fresh_home_req = status_request(&home_host, &http_session.bearer_token, "close");
+    assert_eq!(
+        send_plain_http_once(addr, &fresh_home_req).await?.status,
+        403
+    );
 
     let _ = server.disable().await;
     Ok(())
