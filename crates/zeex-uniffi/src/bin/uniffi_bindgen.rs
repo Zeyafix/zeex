@@ -76,8 +76,10 @@ fn main() -> ExitCode {
 
     match parsed.mode.as_str() {
         "generate" => match write_kotlin_bindings(&parsed.repo_root, &library_path) {
-            Ok(output_path) => {
-                println!("generated Kotlin bindings at {}", output_path.display());
+            Ok(output_paths) => {
+                for output_path in output_paths {
+                    println!("generated Kotlin bindings at {}", output_path.display());
+                }
                 ExitCode::SUCCESS
             }
             Err(error) => {

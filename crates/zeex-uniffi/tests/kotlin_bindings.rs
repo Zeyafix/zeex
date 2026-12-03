@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::any::TypeId;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,13 +8,15 @@ use std::process;
 use std::time::SystemTime;
 
 use zeex_uniffi::bindgen::{
-    BindgenError, KOTLIN_BINDINGS_FILE_NAME, KOTLIN_PACKAGE_REL_DIR, check_kotlin_bindings,
-    default_repo_root, discover_library_path, sanitize_kotlin_source, write_kotlin_bindings,
+    BindgenError, KOTLIN_BINDINGS_FILE_NAME, KOTLIN_CORE_CONTRACTS_REL_PATH,
+    KOTLIN_PACKAGE_REL_DIR, check_kotlin_bindings, default_repo_root, discover_library_path,
+    render_kotlin_bindings, sanitize_kotlin_source, write_kotlin_bindings,
 };
 use zeex_uniffi::{
-    ContractVersion, CoreCommand, CoreEvent, PcAccessTransportSettings, SessionId,
-    TransportSecurityMode, ZeexError, contract_version, default_pc_access_transport_settings,
-    dispatch_core_command, validate_pc_access_transport_settings,
+    ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
+    PcAccessTransportSettings, SessionId, StorageEntryKind, TabId, TransportSecurityMode,
+    ZeexError, contract_version, default_pc_access_transport_settings, dispatch_core_command,
+    validate_pc_access_transport_settings,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -46,18 +49,77 @@ impl Drop for TempTestDir {
 }
 
 #[test]
+fn uniffi_reexports_authoritative_core_types_without_duplication() -> TestResult {
+    assert_eq!(
+        TypeId::of::<ContractVersion>(),
+        TypeId::of::<zeex_core::ContractVersion>()
+    );
+    assert_eq!(
+        TypeId::of::<SessionId>(),
+        TypeId::of::<zeex_core::SessionId>()
+    );
+    assert_eq!(TypeId::of::<TabId>(), TypeId::of::<zeex_core::TabId>());
+    assert_eq!(
+        TypeId::of::<StorageEntryKind>(),
+        TypeId::of::<zeex_core::StorageEntryKind>()
+    );
+    assert_eq!(
+        TypeId::of::<ConflictPolicy>(),
+        TypeId::of::<zeex_core::ConflictPolicy>()
+    );
+    assert_eq!(
+        TypeId::of::<ConflictResolution>(),
+        TypeId::of::<zeex_core::ConflictResolution>()
+    );
+    assert_eq!(
+        TypeId::of::<TransportSecurityMode>(),
+        TypeId::of::<zeex_core::TransportSecurityMode>()
+    );
+    assert_eq!(
+        TypeId::of::<PcAccessTransportSettings>(),
+        TypeId::of::<zeex_core::PcAccessTransportSettings>()
+    );
+    assert_eq!(
+        TypeId::of::<ContextAction>(),
+        TypeId::of::<zeex_core::ContextAction>()
+    );
+    assert_eq!(
+        TypeId::of::<ZeexError>(),
+        TypeId::of::<zeex_core::ZeexError>()
+    );
+    assert_eq!(
+        TypeId::of::<CoreCommand>(),
+        TypeId::of::<zeex_core::CoreCommand>()
+    );
+    assert_eq!(
+        TypeId::of::<CoreEvent>(),
+        TypeId::of::<zeex_core::CoreEvent>()
+    );
+
+    let uniffi_lib_rs = fs::read_to_string(
+        default_repo_root()
+            .join("crates")
+            .join("zeex-uniffi")
+            .join("src")
+            .join("lib.rs"),
+    )?;
+    assert!(!uniffi_lib_rs.contains("pub struct "));
+    assert!(!uniffi_lib_rs.contains("pub enum "));
+    assert!(!uniffi_lib_rs.contains("impl From<"));
+    assert!(!uniffi_lib_rs.contains("impl TryFrom<"));
+    Ok(())
+}
+
+#[test]
 fn uniffi_entrypoints_mirror_core_behavior() -> TestResult {
     let version = contract_version();
-    assert_eq!(
-        version,
-        ContractVersion::from(zeex_core::ContractVersion::current())
-    );
+    assert_eq!(version, zeex_core::ContractVersion::current());
 
     let defaults = default_pc_access_transport_settings();
     assert_eq!(defaults.security_mode, TransportSecurityMode::Tls);
     assert!(defaults.auto_reset_http_to_tls_on_disable);
     assert!(defaults.auto_reset_http_to_tls_on_network_change);
-    validate_pc_access_transport_settings(defaults)?;
+    validate_pc_access_transport_settings(&defaults)?;
 
     let invalid = PcAccessTransportSettings {
         security_mode: TransportSecurityMode::HttpTrustedNetwork,
@@ -68,13 +130,11 @@ fn uniffi_entrypoints_mirror_core_behavior() -> TestResult {
         auto_reset_http_to_tls_on_network_change: true,
     };
     assert!(matches!(
-        validate_pc_access_transport_settings(invalid),
+        validate_pc_access_transport_settings(&invalid),
         Err(ZeexError::TransportSecurityViolation { .. })
     ));
 
-    let session_id = SessionId {
-        value: String::from("android-session"),
-    };
+    let session_id = SessionId::new("android-session")?;
     let opened = dispatch_core_command(CoreCommand::OpenTab {
         session_id: session_id.clone(),
         path: String::from("/storage/emulated/0"),
@@ -115,6 +175,36 @@ fn kotlin_sanitizer_strips_comments_and_keeps_string_literals() -> TestResult {
 }
 
 #[test]
+fn generated_kotlin_bindings_reflect_authoritative_core_contracts() -> TestResult {
+    let root = default_repo_root();
+    let library = discover_library_path(&root)?;
+    let rendered = render_kotlin_bindings(&root, &library)?;
+
+    let core_kt = rendered
+        .get(KOTLIN_CORE_CONTRACTS_REL_PATH)
+        .ok_or("missing generated zeex_core.kt")?;
+    assert!(core_kt.contains("package com.zeex.core.uniffi.contracts"));
+    assert!(core_kt.contains("data class ContractVersion"));
+    assert!(core_kt.contains("data class PcAccessTransportSettings"));
+    assert!(core_kt.contains("sealed class CoreCommand"));
+    assert!(core_kt.contains("sealed class CoreEvent"));
+    assert!(core_kt.contains("sealed class ZeexException"));
+    assert!(core_kt.contains("public typealias SessionId = kotlin.String"));
+    assert!(core_kt.contains("public typealias TabId = kotlin.String"));
+
+    let uniffi_kt = rendered
+        .get(KOTLIN_BINDINGS_FILE_NAME)
+        .ok_or("missing generated zeex_uniffi.kt")?;
+    assert!(uniffi_kt.contains("package com.zeex.core.uniffi"));
+    assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.ContractVersion"));
+    assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.CoreCommand"));
+    assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.CoreEvent"));
+    assert!(!uniffi_kt.contains("data class ContractVersion"));
+    assert!(!uniffi_kt.contains("sealed class CoreCommand"));
+    Ok(())
+}
+
+#[test]
 fn generated_kotlin_bindings_have_no_drift() -> TestResult {
     let root = default_repo_root();
     let library = discover_library_path(&root)?;
@@ -123,7 +213,7 @@ fn generated_kotlin_bindings_have_no_drift() -> TestResult {
 }
 
 #[test]
-fn kotlin_drift_check_fails_when_bindings_are_modified() -> TestResult {
+fn kotlin_drift_check_fails_when_core_or_uniffi_bindings_are_modified() -> TestResult {
     let root = default_repo_root();
     let library = discover_library_path(&root)?;
     let temp_root = TempTestDir::create(&root, "zeex-uniffi-drift")?;
@@ -131,13 +221,39 @@ fn kotlin_drift_check_fails_when_bindings_are_modified() -> TestResult {
     write_kotlin_bindings(temp_root.path(), &library)?;
     check_kotlin_bindings(temp_root.path(), &library)?;
 
-    let generated_file = temp_root
+    let core_file = temp_root
+        .path()
+        .join(KOTLIN_PACKAGE_REL_DIR)
+        .join(KOTLIN_CORE_CONTRACTS_REL_PATH);
+    fs::write(&core_file, "package com.zeex.core.uniffi.contracts\n")?;
+    let core_drift = check_kotlin_bindings(temp_root.path(), &library);
+    assert!(matches!(
+        core_drift,
+        Err(BindgenError::DriftDetected { .. })
+    ));
+
+    write_kotlin_bindings(temp_root.path(), &library)?;
+    let uniffi_file = temp_root
         .path()
         .join(KOTLIN_PACKAGE_REL_DIR)
         .join(KOTLIN_BINDINGS_FILE_NAME);
-    fs::write(&generated_file, "package com.zeex.core.uniffi\n")?;
+    fs::write(&uniffi_file, "package com.zeex.core.uniffi\n")?;
+    let uniffi_drift = check_kotlin_bindings(temp_root.path(), &library);
+    assert!(matches!(
+        uniffi_drift,
+        Err(BindgenError::DriftDetected { .. })
+    ));
 
-    let result = check_kotlin_bindings(temp_root.path(), &library);
-    assert!(matches!(result, Err(BindgenError::DriftDetected { .. })));
+    write_kotlin_bindings(temp_root.path(), &library)?;
+    let stale_file = temp_root
+        .path()
+        .join(KOTLIN_PACKAGE_REL_DIR)
+        .join("stale.kt");
+    fs::write(&stale_file, "package com.zeex.core.uniffi\n")?;
+    let stale_drift = check_kotlin_bindings(temp_root.path(), &library);
+    assert!(matches!(
+        stale_drift,
+        Err(BindgenError::DriftDetected { .. })
+    ));
     Ok(())
 }

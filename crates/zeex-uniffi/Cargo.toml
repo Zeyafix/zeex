@@ -10,8 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 thiserror = { workspace = true }
-uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
-zeex-core = { workspace = true }
+uniffi = { workspace = true, default-features = false, features = ["macro-scaffolding"] }
+zeex-core = { workspace = true, features = ["uniffi"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 camino = { workspace = true }
