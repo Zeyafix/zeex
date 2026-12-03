@@ -25,6 +25,7 @@ import com.zeex.core.uniffi.contracts.FfiConverterTypePcAccessTransportSettings
 import com.zeex.core.uniffi.contracts.FfiConverterTypeZeexError
 import com.zeex.core.uniffi.contracts.PcAccessTransportSettings
 import com.zeex.core.uniffi.contracts.ZeexException
+import java.util.concurrent.atomic.AtomicBoolean
 import com.zeex.core.uniffi.contracts.RustBuffer as RustBufferContractVersion
 import com.zeex.core.uniffi.contracts.RustBuffer as RustBufferCoreCommand
 import com.zeex.core.uniffi.contracts.RustBuffer as RustBufferCoreEvent
@@ -593,12 +594,20 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_zeex_uniffi_checksum_func_validate_pc_access_transport_settings(
     ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexcoreruntime_execute(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_constructor_zeexcoreruntime_open(
+    ): Int
     external fun ffi_zeex_uniffi_uniffi_contract_version(
     ): Int
 
 }
 
 internal object UniffiLib {
+
+    internal val CLEANER: UniffiCleaner by lazy {
+        UniffiCleaner.create()
+    }
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "zeex_uniffi"))
@@ -608,6 +617,14 @@ internal object UniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_zeex_uniffi_fn_clone_zeexcoreruntime(`handle`: Long,uniffi_out_err: Pointer,
+    ): Long
+    external fun uniffi_zeex_uniffi_fn_free_zeexcoreruntime(`handle`: Long,uniffi_out_err: Pointer,
+    ): Unit
+    external fun uniffi_zeex_uniffi_fn_constructor_zeexcoreruntime_open(`storageRoot`: RustBuffer.ByValue,uniffi_out_err: Pointer,
+    ): Long
+    external fun uniffi_zeex_uniffi_fn_method_zeexcoreruntime_execute(`ptr`: Long,`command`: RustBufferCoreCommand.ByValue,uniffi_out_err: Pointer,
+    ): RustBufferCoreEvent.ByValue
     external fun uniffi_zeex_uniffi_fn_func_contract_version(uniffi_out_err: Pointer,
     ): RustBufferContractVersion.ByValue
     external fun uniffi_zeex_uniffi_fn_func_default_pc_access_transport_settings(uniffi_out_err: Pointer,
@@ -746,6 +763,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_zeex_uniffi_checksum_func_validate_pc_access_transport_settings() and 0xFFFF) != 36740) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexcoreruntime_execute() and 0xFFFF) != 64125) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_constructor_zeexcoreruntime_open() and 0xFFFF) != 58952) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
 }
 
 public fun uniffiEnsureInitialized() {
@@ -805,6 +828,52 @@ object UniffiWithHandle
 
 object NoHandle
 
+interface UniffiCleaner {
+    interface Cleanable {
+        fun clean()
+    }
+
+    fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable
+
+    companion object
+}
+
+private class UniffiJnaCleaner : UniffiCleaner {
+    private val cleaner = com.sun.jna.internal.Cleaner.getCleaner()
+
+    override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
+        UniffiJnaCleanable(cleaner.register(value, cleanUpTask))
+}
+
+private class UniffiJnaCleanable(
+    private val cleanable: com.sun.jna.internal.Cleaner.Cleanable,
+) : UniffiCleaner.Cleanable {
+    override fun clean() = cleanable.clean()
+}
+
+private fun UniffiCleaner.Companion.create(): UniffiCleaner =
+    try {
+
+        java.lang.Class.forName("java.lang.ref.Cleaner")
+        JavaLangRefCleaner()
+    } catch (e: ClassNotFoundException) {
+
+        UniffiJnaCleaner()
+    }
+
+private class JavaLangRefCleaner : UniffiCleaner {
+    val cleaner = java.lang.ref.Cleaner.create()
+
+    override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
+        JavaLangRefCleanable(cleaner.register(value, cleanUpTask))
+}
+
+private class JavaLangRefCleanable(
+    val cleanable: java.lang.ref.Cleaner.Cleanable
+) : UniffiCleaner.Cleanable {
+    override fun clean() = cleanable.clean()
+}
+
 public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
 
     override fun lift(value: RustBuffer.ByValue): String {
@@ -850,6 +919,147 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
         val byteBuf = toUtf8(value)
         buf.putInt(byteBuf.limit())
         buf.put(byteBuf)
+    }
+}
+
+public interface ZeexCoreRuntimeInterface {
+
+    fun `execute`(`command`: CoreCommand): CoreEvent
+
+    companion object
+}
+
+open class ZeexCoreRuntime: Disposable, AutoCloseable, ZeexCoreRuntimeInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
+
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_zeex_uniffi_fn_free_zeexcoreruntime(handle, status)
+            }
+        }
+    }
+
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_zeex_uniffi_fn_clone_zeexcoreruntime(handle, status).also {
+
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
+        }
+    }
+
+    @Throws(ZeexException::class)override fun `execute`(`command`: CoreCommand): CoreEvent {
+            return FfiConverterTypeCoreEvent.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ZeexExceptionExternalErrorHandler) { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexcoreruntime_execute(
+        it,
+
+        FfiConverterTypeCoreCommand.lower(`command`),_status)
+}
+    }
+    )
+    }
+
+    companion object {
+
+    @Throws(ZeexException::class) fun `open`(`storageRoot`: kotlin.String): ZeexCoreRuntime {
+            return FfiConverterTypeZeexCoreRuntime.lift(
+    uniffiRustCallWithError(ZeexExceptionExternalErrorHandler) { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_constructor_zeexcoreruntime_open(
+
+        FfiConverterString.lower(`storageRoot`),_status)
+}
+    )
+    }
+
+    }
+
+}
+
+public object FfiConverterTypeZeexCoreRuntime: FfiConverter<ZeexCoreRuntime, Long> {
+    override fun lower(value: ZeexCoreRuntime): Long {
+        return value.uniffiCloneHandle()
+    }
+
+    override fun lift(value: Long): ZeexCoreRuntime {
+        return ZeexCoreRuntime(UniffiWithHandle, value)
+    }
+
+    override fun read(buf: ByteBuffer): ZeexCoreRuntime {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: ZeexCoreRuntime) = 8UL
+
+    override fun write(value: ZeexCoreRuntime, buf: ByteBuffer) {
+        buf.putLong(lower(value))
     }
 }
 

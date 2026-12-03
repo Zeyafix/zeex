@@ -180,6 +180,19 @@ impl SessionManager {
         Ok(snapshot)
     }
 
+    pub fn ensure_session(
+        &mut self,
+        session_id: &SessionId,
+        client_kind: ClientKind,
+    ) -> Result<(), ZeexError> {
+        validate_session_id(session_id)?;
+        if self.sessions.contains_key(session_id.as_str()) {
+            return Ok(());
+        }
+        let _ = self.create_session(session_id.clone(), client_kind)?;
+        Ok(())
+    }
+
     pub fn destroy_session(&mut self, session_id: &SessionId) -> Result<(), ZeexError> {
         validate_session_id(session_id)?;
         if self.sessions.remove(session_id.as_str()).is_none() {
@@ -550,6 +563,84 @@ impl SessionManager {
         let session = self.session_mut(session_id)?;
         session.clipboard = None;
         Ok(())
+    }
+
+    pub fn set_clipboard(
+        &mut self,
+        session_id: &SessionId,
+        mode: ClipboardMode,
+        paths: &[String],
+    ) -> Result<SessionClipboard, ZeexError> {
+        let action = match mode {
+            ClipboardMode::Copy => ContextAction::Copy,
+            ClipboardMode::Cut => ContextAction::Move,
+        };
+        let _ = self.session(session_id)?;
+        if paths.is_empty() {
+            return Err(ZeexError::UnsupportedAction { action });
+        }
+
+        let mut validated_entries = Vec::with_capacity(paths.len());
+        let mut seen = BTreeSet::new();
+        for raw_path in paths {
+            let validated = self.root.resolve_non_root(raw_path)?;
+            let _ = fs::symlink_metadata(validated.resolved_path())
+                .map_err(|error| map_io_error(validated.relative_path(), &error))?;
+            let normalized = validated.relative_path().to_owned();
+            if seen.insert(normalized.clone()) {
+                validated_entries.push(normalized);
+            }
+        }
+
+        let clipboard = SessionClipboard {
+            mode,
+            entries: validated_entries,
+        };
+        self.session_mut(session_id)?.clipboard = Some(clipboard.clone());
+        Ok(clipboard)
+    }
+
+    pub fn clipboard(&self, session_id: &SessionId) -> Result<Option<SessionClipboard>, ZeexError> {
+        Ok(self.session(session_id)?.clipboard.clone())
+    }
+
+    pub(crate) fn replace_clipboard_raw(
+        &mut self,
+        session_id: &SessionId,
+        clipboard: Option<SessionClipboard>,
+    ) -> Result<(), ZeexError> {
+        self.session_mut(session_id)?.clipboard = clipboard;
+        Ok(())
+    }
+
+    pub(crate) fn verify_tab_in_session(
+        &self,
+        session_id: &SessionId,
+        tab_id: &TabId,
+    ) -> Result<(), ZeexError> {
+        validate_tab_id(tab_id)?;
+        let session = self.session(session_id)?;
+        if session.tabs.iter().any(|tab| tab.tab_id == *tab_id) {
+            Ok(())
+        } else {
+            Err(ZeexError::NotFound {
+                path: tab_id.as_str().to_owned(),
+            })
+        }
+    }
+
+    pub(crate) fn publish_fs_change(
+        &mut self,
+        origin_session_id: &SessionId,
+        kind: FsChangeKind,
+        affected_paths: Vec<String>,
+        parent_directories: Vec<String>,
+    ) {
+        if affected_paths.is_empty() {
+            return;
+        }
+        self.broadcast_fs_change(origin_session_id, kind, affected_paths, parent_directories);
+        self.reconcile_all_sessions();
     }
 
     pub fn paste_into_active_tab(

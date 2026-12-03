@@ -805,6 +805,26 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
     }
 }
 
+public object FfiConverterULong: FfiConverter<ULong, Long> {
+    override fun lift(value: Long): ULong {
+        return value.toULong()
+    }
+
+    override fun read(buf: ByteBuffer): ULong {
+        return lift(buf.getLong())
+    }
+
+    override fun lower(value: ULong): Long {
+        return value.toLong()
+    }
+
+    override fun allocationSize(value: ULong) = 8UL
+
+    override fun write(value: ULong, buf: ByteBuffer) {
+        buf.putLong(value.toLong())
+    }
+}
+
 public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
     override fun lift(value: Byte): Boolean {
         return value.toInt() != 0
@@ -873,6 +893,60 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+data class ConflictPrompt (
+    var `operation`: ConflictOperation
+    ,
+    var `sourceRelativePath`: kotlin.String
+    ,
+    var `destinationRelativePath`: kotlin.String
+    ,
+    var `sourceKind`: StorageEntryKind
+    ,
+    var `existingKind`: StorageEntryKind
+    ,
+    var `suggestedRenameRelativePath`: kotlin.String
+    ,
+    var `trashItemId`: TrashItemId?
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeConflictPrompt: FfiConverterRustBuffer<ConflictPrompt> {
+    override fun read(buf: ByteBuffer): ConflictPrompt {
+        return ConflictPrompt(
+            FfiConverterTypeConflictOperation.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeStorageEntryKind.read(buf),
+            FfiConverterTypeStorageEntryKind.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypeTrashItemId.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ConflictPrompt) = (
+            FfiConverterTypeConflictOperation.allocationSize(value.`operation`) +
+            FfiConverterString.allocationSize(value.`sourceRelativePath`) +
+            FfiConverterString.allocationSize(value.`destinationRelativePath`) +
+            FfiConverterTypeStorageEntryKind.allocationSize(value.`sourceKind`) +
+            FfiConverterTypeStorageEntryKind.allocationSize(value.`existingKind`) +
+            FfiConverterString.allocationSize(value.`suggestedRenameRelativePath`) +
+            FfiConverterOptionalTypeTrashItemId.allocationSize(value.`trashItemId`)
+    )
+
+    override fun write(value: ConflictPrompt, buf: ByteBuffer) {
+            FfiConverterTypeConflictOperation.write(value.`operation`, buf)
+            FfiConverterString.write(value.`sourceRelativePath`, buf)
+            FfiConverterString.write(value.`destinationRelativePath`, buf)
+            FfiConverterTypeStorageEntryKind.write(value.`sourceKind`, buf)
+            FfiConverterTypeStorageEntryKind.write(value.`existingKind`, buf)
+            FfiConverterString.write(value.`suggestedRenameRelativePath`, buf)
+            FfiConverterOptionalTypeTrashItemId.write(value.`trashItemId`, buf)
+    }
+}
+
 data class ConflictResolution (
     var `policy`: ConflictPolicy
     ,
@@ -936,6 +1010,99 @@ public object FfiConverterTypeContractVersion: FfiConverterRustBuffer<ContractVe
     }
 }
 
+data class CopyReport (
+    var `sourceRelativePath`: kotlin.String
+    ,
+    var `destinationRelativePath`: kotlin.String
+    ,
+    var `filesCopied`: kotlin.ULong
+    ,
+    var `directoriesCreated`: kotlin.ULong
+    ,
+    var `bytesCopied`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeCopyReport: FfiConverterRustBuffer<CopyReport> {
+    override fun read(buf: ByteBuffer): CopyReport {
+        return CopyReport(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: CopyReport) = (
+            FfiConverterString.allocationSize(value.`sourceRelativePath`) +
+            FfiConverterString.allocationSize(value.`destinationRelativePath`) +
+            FfiConverterULong.allocationSize(value.`filesCopied`) +
+            FfiConverterULong.allocationSize(value.`directoriesCreated`) +
+            FfiConverterULong.allocationSize(value.`bytesCopied`)
+    )
+
+    override fun write(value: CopyReport, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sourceRelativePath`, buf)
+            FfiConverterString.write(value.`destinationRelativePath`, buf)
+            FfiConverterULong.write(value.`filesCopied`, buf)
+            FfiConverterULong.write(value.`directoriesCreated`, buf)
+            FfiConverterULong.write(value.`bytesCopied`, buf)
+    }
+}
+
+data class MoveReport (
+    var `sourceRelativePath`: kotlin.String
+    ,
+    var `destinationRelativePath`: kotlin.String
+    ,
+    var `usedStreamingFallback`: kotlin.Boolean
+    ,
+    var `filesMoved`: kotlin.ULong
+    ,
+    var `directoriesCreated`: kotlin.ULong
+    ,
+    var `bytesMoved`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeMoveReport: FfiConverterRustBuffer<MoveReport> {
+    override fun read(buf: ByteBuffer): MoveReport {
+        return MoveReport(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MoveReport) = (
+            FfiConverterString.allocationSize(value.`sourceRelativePath`) +
+            FfiConverterString.allocationSize(value.`destinationRelativePath`) +
+            FfiConverterBoolean.allocationSize(value.`usedStreamingFallback`) +
+            FfiConverterULong.allocationSize(value.`filesMoved`) +
+            FfiConverterULong.allocationSize(value.`directoriesCreated`) +
+            FfiConverterULong.allocationSize(value.`bytesMoved`)
+    )
+
+    override fun write(value: MoveReport, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sourceRelativePath`, buf)
+            FfiConverterString.write(value.`destinationRelativePath`, buf)
+            FfiConverterBoolean.write(value.`usedStreamingFallback`, buf)
+            FfiConverterULong.write(value.`filesMoved`, buf)
+            FfiConverterULong.write(value.`directoriesCreated`, buf)
+            FfiConverterULong.write(value.`bytesMoved`, buf)
+    }
+}
+
 data class PcAccessTransportSettings (
     var `securityMode`: TransportSecurityMode
     ,
@@ -982,6 +1149,183 @@ public object FfiConverterTypePcAccessTransportSettings: FfiConverterRustBuffer<
             FfiConverterBoolean.write(value.`allowHttpOverrideAcknowledged`, buf)
             FfiConverterBoolean.write(value.`autoResetHttpToTlsOnDisable`, buf)
             FfiConverterBoolean.write(value.`autoResetHttpToTlsOnNetworkChange`, buf)
+    }
+}
+
+data class SessionClipboard (
+    var `mode`: ClipboardMode
+    ,
+    var `entries`: List<kotlin.String>
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeSessionClipboard: FfiConverterRustBuffer<SessionClipboard> {
+    override fun read(buf: ByteBuffer): SessionClipboard {
+        return SessionClipboard(
+            FfiConverterTypeClipboardMode.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SessionClipboard) = (
+            FfiConverterTypeClipboardMode.allocationSize(value.`mode`) +
+            FfiConverterSequenceString.allocationSize(value.`entries`)
+    )
+
+    override fun write(value: SessionClipboard, buf: ByteBuffer) {
+            FfiConverterTypeClipboardMode.write(value.`mode`, buf)
+            FfiConverterSequenceString.write(value.`entries`, buf)
+    }
+}
+
+data class StorageEntryMetadata (
+    var `name`: kotlin.String
+    ,
+    var `relativePath`: kotlin.String
+    ,
+    var `kind`: StorageEntryKind
+    ,
+    var `sizeBytes`: kotlin.ULong
+    ,
+    var `modifiedUnixSecs`: kotlin.ULong?
+    ,
+    var `readonly`: kotlin.Boolean
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeStorageEntryMetadata: FfiConverterRustBuffer<StorageEntryMetadata> {
+    override fun read(buf: ByteBuffer): StorageEntryMetadata {
+        return StorageEntryMetadata(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeStorageEntryKind.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: StorageEntryMetadata) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterTypeStorageEntryKind.allocationSize(value.`kind`) +
+            FfiConverterULong.allocationSize(value.`sizeBytes`) +
+            FfiConverterOptionalULong.allocationSize(value.`modifiedUnixSecs`) +
+            FfiConverterBoolean.allocationSize(value.`readonly`)
+    )
+
+    override fun write(value: StorageEntryMetadata, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterTypeStorageEntryKind.write(value.`kind`, buf)
+            FfiConverterULong.write(value.`sizeBytes`, buf)
+            FfiConverterOptionalULong.write(value.`modifiedUnixSecs`, buf)
+            FfiConverterBoolean.write(value.`readonly`, buf)
+    }
+}
+
+data class TrashItemMetadata (
+    var `id`: TrashItemId
+    ,
+    var `originalRelativePath`: kotlin.String
+    ,
+    var `originalName`: kotlin.String
+    ,
+    var `kind`: StorageEntryKind
+    ,
+    var `sizeBytes`: kotlin.ULong
+    ,
+    var `deletedUnixSecs`: kotlin.ULong
+    ,
+    var `reason`: TrashReason
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeTrashItemMetadata: FfiConverterRustBuffer<TrashItemMetadata> {
+    override fun read(buf: ByteBuffer): TrashItemMetadata {
+        return TrashItemMetadata(
+            FfiConverterTypeTrashItemId.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeStorageEntryKind.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeTrashReason.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TrashItemMetadata) = (
+            FfiConverterTypeTrashItemId.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`originalRelativePath`) +
+            FfiConverterString.allocationSize(value.`originalName`) +
+            FfiConverterTypeStorageEntryKind.allocationSize(value.`kind`) +
+            FfiConverterULong.allocationSize(value.`sizeBytes`) +
+            FfiConverterULong.allocationSize(value.`deletedUnixSecs`) +
+            FfiConverterTypeTrashReason.allocationSize(value.`reason`)
+    )
+
+    override fun write(value: TrashItemMetadata, buf: ByteBuffer) {
+            FfiConverterTypeTrashItemId.write(value.`id`, buf)
+            FfiConverterString.write(value.`originalRelativePath`, buf)
+            FfiConverterString.write(value.`originalName`, buf)
+            FfiConverterTypeStorageEntryKind.write(value.`kind`, buf)
+            FfiConverterULong.write(value.`sizeBytes`, buf)
+            FfiConverterULong.write(value.`deletedUnixSecs`, buf)
+            FfiConverterTypeTrashReason.write(value.`reason`, buf)
+    }
+}
+
+enum class ClipboardMode {
+
+    COPY,
+    CUT;
+
+    companion object
+}
+
+public object FfiConverterTypeClipboardMode: FfiConverterRustBuffer<ClipboardMode> {
+    override fun read(buf: ByteBuffer) = try {
+        ClipboardMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: ClipboardMode) = 4UL
+
+    override fun write(value: ClipboardMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class ConflictOperation {
+
+    COPY,
+    MOVE,
+    RESTORE;
+
+    companion object
+}
+
+public object FfiConverterTypeConflictOperation: FfiConverterRustBuffer<ConflictOperation> {
+    override fun read(buf: ByteBuffer) = try {
+        ConflictOperation.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: ConflictOperation) = 4UL
+
+    override fun write(value: ConflictOperation, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -1072,9 +1416,141 @@ sealed class CoreCommand {
         companion object
     }
 
+    data class CreateFile(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `path`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class CreateDirectory(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `path`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RenameEntry(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `fromPath`: kotlin.String,
+        val `toPath`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class SetClipboard(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `mode`: com.zeex.core.uniffi.contracts.ClipboardMode,
+        val `paths`: List<kotlin.String>) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class ClearClipboard(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class CopyEntries(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `sources`: List<kotlin.String>,
+        val `destinationDir`: kotlin.String,
+        val `conflictResolution`: com.zeex.core.uniffi.contracts.ConflictResolution?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class MoveEntries(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `sources`: List<kotlin.String>,
+        val `destinationDir`: kotlin.String,
+        val `conflictResolution`: com.zeex.core.uniffi.contracts.ConflictResolution?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class PasteClipboard(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `destinationDir`: kotlin.String,
+        val `conflictResolution`: com.zeex.core.uniffi.contracts.ConflictResolution?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class MoveToTrash(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `paths`: List<kotlin.String>) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class ListTrash(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RestoreFromTrash(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `itemIds`: List<com.zeex.core.uniffi.contracts.TrashItemId>,
+        val `conflictResolution`: com.zeex.core.uniffi.contracts.ConflictResolution?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class DeleteTrashItemPermanently(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `itemId`: com.zeex.core.uniffi.contracts.TrashItemId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class EmptyTrash(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
     data class ResolveConflict(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `conflictId`: kotlin.String,
         val `resolution`: com.zeex.core.uniffi.contracts.ConflictResolution) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class CancelConflict(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `conflictId`: kotlin.String) : CoreCommand()
 
     {
 
@@ -1118,15 +1594,77 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterTypeTabId.read(buf),
                 FfiConverterString.read(buf),
                 )
-            5 -> CoreCommand.ResolveConflict(
+            5 -> CoreCommand.CreateFile(
                 FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            6 -> CoreCommand.CreateDirectory(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            7 -> CoreCommand.RenameEntry(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            8 -> CoreCommand.SetClipboard(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeClipboardMode.read(buf),
+                FfiConverterSequenceString.read(buf),
+                )
+            9 -> CoreCommand.ClearClipboard(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            10 -> CoreCommand.CopyEntries(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalTypeConflictResolution.read(buf),
+                )
+            11 -> CoreCommand.MoveEntries(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalTypeConflictResolution.read(buf),
+                )
+            12 -> CoreCommand.PasteClipboard(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalTypeConflictResolution.read(buf),
+                )
+            13 -> CoreCommand.MoveToTrash(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceString.read(buf),
+                )
+            14 -> CoreCommand.ListTrash(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            15 -> CoreCommand.RestoreFromTrash(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypeTrashItemId.read(buf),
+                FfiConverterOptionalTypeConflictResolution.read(buf),
+                )
+            16 -> CoreCommand.DeleteTrashItemPermanently(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeTrashItemId.read(buf),
+                )
+            17 -> CoreCommand.EmptyTrash(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            18 -> CoreCommand.ResolveConflict(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
                 FfiConverterTypeConflictResolution.read(buf),
                 )
-            6 -> CoreCommand.UpdatePcAccessTransport(
+            19 -> CoreCommand.CancelConflict(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            20 -> CoreCommand.UpdatePcAccessTransport(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypePcAccessTransportSettings.read(buf),
                 )
-            7 -> CoreCommand.ResetPcAccessTransport(
+            21 -> CoreCommand.ResetPcAccessTransport(
                 FfiConverterTypeSessionId.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -1165,12 +1703,130 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 + FfiConverterString.allocationSize(value.`path`)
             )
         }
+        is CoreCommand.CreateFile -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is CoreCommand.CreateDirectory -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is CoreCommand.RenameEntry -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`fromPath`)
+                + FfiConverterString.allocationSize(value.`toPath`)
+            )
+        }
+        is CoreCommand.SetClipboard -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeClipboardMode.allocationSize(value.`mode`)
+                + FfiConverterSequenceString.allocationSize(value.`paths`)
+            )
+        }
+        is CoreCommand.ClearClipboard -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
+        is CoreCommand.CopyEntries -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceString.allocationSize(value.`sources`)
+                + FfiConverterString.allocationSize(value.`destinationDir`)
+                + FfiConverterOptionalTypeConflictResolution.allocationSize(value.`conflictResolution`)
+            )
+        }
+        is CoreCommand.MoveEntries -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceString.allocationSize(value.`sources`)
+                + FfiConverterString.allocationSize(value.`destinationDir`)
+                + FfiConverterOptionalTypeConflictResolution.allocationSize(value.`conflictResolution`)
+            )
+        }
+        is CoreCommand.PasteClipboard -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`destinationDir`)
+                + FfiConverterOptionalTypeConflictResolution.allocationSize(value.`conflictResolution`)
+            )
+        }
+        is CoreCommand.MoveToTrash -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceString.allocationSize(value.`paths`)
+            )
+        }
+        is CoreCommand.ListTrash -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
+        is CoreCommand.RestoreFromTrash -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypeTrashItemId.allocationSize(value.`itemIds`)
+                + FfiConverterOptionalTypeConflictResolution.allocationSize(value.`conflictResolution`)
+            )
+        }
+        is CoreCommand.DeleteTrashItemPermanently -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeTrashItemId.allocationSize(value.`itemId`)
+            )
+        }
+        is CoreCommand.EmptyTrash -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
         is CoreCommand.ResolveConflict -> {
 
             (
                 4UL
                 + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`conflictId`)
                 + FfiConverterTypeConflictResolution.allocationSize(value.`resolution`)
+            )
+        }
+        is CoreCommand.CancelConflict -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`conflictId`)
             )
         }
         is CoreCommand.UpdatePcAccessTransport -> {
@@ -1215,20 +1871,110 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterString.write(value.`path`, buf)
                 Unit
             }
-            is CoreCommand.ResolveConflict -> {
+            is CoreCommand.CreateFile -> {
                 buf.putInt(5)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is CoreCommand.CreateDirectory -> {
+                buf.putInt(6)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is CoreCommand.RenameEntry -> {
+                buf.putInt(7)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`fromPath`, buf)
+                FfiConverterString.write(value.`toPath`, buf)
+                Unit
+            }
+            is CoreCommand.SetClipboard -> {
+                buf.putInt(8)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeClipboardMode.write(value.`mode`, buf)
+                FfiConverterSequenceString.write(value.`paths`, buf)
+                Unit
+            }
+            is CoreCommand.ClearClipboard -> {
+                buf.putInt(9)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.CopyEntries -> {
+                buf.putInt(10)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceString.write(value.`sources`, buf)
+                FfiConverterString.write(value.`destinationDir`, buf)
+                FfiConverterOptionalTypeConflictResolution.write(value.`conflictResolution`, buf)
+                Unit
+            }
+            is CoreCommand.MoveEntries -> {
+                buf.putInt(11)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceString.write(value.`sources`, buf)
+                FfiConverterString.write(value.`destinationDir`, buf)
+                FfiConverterOptionalTypeConflictResolution.write(value.`conflictResolution`, buf)
+                Unit
+            }
+            is CoreCommand.PasteClipboard -> {
+                buf.putInt(12)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`destinationDir`, buf)
+                FfiConverterOptionalTypeConflictResolution.write(value.`conflictResolution`, buf)
+                Unit
+            }
+            is CoreCommand.MoveToTrash -> {
+                buf.putInt(13)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceString.write(value.`paths`, buf)
+                Unit
+            }
+            is CoreCommand.ListTrash -> {
+                buf.putInt(14)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.RestoreFromTrash -> {
+                buf.putInt(15)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypeTrashItemId.write(value.`itemIds`, buf)
+                FfiConverterOptionalTypeConflictResolution.write(value.`conflictResolution`, buf)
+                Unit
+            }
+            is CoreCommand.DeleteTrashItemPermanently -> {
+                buf.putInt(16)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeTrashItemId.write(value.`itemId`, buf)
+                Unit
+            }
+            is CoreCommand.EmptyTrash -> {
+                buf.putInt(17)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.ResolveConflict -> {
+                buf.putInt(18)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`conflictId`, buf)
                 FfiConverterTypeConflictResolution.write(value.`resolution`, buf)
                 Unit
             }
+            is CoreCommand.CancelConflict -> {
+                buf.putInt(19)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`conflictId`, buf)
+                Unit
+            }
             is CoreCommand.UpdatePcAccessTransport -> {
-                buf.putInt(6)
+                buf.putInt(20)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypePcAccessTransportSettings.write(value.`settings`, buf)
                 Unit
             }
             is CoreCommand.ResetPcAccessTransport -> {
-                buf.putInt(7)
+                buf.putInt(21)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 Unit
             }
@@ -1269,16 +2015,116 @@ sealed class CoreEvent {
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
         val `tabId`: com.zeex.core.uniffi.contracts.TabId,
         val `path`: kotlin.String,
-        val `entryKinds`: List<com.zeex.core.uniffi.contracts.StorageEntryKind>) : CoreEvent()
+        val `entries`: List<com.zeex.core.uniffi.contracts.StorageEntryMetadata>) : CoreEvent()
 
     {
 
         companion object
     }
 
-    data class ConflictResolved(
+    data class EntryCreated(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
-        val `resolution`: com.zeex.core.uniffi.contracts.ConflictResolution) : CoreEvent()
+        val `entry`: com.zeex.core.uniffi.contracts.StorageEntryMetadata) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class EntryRenamed(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `fromPath`: kotlin.String,
+        val `entry`: com.zeex.core.uniffi.contracts.StorageEntryMetadata) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class ClipboardUpdated(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `clipboard`: com.zeex.core.uniffi.contracts.SessionClipboard?) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TransferCompleted(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `operation`: com.zeex.core.uniffi.contracts.ConflictOperation,
+        val `entries`: List<com.zeex.core.uniffi.contracts.TransferEntryOutcome>,
+        val `appliedToAllPolicy`: com.zeex.core.uniffi.contracts.ConflictPolicy?) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TrashItemsMoved(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `items`: List<com.zeex.core.uniffi.contracts.TrashItemMetadata>) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TrashListed(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `items`: List<com.zeex.core.uniffi.contracts.TrashItemMetadata>) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TrashRestored(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `entries`: List<com.zeex.core.uniffi.contracts.RestoreEntryOutcome>,
+        val `appliedToAllPolicy`: com.zeex.core.uniffi.contracts.ConflictPolicy?) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TrashItemDeletedPermanently(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `itemId`: com.zeex.core.uniffi.contracts.TrashItemId) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TrashEmptied(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `removedCount`: kotlin.ULong) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class ConflictRequired(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `conflictId`: kotlin.String,
+        val `prompt`: com.zeex.core.uniffi.contracts.ConflictPrompt,
+        val `completedCount`: kotlin.ULong,
+        val `remainingItems`: kotlin.ULong) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class ConflictCancelled(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `conflictId`: kotlin.String,
+        val `operation`: com.zeex.core.uniffi.contracts.ConflictOperation,
+        val `completedCount`: kotlin.ULong,
+        val `cancelledItems`: kotlin.ULong) : CoreEvent()
 
     {
 
@@ -1325,17 +2171,67 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypeTabId.read(buf),
                 FfiConverterString.read(buf),
-                FfiConverterSequenceTypeStorageEntryKind.read(buf),
+                FfiConverterSequenceTypeStorageEntryMetadata.read(buf),
                 )
-            5 -> CoreEvent.ConflictResolved(
+            5 -> CoreEvent.EntryCreated(
                 FfiConverterTypeSessionId.read(buf),
-                FfiConverterTypeConflictResolution.read(buf),
+                FfiConverterTypeStorageEntryMetadata.read(buf),
                 )
-            6 -> CoreEvent.PcAccessTransportUpdated(
+            6 -> CoreEvent.EntryRenamed(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeStorageEntryMetadata.read(buf),
+                )
+            7 -> CoreEvent.ClipboardUpdated(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterOptionalTypeSessionClipboard.read(buf),
+                )
+            8 -> CoreEvent.TransferCompleted(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeConflictOperation.read(buf),
+                FfiConverterSequenceTypeTransferEntryOutcome.read(buf),
+                FfiConverterOptionalTypeConflictPolicy.read(buf),
+                )
+            9 -> CoreEvent.TrashItemsMoved(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypeTrashItemMetadata.read(buf),
+                )
+            10 -> CoreEvent.TrashListed(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypeTrashItemMetadata.read(buf),
+                )
+            11 -> CoreEvent.TrashRestored(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypeRestoreEntryOutcome.read(buf),
+                FfiConverterOptionalTypeConflictPolicy.read(buf),
+                )
+            12 -> CoreEvent.TrashItemDeletedPermanently(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeTrashItemId.read(buf),
+                )
+            13 -> CoreEvent.TrashEmptied(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            14 -> CoreEvent.ConflictRequired(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeConflictPrompt.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            15 -> CoreEvent.ConflictCancelled(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeConflictOperation.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            16 -> CoreEvent.PcAccessTransportUpdated(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypePcAccessTransportSettings.read(buf),
                 )
-            7 -> CoreEvent.CommandFailed(
+            17 -> CoreEvent.CommandFailed(
                 FfiConverterOptionalTypeSessionId.read(buf),
                 FfiConverterTypeZeexError.read(buf),
                 )
@@ -1375,15 +2271,105 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
                 + FfiConverterTypeTabId.allocationSize(value.`tabId`)
                 + FfiConverterString.allocationSize(value.`path`)
-                + FfiConverterSequenceTypeStorageEntryKind.allocationSize(value.`entryKinds`)
+                + FfiConverterSequenceTypeStorageEntryMetadata.allocationSize(value.`entries`)
             )
         }
-        is CoreEvent.ConflictResolved -> {
+        is CoreEvent.EntryCreated -> {
 
             (
                 4UL
                 + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
-                + FfiConverterTypeConflictResolution.allocationSize(value.`resolution`)
+                + FfiConverterTypeStorageEntryMetadata.allocationSize(value.`entry`)
+            )
+        }
+        is CoreEvent.EntryRenamed -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`fromPath`)
+                + FfiConverterTypeStorageEntryMetadata.allocationSize(value.`entry`)
+            )
+        }
+        is CoreEvent.ClipboardUpdated -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterOptionalTypeSessionClipboard.allocationSize(value.`clipboard`)
+            )
+        }
+        is CoreEvent.TransferCompleted -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeConflictOperation.allocationSize(value.`operation`)
+                + FfiConverterSequenceTypeTransferEntryOutcome.allocationSize(value.`entries`)
+                + FfiConverterOptionalTypeConflictPolicy.allocationSize(value.`appliedToAllPolicy`)
+            )
+        }
+        is CoreEvent.TrashItemsMoved -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypeTrashItemMetadata.allocationSize(value.`items`)
+            )
+        }
+        is CoreEvent.TrashListed -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypeTrashItemMetadata.allocationSize(value.`items`)
+            )
+        }
+        is CoreEvent.TrashRestored -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypeRestoreEntryOutcome.allocationSize(value.`entries`)
+                + FfiConverterOptionalTypeConflictPolicy.allocationSize(value.`appliedToAllPolicy`)
+            )
+        }
+        is CoreEvent.TrashItemDeletedPermanently -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeTrashItemId.allocationSize(value.`itemId`)
+            )
+        }
+        is CoreEvent.TrashEmptied -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterULong.allocationSize(value.`removedCount`)
+            )
+        }
+        is CoreEvent.ConflictRequired -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`conflictId`)
+                + FfiConverterTypeConflictPrompt.allocationSize(value.`prompt`)
+                + FfiConverterULong.allocationSize(value.`completedCount`)
+                + FfiConverterULong.allocationSize(value.`remainingItems`)
+            )
+        }
+        is CoreEvent.ConflictCancelled -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`conflictId`)
+                + FfiConverterTypeConflictOperation.allocationSize(value.`operation`)
+                + FfiConverterULong.allocationSize(value.`completedCount`)
+                + FfiConverterULong.allocationSize(value.`cancelledItems`)
             )
         }
         is CoreEvent.PcAccessTransportUpdated -> {
@@ -1429,25 +2415,284 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypeTabId.write(value.`tabId`, buf)
                 FfiConverterString.write(value.`path`, buf)
-                FfiConverterSequenceTypeStorageEntryKind.write(value.`entryKinds`, buf)
+                FfiConverterSequenceTypeStorageEntryMetadata.write(value.`entries`, buf)
                 Unit
             }
-            is CoreEvent.ConflictResolved -> {
+            is CoreEvent.EntryCreated -> {
                 buf.putInt(5)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
-                FfiConverterTypeConflictResolution.write(value.`resolution`, buf)
+                FfiConverterTypeStorageEntryMetadata.write(value.`entry`, buf)
+                Unit
+            }
+            is CoreEvent.EntryRenamed -> {
+                buf.putInt(6)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`fromPath`, buf)
+                FfiConverterTypeStorageEntryMetadata.write(value.`entry`, buf)
+                Unit
+            }
+            is CoreEvent.ClipboardUpdated -> {
+                buf.putInt(7)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterOptionalTypeSessionClipboard.write(value.`clipboard`, buf)
+                Unit
+            }
+            is CoreEvent.TransferCompleted -> {
+                buf.putInt(8)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeConflictOperation.write(value.`operation`, buf)
+                FfiConverterSequenceTypeTransferEntryOutcome.write(value.`entries`, buf)
+                FfiConverterOptionalTypeConflictPolicy.write(value.`appliedToAllPolicy`, buf)
+                Unit
+            }
+            is CoreEvent.TrashItemsMoved -> {
+                buf.putInt(9)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypeTrashItemMetadata.write(value.`items`, buf)
+                Unit
+            }
+            is CoreEvent.TrashListed -> {
+                buf.putInt(10)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypeTrashItemMetadata.write(value.`items`, buf)
+                Unit
+            }
+            is CoreEvent.TrashRestored -> {
+                buf.putInt(11)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypeRestoreEntryOutcome.write(value.`entries`, buf)
+                FfiConverterOptionalTypeConflictPolicy.write(value.`appliedToAllPolicy`, buf)
+                Unit
+            }
+            is CoreEvent.TrashItemDeletedPermanently -> {
+                buf.putInt(12)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeTrashItemId.write(value.`itemId`, buf)
+                Unit
+            }
+            is CoreEvent.TrashEmptied -> {
+                buf.putInt(13)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterULong.write(value.`removedCount`, buf)
+                Unit
+            }
+            is CoreEvent.ConflictRequired -> {
+                buf.putInt(14)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`conflictId`, buf)
+                FfiConverterTypeConflictPrompt.write(value.`prompt`, buf)
+                FfiConverterULong.write(value.`completedCount`, buf)
+                FfiConverterULong.write(value.`remainingItems`, buf)
+                Unit
+            }
+            is CoreEvent.ConflictCancelled -> {
+                buf.putInt(15)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`conflictId`, buf)
+                FfiConverterTypeConflictOperation.write(value.`operation`, buf)
+                FfiConverterULong.write(value.`completedCount`, buf)
+                FfiConverterULong.write(value.`cancelledItems`, buf)
                 Unit
             }
             is CoreEvent.PcAccessTransportUpdated -> {
-                buf.putInt(6)
+                buf.putInt(16)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypePcAccessTransportSettings.write(value.`settings`, buf)
                 Unit
             }
             is CoreEvent.CommandFailed -> {
-                buf.putInt(7)
+                buf.putInt(17)
                 FfiConverterOptionalTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypeZeexError.write(value.`error`, buf)
+                Unit
+            }
+        }.let {  }
+    }
+}
+
+sealed class RestoreEntryOutcome {
+
+    data class Restored(
+        val `item`: com.zeex.core.uniffi.contracts.TrashItemMetadata,
+        val `restoredRelativePath`: kotlin.String,
+        val `appliedPolicy`: com.zeex.core.uniffi.contracts.ConflictPolicy?,
+        val `overwrittenTrashItemId`: com.zeex.core.uniffi.contracts.TrashItemId?) : RestoreEntryOutcome()
+
+    {
+
+        companion object
+    }
+
+    data class Skipped(
+        val `item`: com.zeex.core.uniffi.contracts.TrashItemMetadata,
+        val `existingRelativePath`: kotlin.String) : RestoreEntryOutcome()
+
+    {
+
+        companion object
+    }
+
+    companion object
+}
+
+public object FfiConverterTypeRestoreEntryOutcome : FfiConverterRustBuffer<RestoreEntryOutcome>{
+    override fun read(buf: ByteBuffer): RestoreEntryOutcome {
+        return when(buf.getInt()) {
+            1 -> RestoreEntryOutcome.Restored(
+                FfiConverterTypeTrashItemMetadata.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalTypeConflictPolicy.read(buf),
+                FfiConverterOptionalTypeTrashItemId.read(buf),
+                )
+            2 -> RestoreEntryOutcome.Skipped(
+                FfiConverterTypeTrashItemMetadata.read(buf),
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: RestoreEntryOutcome): ULong = when(value) {
+        is RestoreEntryOutcome.Restored -> {
+
+            (
+                4UL
+                + FfiConverterTypeTrashItemMetadata.allocationSize(value.`item`)
+                + FfiConverterString.allocationSize(value.`restoredRelativePath`)
+                + FfiConverterOptionalTypeConflictPolicy.allocationSize(value.`appliedPolicy`)
+                + FfiConverterOptionalTypeTrashItemId.allocationSize(value.`overwrittenTrashItemId`)
+            )
+        }
+        is RestoreEntryOutcome.Skipped -> {
+
+            (
+                4UL
+                + FfiConverterTypeTrashItemMetadata.allocationSize(value.`item`)
+                + FfiConverterString.allocationSize(value.`existingRelativePath`)
+            )
+        }
+    }
+
+    override fun write(value: RestoreEntryOutcome, buf: ByteBuffer) {
+        when(value) {
+            is RestoreEntryOutcome.Restored -> {
+                buf.putInt(1)
+                FfiConverterTypeTrashItemMetadata.write(value.`item`, buf)
+                FfiConverterString.write(value.`restoredRelativePath`, buf)
+                FfiConverterOptionalTypeConflictPolicy.write(value.`appliedPolicy`, buf)
+                FfiConverterOptionalTypeTrashItemId.write(value.`overwrittenTrashItemId`, buf)
+                Unit
+            }
+            is RestoreEntryOutcome.Skipped -> {
+                buf.putInt(2)
+                FfiConverterTypeTrashItemMetadata.write(value.`item`, buf)
+                FfiConverterString.write(value.`existingRelativePath`, buf)
+                Unit
+            }
+        }.let {  }
+    }
+}
+
+sealed class RestoreOutcome {
+
+    data class Restored(
+        val `item`: com.zeex.core.uniffi.contracts.TrashItemMetadata,
+        val `restoredRelativePath`: kotlin.String,
+        val `appliedPolicy`: com.zeex.core.uniffi.contracts.ConflictPolicy?,
+        val `overwrittenTrashItemId`: com.zeex.core.uniffi.contracts.TrashItemId?) : RestoreOutcome()
+
+    {
+
+        companion object
+    }
+
+    data class Skipped(
+        val `item`: com.zeex.core.uniffi.contracts.TrashItemMetadata,
+        val `existingRelativePath`: kotlin.String) : RestoreOutcome()
+
+    {
+
+        companion object
+    }
+
+    data class Conflict(
+        val `prompt`: com.zeex.core.uniffi.contracts.ConflictPrompt) : RestoreOutcome()
+
+    {
+
+        companion object
+    }
+
+    companion object
+}
+
+public object FfiConverterTypeRestoreOutcome : FfiConverterRustBuffer<RestoreOutcome>{
+    override fun read(buf: ByteBuffer): RestoreOutcome {
+        return when(buf.getInt()) {
+            1 -> RestoreOutcome.Restored(
+                FfiConverterTypeTrashItemMetadata.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalTypeConflictPolicy.read(buf),
+                FfiConverterOptionalTypeTrashItemId.read(buf),
+                )
+            2 -> RestoreOutcome.Skipped(
+                FfiConverterTypeTrashItemMetadata.read(buf),
+                FfiConverterString.read(buf),
+                )
+            3 -> RestoreOutcome.Conflict(
+                FfiConverterTypeConflictPrompt.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: RestoreOutcome): ULong = when(value) {
+        is RestoreOutcome.Restored -> {
+
+            (
+                4UL
+                + FfiConverterTypeTrashItemMetadata.allocationSize(value.`item`)
+                + FfiConverterString.allocationSize(value.`restoredRelativePath`)
+                + FfiConverterOptionalTypeConflictPolicy.allocationSize(value.`appliedPolicy`)
+                + FfiConverterOptionalTypeTrashItemId.allocationSize(value.`overwrittenTrashItemId`)
+            )
+        }
+        is RestoreOutcome.Skipped -> {
+
+            (
+                4UL
+                + FfiConverterTypeTrashItemMetadata.allocationSize(value.`item`)
+                + FfiConverterString.allocationSize(value.`existingRelativePath`)
+            )
+        }
+        is RestoreOutcome.Conflict -> {
+
+            (
+                4UL
+                + FfiConverterTypeConflictPrompt.allocationSize(value.`prompt`)
+            )
+        }
+    }
+
+    override fun write(value: RestoreOutcome, buf: ByteBuffer) {
+        when(value) {
+            is RestoreOutcome.Restored -> {
+                buf.putInt(1)
+                FfiConverterTypeTrashItemMetadata.write(value.`item`, buf)
+                FfiConverterString.write(value.`restoredRelativePath`, buf)
+                FfiConverterOptionalTypeConflictPolicy.write(value.`appliedPolicy`, buf)
+                FfiConverterOptionalTypeTrashItemId.write(value.`overwrittenTrashItemId`, buf)
+                Unit
+            }
+            is RestoreOutcome.Skipped -> {
+                buf.putInt(2)
+                FfiConverterTypeTrashItemMetadata.write(value.`item`, buf)
+                FfiConverterString.write(value.`existingRelativePath`, buf)
+                Unit
+            }
+            is RestoreOutcome.Conflict -> {
+                buf.putInt(3)
+                FfiConverterTypeConflictPrompt.write(value.`prompt`, buf)
                 Unit
             }
         }.let {  }
@@ -1477,6 +2722,116 @@ public object FfiConverterTypeStorageEntryKind: FfiConverterRustBuffer<StorageEn
     }
 }
 
+sealed class TransferEntryOutcome {
+
+    data class Copied(
+        val `report`: com.zeex.core.uniffi.contracts.CopyReport,
+        val `appliedPolicy`: com.zeex.core.uniffi.contracts.ConflictPolicy?,
+        val `overwrittenTrashItemId`: com.zeex.core.uniffi.contracts.TrashItemId?) : TransferEntryOutcome()
+
+    {
+
+        companion object
+    }
+
+    data class Moved(
+        val `report`: com.zeex.core.uniffi.contracts.MoveReport,
+        val `appliedPolicy`: com.zeex.core.uniffi.contracts.ConflictPolicy?,
+        val `overwrittenTrashItemId`: com.zeex.core.uniffi.contracts.TrashItemId?) : TransferEntryOutcome()
+
+    {
+
+        companion object
+    }
+
+    data class Skipped(
+        val `sourceRelativePath`: kotlin.String,
+        val `destinationRelativePath`: kotlin.String) : TransferEntryOutcome()
+
+    {
+
+        companion object
+    }
+
+    companion object
+}
+
+public object FfiConverterTypeTransferEntryOutcome : FfiConverterRustBuffer<TransferEntryOutcome>{
+    override fun read(buf: ByteBuffer): TransferEntryOutcome {
+        return when(buf.getInt()) {
+            1 -> TransferEntryOutcome.Copied(
+                FfiConverterTypeCopyReport.read(buf),
+                FfiConverterOptionalTypeConflictPolicy.read(buf),
+                FfiConverterOptionalTypeTrashItemId.read(buf),
+                )
+            2 -> TransferEntryOutcome.Moved(
+                FfiConverterTypeMoveReport.read(buf),
+                FfiConverterOptionalTypeConflictPolicy.read(buf),
+                FfiConverterOptionalTypeTrashItemId.read(buf),
+                )
+            3 -> TransferEntryOutcome.Skipped(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: TransferEntryOutcome): ULong = when(value) {
+        is TransferEntryOutcome.Copied -> {
+
+            (
+                4UL
+                + FfiConverterTypeCopyReport.allocationSize(value.`report`)
+                + FfiConverterOptionalTypeConflictPolicy.allocationSize(value.`appliedPolicy`)
+                + FfiConverterOptionalTypeTrashItemId.allocationSize(value.`overwrittenTrashItemId`)
+            )
+        }
+        is TransferEntryOutcome.Moved -> {
+
+            (
+                4UL
+                + FfiConverterTypeMoveReport.allocationSize(value.`report`)
+                + FfiConverterOptionalTypeConflictPolicy.allocationSize(value.`appliedPolicy`)
+                + FfiConverterOptionalTypeTrashItemId.allocationSize(value.`overwrittenTrashItemId`)
+            )
+        }
+        is TransferEntryOutcome.Skipped -> {
+
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`sourceRelativePath`)
+                + FfiConverterString.allocationSize(value.`destinationRelativePath`)
+            )
+        }
+    }
+
+    override fun write(value: TransferEntryOutcome, buf: ByteBuffer) {
+        when(value) {
+            is TransferEntryOutcome.Copied -> {
+                buf.putInt(1)
+                FfiConverterTypeCopyReport.write(value.`report`, buf)
+                FfiConverterOptionalTypeConflictPolicy.write(value.`appliedPolicy`, buf)
+                FfiConverterOptionalTypeTrashItemId.write(value.`overwrittenTrashItemId`, buf)
+                Unit
+            }
+            is TransferEntryOutcome.Moved -> {
+                buf.putInt(2)
+                FfiConverterTypeMoveReport.write(value.`report`, buf)
+                FfiConverterOptionalTypeConflictPolicy.write(value.`appliedPolicy`, buf)
+                FfiConverterOptionalTypeTrashItemId.write(value.`overwrittenTrashItemId`, buf)
+                Unit
+            }
+            is TransferEntryOutcome.Skipped -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`sourceRelativePath`, buf)
+                FfiConverterString.write(value.`destinationRelativePath`, buf)
+                Unit
+            }
+        }.let {  }
+    }
+}
+
 enum class TransportSecurityMode {
 
     TLS,
@@ -1495,6 +2850,30 @@ public object FfiConverterTypeTransportSecurityMode: FfiConverterRustBuffer<Tran
     override fun allocationSize(value: TransportSecurityMode) = 4UL
 
     override fun write(value: TransportSecurityMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class TrashReason {
+
+    DELETED,
+    OVERWRITTEN_BY_COPY,
+    OVERWRITTEN_BY_MOVE,
+    OVERWRITTEN_BY_RESTORE;
+
+    companion object
+}
+
+public object FfiConverterTypeTrashReason: FfiConverterRustBuffer<TrashReason> {
+    override fun read(buf: ByteBuffer) = try {
+        TrashReason.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: TrashReason) = 4UL
+
+    override fun write(value: TrashReason, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -1736,6 +3115,110 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
 
 }
 
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+public object FfiConverterOptionalTypeConflictResolution: FfiConverterRustBuffer<ConflictResolution?> {
+    override fun read(buf: ByteBuffer): ConflictResolution? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeConflictResolution.read(buf)
+    }
+
+    override fun allocationSize(value: ConflictResolution?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeConflictResolution.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ConflictResolution?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeConflictResolution.write(value, buf)
+        }
+    }
+}
+
+public object FfiConverterOptionalTypeSessionClipboard: FfiConverterRustBuffer<SessionClipboard?> {
+    override fun read(buf: ByteBuffer): SessionClipboard? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeSessionClipboard.read(buf)
+    }
+
+    override fun allocationSize(value: SessionClipboard?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeSessionClipboard.allocationSize(value)
+        }
+    }
+
+    override fun write(value: SessionClipboard?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeSessionClipboard.write(value, buf)
+        }
+    }
+}
+
+public object FfiConverterOptionalTypeConflictPolicy: FfiConverterRustBuffer<ConflictPolicy?> {
+    override fun read(buf: ByteBuffer): ConflictPolicy? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeConflictPolicy.read(buf)
+    }
+
+    override fun allocationSize(value: ConflictPolicy?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeConflictPolicy.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ConflictPolicy?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeConflictPolicy.write(value, buf)
+        }
+    }
+}
+
 public object FfiConverterOptionalTypeSessionId: FfiConverterRustBuffer<SessionId?> {
     override fun read(buf: ByteBuffer): SessionId? {
         if (buf.get().toInt() == 0) {
@@ -1762,24 +3245,160 @@ public object FfiConverterOptionalTypeSessionId: FfiConverterRustBuffer<SessionI
     }
 }
 
-public object FfiConverterSequenceTypeStorageEntryKind: FfiConverterRustBuffer<List<StorageEntryKind>> {
-    override fun read(buf: ByteBuffer): List<StorageEntryKind> {
-        val len = buf.getInt()
-        return List<StorageEntryKind>(len) {
-            FfiConverterTypeStorageEntryKind.read(buf)
+public object FfiConverterOptionalTypeTrashItemId: FfiConverterRustBuffer<TrashItemId?> {
+    override fun read(buf: ByteBuffer): TrashItemId? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeTrashItemId.read(buf)
+    }
+
+    override fun allocationSize(value: TrashItemId?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeTrashItemId.allocationSize(value)
         }
     }
 
-    override fun allocationSize(value: List<StorageEntryKind>): ULong {
+    override fun write(value: TrashItemId?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeTrashItemId.write(value, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
         val sizeForLength = 4UL
-        val sizeForItems = value.map { FfiConverterTypeStorageEntryKind.allocationSize(it) }.sum()
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
         return sizeForLength + sizeForItems
     }
 
-    override fun write(value: List<StorageEntryKind>, buf: ByteBuffer) {
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
         buf.putInt(value.size)
         value.iterator().forEach {
-            FfiConverterTypeStorageEntryKind.write(it, buf)
+            FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeStorageEntryMetadata: FfiConverterRustBuffer<List<StorageEntryMetadata>> {
+    override fun read(buf: ByteBuffer): List<StorageEntryMetadata> {
+        val len = buf.getInt()
+        return List<StorageEntryMetadata>(len) {
+            FfiConverterTypeStorageEntryMetadata.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<StorageEntryMetadata>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeStorageEntryMetadata.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<StorageEntryMetadata>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeStorageEntryMetadata.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeTrashItemMetadata: FfiConverterRustBuffer<List<TrashItemMetadata>> {
+    override fun read(buf: ByteBuffer): List<TrashItemMetadata> {
+        val len = buf.getInt()
+        return List<TrashItemMetadata>(len) {
+            FfiConverterTypeTrashItemMetadata.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TrashItemMetadata>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTrashItemMetadata.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TrashItemMetadata>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTrashItemMetadata.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeRestoreEntryOutcome: FfiConverterRustBuffer<List<RestoreEntryOutcome>> {
+    override fun read(buf: ByteBuffer): List<RestoreEntryOutcome> {
+        val len = buf.getInt()
+        return List<RestoreEntryOutcome>(len) {
+            FfiConverterTypeRestoreEntryOutcome.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<RestoreEntryOutcome>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeRestoreEntryOutcome.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<RestoreEntryOutcome>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeRestoreEntryOutcome.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeTransferEntryOutcome: FfiConverterRustBuffer<List<TransferEntryOutcome>> {
+    override fun read(buf: ByteBuffer): List<TransferEntryOutcome> {
+        val len = buf.getInt()
+        return List<TransferEntryOutcome>(len) {
+            FfiConverterTypeTransferEntryOutcome.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TransferEntryOutcome>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTransferEntryOutcome.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TransferEntryOutcome>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTransferEntryOutcome.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeTrashItemId: FfiConverterRustBuffer<List<TrashItemId>> {
+    override fun read(buf: ByteBuffer): List<TrashItemId> {
+        val len = buf.getInt()
+        return List<TrashItemId>(len) {
+            FfiConverterTypeTrashItemId.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TrashItemId>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTrashItemId.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TrashItemId>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTrashItemId.write(it, buf)
         }
     }
 }
@@ -1789,3 +3408,6 @@ public typealias FfiConverterTypeSessionId = FfiConverterString
 
 public typealias TabId = kotlin.String
 public typealias FfiConverterTypeTabId = FfiConverterString
+
+public typealias TrashItemId = kotlin.String
+public typealias FfiConverterTypeTrashItemId = FfiConverterString

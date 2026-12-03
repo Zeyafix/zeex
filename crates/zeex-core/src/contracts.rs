@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
+use crate::fs::StorageEntryMetadata;
+use crate::session::{ClipboardMode, SessionClipboard};
+use crate::trash::{
+    ConflictOperation, ConflictPrompt, RestoreEntryOutcome, TransferEntryOutcome, TrashItemId,
+    TrashItemMetadata,
+};
+
 pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 0,
     minor: 1,
@@ -280,9 +287,99 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    CreateFile {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CreateDirectory {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RenameEntry {
+        session_id: SessionId,
+        from_path: String,
+        to_path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    SetClipboard {
+        session_id: SessionId,
+        mode: ClipboardMode,
+        paths: Vec<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ClearClipboard {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CopyEntries {
+        session_id: SessionId,
+        sources: Vec<String>,
+        destination_dir: String,
+        conflict_resolution: Option<ConflictResolution>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    MoveEntries {
+        session_id: SessionId,
+        sources: Vec<String>,
+        destination_dir: String,
+        conflict_resolution: Option<ConflictResolution>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PasteClipboard {
+        session_id: SessionId,
+        destination_dir: String,
+        conflict_resolution: Option<ConflictResolution>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    MoveToTrash {
+        session_id: SessionId,
+        paths: Vec<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ListTrash {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RestoreFromTrash {
+        session_id: SessionId,
+        item_ids: Vec<TrashItemId>,
+        conflict_resolution: Option<ConflictResolution>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    DeleteTrashItemPermanently {
+        session_id: SessionId,
+        item_id: TrashItemId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    EmptyTrash {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
     ResolveConflict {
         session_id: SessionId,
+        conflict_id: String,
         resolution: ConflictResolution,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CancelConflict {
+        session_id: SessionId,
+        conflict_id: String,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -322,13 +419,88 @@ pub enum CoreEvent {
         session_id: SessionId,
         tab_id: TabId,
         path: String,
-        entry_kinds: Vec<StorageEntryKind>,
+        entries: Vec<StorageEntryMetadata>,
     },
 
     #[serde(rename_all = "camelCase")]
-    ConflictResolved {
+    EntryCreated {
         session_id: SessionId,
-        resolution: ConflictResolution,
+        entry: StorageEntryMetadata,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    EntryRenamed {
+        session_id: SessionId,
+        from_path: String,
+        entry: StorageEntryMetadata,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ClipboardUpdated {
+        session_id: SessionId,
+        clipboard: Option<SessionClipboard>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TransferCompleted {
+        session_id: SessionId,
+        operation: ConflictOperation,
+        entries: Vec<TransferEntryOutcome>,
+        applied_to_all_policy: Option<ConflictPolicy>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TrashItemsMoved {
+        session_id: SessionId,
+        items: Vec<TrashItemMetadata>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TrashListed {
+        session_id: SessionId,
+        items: Vec<TrashItemMetadata>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TrashRestored {
+        session_id: SessionId,
+        entries: Vec<RestoreEntryOutcome>,
+        applied_to_all_policy: Option<ConflictPolicy>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TrashItemDeletedPermanently {
+        session_id: SessionId,
+        item_id: TrashItemId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TrashEmptied {
+        session_id: SessionId,
+        #[ts(type = "number")]
+        removed_count: u64,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ConflictRequired {
+        session_id: SessionId,
+        conflict_id: String,
+        prompt: ConflictPrompt,
+        #[ts(type = "number")]
+        completed_count: u64,
+        #[ts(type = "number")]
+        remaining_items: u64,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ConflictCancelled {
+        session_id: SessionId,
+        conflict_id: String,
+        operation: ConflictOperation,
+        #[ts(type = "number")]
+        completed_count: u64,
+        #[ts(type = "number")]
+        cancelled_items: u64,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -386,17 +558,7 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
                 session_id,
                 tab_id,
                 path,
-                entry_kinds: Vec::new(),
-            })
-        }
-        CoreCommand::ResolveConflict {
-            session_id,
-            resolution,
-        } => {
-            SessionId::new(session_id.as_str())?;
-            Ok(CoreEvent::ConflictResolved {
-                session_id,
-                resolution,
+                entries: Vec::new(),
             })
         }
         CoreCommand::UpdatePcAccessTransport {
@@ -417,5 +579,22 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
                 settings: PcAccessTransportSettings::secure_default(),
             })
         }
+        CoreCommand::CreateFile { .. }
+        | CoreCommand::CreateDirectory { .. }
+        | CoreCommand::RenameEntry { .. }
+        | CoreCommand::SetClipboard { .. }
+        | CoreCommand::ClearClipboard { .. }
+        | CoreCommand::CopyEntries { .. }
+        | CoreCommand::MoveEntries { .. }
+        | CoreCommand::PasteClipboard { .. }
+        | CoreCommand::MoveToTrash { .. }
+        | CoreCommand::ListTrash { .. }
+        | CoreCommand::RestoreFromTrash { .. }
+        | CoreCommand::DeleteTrashItemPermanently { .. }
+        | CoreCommand::EmptyTrash { .. }
+        | CoreCommand::ResolveConflict { .. }
+        | CoreCommand::CancelConflict { .. } => Err(ZeexError::Internal {
+            detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
+        }),
     }
 }

@@ -1,14 +1,35 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use zeex_core::contract_export::render_json_schema_files;
-use zeex_core::{ContractVersion, CoreCommand};
-use zeex_server::api::{ApiEnvelope, dispatch_command, health_snapshot};
+use zeex_core::{
+    ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent, CoreRuntime,
+    SessionId, TrashItemId, ZeexError,
+};
+use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
 use zeex_server::transport::TransportConfig;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliConflictPolicy {
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+impl From<CliConflictPolicy> for ConflictPolicy {
+    fn from(value: CliConflictPolicy) -> Self {
+        match value {
+            CliConflictPolicy::Overwrite => Self::Overwrite,
+            CliConflictPolicy::Skip => Self::Skip,
+            CliConflictPolicy::Rename => Self::Rename,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "zeex-cli", version)]
@@ -30,8 +51,78 @@ enum CliCommand {
     TransportDefaults,
     Health,
     Dispatch {
+        #[arg(long, alias = "local")]
+        root: Option<PathBuf>,
         #[arg(long)]
         command_json: String,
+    },
+    Copy {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long = "source", required = true)]
+        sources: Vec<String>,
+        #[arg(long, default_value = "")]
+        destination_dir: String,
+        #[arg(long = "on-conflict", value_enum)]
+        on_conflict: Option<CliConflictPolicy>,
+        #[arg(long, requires = "on_conflict")]
+        apply_to_all: bool,
+    },
+    Move {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long = "source", required = true)]
+        sources: Vec<String>,
+        #[arg(long, default_value = "")]
+        destination_dir: String,
+        #[arg(long = "on-conflict", value_enum)]
+        on_conflict: Option<CliConflictPolicy>,
+        #[arg(long, requires = "on_conflict")]
+        apply_to_all: bool,
+    },
+    Trash {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long = "path", required = true)]
+        paths: Vec<String>,
+    },
+    ListTrash {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+    },
+    RestoreTrash {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long = "item-id", required = true)]
+        item_ids: Vec<String>,
+        #[arg(long = "on-conflict", value_enum)]
+        on_conflict: Option<CliConflictPolicy>,
+        #[arg(long, requires = "on_conflict")]
+        apply_to_all: bool,
+    },
+    DeleteTrashPermanent {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        item_id: String,
+    },
+    EmptyTrash {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
     },
 }
 
@@ -41,48 +132,98 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
+fn format_zeex_error(error: &ZeexError, json_mode: bool) -> String {
+    if json_mode {
+        serde_json::to_string_pretty(&ApiEnvelope::new(error)).unwrap_or_else(|_| error.to_string())
+    } else {
+        error.to_string()
+    }
+}
+
+fn emit_core_result(result: Result<CoreEvent, ZeexError>, json_mode: bool) -> Result<(), String> {
+    match result {
+        Ok(event) => {
+            if json_mode {
+                print_json(&ApiEnvelope::new(event))?;
+            } else {
+                print_json(&event)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(format_zeex_error(&error, json_mode)),
+    }
+}
+
+fn execute_local_command(root: &Path, command: CoreCommand, json_mode: bool) -> Result<(), String> {
+    let result = CoreRuntime::open(root)
+        .and_then(|mut runtime| dispatch_runtime_command(&mut runtime, command));
+    emit_core_result(result, json_mode)
+}
+
+fn build_conflict_resolution(
+    on_conflict: Option<CliConflictPolicy>,
+    apply_to_all: bool,
+) -> Option<ConflictResolution> {
+    on_conflict.map(|policy| ConflictResolution {
+        policy: policy.into(),
+        apply_to_all,
+    })
+}
+
+fn run_schema(name: Option<String>, json_mode: bool) -> Result<(), String> {
+    let files = render_json_schema_files().map_err(|error| error.to_string())?;
+    if let Some(requested_name) = name {
+        let Some(raw) = files.get(&requested_name) else {
+            return Err(format!("unknown schema: {requested_name}"));
+        };
+        if json_mode {
+            let parsed: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+            print_json(&ApiEnvelope::new(parsed))?;
+        } else {
+            print!("{raw}");
+        }
+    } else {
+        let mut parsed_schemas = BTreeMap::new();
+        for (schema_name, raw) in files {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+            parsed_schemas.insert(schema_name, parsed);
+        }
+        if json_mode {
+            print_json(&ApiEnvelope::new(parsed_schemas))?;
+        } else {
+            print_json(&parsed_schemas)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_session_id(raw: &str, json_mode: bool) -> Result<SessionId, String> {
+    SessionId::new(raw).map_err(|error| format_zeex_error(&error, json_mode))
+}
+
+fn parse_trash_item_ids(raw_ids: Vec<String>, json_mode: bool) -> Result<Vec<TrashItemId>, String> {
+    raw_ids
+        .into_iter()
+        .map(|raw| TrashItemId::new(raw).map_err(|error| format_zeex_error(&error, json_mode)))
+        .collect()
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    let json_mode = cli.json;
     match cli.command {
         CliCommand::ContractVersion => {
             let version = ContractVersion::current();
-            if cli.json {
+            if json_mode {
                 print_json(&ApiEnvelope::new(version))?;
             } else {
                 println!("{version}");
             }
             Ok(())
         }
-        CliCommand::Schema { name } => {
-            let files = render_json_schema_files().map_err(|error| error.to_string())?;
-            if let Some(requested_name) = name {
-                let Some(raw) = files.get(&requested_name) else {
-                    return Err(format!("unknown schema: {requested_name}"));
-                };
-                if cli.json {
-                    let parsed: Value =
-                        serde_json::from_str(raw).map_err(|error| error.to_string())?;
-                    print_json(&ApiEnvelope::new(parsed))?;
-                } else {
-                    print!("{raw}");
-                }
-            } else {
-                let mut parsed_schemas = BTreeMap::new();
-                for (schema_name, raw) in files {
-                    let parsed: Value =
-                        serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-                    parsed_schemas.insert(schema_name, parsed);
-                }
-                if cli.json {
-                    print_json(&ApiEnvelope::new(parsed_schemas))?;
-                } else {
-                    print_json(&parsed_schemas)?;
-                }
-            }
-            Ok(())
-        }
+        CliCommand::Schema { name } => run_schema(name, json_mode),
         CliCommand::TransportDefaults => {
             let settings = TransportConfig::secure_default().settings;
-            if cli.json {
+            if json_mode {
                 print_json(&ApiEnvelope::new(settings))?;
             } else {
                 println!(
@@ -94,36 +235,145 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         CliCommand::Health => {
             let snapshot = health_snapshot();
-            if cli.json {
+            if json_mode {
                 print_json(&ApiEnvelope::new(snapshot))?;
             } else {
                 println!("{} {}", snapshot.status, snapshot.contract_version);
             }
             Ok(())
         }
-        CliCommand::Dispatch { command_json } => {
+        CliCommand::Dispatch { root, command_json } => {
             let command: CoreCommand =
                 serde_json::from_str(&command_json).map_err(|error| error.to_string())?;
-            match dispatch_command(command) {
-                Ok(event) => {
-                    if cli.json {
-                        print_json(&ApiEnvelope::new(event))?;
-                    } else {
-                        print_json(&event)?;
-                    }
-                    Ok(())
-                }
-                Err(error) => {
-                    if cli.json {
-                        let encoded = serde_json::to_string_pretty(&ApiEnvelope::new(&error))
-                            .map_err(|ser_err| ser_err.to_string())?;
-                        Err(encoded)
-                    } else {
-                        Err(error.to_string())
-                    }
-                }
+            match root {
+                Some(storage_root) => execute_local_command(&storage_root, command, json_mode),
+                None => emit_core_result(dispatch_command(command), json_mode),
             }
         }
+        other => run_local_storage_command(other, json_mode),
+    }
+}
+
+fn run_local_storage_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::Copy {
+            root,
+            session_id,
+            sources,
+            destination_dir,
+            on_conflict,
+            apply_to_all,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            let core_command = CoreCommand::CopyEntries {
+                session_id: session,
+                sources,
+                destination_dir,
+                conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
+            };
+            execute_local_command(&root, core_command, json_mode)
+        }
+        CliCommand::Move {
+            root,
+            session_id,
+            sources,
+            destination_dir,
+            on_conflict,
+            apply_to_all,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            let core_command = CoreCommand::MoveEntries {
+                session_id: session,
+                sources,
+                destination_dir,
+                conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
+            };
+            execute_local_command(&root, core_command, json_mode)
+        }
+        other => run_trash_command(other, json_mode),
+    }
+}
+
+fn run_trash_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::Trash {
+            root,
+            session_id,
+            paths,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::MoveToTrash {
+                    session_id: session,
+                    paths,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ListTrash { root, session_id } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::ListTrash {
+                    session_id: session,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::RestoreTrash {
+            root,
+            session_id,
+            item_ids,
+            on_conflict,
+            apply_to_all,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            let parsed_ids = parse_trash_item_ids(item_ids, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::RestoreFromTrash {
+                    session_id: session,
+                    item_ids: parsed_ids,
+                    conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
+                },
+                json_mode,
+            )
+        }
+        CliCommand::DeleteTrashPermanent {
+            root,
+            session_id,
+            item_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            let parsed_id =
+                TrashItemId::new(item_id).map_err(|error| format_zeex_error(&error, json_mode))?;
+            execute_local_command(
+                &root,
+                CoreCommand::DeleteTrashItemPermanently {
+                    session_id: session,
+                    item_id: parsed_id,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::EmptyTrash { root, session_id } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::EmptyTrash {
+                    session_id: session,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ContractVersion
+        | CliCommand::Schema { .. }
+        | CliCommand::TransportDefaults
+        | CliCommand::Health
+        | CliCommand::Dispatch { .. }
+        | CliCommand::Copy { .. }
+        | CliCommand::Move { .. } => Ok(()),
     }
 }
 
