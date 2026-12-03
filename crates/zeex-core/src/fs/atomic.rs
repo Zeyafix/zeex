@@ -1,10 +1,9 @@
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cap_std::fs::{Dir, File as CapFile, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, File as CapFile, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
 
 use crate::contracts::ZeexError;
 use crate::fs::confined::{
@@ -205,14 +204,6 @@ fn publish_temp_file_into_dir(
 }
 
 impl StorageRoot {
-    pub(crate) fn ensure_parent_directory_confined(
-        &self,
-        target: &ValidatedPath,
-    ) -> Result<(Dir, String), ZeexError> {
-        let fresh_target = self.ensure_owned_non_root(target)?;
-        self.open_parent_for_relative(fresh_target.relative_path())
-    }
-
     pub fn atomic_write_stream<R: Read>(
         &self,
         target: &ValidatedPath,
@@ -253,14 +244,55 @@ impl StorageRoot {
         Ok(())
     }
 
-    pub(crate) fn atomic_write_to_segments_reopening<R: Read>(
+    pub(crate) fn atomic_write_bytes_and_metadata(
+        &self,
+        target: &ValidatedPath,
+        bytes: &[u8],
+    ) -> Result<CapMetadata, ZeexError> {
+        let fresh_target = self.ensure_owned_non_root(target)?;
+        let relative = fresh_target.relative_path();
+        let segments = parse_non_root_segments(relative)?;
+
+        {
+            let (precheck_parent, leaf) =
+                open_parent_for_segments(self.root_dir(), &segments, relative)?;
+            validate_publish_target_entry(
+                &precheck_parent,
+                &leaf,
+                relative,
+                PublishMode::ReplaceExisting,
+            )?;
+        }
+
+        let mut cursor = bytes;
+        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+        let (_, target_parent, target_leaf) = self.atomic_write_to_segments_returning_parent(
+            &segments,
+            relative,
+            &mut cursor,
+            &mut buffer,
+            PublishMode::ReplaceExisting,
+        )?;
+        let meta = target_parent
+            .symlink_metadata(&target_leaf)
+            .map_err(|error| map_io_error(relative, &error))?;
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            return Err(ZeexError::InvalidPath {
+                path: relative.to_owned(),
+                reason: String::from("target path is not a regular file"),
+            });
+        }
+        Ok(meta)
+    }
+
+    fn atomic_write_to_segments_returning_parent<R: Read>(
         &self,
         segments: &[&str],
         reported_path: &str,
         reader: &mut R,
         buffer: &mut [u8],
         mode: PublishMode,
-    ) -> Result<u64, ZeexError> {
+    ) -> Result<(u64, Dir, String), ZeexError> {
         let temp_dir = self.ensure_internal_temp_dir_handle()?;
         let (mut guard, file) = create_unique_temp_file(&temp_dir)?;
 
@@ -283,7 +315,25 @@ impl StorageRoot {
             reported_path,
             mode,
         )?;
-        Ok(bytes_written)
+        Ok((bytes_written, target_parent, target_leaf))
+    }
+
+    pub(crate) fn atomic_write_to_segments_reopening<R: Read>(
+        &self,
+        segments: &[&str],
+        reported_path: &str,
+        reader: &mut R,
+        buffer: &mut [u8],
+        mode: PublishMode,
+    ) -> Result<u64, ZeexError> {
+        self.atomic_write_to_segments_returning_parent(
+            segments,
+            reported_path,
+            reader,
+            buffer,
+            mode,
+        )
+        .map(|(written, _, _)| written)
     }
 
     pub(crate) fn atomic_write_into_dir<R: Read>(
@@ -309,39 +359,6 @@ impl StorageRoot {
         };
 
         publish_temp_file_into_dir(&mut guard, target_parent, target_leaf, reported_path, mode)?;
-        Ok(bytes_written)
-    }
-
-    pub(crate) fn atomic_write_to_resolved_path<R: Read>(
-        &self,
-        target_path: &Path,
-        reported_path: &str,
-        reader: &mut R,
-        buffer: &mut [u8],
-        mode: PublishMode,
-    ) -> Result<u64, ZeexError> {
-        let temp_dir = self.ensure_internal_temp_dir_handle()?;
-        let (mut guard, file) = create_unique_temp_file(&temp_dir)?;
-
-        let bytes_written = {
-            let mut temp_file = file;
-            let written = stream_copy_with_buffer(reader, &mut temp_file, buffer)
-                .map_err(|error| map_io_error(reported_path, &error))?;
-            temp_file
-                .sync_all()
-                .map_err(|error| map_io_error(reported_path, &error))?;
-            written
-        };
-
-        let (target_parent, target_leaf) =
-            self.open_internal_parent_for_resolved_path(target_path, reported_path)?;
-        publish_temp_file_into_dir(
-            &mut guard,
-            &target_parent,
-            &target_leaf,
-            reported_path,
-            mode,
-        )?;
         Ok(bytes_written)
     }
 

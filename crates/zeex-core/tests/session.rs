@@ -1010,3 +1010,75 @@ fn cut_paste_move_heals_tabs_prunes_cross_session_selection_and_toggles_reversib
 
     Ok(())
 }
+
+fn create_escape_dir_link(link_path: &Path, target_dir: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        let output = process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link_path)
+            .arg(target_dir)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("failed to create NTFS junction: {stderr}").into());
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(target_dir, link_path)?;
+        Ok(())
+    }
+}
+
+struct RemoveEscapeLinkOnDrop(PathBuf);
+
+impl Drop for RemoveEscapeLinkOnDrop {
+    fn drop(&mut self) {
+        if fs::remove_dir(&self.0).is_err() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[test]
+fn session_navigation_and_selection_reject_symlink_and_junction_escapes() -> TestResult {
+    let temp = TempTestDir::create("session-handle-confinement")?;
+    let storage_dir = temp.path().join("storage");
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir_all(&storage_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.txt"), b"outside-secret")?;
+
+    let escape_dir = storage_dir.join("escape_dir");
+    create_escape_dir_link(&escape_dir, &outside_dir)?;
+    let _link_guard = RemoveEscapeLinkOnDrop(escape_dir);
+
+    let root = StorageRoot::new(&storage_dir)?;
+    let mut manager = SessionManager::new(root);
+    let session_id = SessionId::new("confined-session")?;
+    let _ = manager.create_session(session_id.clone(), ClientKind::Cli)?;
+
+    assert!(matches!(
+        manager.open_tab(&session_id, "escape_dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        manager.navigate_to(&session_id, "escape_dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        manager.select_only(&session_id, "escape_dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        manager.toggle_selection(&session_id, "escape_dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(fs::read(outside_dir.join("secret.txt"))?, b"outside-secret");
+    Ok(())
+}

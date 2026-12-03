@@ -1,12 +1,16 @@
 use std::collections::VecDeque;
-use std::fs;
 use std::io;
-use std::path::Path;
+
+use cap_std::fs::Metadata as CapMetadata;
 
 use crate::contracts::{ConflictPolicy, ConflictResolution, StorageEntryKind, ZeexError};
+use crate::fs::confined::{
+    is_case_only_same_entry, is_segment_path_same_or_descendant, is_symlink_or_reparse_point,
+    open_parent_for_segments,
+};
 use crate::fs::error::map_io_error;
-use crate::fs::metadata::kind_from_metadata;
-use crate::fs::path::{StorageRoot, ValidatedPath};
+use crate::fs::metadata::kind_from_cap_metadata;
+use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
 use crate::trash::types::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
     ConflictPrompt, SingleTransferOutcome, TransferEntryOutcome, TransferItem, TrashItemId,
@@ -92,32 +96,16 @@ struct TransferConflictContext<'a> {
     same_entry: bool,
 }
 
-fn is_same_entry(
-    from: &ValidatedPath,
-    to: &ValidatedPath,
-    from_symlink_meta: &fs::Metadata,
-    existing_meta: &fs::Metadata,
-    from_canonical: &Path,
-) -> bool {
-    let from_is_symlink = from_symlink_meta.file_type().is_symlink();
-    let to_is_symlink = existing_meta.file_type().is_symlink();
-    if from_is_symlink || to_is_symlink {
-        return from_is_symlink && to_is_symlink && from.resolved_path() == to.resolved_path();
-    }
-    fs::canonicalize(to.resolved_path()).is_ok_and(|to_canonical| to_canonical == from_canonical)
-}
-
 fn determine_source_kind(
     kind: TransferKind,
     from: &ValidatedPath,
-    from_symlink_meta: &fs::Metadata,
-    from_target_meta: &fs::Metadata,
+    from_meta: &CapMetadata,
 ) -> Result<StorageEntryKind, ZeexError> {
     match kind {
         TransferKind::Copy => {
-            if from_target_meta.is_file() {
+            if from_meta.is_file() {
                 Ok(StorageEntryKind::File)
-            } else if from_target_meta.is_dir() {
+            } else if from_meta.is_dir() {
                 Ok(StorageEntryKind::Directory)
             } else {
                 Err(ZeexError::InvalidPath {
@@ -126,7 +114,7 @@ fn determine_source_kind(
                 })
             }
         }
-        TransferKind::Move => Ok(kind_from_metadata(from_symlink_meta)),
+        TransferKind::Move => Ok(kind_from_cap_metadata(from_meta)),
     }
 }
 
@@ -217,21 +205,35 @@ impl StorageRoot {
     ) -> Result<SingleTransferOutcome, ZeexError> {
         let from = self.resolve_non_root(from_relative)?;
         let to = self.resolve_non_root(to_relative)?;
+        let from_segments = parse_non_root_segments(from.relative_path())?;
+        let to_segments = parse_non_root_segments(to.relative_path())?;
 
-        let from_symlink_meta = fs::symlink_metadata(from.resolved_path())
+        let (from_parent, from_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, from.relative_path())?;
+        let from_meta = from_parent
+            .symlink_metadata(&from_leaf)
             .map_err(|error| map_io_error(from.relative_path(), &error))?;
-        let from_canonical =
-            self.canonicalize_within_root(from.resolved_path(), from.relative_path())?;
-        let from_target_meta = fs::metadata(&from_canonical)
-            .map_err(|error| map_io_error(from.relative_path(), &error))?;
-        let source_kind =
-            determine_source_kind(kind, &from, &from_symlink_meta, &from_target_meta)?;
+        if is_symlink_or_reparse_point(&from_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: from.relative_path().to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+        let source_kind = determine_source_kind(kind, &from, &from_meta)?;
 
-        let _ = self.ensure_parent_directory_confined(&to)?;
+        let (to_parent, to_leaf) =
+            open_parent_for_segments(self.root_dir(), &to_segments, to.relative_path())?;
 
-        match fs::symlink_metadata(to.resolved_path()) {
+        match to_parent.symlink_metadata(&to_leaf) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if from_target_meta.is_dir() && self.is_directory_target_inside_source(&from, &to) {
+                if from_meta.is_dir()
+                    && is_segment_path_same_or_descendant(
+                        self.root_dir(),
+                        &from_segments,
+                        &to_segments,
+                        to.relative_path(),
+                    )?
+                {
                     return Err(ZeexError::InvalidPath {
                         path: to.relative_path().to_owned(),
                         reason: kind.self_containment_reason(),
@@ -247,7 +249,15 @@ impl StorageRoot {
                 Ok(SingleTransferOutcome::Completed { entry })
             }
             Ok(existing_meta) => {
-                if kind == TransferKind::Move && self.is_case_only_same_entry_rename(&from, &to) {
+                if is_symlink_or_reparse_point(&existing_meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: to.relative_path().to_owned(),
+                        reason: String::from("path escapes storage root through symlink or mount"),
+                    });
+                }
+                if kind == TransferKind::Move
+                    && is_case_only_same_entry(&from_segments, &to_segments, &from_parent)
+                {
                     let entry = self.execute_direct_transfer(
                         kind,
                         from.relative_path(),
@@ -258,17 +268,14 @@ impl StorageRoot {
                     return Ok(SingleTransferOutcome::Completed { entry });
                 }
 
-                let same_entry = is_same_entry(
-                    &from,
-                    &to,
-                    &from_symlink_meta,
-                    &existing_meta,
-                    &from_canonical,
-                );
-                if from_target_meta.is_dir()
-                    && !same_entry
-                    && self.is_directory_target_inside_source(&from, &to)
-                {
+                let target_within_source = is_segment_path_same_or_descendant(
+                    self.root_dir(),
+                    &from_segments,
+                    &to_segments,
+                    to.relative_path(),
+                )?;
+                let same_entry = from_segments.len() == to_segments.len() && target_within_source;
+                if from_meta.is_dir() && !same_entry && target_within_source {
                     return Err(ZeexError::InvalidPath {
                         path: to.relative_path().to_owned(),
                         reason: kind.self_containment_reason(),
@@ -280,7 +287,7 @@ impl StorageRoot {
                     from: &from,
                     to: &to,
                     source_kind,
-                    existing_kind: kind_from_metadata(&existing_meta),
+                    existing_kind: kind_from_cap_metadata(&existing_meta),
                     same_entry,
                 };
                 self.resolve_transfer_conflict(&context, queue)

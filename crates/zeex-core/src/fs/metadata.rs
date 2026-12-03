@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::fs;
 use std::time::UNIX_EPOCH;
 
 use cap_std::fs::{Dir, Metadata as CapMetadata};
@@ -7,8 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contracts::{StorageEntryKind, ZeexError};
 use crate::fs::confined::{
-    is_std_symlink_or_reparse_point, is_symlink_or_reparse_point, open_confined_dir,
-    open_parent_for_segments,
+    is_symlink_or_reparse_point, open_confined_dir, open_parent_for_segments,
 };
 use crate::fs::error::map_io_error;
 use crate::fs::path::{StorageRoot, parse_relative_segments};
@@ -23,16 +21,6 @@ pub struct StorageEntryMetadata {
     pub size_bytes: u64,
     pub modified_unix_secs: Option<u64>,
     pub readonly: bool,
-}
-
-pub(crate) fn kind_from_metadata(metadata: &fs::Metadata) -> StorageEntryKind {
-    if is_std_symlink_or_reparse_point(metadata) {
-        StorageEntryKind::Symlink
-    } else if metadata.file_type().is_dir() {
-        StorageEntryKind::Directory
-    } else {
-        StorageEntryKind::File
-    }
 }
 
 pub(crate) fn kind_from_cap_metadata(metadata: &CapMetadata) -> StorageEntryKind {

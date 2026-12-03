@@ -22,18 +22,6 @@ pub(crate) fn is_symlink_or_reparse_point(metadata: &CapMetadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-#[cfg(windows)]
-pub(crate) fn is_std_symlink_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_type().is_symlink()
-        || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(not(windows))]
-pub(crate) fn is_std_symlink_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
 pub(crate) fn open_root_dir(canonical_root: &Path, reported_path: &str) -> Result<Dir, ZeexError> {
     let dir = Dir::open_ambient_dir(canonical_root, ambient_authority())
         .map_err(|error| map_io_error(reported_path, &error))?;
@@ -143,11 +131,11 @@ pub(crate) fn open_parent_for_segments(
     Ok((parent_dir, (*leaf).to_owned()))
 }
 
-pub(crate) fn open_regular_file_read(
+pub(crate) fn open_regular_file_read_with_metadata(
     parent: &Dir,
     leaf: &str,
     reported_path: &str,
-) -> Result<CapFile, ZeexError> {
+) -> Result<(CapFile, CapMetadata), ZeexError> {
     let meta = parent
         .symlink_metadata(leaf)
         .map_err(|error| map_io_error(reported_path, &error))?;
@@ -188,7 +176,36 @@ pub(crate) fn open_regular_file_read(
             reason: String::from("target path is not a regular file"),
         });
     }
-    Ok(file)
+    Ok((file, opened_meta))
+}
+
+pub(crate) fn open_regular_file_read(
+    parent: &Dir,
+    leaf: &str,
+    reported_path: &str,
+) -> Result<CapFile, ZeexError> {
+    open_regular_file_read_with_metadata(parent, leaf, reported_path).map(|(file, _)| file)
+}
+
+pub(crate) fn inspect_regular_subdir(
+    parent: &Dir,
+    segment: &str,
+    reported_path: &str,
+    invalid_reason: &str,
+) -> Result<Option<Dir>, ZeexError> {
+    match parent.symlink_metadata(segment) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                return Err(ZeexError::InvalidPath {
+                    path: reported_path.to_owned(),
+                    reason: invalid_reason.to_owned(),
+                });
+            }
+            open_regular_subdir(parent, segment, reported_path, invalid_reason).map(Some)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(map_io_error(reported_path, &error)),
+    }
 }
 
 pub(crate) fn ensure_regular_subdir(
@@ -472,6 +489,175 @@ pub(crate) fn remove_entry_in_dir(
     parent
         .remove_file(leaf)
         .map_err(|error| map_io_error(reported_path, &error))
+}
+
+fn ensure_confined_dir_tree_has_no_links(
+    base_dir: &Dir,
+    dir_name: &str,
+    reported_path: &str,
+) -> Result<(), ZeexError> {
+    let mut stack = vec![vec![dir_name.to_owned()]];
+
+    while let Some(segments) = stack.pop() {
+        let current_dir = open_confined_dir_owned(
+            base_dir,
+            &segments,
+            reported_path,
+            "target path is not a directory",
+        )?;
+        let entries = current_dir
+            .entries()
+            .map_err(|error| map_io_error(reported_path, &error))?;
+        for entry_result in entries {
+            let entry = entry_result.map_err(|error| map_io_error(reported_path, &error))?;
+            let child_name =
+                entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("directory contains an entry with a non-UTF-8 name"),
+                    })?;
+            let child_meta = current_dir
+                .symlink_metadata(&child_name)
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            if is_symlink_or_reparse_point(&child_meta) {
+                return Err(ZeexError::InvalidPath {
+                    path: reported_path.to_owned(),
+                    reason: String::from("path escapes storage root through symlink or mount"),
+                });
+            }
+            if child_meta.is_dir() {
+                let mut child_segments = segments.clone();
+                child_segments.push(child_name);
+                stack.push(child_segments);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn remove_regular_entry_in_dir(
+    parent: &Dir,
+    leaf: &str,
+    reported_path: &str,
+) -> Result<(), ZeexError> {
+    let meta = match parent.symlink_metadata(leaf) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(map_io_error(reported_path, &error)),
+    };
+
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(ZeexError::InvalidPath {
+            path: reported_path.to_owned(),
+            reason: String::from("path escapes storage root through symlink or mount"),
+        });
+    }
+    if meta.is_dir() {
+        ensure_confined_dir_tree_has_no_links(parent, leaf, reported_path)?;
+        return remove_confined_regular_dir_tree(parent, leaf, reported_path);
+    }
+    parent
+        .remove_file(leaf)
+        .map_err(|error| map_io_error(reported_path, &error))
+}
+
+fn remove_confined_regular_dir_tree(
+    base_dir: &Dir,
+    dir_name: &str,
+    reported_path: &str,
+) -> Result<(), ZeexError> {
+    let mut stack = vec![RemoveWorkItem::EnterDir {
+        parent_segments: Vec::new(),
+        dir_name: dir_name.to_owned(),
+    }];
+
+    while let Some(item) = stack.pop() {
+        match item {
+            RemoveWorkItem::EnterDir {
+                parent_segments,
+                dir_name: current_name,
+            } => {
+                let parent_dir = open_confined_dir_owned(
+                    base_dir,
+                    &parent_segments,
+                    reported_path,
+                    "parent path is not a directory",
+                )?;
+                let current_dir = open_regular_subdir(
+                    &parent_dir,
+                    &current_name,
+                    reported_path,
+                    "target path is not a directory",
+                )?;
+
+                let mut child_parent_segments = parent_segments.clone();
+                child_parent_segments.push(current_name.clone());
+
+                stack.push(RemoveWorkItem::RemoveEmptyDir {
+                    parent_segments,
+                    dir_name: current_name,
+                });
+
+                let entries = current_dir
+                    .entries()
+                    .map_err(|error| map_io_error(reported_path, &error))?;
+                for entry_result in entries {
+                    let entry =
+                        entry_result.map_err(|error| map_io_error(reported_path, &error))?;
+                    let child_name =
+                        entry
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| ZeexError::InvalidPath {
+                                path: reported_path.to_owned(),
+                                reason: String::from(
+                                    "directory contains an entry with a non-UTF-8 name",
+                                ),
+                            })?;
+                    let child_meta = current_dir
+                        .symlink_metadata(&child_name)
+                        .map_err(|error| map_io_error(reported_path, &error))?;
+                    if is_symlink_or_reparse_point(&child_meta) {
+                        return Err(ZeexError::InvalidPath {
+                            path: reported_path.to_owned(),
+                            reason: String::from(
+                                "path escapes storage root through symlink or mount",
+                            ),
+                        });
+                    }
+                    if child_meta.is_dir() {
+                        stack.push(RemoveWorkItem::EnterDir {
+                            parent_segments: child_parent_segments.clone(),
+                            dir_name: child_name,
+                        });
+                    } else {
+                        current_dir
+                            .remove_file(&child_name)
+                            .map_err(|error| map_io_error(reported_path, &error))?;
+                    }
+                }
+            }
+            RemoveWorkItem::RemoveEmptyDir {
+                parent_segments,
+                dir_name: current_name,
+            } => {
+                let parent_dir = open_confined_dir_owned(
+                    base_dir,
+                    &parent_segments,
+                    reported_path,
+                    "parent path is not a directory",
+                )?;
+                parent_dir
+                    .remove_dir(&current_name)
+                    .map_err(|error| map_io_error(reported_path, &error))?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(unix)]

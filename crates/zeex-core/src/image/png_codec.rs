@@ -1,6 +1,4 @@
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use png::{BitDepth, ColorType, Compression, Decoder, Encoder, Limits, Transformations};
 
@@ -48,12 +46,11 @@ fn is_valid_png_ihdr_format(bit_depth: u8, color_type: u8) -> bool {
     }
 }
 
-pub(crate) fn inspect_png_header(
-    path: &Path,
+pub(crate) fn inspect_png_header<R: Read + Seek>(
+    source: R,
     reported_path: &str,
 ) -> Result<PngHeaderInfo, ZeexError> {
-    let file = File::open(path).map_err(|error| map_open_error(reported_path, &error))?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(source);
 
     let mut signature = [0_u8; 8];
     reader
@@ -167,8 +164,8 @@ fn scan_png_exif_orientation<R: Read + Seek>(reader: &mut R) -> ExifOrientation 
     orientation
 }
 
-pub(crate) fn decode_png_preview(
-    path: &Path,
+pub(crate) fn decode_png_preview<R: Read + Seek>(
+    source: R,
     reported_path: &str,
     header: &PngHeaderInfo,
     request: PreviewRequest,
@@ -185,9 +182,8 @@ pub(crate) fn decode_png_preview(
         (target_w, target_h)
     };
 
-    let file = File::open(path).map_err(|error| map_open_error(reported_path, &error))?;
     let mut decoder = Decoder::new_with_limits(
-        BufReader::new(file),
+        BufReader::new(source),
         Limits {
             bytes: PNG_STREAM_DECODER_LIMIT_BYTES,
         },
@@ -513,8 +509,8 @@ fn read_pixel_as_rgba(
     }
 }
 
-pub(crate) fn rotate_png_bytes(
-    path: &Path,
+pub(crate) fn rotate_png_bytes<R: Read + Seek>(
+    source: R,
     reported_path: &str,
     header: &PngHeaderInfo,
     direction: RotationDirection,
@@ -539,9 +535,8 @@ pub(crate) fn rotate_png_bytes(
         ));
     }
 
-    let file = File::open(path).map_err(|error| map_open_error(reported_path, &error))?;
     let mut decoder = Decoder::new_with_limits(
-        BufReader::new(file),
+        BufReader::new(source),
         Limits {
             bytes: max_png_rotation_rgba_bytes.min(PNG_STREAM_DECODER_LIMIT_BYTES),
         },
@@ -616,18 +611,4 @@ pub(crate) fn rotate_png_bytes(
     }
 
     Ok((out_width, out_height, png_bytes))
-}
-
-fn map_open_error(reported_path: &str, error: &std::io::Error) -> ZeexError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => ZeexError::NotFound {
-            path: reported_path.to_owned(),
-        },
-        std::io::ErrorKind::PermissionDenied => ZeexError::PermissionDenied {
-            path: reported_path.to_owned(),
-        },
-        _ => ZeexError::Internal {
-            detail: format!("{reported_path}: {error}"),
-        },
-    }
 }
