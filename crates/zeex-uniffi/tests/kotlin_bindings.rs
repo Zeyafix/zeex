@@ -55,6 +55,8 @@ fn uniffi_entrypoints_mirror_core_behavior() -> TestResult {
 
     let defaults = default_pc_access_transport_settings();
     assert_eq!(defaults.security_mode, TransportSecurityMode::Tls);
+    assert!(defaults.auto_reset_http_to_tls_on_disable);
+    assert!(defaults.auto_reset_http_to_tls_on_network_change);
     validate_pc_access_transport_settings(defaults)?;
 
     let invalid = PcAccessTransportSettings {
@@ -62,6 +64,8 @@ fn uniffi_entrypoints_mirror_core_behavior() -> TestResult {
         bind_host: String::from("192.168.1.5"),
         port: 8080,
         allow_http_override_acknowledged: false,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
     };
     assert!(matches!(
         validate_pc_access_transport_settings(invalid),

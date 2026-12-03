@@ -76,6 +76,8 @@ private fun loadNativeCoreSummary(): NativeCoreSummary =
                     bindHost = "127.0.0.1",
                     port = 8443u,
                     allowHttpOverrideAcknowledged = false,
+                    autoResetHttpToTlsOnDisable = true,
+                    autoResetHttpToTlsOnNetworkChange = true,
                 ),
             nativeLoaded = false,
         )

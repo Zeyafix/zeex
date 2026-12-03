@@ -202,6 +202,8 @@ pub struct PcAccessTransportSettings {
     pub bind_host: String,
     pub port: u16,
     pub allow_http_override_acknowledged: bool,
+    pub auto_reset_http_to_tls_on_disable: bool,
+    pub auto_reset_http_to_tls_on_network_change: bool,
 }
 
 impl From<zeex_core::PcAccessTransportSettings> for PcAccessTransportSettings {
@@ -211,12 +213,16 @@ impl From<zeex_core::PcAccessTransportSettings> for PcAccessTransportSettings {
             bind_host,
             port,
             allow_http_override_acknowledged,
+            auto_reset_http_to_tls_on_disable,
+            auto_reset_http_to_tls_on_network_change,
         } = value;
         Self {
             security_mode: TransportSecurityMode::from(security_mode),
             bind_host,
             port,
             allow_http_override_acknowledged,
+            auto_reset_http_to_tls_on_disable,
+            auto_reset_http_to_tls_on_network_change,
         }
     }
 }
@@ -228,12 +234,16 @@ impl From<PcAccessTransportSettings> for zeex_core::PcAccessTransportSettings {
             bind_host,
             port,
             allow_http_override_acknowledged,
+            auto_reset_http_to_tls_on_disable,
+            auto_reset_http_to_tls_on_network_change,
         } = value;
         Self {
             security_mode: zeex_core::TransportSecurityMode::from(security_mode),
             bind_host,
             port,
             allow_http_override_acknowledged,
+            auto_reset_http_to_tls_on_disable,
+            auto_reset_http_to_tls_on_network_change,
         }
     }
 }

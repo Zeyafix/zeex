@@ -87,6 +87,8 @@ fn transport_settings_default_to_tls_and_guard_http_override() -> TestResult {
     let default_settings = PcAccessTransportSettings::secure_default();
     assert_eq!(default_settings.security_mode, TransportSecurityMode::Tls);
     assert!(!default_settings.allow_http_override_acknowledged);
+    assert!(default_settings.auto_reset_http_to_tls_on_disable);
+    assert!(default_settings.auto_reset_http_to_tls_on_network_change);
     default_settings.validate()?;
 
     let unacknowledged_http = PcAccessTransportSettings {
@@ -94,6 +96,8 @@ fn transport_settings_default_to_tls_and_guard_http_override() -> TestResult {
         bind_host: String::from("192.168.1.10"),
         port: 8080,
         allow_http_override_acknowledged: false,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
     };
     assert!(matches!(
         unacknowledged_http.validate(),
@@ -139,6 +143,8 @@ fn seed_commands_support_reversible_tab_and_transport_transitions() -> TestResul
         bind_host: String::from("192.168.0.20"),
         port: 9090,
         allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
     };
     let updated = execute_seed_command(CoreCommand::UpdatePcAccessTransport {
         session_id: session_id.clone(),

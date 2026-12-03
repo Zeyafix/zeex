@@ -232,6 +232,12 @@
         "allowHttpOverrideAcknowledged": {
           "type": "boolean"
         },
+        "autoResetHttpToTlsOnDisable": {
+          "type": "boolean"
+        },
+        "autoResetHttpToTlsOnNetworkChange": {
+          "type": "boolean"
+        },
         "bindHost": {
           "type": "string"
         },
@@ -249,7 +255,9 @@
         "securityMode",
         "bindHost",
         "port",
-        "allowHttpOverrideAcknowledged"
+        "allowHttpOverrideAcknowledged",
+        "autoResetHttpToTlsOnDisable",
+        "autoResetHttpToTlsOnNetworkChange"
       ]
     },
     "SessionId": {

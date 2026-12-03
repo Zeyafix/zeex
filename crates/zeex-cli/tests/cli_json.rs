@@ -76,7 +76,7 @@ fn dispatch_json_handles_valid_and_invalid_commands() -> TestResult {
         Some("tab_opened")
     );
 
-    let invalid_command = r#"{"type":"update_pc_access_transport","sessionId":"cli-agent","settings":{"securityMode":"http_trusted_network","bindHost":"127.0.0.1","port":8080,"allowHttpOverrideAcknowledged":false}}"#;
+    let invalid_command = r#"{"type":"update_pc_access_transport","sessionId":"cli-agent","settings":{"securityMode":"http_trusted_network","bindHost":"127.0.0.1","port":8080,"allowHttpOverrideAcknowledged":false,"autoResetHttpToTlsOnDisable":true,"autoResetHttpToTlsOnNetworkChange":true}}"#;
     let err_output = Command::new(cli_binary())
         .args(["--json", "dispatch", "--command-json", invalid_command])
         .output()?;

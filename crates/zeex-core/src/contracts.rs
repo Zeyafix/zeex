@@ -133,6 +133,8 @@ pub struct PcAccessTransportSettings {
     pub bind_host: String,
     pub port: u16,
     pub allow_http_override_acknowledged: bool,
+    pub auto_reset_http_to_tls_on_disable: bool,
+    pub auto_reset_http_to_tls_on_network_change: bool,
 }
 
 impl PcAccessTransportSettings {
@@ -143,6 +145,8 @@ impl PcAccessTransportSettings {
             bind_host: String::from("127.0.0.1"),
             port: 8443,
             allow_http_override_acknowledged: false,
+            auto_reset_http_to_tls_on_disable: true,
+            auto_reset_http_to_tls_on_network_change: true,
         }
     }
 
