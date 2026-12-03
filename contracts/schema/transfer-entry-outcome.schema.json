@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TransferEntryOutcome",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "appliedPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "overwrittenTrashItemId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrashItemId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "report": {
+          "$ref": "#/$defs/CopyReport"
+        },
+        "status": {
+          "type": "string",
+          "const": "copied"
+        }
+      },
+      "required": [
+        "status",
+        "report"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "appliedPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "overwrittenTrashItemId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrashItemId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "report": {
+          "$ref": "#/$defs/MoveReport"
+        },
+        "status": {
+          "type": "string",
+          "const": "moved"
+        }
+      },
+      "required": [
+        "status",
+        "report"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "destinationRelativePath": {
+          "type": "string"
+        },
+        "sourceRelativePath": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "const": "skipped"
+        }
+      },
+      "required": [
+        "status",
+        "sourceRelativePath",
+        "destinationRelativePath"
+      ]
+    }
+  ],
+  "$defs": {
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "overwrite",
+        "skip",
+        "rename"
+      ]
+    },
+    "CopyReport": {
+      "type": "object",
+      "properties": {
+        "bytesCopied": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "destinationRelativePath": {
+          "type": "string"
+        },
+        "directoriesCreated": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "filesCopied": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sourceRelativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sourceRelativePath",
+        "destinationRelativePath",
+        "filesCopied",
+        "directoriesCreated",
+        "bytesCopied"
+      ]
+    },
+    "MoveReport": {
+      "type": "object",
+      "properties": {
+        "bytesMoved": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "destinationRelativePath": {
+          "type": "string"
+        },
+        "directoriesCreated": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "filesMoved": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sourceRelativePath": {
+          "type": "string"
+        },
+        "usedStreamingFallback": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sourceRelativePath",
+        "destinationRelativePath",
+        "usedStreamingFallback",
+        "filesMoved",
+        "directoriesCreated",
+        "bytesMoved"
+      ]
+    },
+    "TrashItemId": {
+      "type": "string"
+    }
+  }
+}

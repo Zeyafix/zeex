@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TrashReason",
+  "type": "string",
+  "enum": [
+    "deleted",
+    "overwritten_by_copy",
+    "overwritten_by_move",
+    "overwritten_by_restore"
+  ]
+}

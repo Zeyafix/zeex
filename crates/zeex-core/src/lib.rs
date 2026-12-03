@@ -7,6 +7,7 @@ pub mod contract_export;
 pub mod contracts;
 pub mod fs;
 pub mod image;
+pub mod runtime;
 pub mod session;
 pub mod text;
 pub mod trash;
@@ -29,6 +30,7 @@ pub use image::{
     MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
     PreviewRequest, RotationDirection,
 };
+pub use runtime::CoreRuntime;
 pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
     FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,
@@ -46,6 +48,7 @@ pub use text::{
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
-    ConflictPrompt, RestoreOutcome, SingleTransferOutcome, TransferEntryOutcome, TransferItem,
-    TrashItemId, TrashItemMetadata, TrashReason, generate_non_conflicting_name,
+    ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, SingleTransferOutcome,
+    TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata, TrashReason,
+    generate_non_conflicting_name,
 };

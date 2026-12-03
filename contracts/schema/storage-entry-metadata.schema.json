@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StorageEntryMetadata",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/StorageEntryKind"
+    },
+    "modifiedUnixSecs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "name": {
+      "type": "string"
+    },
+    "readonly": {
+      "type": "boolean"
+    },
+    "relativePath": {
+      "type": "string"
+    },
+    "sizeBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "name",
+    "relativePath",
+    "kind",
+    "sizeBytes",
+    "readonly"
+  ],
+  "$defs": {
+    "StorageEntryKind": {
+      "type": "string",
+      "enum": [
+        "file",
+        "directory",
+        "symlink"
+      ]
+    }
+  }
+}

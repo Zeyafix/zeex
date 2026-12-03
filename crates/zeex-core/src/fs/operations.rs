@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::STREAM_COPY_BUFFER_BYTES;
@@ -11,24 +13,32 @@ use crate::fs::error::{is_cross_device_error, map_io_error};
 use crate::fs::metadata::{StorageEntryMetadata, metadata_for_validated_path};
 use crate::fs::path::{StorageRoot, ValidatedPath, validate_entry_name};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct CopyReport {
     pub source_relative_path: String,
     pub destination_relative_path: String,
+    #[ts(type = "number")]
     pub files_copied: u64,
+    #[ts(type = "number")]
     pub directories_created: u64,
+    #[ts(type = "number")]
     pub bytes_copied: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct MoveReport {
     pub source_relative_path: String,
     pub destination_relative_path: String,
     pub used_streaming_fallback: bool,
+    #[ts(type = "number")]
     pub files_moved: u64,
+    #[ts(type = "number")]
     pub directories_created: u64,
+    #[ts(type = "number")]
     pub bytes_moved: u64,
 }
 

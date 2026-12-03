@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CopyReport",
+  "type": "object",
+  "properties": {
+    "bytesCopied": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "destinationRelativePath": {
+      "type": "string"
+    },
+    "directoriesCreated": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "filesCopied": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "sourceRelativePath": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "sourceRelativePath",
+    "destinationRelativePath",
+    "filesCopied",
+    "directoriesCreated",
+    "bytesCopied"
+  ]
+}

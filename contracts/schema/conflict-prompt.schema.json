@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConflictPrompt",
+  "type": "object",
+  "properties": {
+    "destinationRelativePath": {
+      "type": "string"
+    },
+    "existingKind": {
+      "$ref": "#/$defs/StorageEntryKind"
+    },
+    "operation": {
+      "$ref": "#/$defs/ConflictOperation"
+    },
+    "sourceKind": {
+      "$ref": "#/$defs/StorageEntryKind"
+    },
+    "sourceRelativePath": {
+      "type": "string"
+    },
+    "suggestedRenameRelativePath": {
+      "type": "string"
+    },
+    "trashItemId": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TrashItemId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "operation",
+    "sourceRelativePath",
+    "destinationRelativePath",
+    "sourceKind",
+    "existingKind",
+    "suggestedRenameRelativePath"
+  ],
+  "$defs": {
+    "ConflictOperation": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "move",
+        "restore"
+      ]
+    },
+    "StorageEntryKind": {
+      "type": "string",
+      "enum": [
+        "file",
+        "directory",
+        "symlink"
+      ]
+    },
+    "TrashItemId": {
+      "type": "string"
+    }
+  }
+}

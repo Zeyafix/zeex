@@ -111,7 +111,21 @@ function applyLocalSeedCommand(state: WorkspaceSeedState, command: CoreCommand):
       };
     case "get_contract_version":
     case "list_directory":
+    case "create_file":
+    case "create_directory":
+    case "rename_entry":
+    case "set_clipboard":
+    case "clear_clipboard":
+    case "copy_entries":
+    case "move_entries":
+    case "paste_clipboard":
+    case "move_to_trash":
+    case "list_trash":
+    case "restore_from_trash":
+    case "delete_trash_item_permanently":
+    case "empty_trash":
     case "resolve_conflict":
+    case "cancel_conflict":
     case "update_pc_access_transport":
     case "reset_pc_access_transport":
       return {

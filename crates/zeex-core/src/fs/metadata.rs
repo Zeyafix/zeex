@@ -2,20 +2,25 @@ use std::cmp::Ordering;
 use std::fs;
 use std::time::UNIX_EPOCH;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::contracts::{StorageEntryKind, ZeexError};
 use crate::fs::error::map_io_error;
 use crate::fs::path::{StorageRoot, ValidatedPath};
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct StorageEntryMetadata {
     pub name: String,
     pub relative_path: String,
     pub kind: StorageEntryKind,
+    #[ts(type = "number")]
     pub size_bytes: u64,
+    #[ts(type = "number | null")]
     pub modified_unix_secs: Option<u64>,
     pub readonly: bool,
 }

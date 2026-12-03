@@ -7,9 +7,9 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
 use tokio::sync::RwLock;
-use zeex_core::{ContractVersion, CoreCommand, ZeexError};
+use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, ZeexError};
 
-use crate::api::{HealthSnapshot, dispatch_command};
+use crate::api::{HealthSnapshot, dispatch_runtime_command};
 use crate::auth::{AuthPolicy, PcSessionSummary};
 use crate::server::PcAccessCoordinator;
 use crate::server::guard::{
@@ -20,6 +20,7 @@ use crate::server::guard::{
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) coordinator: Arc<RwLock<PcAccessCoordinator>>,
+    pub(crate) runtime: Arc<RwLock<CoreRuntime>>,
 }
 
 pub(crate) fn build_router(state: AppState) -> Router {
@@ -102,7 +103,12 @@ async fn handle_commands(
         }
     };
 
-    match dispatch_command(command) {
+    let result = {
+        let mut runtime = state.runtime.write().await;
+        dispatch_runtime_command(&mut runtime, command)
+    };
+
+    match result {
         Ok(event) => json_envelope_response(StatusCode::OK, event),
         Err(error) => {
             let status = status_for_zeex_error(&error);

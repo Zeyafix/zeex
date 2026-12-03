@@ -81,6 +81,328 @@
     {
       "type": "object",
       "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "create_file"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "create_directory"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "fromPath": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "toPath": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "rename_entry"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "fromPath",
+        "toPath"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/ClipboardMode"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "set_clipboard"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "mode",
+        "paths"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "clear_clipboard"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "conflictResolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictResolution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "destinationDir": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "type": "string",
+          "const": "copy_entries"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "sources",
+        "destinationDir"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "conflictResolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictResolution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "destinationDir": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "type": "string",
+          "const": "move_entries"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "sources",
+        "destinationDir"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "conflictResolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictResolution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "destinationDir": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "paste_clipboard"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "destinationDir"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "move_to_trash"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "paths"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "list_trash"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "conflictResolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictResolution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "itemIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrashItemId"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "restore_from_trash"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "itemIds"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "itemId": {
+          "$ref": "#/$defs/TrashItemId"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "delete_trash_item_permanently"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "itemId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "empty_trash"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "conflictId": {
+          "type": "string"
+        },
         "resolution": {
           "$ref": "#/$defs/ConflictResolution"
         },
@@ -95,7 +417,28 @@
       "required": [
         "type",
         "sessionId",
+        "conflictId",
         "resolution"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "conflictId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "cancel_conflict"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "conflictId"
       ]
     },
     {
@@ -136,6 +479,13 @@
     }
   ],
   "$defs": {
+    "ClipboardMode": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "cut"
+      ]
+    },
     "ConflictPolicy": {
       "type": "string",
       "enum": [
@@ -205,6 +555,9 @@
         "tls",
         "http_trusted_network"
       ]
+    },
+    "TrashItemId": {
+      "type": "string"
     }
   }
 }
