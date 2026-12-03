@@ -1,0 +1,165 @@
+use std::collections::{BTreeSet, VecDeque};
+
+use crate::contracts::{SessionId, TabId, ZeexError};
+use crate::session::types::{
+    BreadcrumbSegment, ClientKind, ClosedTabRecord, SelectionState, SessionClipboard, SessionEvent,
+    TabSnapshot,
+};
+use crate::session::{MAX_CLOSED_TABS, MAX_QUEUED_EVENTS};
+
+#[derive(Debug, Clone)]
+pub(crate) struct TabState {
+    pub(crate) tab_id: TabId,
+    pub(crate) current_path: String,
+    pub(crate) selected_paths: BTreeSet<String>,
+}
+
+impl TabState {
+    pub(crate) fn new(tab_id: TabId, current_path: String) -> Self {
+        Self {
+            tab_id,
+            current_path,
+            selected_paths: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn selection_state(&self) -> SelectionState {
+        SelectionState {
+            selected_paths: self.selected_paths.iter().cloned().collect(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> TabSnapshot {
+        TabSnapshot {
+            tab_id: self.tab_id.clone(),
+            current_path: self.current_path.clone(),
+            breadcrumbs: build_breadcrumbs(&self.current_path),
+            selection: self.selection_state(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ClientSession {
+    pub(crate) session_id: SessionId,
+    pub(crate) client_kind: ClientKind,
+    pub(crate) active_tab_id: TabId,
+    pub(crate) tabs: Vec<TabState>,
+    pub(crate) closed_tabs: VecDeque<ClosedTabRecord>,
+    pub(crate) clipboard: Option<SessionClipboard>,
+    pub(crate) events: VecDeque<SessionEvent>,
+}
+
+impl ClientSession {
+    pub(crate) fn new(
+        session_id: SessionId,
+        client_kind: ClientKind,
+        initial_tab: TabState,
+    ) -> Self {
+        let active_tab_id = initial_tab.tab_id.clone();
+        Self {
+            session_id,
+            client_kind,
+            active_tab_id,
+            tabs: vec![initial_tab],
+            closed_tabs: VecDeque::new(),
+            clipboard: None,
+            events: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn active_tab(&self) -> Result<&TabState, ZeexError> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.tab_id == self.active_tab_id)
+            .ok_or_else(|| ZeexError::Internal {
+                detail: format!(
+                    "active tab {} missing in session {}",
+                    self.active_tab_id, self.session_id
+                ),
+            })
+    }
+
+    pub(crate) fn active_tab_mut(&mut self) -> Result<&mut TabState, ZeexError> {
+        let active_id = self.active_tab_id.clone();
+        let session_id = self.session_id.clone();
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.tab_id == active_id)
+            .ok_or_else(|| ZeexError::Internal {
+                detail: format!("active tab {active_id} missing in session {session_id}"),
+            })
+    }
+
+    pub(crate) fn active_tab_index(&self) -> Result<usize, ZeexError> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.tab_id == self.active_tab_id)
+            .ok_or_else(|| ZeexError::Internal {
+                detail: format!(
+                    "active tab {} missing in session {}",
+                    self.active_tab_id, self.session_id
+                ),
+            })
+    }
+
+    pub(crate) fn record_closed_tab(&mut self, record: ClosedTabRecord) {
+        while self.closed_tabs.len() >= MAX_CLOSED_TABS {
+            let _ = self.closed_tabs.pop_front();
+        }
+        self.closed_tabs.push_back(record);
+    }
+
+    pub(crate) fn push_event(&mut self, event: SessionEvent) {
+        while self.events.len() >= MAX_QUEUED_EVENTS {
+            let _ = self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+}
+
+pub(crate) fn build_breadcrumbs(relative_dir: &str) -> Vec<BreadcrumbSegment> {
+    let mut segments = vec![BreadcrumbSegment {
+        name: String::from("/"),
+        relative_path: String::new(),
+    }];
+    if relative_dir.is_empty() {
+        return segments;
+    }
+
+    let mut progressive = String::new();
+    for part in relative_dir.split('/') {
+        if !progressive.is_empty() {
+            progressive.push('/');
+        }
+        progressive.push_str(part);
+        segments.push(BreadcrumbSegment {
+            name: part.to_owned(),
+            relative_path: progressive.clone(),
+        });
+    }
+    segments
+}
+
+pub(crate) fn join_relative_path(parent_dir: &str, entry_name: &str) -> String {
+    if parent_dir.is_empty() {
+        entry_name.to_owned()
+    } else {
+        format!("{parent_dir}/{entry_name}")
+    }
+}
+
+pub(crate) fn parent_of_relative_path(relative_path: &str) -> String {
+    match relative_path.rsplit_once('/') {
+        Some((parent, _)) => parent.to_owned(),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn collect_parent_directories(paths: &[String]) -> Vec<String> {
+    let mut parents = BTreeSet::new();
+    for path in paths {
+        parents.insert(parent_of_relative_path(path));
+    }
+    parents.into_iter().collect()
+}

@@ -3,6 +3,7 @@
 pub mod contract_export;
 pub mod contracts;
 pub mod fs;
+pub mod session;
 pub mod trash;
 
 pub use contracts::{
@@ -14,6 +15,12 @@ pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
     STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, ValidatedPath,
     validate_entry_name,
+};
+pub use session::{
+    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
+    FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,
+    NavigateUpOutcome, SelectionContextAction, SelectionState, SessionClipboard,
+    SessionContextActions, SessionEvent, SessionManager, SessionSnapshot, TabSnapshot,
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,

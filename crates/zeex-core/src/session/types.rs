@@ -1,0 +1,194 @@
+use serde::{Deserialize, Serialize};
+
+use crate::contracts::{SessionId, TabId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Android,
+    PcWeb,
+    Cli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreadcrumbSegment {
+    pub name: String,
+    pub relative_path: String,
+}
+
+impl BreadcrumbSegment {
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.relative_path.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionState {
+    pub selected_paths: Vec<String>,
+}
+
+impl SelectionState {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.selected_paths.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.selected_paths.len()
+    }
+
+    #[must_use]
+    pub fn contains(&self, relative_path: &str) -> bool {
+        self.selected_paths.iter().any(|path| path == relative_path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderContextAction {
+    CreateFile,
+    CreateDirectory,
+    Paste,
+    CancelClipboard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionContextAction {
+    Open,
+    Copy,
+    Cut,
+    Rename,
+    Delete,
+    EditText,
+    EditImage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextActions {
+    pub folder_actions: Vec<FolderContextAction>,
+    pub selection_actions: Vec<SelectionContextAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    Copy,
+    Cut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionClipboard {
+    pub mode: ClipboardMode,
+    pub entries: Vec<String>,
+}
+
+impl SessionClipboard {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedTabRecord {
+    pub previous_tab_id: TabId,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSnapshot {
+    pub tab_id: TabId,
+    pub current_path: String,
+    pub breadcrumbs: Vec<BreadcrumbSegment>,
+    pub selection: SelectionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {
+    pub session_id: SessionId,
+    pub client_kind: ClientKind,
+    pub active_tab_id: TabId,
+    pub tabs: Vec<TabSnapshot>,
+    pub closed_tabs: Vec<ClosedTabRecord>,
+    pub clipboard: Option<SessionClipboard>,
+    pub context_actions: SessionContextActions,
+    pub pending_events_count: usize,
+}
+
+impl SessionSnapshot {
+    #[must_use]
+    pub fn active_tab(&self) -> Option<&TabSnapshot> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.tab_id == self.active_tab_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum NavigateUpOutcome {
+    #[serde(rename_all = "camelCase")]
+    Navigated {
+        path: String,
+    },
+    AtRoot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BackActionOutcome {
+    SelectionCleared,
+    #[serde(rename_all = "camelCase")]
+    NavigatedUp {
+        path: String,
+    },
+    AtRoot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsChangeKind {
+    Created,
+    Renamed,
+    Copied,
+    Moved,
+    MovedToTrash,
+    RestoredFromTrash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsChangeEvent {
+    pub sequence: u64,
+    pub origin_session_id: SessionId,
+    pub kind: FsChangeKind,
+    pub affected_paths: Vec<String>,
+    pub parent_directories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionEvent {
+    FsChanged(FsChangeEvent),
+    #[serde(rename_all = "camelCase")]
+    TabPathHealed {
+        tab_id: TabId,
+        previous_path: String,
+        current_path: String,
+    },
+}
