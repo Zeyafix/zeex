@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cap-std = { workspace = true }
 jpeg-decoder = { version = "0.3.2", default-features = false }
 png = "0.18.1"
 schemars = { workspace = true }
