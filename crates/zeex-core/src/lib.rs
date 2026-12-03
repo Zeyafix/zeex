@@ -3,6 +3,7 @@
 pub mod contract_export;
 pub mod contracts;
 pub mod fs;
+pub mod text;
 pub mod trash;
 
 pub use contracts::{
@@ -14,6 +15,15 @@ pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
     STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, ValidatedPath,
     validate_entry_name,
+};
+pub use text::{
+    BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
+    DEFAULT_MAX_UNDO_MEMORY_BYTES, DEFAULT_TEXT_WINDOW_BYTES, LineEndingStyle,
+    MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, ReadOnlyTextDocument, TextBufferLimits, TextDocument,
+    TextEditorBuffer, TextEditorSnapshot, TextError, TextOpenOptions, TextOpenOutcome,
+    TextRevision, TextSaveMode, TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM,
+    is_txt_file_name, open_text_document, open_text_document_with_options, read_text_window,
+    save_text_document,
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
