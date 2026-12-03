@@ -4,6 +4,8 @@ pub mod contract_export;
 pub mod contracts;
 pub mod fs;
 pub mod image;
+pub mod text;
+pub mod trash;
 
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
@@ -11,8 +13,9 @@ pub use contracts::{
     TransportSecurityMode, ZeexError, execute_seed_command,
 };
 pub use fs::{
-    CopyReport, INTERNAL_TEMP_DIR_NAME, MoveReport, STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata,
-    StorageRoot, ValidatedPath, validate_entry_name,
+    CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
+    STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, ValidatedPath,
+    validate_entry_name,
 };
 pub use image::{
     DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation, ImageChangeEvent, ImageEngine,
@@ -21,4 +24,18 @@ pub use image::{
     MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES, MAX_PREVIEW_DIMENSION,
     MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
     PreviewRequest, RotationDirection,
+};
+pub use text::{
+    BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
+    DEFAULT_MAX_UNDO_MEMORY_BYTES, DEFAULT_TEXT_WINDOW_BYTES, LineEndingStyle,
+    MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, ReadOnlyTextDocument, TextBufferLimits, TextDocument,
+    TextEditorBuffer, TextEditorSnapshot, TextError, TextOpenOptions, TextOpenOutcome,
+    TextRevision, TextSaveMode, TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM,
+    is_txt_file_name, open_text_document, open_text_document_with_options, read_text_window,
+    save_text_document,
+};
+pub use trash::{
+    BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
+    ConflictPrompt, RestoreOutcome, SingleTransferOutcome, TransferEntryOutcome, TransferItem,
+    TrashItemId, TrashItemMetadata, TrashReason, generate_non_conflicting_name,
 };

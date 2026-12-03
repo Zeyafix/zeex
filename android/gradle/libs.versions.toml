@@ -1,6 +1,8 @@
 [versions]
 agp = "9.5.3"
 kotlin = "2.2.10"
+ktlintGradle = "14.2.0"
+detekt = "2.0.0-alpha.7"
 coreKtx = "1.18.0"
 activityCompose = "1.12.4"
 composeBom = "2026.05.01"
@@ -17,3 +19,5 @@ jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+ktlint = { id = "org.jlleitschuh.gradle.ktlint", version.ref = "ktlintGradle" }
+detekt = { id = "dev.detekt", version.ref = "detekt" }

@@ -77,7 +77,7 @@ enum CopyWorkItem {
     },
 }
 
-fn is_case_only_same_entry_rename(
+pub(crate) fn is_case_only_same_entry_rename(
     from: &ValidatedPath,
     to: &ValidatedPath,
     from_canonical: &Path,
@@ -94,7 +94,7 @@ fn is_case_only_same_entry_rename(
     fs::canonicalize(to.resolved_path()).is_ok_and(|to_canonical| to_canonical == from_canonical)
 }
 
-fn is_directory_target_inside_source(from_canonical: &Path, to: &ValidatedPath) -> bool {
+pub(crate) fn is_directory_target_inside_source(from_canonical: &Path, to: &ValidatedPath) -> bool {
     if to.resolved_path().starts_with(from_canonical) {
         return true;
     }
@@ -512,6 +512,65 @@ impl StorageRoot {
             directories_created: report.directories_created,
             bytes_moved: report.bytes_copied,
         })
+    }
+
+    pub(crate) fn move_existing_path_within_root(
+        &self,
+        from_path: &Path,
+        from_reported: &str,
+        to_path: &Path,
+        to_reported: &str,
+    ) -> Result<(), ZeexError> {
+        match fs::rename(from_path, to_path) {
+            Ok(()) => Ok(()),
+            Err(error) if is_cross_device_error(&error) => {
+                let from_meta = fs::symlink_metadata(from_path)
+                    .map_err(|meta_error| map_io_error(from_reported, &meta_error))?;
+                let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+                if from_meta.file_type().is_file() {
+                    let from_canonical = self.canonicalize_within_root(from_path, from_reported)?;
+                    let bytes_copied = self.copy_single_file(
+                        &from_canonical,
+                        from_reported,
+                        to_path,
+                        to_reported,
+                        &mut buffer,
+                    )?;
+                    let dest_meta = fs::symlink_metadata(to_path)
+                        .map_err(|meta_error| map_io_error(to_reported, &meta_error))?;
+                    if dest_meta.len() != bytes_copied {
+                        return Err(ZeexError::Internal {
+                            detail: format!(
+                                "destination size verification failed after cross-device move to {to_reported}"
+                            ),
+                        });
+                    }
+                    fs::remove_file(from_path)
+                        .map_err(|remove_error| map_io_error(from_reported, &remove_error))?;
+                    Ok(())
+                } else if from_meta.file_type().is_dir() {
+                    let from_canonical = self.canonicalize_within_root(from_path, from_reported)?;
+                    let _ = self.copy_directory_iterative(
+                        &from_canonical,
+                        from_reported,
+                        to_path,
+                        to_reported,
+                        &mut buffer,
+                    )?;
+                    fs::remove_dir_all(from_path)
+                        .map_err(|remove_error| map_io_error(from_reported, &remove_error))?;
+                    Ok(())
+                } else {
+                    Err(ZeexError::InvalidPath {
+                        path: from_reported.to_owned(),
+                        reason: String::from(
+                            "unsupported filesystem entry type for cross-device move",
+                        ),
+                    })
+                }
+            }
+            Err(error) => Err(map_io_error(to_reported, &error)),
+        }
     }
 }
 

@@ -1066,6 +1066,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeex-lint"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "zeex-server"
 version = "0.1.0"
 dependencies = [

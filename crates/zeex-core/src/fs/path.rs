@@ -4,8 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::contracts::ZeexError;
-use crate::fs::INTERNAL_TEMP_DIR_NAME;
 use crate::fs::error::map_io_error;
+use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 
 const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -215,6 +215,12 @@ fn parse_relative_segments(relative_path: &str) -> Result<Vec<&str>, ZeexError> 
                 reason: String::from("access to internal service temp directory is reserved"),
             });
         }
+        if index == 0 && segment.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME) {
+            return Err(ZeexError::InvalidPath {
+                path: relative_path.to_owned(),
+                reason: String::from("access to internal trash directory is reserved"),
+            });
+        }
         segments.push(segment);
     }
 
@@ -256,6 +262,11 @@ impl StorageRoot {
     #[must_use]
     pub fn internal_temp_dir(&self) -> PathBuf {
         self.canonical_root.join(INTERNAL_TEMP_DIR_NAME)
+    }
+
+    #[must_use]
+    pub fn internal_trash_dir(&self) -> PathBuf {
+        self.canonical_root.join(INTERNAL_TRASH_DIR_NAME)
     }
 
     pub fn resolve(&self, relative_path: &str) -> Result<ValidatedPath, ZeexError> {

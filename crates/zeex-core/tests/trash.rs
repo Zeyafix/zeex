@@ -1,0 +1,1005 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use zeex_core::fs::{
+    INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, StorageRoot, validate_entry_name,
+};
+use zeex_core::trash::{
+    BatchTransferOutcome, ConflictActionInput, ConflictOperation, RestoreOutcome,
+    SingleTransferOutcome, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
+    TrashReason, generate_non_conflicting_name,
+};
+use zeex_core::{ConflictPolicy, ConflictResolution, StorageEntryKind, ZeexError};
+
+type TestResult = Result<(), Box<dyn Error>>;
+static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn create(name: &str) -> Result<Self, Box<dyn Error>> {
+        let root = repo_root()?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = root.join("temp").join(format!(
+            "zeex-trash-{name}-{}-{nanos}-{sequence}",
+            process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("failed to resolve workspace root")?;
+    Ok(root.to_path_buf())
+}
+
+fn write_storage_file(root: &StorageRoot, relative_path: &str, bytes: &[u8]) -> TestResult {
+    let target = root.resolve_non_root(relative_path)?;
+    root.atomic_write_bytes(&target, bytes)?;
+    Ok(())
+}
+
+fn read_storage_file(root: &StorageRoot, relative_path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let target = root.resolve_non_root(relative_path)?;
+    Ok(fs::read(target.resolved_path())?)
+}
+
+fn count_entries_in_dir(dir: &Path) -> Result<usize, Box<dyn Error>> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let _ = entry?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn resolution_once(policy: ConflictPolicy) -> ConflictResolution {
+    ConflictResolution {
+        policy,
+        apply_to_all: false,
+    }
+}
+
+fn assert_trash_empty(root: &StorageRoot) -> TestResult {
+    assert_eq!(root.list_trash()?, Vec::<TrashItemMetadata>::new());
+    Ok(())
+}
+
+#[test]
+fn reserves_internal_trash_directory_from_direct_user_access_and_root_listing() -> TestResult {
+    let temp = TempTestDir::create("reserve-trash-dir")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    let reserved_candidates = [
+        INTERNAL_TRASH_DIR_NAME,
+        ".ZEEX-TRASH",
+        ".zeex-trash/items",
+        ".zeex-trash/meta/item.json",
+        ".Zeex-Trash/escaped.txt",
+    ];
+    for candidate in reserved_candidates {
+        assert!(matches!(
+            root.resolve(candidate),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            root.create_file(candidate),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            root.create_directory(candidate),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            root.move_to_trash(candidate, TrashReason::Deleted),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+    }
+
+    for invalid_id in ["", "   ", "../escape", "nested/id", "item.json"] {
+        assert!(matches!(
+            TrashItemId::new(invalid_id),
+            Err(ZeexError::InvalidIdentifier { .. })
+        ));
+    }
+
+    write_storage_file(&root, "visible.txt", b"hello")?;
+    write_storage_file(&root, "removable.txt", b"trash-me")?;
+    let trashed = root.move_to_trash("removable.txt", TrashReason::Deleted)?;
+    assert!(root.internal_trash_dir().is_dir());
+
+    let root_entries = root.list_directory("")?;
+    assert_eq!(root_entries.len(), 1);
+    let visible = root_entries.first().ok_or("missing visible entry")?;
+    assert_eq!(visible.name, "visible.txt");
+    assert!(
+        !root_entries
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME))
+    );
+    assert!(
+        !root_entries
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME))
+    );
+
+    assert!(matches!(
+        root.copy_entry_with_conflict("visible.txt", ".zeex-trash/injected.txt", None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry_with_conflict("visible.txt", ".zeex-trash/injected.txt", None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(root.get_trash_item(&trashed.id)?, trashed);
+    Ok(())
+}
+
+#[test]
+fn delete_moves_file_and_directory_to_trash_and_restores_reversibly() -> TestResult {
+    let temp = TempTestDir::create("delete-and-restore")?;
+    let root = StorageRoot::new(temp.path())?;
+    assert_trash_empty(&root)?;
+
+    root.create_directory("notes")?;
+    write_storage_file(&root, "notes/readme.txt", b"important-notes")?;
+    root.create_directory("project")?;
+    root.create_directory("project/src")?;
+    write_storage_file(&root, "project/src/main.rs", b"fn main() {}")?;
+    write_storage_file(&root, "project/data.bin", b"0123456789")?;
+
+    let trashed_file = root.move_to_trash("notes/readme.txt", TrashReason::Deleted)?;
+    assert_eq!(trashed_file.original_relative_path, "notes/readme.txt");
+    assert_eq!(trashed_file.original_name, "readme.txt");
+    assert_eq!(trashed_file.kind, StorageEntryKind::File);
+    assert_eq!(trashed_file.size_bytes, 15);
+    assert_eq!(trashed_file.reason, TrashReason::Deleted);
+
+    let trashed_dir = root.move_to_trash("project", TrashReason::Deleted)?;
+    assert_eq!(trashed_dir.original_relative_path, "project");
+    assert_eq!(trashed_dir.original_name, "project");
+    assert_eq!(trashed_dir.kind, StorageEntryKind::Directory);
+    assert_eq!(trashed_dir.size_bytes, 22);
+    assert_eq!(trashed_dir.reason, TrashReason::Deleted);
+
+    let items_dir = root.internal_trash_dir().join("items");
+    let meta_dir = root.internal_trash_dir().join("meta");
+    assert!(items_dir.join(trashed_file.id.as_str()).is_file());
+    assert!(items_dir.join(trashed_dir.id.as_str()).is_dir());
+    assert!(
+        meta_dir
+            .join(format!("{}.json", trashed_file.id.as_str()))
+            .is_file()
+    );
+    assert!(
+        meta_dir
+            .join(format!("{}.json", trashed_dir.id.as_str()))
+            .is_file()
+    );
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+
+    let listed = root.list_trash()?;
+    assert_eq!(listed, vec![trashed_dir.clone(), trashed_file.clone()]);
+
+    let restored_file = root.restore_from_trash(&trashed_file.id, None)?;
+    assert_eq!(
+        restored_file,
+        RestoreOutcome::Restored {
+            item: trashed_file.clone(),
+            restored_relative_path: String::from("notes/readme.txt"),
+            applied_policy: None,
+            overwritten_trash_item_id: None,
+        }
+    );
+    assert_eq!(
+        read_storage_file(&root, "notes/readme.txt")?,
+        b"important-notes"
+    );
+
+    let restored_dir = root.restore_from_trash(&trashed_dir.id, None)?;
+    assert_eq!(
+        restored_dir,
+        RestoreOutcome::Restored {
+            item: trashed_dir.clone(),
+            restored_relative_path: String::from("project"),
+            applied_policy: None,
+            overwritten_trash_item_id: None,
+        }
+    );
+    assert_eq!(
+        read_storage_file(&root, "project/src/main.rs")?,
+        b"fn main() {}"
+    );
+    assert_eq!(read_storage_file(&root, "project/data.bin")?, b"0123456789");
+    assert_trash_empty(&root)?;
+    assert!(matches!(
+        root.get_trash_item(&trashed_file.id),
+        Err(ZeexError::NotFound { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn move_many_to_trash_validates_duplicates_root_overlap_and_missing_paths() -> TestResult {
+    let temp = TempTestDir::create("batch-trash")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    write_storage_file(&root, "batch-a.txt", b"aaa")?;
+    write_storage_file(&root, "batch-b.txt", b"bbbb")?;
+    root.create_directory("batch-dir")?;
+    write_storage_file(&root, "batch-dir/nested.txt", b"ccccc")?;
+
+    assert!(matches!(
+        root.move_many_to_trash(&["batch-a.txt", ""], TrashReason::Deleted),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_many_to_trash(&["batch-a.txt", "missing.txt"], TrashReason::Deleted),
+        Err(ZeexError::NotFound { .. })
+    ));
+    assert!(matches!(
+        root.move_many_to_trash(&["batch-a.txt", "batch-a.txt"], TrashReason::Deleted),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_many_to_trash(&["batch-dir", "batch-dir/nested.txt"], TrashReason::Deleted),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(read_storage_file(&root, "batch-a.txt")?, b"aaa");
+    assert_eq!(read_storage_file(&root, "batch-dir/nested.txt")?, b"ccccc");
+    assert_trash_empty(&root)?;
+
+    let batch_trashed = root.move_many_to_trash(
+        &["batch-a.txt", "batch-b.txt", "batch-dir"],
+        TrashReason::Deleted,
+    )?;
+    assert_eq!(batch_trashed.len(), 3);
+
+    let listed = root.list_trash()?;
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed.first(), batch_trashed.get(2));
+    assert_eq!(listed.get(1), batch_trashed.get(1));
+    assert_eq!(listed.get(2), batch_trashed.first());
+    Ok(())
+}
+
+#[test]
+fn restore_recreates_deleted_parent_directories_safely() -> TestResult {
+    let temp = TempTestDir::create("restore-recreates-parents")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    root.create_directory("deep")?;
+    root.create_directory("deep/level1")?;
+    root.create_directory("deep/level1/level2")?;
+    write_storage_file(&root, "deep/level1/level2/secret.txt", b"nested-payload")?;
+    write_storage_file(&root, "deep/keep.txt", b"keep-me")?;
+
+    let trashed_secret =
+        root.move_to_trash("deep/level1/level2/secret.txt", TrashReason::Deleted)?;
+    let trashed_deep = root.move_to_trash("deep", TrashReason::Deleted)?;
+    assert!(matches!(
+        root.entry_metadata("deep"),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let restored_secret = root.restore_from_trash(&trashed_secret.id, None)?;
+    assert_eq!(
+        restored_secret,
+        RestoreOutcome::Restored {
+            item: trashed_secret,
+            restored_relative_path: String::from("deep/level1/level2/secret.txt"),
+            applied_policy: None,
+            overwritten_trash_item_id: None,
+        }
+    );
+    assert_eq!(
+        read_storage_file(&root, "deep/level1/level2/secret.txt")?,
+        b"nested-payload"
+    );
+
+    let conflict_outcome = root.restore_from_trash(&trashed_deep.id, None)?;
+    let RestoreOutcome::Conflict { prompt } = conflict_outcome else {
+        return Err("expected restore conflict when parent folder was recreated".into());
+    };
+    assert_eq!(prompt.operation, ConflictOperation::Restore);
+    assert_eq!(prompt.source_relative_path, "deep");
+    assert_eq!(prompt.destination_relative_path, "deep");
+    assert_eq!(prompt.source_kind, StorageEntryKind::Directory);
+    assert_eq!(prompt.existing_kind, StorageEntryKind::Directory);
+    assert_eq!(prompt.suggested_rename_relative_path, "deep (1)");
+    assert_eq!(prompt.trash_item_id, Some(trashed_deep.id.clone()));
+
+    let skipped = root.restore_from_trash(
+        &trashed_deep.id,
+        Some(resolution_once(ConflictPolicy::Skip)),
+    )?;
+    assert_eq!(
+        skipped,
+        RestoreOutcome::Skipped {
+            item: trashed_deep.clone(),
+            existing_relative_path: String::from("deep"),
+        }
+    );
+    assert_eq!(root.get_trash_item(&trashed_deep.id)?, trashed_deep);
+
+    let renamed = root.restore_from_trash(
+        &trashed_deep.id,
+        Some(resolution_once(ConflictPolicy::Rename)),
+    )?;
+    assert_eq!(
+        renamed,
+        RestoreOutcome::Restored {
+            item: trashed_deep,
+            restored_relative_path: String::from("deep (1)"),
+            applied_policy: Some(ConflictPolicy::Rename),
+            overwritten_trash_item_id: None,
+        }
+    );
+    assert_eq!(read_storage_file(&root, "deep (1)/keep.txt")?, b"keep-me");
+    assert_eq!(
+        read_storage_file(&root, "deep/level1/level2/secret.txt")?,
+        b"nested-payload"
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_overwrite_is_reversible_and_rejects_file_blocking_parent() -> TestResult {
+    let temp = TempTestDir::create("restore-overwrite-reversible")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    write_storage_file(&root, "versioned.txt", b"version-one")?;
+    let trashed_v1 = root.move_to_trash("versioned.txt", TrashReason::Deleted)?;
+    write_storage_file(&root, "versioned.txt", b"version-two")?;
+
+    let overwrite_restore = root.restore_from_trash(
+        &trashed_v1.id,
+        Some(resolution_once(ConflictPolicy::Overwrite)),
+    )?;
+    let RestoreOutcome::Restored {
+        restored_relative_path,
+        applied_policy,
+        overwritten_trash_item_id,
+        ..
+    } = overwrite_restore
+    else {
+        return Err("expected restored outcome on overwrite".into());
+    };
+    assert_eq!(restored_relative_path, "versioned.txt");
+    assert_eq!(applied_policy, Some(ConflictPolicy::Overwrite));
+    let replaced_v2_id =
+        overwritten_trash_item_id.ok_or("expected overwritten trash item id on restore")?;
+    assert_eq!(
+        root.get_trash_item(&replaced_v2_id)?.reason,
+        TrashReason::OverwrittenByRestore
+    );
+    assert_eq!(read_storage_file(&root, "versioned.txt")?, b"version-one");
+
+    let undo_overwrite = root.restore_from_trash(
+        &replaced_v2_id,
+        Some(resolution_once(ConflictPolicy::Overwrite)),
+    )?;
+    assert!(matches!(undo_overwrite, RestoreOutcome::Restored { .. }));
+    assert_eq!(read_storage_file(&root, "versioned.txt")?, b"version-two");
+
+    root.create_directory("blocked")?;
+    write_storage_file(&root, "blocked/child.txt", b"orphaned")?;
+    let blocked_child = root.move_to_trash("blocked/child.txt", TrashReason::Deleted)?;
+    let _ = root.move_to_trash("blocked", TrashReason::Deleted)?;
+    write_storage_file(&root, "blocked", b"now-a-regular-file")?;
+    assert!(matches!(
+        root.restore_from_trash(&blocked_child.id, None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(root.get_trash_item(&blocked_child.id)?, blocked_child);
+    Ok(())
+}
+
+#[test]
+fn overwrite_policy_moves_replaced_entry_to_trash_before_replacing() -> TestResult {
+    let temp = TempTestDir::create("overwrite-policy")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    root.create_directory("src")?;
+    root.create_directory("dst")?;
+    write_storage_file(&root, "src/doc.txt", b"new-copy-content")?;
+    write_storage_file(&root, "dst/doc.txt", b"original-content")?;
+
+    let prompt_outcome = root.copy_entry_with_conflict("src/doc.txt", "dst/doc.txt", None)?;
+    let SingleTransferOutcome::Conflict { prompt } = prompt_outcome else {
+        return Err("expected conflict prompt when resolution is omitted".into());
+    };
+    assert_eq!(prompt.operation, ConflictOperation::Copy);
+    assert_eq!(prompt.source_relative_path, "src/doc.txt");
+    assert_eq!(prompt.destination_relative_path, "dst/doc.txt");
+    assert_eq!(prompt.source_kind, StorageEntryKind::File);
+    assert_eq!(prompt.existing_kind, StorageEntryKind::File);
+    assert_eq!(prompt.suggested_rename_relative_path, "dst/doc (1).txt");
+    assert_eq!(prompt.trash_item_id, None);
+    assert_eq!(
+        read_storage_file(&root, "dst/doc.txt")?,
+        b"original-content"
+    );
+
+    let copy_overwrite = root.copy_entry_with_conflict(
+        "src/doc.txt",
+        "dst/doc.txt",
+        Some(resolution_once(ConflictPolicy::Overwrite)),
+    )?;
+    let SingleTransferOutcome::Completed {
+        entry:
+            TransferEntryOutcome::Copied {
+                report,
+                applied_policy,
+                overwritten_trash_item_id,
+            },
+    } = copy_overwrite
+    else {
+        return Err("expected Copied outcome on copy overwrite".into());
+    };
+    assert_eq!(report.destination_relative_path, "dst/doc.txt");
+    assert_eq!(applied_policy, Some(ConflictPolicy::Overwrite));
+    let copy_replaced_id =
+        overwritten_trash_item_id.ok_or("expected overwritten trash item id after copy")?;
+    let copy_replaced_meta = root.get_trash_item(&copy_replaced_id)?;
+    assert_eq!(copy_replaced_meta.original_relative_path, "dst/doc.txt");
+    assert_eq!(copy_replaced_meta.reason, TrashReason::OverwrittenByCopy);
+    assert_eq!(
+        read_storage_file(&root, "dst/doc.txt")?,
+        b"new-copy-content"
+    );
+
+    write_storage_file(&root, "src/move-doc.txt", b"moved-version")?;
+    let move_overwrite = root.move_entry_with_conflict(
+        "src/move-doc.txt",
+        "dst/doc.txt",
+        Some(resolution_once(ConflictPolicy::Overwrite)),
+    )?;
+    let SingleTransferOutcome::Completed {
+        entry:
+            TransferEntryOutcome::Moved {
+                report: move_report,
+                applied_policy: move_policy,
+                overwritten_trash_item_id: move_replaced_id,
+            },
+    } = move_overwrite
+    else {
+        return Err("expected Moved outcome on move overwrite".into());
+    };
+    assert_eq!(move_report.destination_relative_path, "dst/doc.txt");
+    assert_eq!(move_policy, Some(ConflictPolicy::Overwrite));
+    let move_replaced_id =
+        move_replaced_id.ok_or("expected overwritten trash item id after move")?;
+    assert_eq!(
+        root.get_trash_item(&move_replaced_id)?.reason,
+        TrashReason::OverwrittenByMove
+    );
+    assert_eq!(read_storage_file(&root, "dst/doc.txt")?, b"moved-version");
+    assert!(matches!(
+        root.entry_metadata("src/move-doc.txt"),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let restored_original = root.restore_from_trash(
+        &copy_replaced_id,
+        Some(resolution_once(ConflictPolicy::Overwrite)),
+    )?;
+    assert!(matches!(restored_original, RestoreOutcome::Restored { .. }));
+    assert_eq!(
+        read_storage_file(&root, "dst/doc.txt")?,
+        b"original-content"
+    );
+    Ok(())
+}
+
+#[test]
+fn overwrite_handles_cross_kind_replacement_and_blocks_self_overwrite() -> TestResult {
+    let temp = TempTestDir::create("overwrite-cross-kind")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    root.create_directory("src")?;
+    root.create_directory("dst")?;
+    root.create_directory("dst/bundle")?;
+    write_storage_file(&root, "dst/bundle/inside.txt", b"old-dir-file")?;
+    write_storage_file(&root, "src/bundle", b"file-replaces-dir")?;
+    write_storage_file(&root, "dst/same.txt", b"stay-intact")?;
+
+    let cross_kind = root.copy_entry_with_conflict(
+        "src/bundle",
+        "dst/bundle",
+        Some(resolution_once(ConflictPolicy::Overwrite)),
+    )?;
+    let SingleTransferOutcome::Completed {
+        entry:
+            TransferEntryOutcome::Copied {
+                overwritten_trash_item_id: Some(replaced_dir_id),
+                ..
+            },
+    } = cross_kind
+    else {
+        return Err("expected cross-kind overwrite to record trashed directory".into());
+    };
+    assert_eq!(
+        root.get_trash_item(&replaced_dir_id)?.kind,
+        StorageEntryKind::Directory
+    );
+    assert_eq!(
+        read_storage_file(&root, "dst/bundle")?,
+        b"file-replaces-dir"
+    );
+
+    let _ = root.restore_from_trash(
+        &replaced_dir_id,
+        Some(resolution_once(ConflictPolicy::Overwrite)),
+    )?;
+    assert_eq!(
+        read_storage_file(&root, "dst/bundle/inside.txt")?,
+        b"old-dir-file"
+    );
+
+    assert!(matches!(
+        root.copy_entry_with_conflict(
+            "dst/same.txt",
+            "dst/same.txt",
+            Some(resolution_once(ConflictPolicy::Overwrite)),
+        ),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry_with_conflict(
+            "dst/same.txt",
+            "dst/same.txt",
+            Some(resolution_once(ConflictPolicy::Overwrite)),
+        ),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(read_storage_file(&root, "dst/same.txt")?, b"stay-intact");
+
+    assert!(matches!(
+        root.copy_entry_with_conflict(
+            "dst/bundle",
+            "dst/bundle/nested",
+            Some(resolution_once(ConflictPolicy::Rename)),
+        ),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn skip_policy_preserves_existing_destination_untouched() -> TestResult {
+    let temp = TempTestDir::create("skip-policy")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    root.create_directory("src")?;
+    root.create_directory("dst")?;
+    write_storage_file(&root, "src/file.txt", b"incoming")?;
+    write_storage_file(&root, "dst/file.txt", b"existing")?;
+    root.create_directory("src/folder")?;
+    write_storage_file(&root, "src/folder/a.txt", b"incoming-dir")?;
+    root.create_directory("dst/folder")?;
+    write_storage_file(&root, "dst/folder/b.txt", b"existing-dir")?;
+
+    let copy_skipped = root.copy_entry_with_conflict(
+        "src/file.txt",
+        "dst/file.txt",
+        Some(resolution_once(ConflictPolicy::Skip)),
+    )?;
+    assert_eq!(
+        copy_skipped,
+        SingleTransferOutcome::Completed {
+            entry: TransferEntryOutcome::Skipped {
+                source_relative_path: String::from("src/file.txt"),
+                destination_relative_path: String::from("dst/file.txt"),
+            },
+        }
+    );
+    assert_eq!(read_storage_file(&root, "dst/file.txt")?, b"existing");
+    assert_eq!(read_storage_file(&root, "src/file.txt")?, b"incoming");
+
+    let move_skipped = root.move_entry_with_conflict(
+        "src/folder",
+        "dst/folder",
+        Some(resolution_once(ConflictPolicy::Skip)),
+    )?;
+    assert_eq!(
+        move_skipped,
+        SingleTransferOutcome::Completed {
+            entry: TransferEntryOutcome::Skipped {
+                source_relative_path: String::from("src/folder"),
+                destination_relative_path: String::from("dst/folder"),
+            },
+        }
+    );
+    assert_eq!(
+        read_storage_file(&root, "dst/folder/b.txt")?,
+        b"existing-dir"
+    );
+    assert!(matches!(
+        root.entry_metadata("dst/folder/a.txt"),
+        Err(ZeexError::NotFound { .. })
+    ));
+    assert_eq!(
+        read_storage_file(&root, "src/folder/a.txt")?,
+        b"incoming-dir"
+    );
+    assert_trash_empty(&root)?;
+    Ok(())
+}
+
+fn assert_generated_rename_cases(root: &StorageRoot) -> TestResult {
+    write_storage_file(root, "report.txt", b"v0")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", "report.txt", StorageEntryKind::File)?,
+        "report (1).txt"
+    );
+    write_storage_file(root, "report (1).txt", b"v1")?;
+    assert_eq!(
+        root.generate_non_conflicting_name("", "report.txt", StorageEntryKind::File)?,
+        "report (2).txt"
+    );
+
+    write_storage_file(root, ".env", b"KEY=0")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", ".env", StorageEntryKind::File)?,
+        ".env (1)"
+    );
+    write_storage_file(root, ".env (1)", b"KEY=1")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", ".env", StorageEntryKind::File)?,
+        ".env (2)"
+    );
+
+    write_storage_file(root, ".config.json", b"{}")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", ".config.json", StorageEntryKind::File)?,
+        ".config (1).json"
+    );
+
+    write_storage_file(root, "archive.tar.gz", b"gz0")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", "archive.tar.gz", StorageEntryKind::File)?,
+        "archive.tar (1).gz"
+    );
+    write_storage_file(root, "archive.tar (1).gz", b"gz1")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", "archive.tar.gz", StorageEntryKind::File)?,
+        "archive.tar (2).gz"
+    );
+
+    write_storage_file(root, "Makefile", b"all:")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", "Makefile", StorageEntryKind::File)?,
+        "Makefile (1)"
+    );
+
+    root.create_directory("Photos")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", "Photos", StorageEntryKind::Directory)?,
+        "Photos (1)"
+    );
+    root.create_directory("Photos (1)")?;
+    assert_eq!(
+        generate_non_conflicting_name(root, "", "Photos", StorageEntryKind::Directory)?,
+        "Photos (2)"
+    );
+
+    root.create_directory("backup.2026")?;
+    let backup_renamed =
+        generate_non_conflicting_name(root, "", "backup.2026", StorageEntryKind::Directory)?;
+    assert_eq!(backup_renamed, "backup.2026 (1)");
+    validate_entry_name(&backup_renamed)?;
+    Ok(())
+}
+
+#[test]
+fn rename_policy_generates_deterministic_collision_free_names_for_files_and_dirs() -> TestResult {
+    let temp = TempTestDir::create("rename-policy")?;
+    let root = StorageRoot::new(temp.path())?;
+    assert_generated_rename_cases(&root)?;
+
+    assert!(matches!(
+        generate_non_conflicting_name(&root, "", "CON", StorageEntryKind::File),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        generate_non_conflicting_name(&root, "", "../escape.txt", StorageEntryKind::File),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+
+    let duplicated_file = root.copy_entry_with_conflict(
+        "report.txt",
+        "report.txt",
+        Some(resolution_once(ConflictPolicy::Rename)),
+    )?;
+    let SingleTransferOutcome::Completed {
+        entry:
+            TransferEntryOutcome::Copied {
+                report,
+                applied_policy,
+                overwritten_trash_item_id,
+            },
+    } = duplicated_file
+    else {
+        return Err("expected Copied outcome on file rename copy".into());
+    };
+    assert_eq!(report.destination_relative_path, "report (2).txt");
+    assert_eq!(applied_policy, Some(ConflictPolicy::Rename));
+    assert_eq!(overwritten_trash_item_id, None);
+    assert_eq!(read_storage_file(&root, "report (2).txt")?, b"v0");
+
+    write_storage_file(&root, "Photos/img.bin", b"pixels")?;
+    let duplicated_dir = root.copy_entry_with_conflict(
+        "Photos",
+        "Photos",
+        Some(resolution_once(ConflictPolicy::Rename)),
+    )?;
+    let SingleTransferOutcome::Completed {
+        entry: TransferEntryOutcome::Copied {
+            report: dir_report, ..
+        },
+    } = duplicated_dir
+    else {
+        return Err("expected Copied outcome on directory rename copy".into());
+    };
+    assert_eq!(dir_report.destination_relative_path, "Photos (2)");
+    assert_eq!(read_storage_file(&root, "Photos (2)/img.bin")?, b"pixels");
+
+    write_storage_file(&root, "incoming.txt", b"from-move")?;
+    let moved_rename = root.move_entry_with_conflict(
+        "incoming.txt",
+        "report.txt",
+        Some(resolution_once(ConflictPolicy::Rename)),
+    )?;
+    let SingleTransferOutcome::Completed {
+        entry:
+            TransferEntryOutcome::Moved {
+                report: move_report,
+                ..
+            },
+    } = moved_rename
+    else {
+        return Err("expected Moved outcome on rename move".into());
+    };
+    assert_eq!(move_report.destination_relative_path, "report (3).txt");
+    assert_eq!(read_storage_file(&root, "report (3).txt")?, b"from-move");
+    assert!(matches!(
+        root.entry_metadata("incoming.txt"),
+        Err(ZeexError::NotFound { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn batch_conflict_resolution_honors_apply_to_all_and_reports_pending_conflict() -> TestResult {
+    let temp = TempTestDir::create("batch-conflicts")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    root.create_directory("src")?;
+    root.create_directory("dst")?;
+    write_storage_file(&root, "src/ok1.txt", b"ok1")?;
+    write_storage_file(&root, "src/c1.txt", b"new-c1")?;
+    write_storage_file(&root, "src/ok2.txt", b"ok2")?;
+    write_storage_file(&root, "src/c2.txt", b"new-c2")?;
+    write_storage_file(&root, "src/c3.txt", b"new-c3")?;
+    write_storage_file(&root, "dst/c1.txt", b"old-c1")?;
+    write_storage_file(&root, "dst/c2.txt", b"old-c2")?;
+    write_storage_file(&root, "dst/c3.txt", b"old-c3")?;
+
+    let items = vec![
+        TransferItem::new("src/ok1.txt", "dst/ok1.txt"),
+        TransferItem::new("src/c1.txt", "dst/c1.txt"),
+        TransferItem::new("src/ok2.txt", "dst/ok2.txt"),
+        TransferItem::new("src/c2.txt", "dst/c2.txt"),
+        TransferItem::new("src/c3.txt", "dst/c3.txt"),
+    ];
+
+    let step1 = root.copy_entries_with_conflicts(&items, ConflictActionInput::Prompt)?;
+    let BatchTransferOutcome::PendingConflict {
+        completed: step1_completed,
+        conflict: step1_conflict,
+        remaining: step1_remaining,
+    } = step1
+    else {
+        return Err("expected pending conflict at c1.txt".into());
+    };
+    assert_eq!(step1_completed.len(), 1);
+    assert_eq!(step1_conflict.destination_relative_path, "dst/c1.txt");
+    assert_eq!(
+        step1_conflict.suggested_rename_relative_path,
+        "dst/c1 (1).txt"
+    );
+    assert_eq!(step1_remaining.len(), 4);
+
+    let step2 = root.copy_entries_with_conflicts(
+        &step1_remaining,
+        ConflictActionInput::Single(ConflictResolution {
+            policy: ConflictPolicy::Skip,
+            apply_to_all: false,
+        }),
+    )?;
+    let BatchTransferOutcome::PendingConflict {
+        completed: step2_completed,
+        conflict: step2_conflict,
+        remaining: step2_remaining,
+    } = step2
+    else {
+        return Err("expected pending conflict at c2.txt after single skip".into());
+    };
+    assert_eq!(step2_completed.len(), 2);
+    assert!(matches!(
+        step2_completed.first(),
+        Some(TransferEntryOutcome::Skipped { .. })
+    ));
+    assert_eq!(step2_conflict.destination_relative_path, "dst/c2.txt");
+    assert_eq!(step2_remaining.len(), 2);
+
+    let step3 = root.copy_entries_with_conflicts(
+        &step2_remaining,
+        ConflictActionInput::apply_to_all(ConflictPolicy::Rename),
+    )?;
+    let BatchTransferOutcome::Completed(step3_report) = step3 else {
+        return Err("expected batch completion when apply_to_all is enabled".into());
+    };
+    assert_eq!(step3_report.entries.len(), 2);
+    assert_eq!(
+        step3_report.applied_to_all_policy,
+        Some(ConflictPolicy::Rename)
+    );
+    assert_eq!(read_storage_file(&root, "dst/ok1.txt")?, b"ok1");
+    assert_eq!(read_storage_file(&root, "dst/c1.txt")?, b"old-c1");
+    assert_eq!(read_storage_file(&root, "dst/ok2.txt")?, b"ok2");
+    assert_eq!(read_storage_file(&root, "dst/c2.txt")?, b"old-c2");
+    assert_eq!(read_storage_file(&root, "dst/c2 (1).txt")?, b"new-c2");
+    assert_eq!(read_storage_file(&root, "dst/c3.txt")?, b"old-c3");
+    assert_eq!(read_storage_file(&root, "dst/c3 (1).txt")?, b"new-c3");
+    Ok(())
+}
+
+#[test]
+fn per_conflict_move_batch_and_json_roundtrip_preserve_decisions_and_trash_records() -> TestResult {
+    let temp = TempTestDir::create("per-conflict-move-batch")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    root.create_directory("move_src")?;
+    root.create_directory("move_dst")?;
+    write_storage_file(&root, "move_src/a.txt", b"move-a")?;
+    write_storage_file(&root, "move_src/b.txt", b"move-b")?;
+    write_storage_file(&root, "move_src/c.txt", b"move-c")?;
+    write_storage_file(&root, "move_src/d.txt", b"move-d")?;
+    write_storage_file(&root, "move_dst/a.txt", b"prev-a")?;
+    write_storage_file(&root, "move_dst/c.txt", b"prev-c")?;
+    write_storage_file(&root, "move_dst/d.txt", b"prev-d")?;
+
+    let move_items = vec![
+        TransferItem::new("move_src/a.txt", "move_dst/a.txt"),
+        TransferItem::new("move_src/b.txt", "move_dst/b.txt"),
+        TransferItem::new("move_src/c.txt", "move_dst/c.txt"),
+        TransferItem::new("move_src/d.txt", "move_dst/d.txt"),
+    ];
+    let per_conflict = ConflictActionInput::PerConflict(vec![
+        ConflictResolution {
+            policy: ConflictPolicy::Skip,
+            apply_to_all: false,
+        },
+        ConflictResolution {
+            policy: ConflictPolicy::Overwrite,
+            apply_to_all: true,
+        },
+    ]);
+    let encoded_input = serde_json::to_string(&per_conflict)?;
+    let decoded_input: ConflictActionInput = serde_json::from_str(&encoded_input)?;
+    assert_eq!(decoded_input, per_conflict);
+
+    let move_batch = root.move_entries_with_conflicts(&move_items, per_conflict)?;
+    let encoded_outcome = serde_json::to_string(&move_batch)?;
+    let decoded_outcome: BatchTransferOutcome = serde_json::from_str(&encoded_outcome)?;
+    assert_eq!(decoded_outcome, move_batch);
+
+    let BatchTransferOutcome::Completed(move_report) = move_batch else {
+        return Err("expected move batch completion".into());
+    };
+    assert_eq!(move_report.entries.len(), 4);
+    assert_eq!(
+        move_report.applied_to_all_policy,
+        Some(ConflictPolicy::Overwrite)
+    );
+    assert_eq!(read_storage_file(&root, "move_dst/a.txt")?, b"prev-a");
+    assert_eq!(read_storage_file(&root, "move_src/a.txt")?, b"move-a");
+    assert_eq!(read_storage_file(&root, "move_dst/b.txt")?, b"move-b");
+    assert_eq!(read_storage_file(&root, "move_dst/c.txt")?, b"move-c");
+    assert_eq!(read_storage_file(&root, "move_dst/d.txt")?, b"move-d");
+
+    let trash_items = root.list_trash()?;
+    assert_eq!(trash_items.len(), 2);
+    assert!(
+        trash_items
+            .iter()
+            .all(|item| item.reason == TrashReason::OverwrittenByMove)
+    );
+    let encoded_meta = serde_json::to_string(&trash_items)?;
+    let decoded_meta: Vec<TrashItemMetadata> = serde_json::from_str(&encoded_meta)?;
+    assert_eq!(decoded_meta, trash_items);
+    Ok(())
+}
+
+#[test]
+fn permanent_delete_and_empty_trash_remove_items_and_metadata_cleanly() -> TestResult {
+    let temp = TempTestDir::create("permanent-delete-and-empty")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    assert_eq!(root.empty_trash()?, 0);
+
+    write_storage_file(&root, "one.txt", b"first")?;
+    write_storage_file(&root, "two.txt", b"second")?;
+    root.create_directory("folder")?;
+    write_storage_file(&root, "folder/nested.txt", b"third")?;
+
+    let item_one = root.move_to_trash("one.txt", TrashReason::Deleted)?;
+    let item_two = root.move_to_trash("two.txt", TrashReason::Deleted)?;
+    let item_folder = root.move_to_trash("folder", TrashReason::Deleted)?;
+    assert_eq!(root.list_trash()?.len(), 3);
+
+    root.delete_trash_item_permanently(&item_one.id)?;
+    assert!(matches!(
+        root.get_trash_item(&item_one.id),
+        Err(ZeexError::NotFound { .. })
+    ));
+    assert!(matches!(
+        root.delete_trash_item_permanently(&item_one.id),
+        Err(ZeexError::NotFound { .. })
+    ));
+    assert!(matches!(
+        root.restore_from_trash(&item_one.id, None),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let items_dir = root.internal_trash_dir().join("items");
+    let meta_dir = root.internal_trash_dir().join("meta");
+    assert!(!items_dir.join(item_one.id.as_str()).exists());
+    assert!(
+        !meta_dir
+            .join(format!("{}.json", item_one.id.as_str()))
+            .exists()
+    );
+
+    let remaining = root.list_trash()?;
+    assert_eq!(remaining, vec![item_folder, item_two]);
+
+    let emptied_count = root.empty_trash()?;
+    assert_eq!(emptied_count, 2);
+    assert_trash_empty(&root)?;
+    assert_eq!(count_entries_in_dir(&items_dir)?, 0);
+    assert_eq!(count_entries_in_dir(&meta_dir)?, 0);
+    assert_eq!(root.empty_trash()?, 0);
+    Ok(())
+}

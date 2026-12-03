@@ -34,23 +34,25 @@ import com.zeex.core.uniffi.TransportSecurityMode
 import com.zeex.core.uniffi.contractVersion
 import com.zeex.core.uniffi.defaultPcAccessTransportSettings
 
-private val ZeExLightColors = lightColorScheme(
-    primary = Color(0xFF1F5EFF),
-    background = Color(0xFFF7F8FA),
-    surface = Color(0xFFFFFFFF),
-    onBackground = Color(0xFF15181E),
-    onSurface = Color(0xFF15181E),
-    outline = Color(0xFFDDE2EB),
-)
+private val ZeExLightColors =
+    lightColorScheme(
+        primary = Color(0xFF1F5EFF),
+        background = Color(0xFFF7F8FA),
+        surface = Color(0xFFFFFFFF),
+        onBackground = Color(0xFF15181E),
+        onSurface = Color(0xFF15181E),
+        outline = Color(0xFFDDE2EB),
+    )
 
-private val ZeExDarkColors = darkColorScheme(
-    primary = Color(0xFF6693FF),
-    background = Color(0xFF111419),
-    surface = Color(0xFF181C23),
-    onBackground = Color(0xFFEEF1F6),
-    onSurface = Color(0xFFEEF1F6),
-    outline = Color(0xFF2A313D),
-)
+private val ZeExDarkColors =
+    darkColorScheme(
+        primary = Color(0xFF6693FF),
+        background = Color(0xFF111419),
+        surface = Color(0xFF181C23),
+        onBackground = Color(0xFFEEF1F6),
+        onSurface = Color(0xFFEEF1F6),
+        outline = Color(0xFF2A313D),
+    )
 
 private data class NativeCoreSummary(
     val version: ContractVersion,
@@ -58,8 +60,8 @@ private data class NativeCoreSummary(
     val nativeLoaded: Boolean,
 )
 
-private fun loadNativeCoreSummary(): NativeCoreSummary {
-    return try {
+private fun loadNativeCoreSummary(): NativeCoreSummary =
+    try {
         NativeCoreSummary(
             version = contractVersion(),
             transport = defaultPcAccessTransportSettings(),
@@ -68,16 +70,16 @@ private fun loadNativeCoreSummary(): NativeCoreSummary {
     } catch (_: UnsatisfiedLinkError) {
         NativeCoreSummary(
             version = ContractVersion(major = 0u, minor = 1u, patch = 0u),
-            transport = PcAccessTransportSettings(
-                securityMode = TransportSecurityMode.TLS,
-                bindHost = "127.0.0.1",
-                port = 8443u,
-                allowHttpOverrideAcknowledged = false,
-            ),
+            transport =
+                PcAccessTransportSettings(
+                    securityMode = TransportSecurityMode.TLS,
+                    bindHost = "127.0.0.1",
+                    port = 8443u,
+                    allowHttpOverrideAcknowledged = false,
+                ),
             nativeLoaded = false,
         )
     }
-}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -105,10 +107,11 @@ private fun ZeExSeedScreen(summary: NativeCoreSummary) {
         color = MaterialTheme.colorScheme.background,
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(20.dp),
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding()
+                    .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
@@ -135,23 +138,36 @@ private fun ZeExSeedScreen(summary: NativeCoreSummary) {
                 text = coreStatus,
                 style = MaterialTheme.typography.bodySmall,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Button(
-                    onClick = { activeTabId = "tab-1" },
-                    enabled = activeTabId == null,
-                ) {
-                    Text(text = "Open tab")
-                }
-                OutlinedButton(
-                    onClick = { activeTabId = null },
-                    enabled = activeTabId != null,
-                ) {
-                    Text(text = "Close tab")
-                }
-            }
+            ZeExSeedActions(
+                activeTabId = activeTabId,
+                onOpenTab = { activeTabId = "tab-1" },
+                onCloseTab = { activeTabId = null },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZeExSeedActions(
+    activeTabId: String?,
+    onOpenTab: () -> Unit,
+    onCloseTab: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Button(
+            onClick = onOpenTab,
+            enabled = activeTabId == null,
+        ) {
+            Text(text = "Open tab")
+        }
+        OutlinedButton(
+            onClick = onCloseTab,
+            enabled = activeTabId != null,
+        ) {
+            Text(text = "Close tab")
         }
     }
 }
