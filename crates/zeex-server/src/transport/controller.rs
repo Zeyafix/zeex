@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,12 +71,27 @@ pub struct TransportTransition {
     pub leaf_fingerprint_sha256: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetworkFingerprint {
+    network_key: String,
+    local_ips: BTreeSet<IpAddr>,
+}
+
+impl NetworkFingerprint {
+    fn from_identity(identity: &NetworkIdentity) -> Self {
+        Self {
+            network_key: identity.network_key.clone(),
+            local_ips: identity.local_ips.iter().copied().collect(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TransportController {
     settings: PcAccessTransportSettings,
     enabled: bool,
     active_network: Option<NetworkIdentity>,
-    http_authorized_network_key: Option<String>,
+    http_authorized_network: Option<NetworkFingerprint>,
     tls_manager: TlsCertificateManager,
 }
 
@@ -86,7 +102,7 @@ impl TransportController {
             settings: PcAccessTransportSettings::secure_default(),
             enabled: false,
             active_network: None,
-            http_authorized_network_key: None,
+            http_authorized_network: None,
             tls_manager,
         }
     }
@@ -156,12 +172,13 @@ impl TransportController {
         self.settings.validate()?;
         let _ = PerimeterPolicy::from_settings_with_local_ips(&self.settings, &network.local_ips)?;
 
+        let incoming_fingerprint = NetworkFingerprint::from_identity(&network);
         let auto_reset = self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork
             && self.settings.auto_reset_http_to_tls_on_network_change
             && self
-                .http_authorized_network_key
+                .http_authorized_network
                 .as_ref()
-                .is_some_and(|authorized_key| *authorized_key != network.network_key);
+                .is_some_and(|authorized| *authorized != incoming_fingerprint);
 
         let target_mode = if auto_reset {
             TransportSecurityMode::Tls
@@ -169,20 +186,22 @@ impl TransportController {
             self.settings.security_mode
         };
 
-        let (certificate_reissued, leaf_fingerprint_sha256) =
-            if target_mode == TransportSecurityMode::Tls {
-                let update = self.tls_manager.ensure_leaf_for_ips(&network.local_ips)?;
-                (update.reissued, Some(update.fingerprint_sha256))
-            } else {
-                (false, None)
-            };
+        let (certificate_reissued, leaf_fingerprint_sha256) = if auto_reset {
+            let update = self.tls_manager.reissue_leaf_for_ips(&network.local_ips)?;
+            (update.reissued, Some(update.fingerprint_sha256))
+        } else if target_mode == TransportSecurityMode::Tls {
+            let update = self.tls_manager.ensure_leaf_for_ips(&network.local_ips)?;
+            (update.reissued, Some(update.fingerprint_sha256))
+        } else {
+            (false, None)
+        };
 
         if auto_reset {
             self.settings.security_mode = TransportSecurityMode::Tls;
             self.settings.allow_http_override_acknowledged = false;
-            self.http_authorized_network_key = None;
+            self.http_authorized_network = None;
         } else if self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork {
-            self.http_authorized_network_key = Some(network.network_key.clone());
+            self.http_authorized_network = Some(incoming_fingerprint);
         }
 
         let revoked_http_session_ids =
@@ -215,7 +234,7 @@ impl TransportController {
         if auto_reset {
             self.settings.security_mode = TransportSecurityMode::Tls;
             self.settings.allow_http_override_acknowledged = false;
-            self.http_authorized_network_key = None;
+            self.http_authorized_network = None;
         }
         self.enabled = false;
 
@@ -262,12 +281,12 @@ impl TransportController {
         self.settings = new_settings;
         if self.enabled && self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork
         {
-            self.http_authorized_network_key = self
+            self.http_authorized_network = self
                 .active_network
                 .as_ref()
-                .map(|network| network.network_key.clone());
+                .map(NetworkFingerprint::from_identity);
         } else {
-            self.http_authorized_network_key = None;
+            self.http_authorized_network = None;
         }
 
         let revoked_http_session_ids =
@@ -305,12 +324,17 @@ impl TransportController {
         let _ =
             PerimeterPolicy::from_settings_with_local_ips(&self.settings, &new_network.local_ips)?;
 
-        let network_key_changed = self
-            .active_network
-            .as_ref()
-            .is_none_or(|current| current.network_key != new_network.network_key);
+        let incoming_fingerprint = NetworkFingerprint::from_identity(&new_network);
+        let network_changed = self.http_authorized_network.as_ref().map_or_else(
+            || {
+                self.active_network.as_ref().is_none_or(|current| {
+                    NetworkFingerprint::from_identity(current) != incoming_fingerprint
+                })
+            },
+            |authorized| *authorized != incoming_fingerprint,
+        );
 
-        let auto_reset_triggered = network_key_changed
+        let auto_reset_triggered = network_changed
             && self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork
             && self.settings.auto_reset_http_to_tls_on_network_change;
 
@@ -331,9 +355,9 @@ impl TransportController {
         if auto_reset_triggered {
             self.settings.security_mode = TransportSecurityMode::Tls;
             self.settings.allow_http_override_acknowledged = false;
-            self.http_authorized_network_key = None;
+            self.http_authorized_network = None;
         } else if self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork {
-            self.http_authorized_network_key = Some(new_network.network_key.clone());
+            self.http_authorized_network = Some(incoming_fingerprint);
         }
 
         let revoked_http_session_ids =
