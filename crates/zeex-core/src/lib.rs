@@ -4,6 +4,7 @@ pub mod contract_export;
 pub mod contracts;
 pub mod fs;
 pub mod image;
+pub mod session;
 pub mod text;
 pub mod trash;
 
@@ -24,6 +25,12 @@ pub use image::{
     MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES, MAX_PREVIEW_DIMENSION,
     MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
     PreviewRequest, RotationDirection,
+};
+pub use session::{
+    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
+    FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,
+    NavigateUpOutcome, SelectionContextAction, SelectionState, SessionClipboard,
+    SessionContextActions, SessionEvent, SessionManager, SessionSnapshot, TabSnapshot,
 };
 pub use text::{
     BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
