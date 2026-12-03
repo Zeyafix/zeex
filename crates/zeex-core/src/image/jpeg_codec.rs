@@ -1,0 +1,482 @@
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
+
+use crate::contracts::ZeexError;
+use crate::image::exif::{is_exif_app1_payload, parse_exif_orientation_from_app1};
+use crate::image::jpeg_dct::{
+    DctTransformOutcome, rewrite_jpeg_exif_orientation, try_lossless_dct_transform,
+};
+use crate::image::transform::{
+    apply_orientation_to_pixels, compute_preview_dimensions, downsample_rgba_box,
+};
+use crate::image::{ExifOrientation, JpegRotationMode, PreviewRequest, RotationDirection};
+
+pub(crate) const JPEG_SOI_SIGNATURE: [u8; 2] = [0xFF, 0xD8];
+const MAX_JPEG_HEADER_SEGMENTS: usize = 4_096;
+const MAX_JPEG_ROTATION_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JpegHeaderInfo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) orientation: ExifOrientation,
+    pub(crate) is_progressive: bool,
+    pub(crate) component_count: u8,
+    pub(crate) estimated_progressive_coeff_bytes: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct JpegRotationBytes {
+    pub(crate) mode: JpegRotationMode,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) orientation: ExifOrientation,
+    pub(crate) bytes: Vec<u8>,
+}
+
+fn jpeg_error(reported_path: &str, detail: impl Into<String>) -> ZeexError {
+    ZeexError::InvalidPath {
+        path: reported_path.to_owned(),
+        reason: detail.into(),
+    }
+}
+
+fn map_io_open_error(reported_path: &str, error: &std::io::Error) -> ZeexError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => ZeexError::NotFound {
+            path: reported_path.to_owned(),
+        },
+        std::io::ErrorKind::PermissionDenied => ZeexError::PermissionDenied {
+            path: reported_path.to_owned(),
+        },
+        _ => ZeexError::Internal {
+            detail: format!("{reported_path}: {error}"),
+        },
+    }
+}
+
+pub(crate) fn inspect_jpeg_header(
+    path: &Path,
+    reported_path: &str,
+) -> Result<JpegHeaderInfo, ZeexError> {
+    let file = File::open(path).map_err(|error| map_io_open_error(reported_path, &error))?;
+    let mut reader = BufReader::new(file);
+
+    let mut soi = [0_u8; 2];
+    reader
+        .read_exact(&mut soi)
+        .map_err(|_| jpeg_error(reported_path, "truncated JPEG SOI header"))?;
+    if soi != JPEG_SOI_SIGNATURE {
+        return Err(jpeg_error(reported_path, "invalid JPEG signature"));
+    }
+
+    let mut orientation = ExifOrientation::Normal;
+    let mut parsed_frame: Option<(u32, u32, bool, u8, u64)> = None;
+
+    for _ in 0..MAX_JPEG_HEADER_SEGMENTS {
+        let Some(marker) = read_next_stream_marker(&mut reader, reported_path)? else {
+            break;
+        };
+
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD8 {
+            return Err(jpeg_error(
+                reported_path,
+                "unexpected nested JPEG SOI marker",
+            ));
+        }
+
+        let mut len_bytes = [0_u8; 2];
+        reader
+            .read_exact(&mut len_bytes)
+            .map_err(|_| jpeg_error(reported_path, "truncated JPEG segment length"))?;
+        let seg_len = u16::from_be_bytes(len_bytes);
+        if seg_len < 2 {
+            return Err(jpeg_error(
+                reported_path,
+                "invalid JPEG segment length smaller than 2",
+            ));
+        }
+        let payload_len = usize::from(seg_len - 2);
+
+        match marker {
+            0xE1 => {
+                let mut payload = vec![0_u8; payload_len];
+                reader
+                    .read_exact(&mut payload)
+                    .map_err(|_| jpeg_error(reported_path, "truncated JPEG APP1 segment"))?;
+                if is_exif_app1_payload(&payload)
+                    && let Some(parsed) = parse_exif_orientation_from_app1(&payload)
+                {
+                    orientation = parsed;
+                }
+            }
+            0xC0..=0xC2 => {
+                let mut payload = vec![0_u8; payload_len];
+                reader
+                    .read_exact(&mut payload)
+                    .map_err(|_| jpeg_error(reported_path, "truncated JPEG SOF segment"))?;
+                parsed_frame = Some(parse_sof_header_info(
+                    marker == 0xC2,
+                    &payload,
+                    reported_path,
+                )?);
+            }
+            0xCC | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                return Err(jpeg_error(reported_path, "unsupported JPEG coding process"));
+            }
+            _ => {
+                let skip = i64::try_from(payload_len).unwrap_or(0);
+                reader
+                    .seek(SeekFrom::Current(skip))
+                    .map_err(|_| jpeg_error(reported_path, "truncated JPEG metadata segment"))?;
+            }
+        }
+    }
+
+    let (width, height, is_progressive, component_count, estimated_progressive_coeff_bytes) =
+        parsed_frame.ok_or_else(|| jpeg_error(reported_path, "missing JPEG SOF header"))?;
+
+    Ok(JpegHeaderInfo {
+        width,
+        height,
+        orientation,
+        is_progressive,
+        component_count,
+        estimated_progressive_coeff_bytes,
+    })
+}
+
+fn read_next_stream_marker<R: Read>(
+    reader: &mut R,
+    reported_path: &str,
+) -> Result<Option<u8>, ZeexError> {
+    let mut byte = [0_u8; 1];
+    match reader.read(&mut byte) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(error) => return Err(map_io_open_error(reported_path, &error)),
+    }
+    let [first] = byte;
+    if first != 0xFF {
+        return Err(jpeg_error(reported_path, "invalid JPEG marker alignment"));
+    }
+
+    loop {
+        let mut next = [0_u8; 1];
+        reader
+            .read_exact(&mut next)
+            .map_err(|_| jpeg_error(reported_path, "truncated JPEG marker"))?;
+        let [candidate] = next;
+        if candidate != 0xFF {
+            return Ok(Some(candidate));
+        }
+    }
+}
+
+fn parse_sof_header_info(
+    is_progressive: bool,
+    payload: &[u8],
+    reported_path: &str,
+) -> Result<(u32, u32, bool, u8, u64), ZeexError> {
+    let header_slice = payload
+        .get(0..6)
+        .ok_or_else(|| jpeg_error(reported_path, "truncated JPEG SOF payload"))?;
+    let [precision, h_hi, h_lo, w_hi, w_lo, comp_count]: [u8; 6] = header_slice
+        .try_into()
+        .map_err(|_| jpeg_error(reported_path, "invalid JPEG SOF payload"))?;
+    if precision != 8 {
+        return Err(jpeg_error(
+            reported_path,
+            "only 8-bit JPEG precision is supported",
+        ));
+    }
+    let height = u32::from(u16::from_be_bytes([h_hi, h_lo]));
+    let width = u32::from(u16::from_be_bytes([w_hi, w_lo]));
+    if width == 0 || height == 0 {
+        return Err(jpeg_error(
+            reported_path,
+            "JPEG dimensions must be non-zero",
+        ));
+    }
+    if !matches!(comp_count, 1 | 3 | 4) {
+        return Err(jpeg_error(
+            reported_path,
+            "unsupported JPEG component count",
+        ));
+    }
+    let expected_len = 6 + usize::from(comp_count) * 3;
+    if payload.len() != expected_len {
+        return Err(jpeg_error(
+            reported_path,
+            "JPEG SOF length mismatch with component count",
+        ));
+    }
+
+    let mut sampling = Vec::with_capacity(usize::from(comp_count));
+    let mut max_h = 1_u32;
+    let mut max_v = 1_u32;
+    for idx in 0..usize::from(comp_count) {
+        let base = 6 + idx * 3;
+        let entry = payload
+            .get(base..base + 3)
+            .ok_or_else(|| jpeg_error(reported_path, "truncated JPEG SOF component"))?;
+        let [_, hv, _]: [u8; 3] = entry
+            .try_into()
+            .map_err(|_| jpeg_error(reported_path, "invalid JPEG SOF component"))?;
+        let h_samp = u32::from(hv >> 4);
+        let v_samp = u32::from(hv & 0x0F);
+        if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) {
+            return Err(jpeg_error(
+                reported_path,
+                "invalid JPEG component sampling factors",
+            ));
+        }
+        max_h = max_h.max(h_samp);
+        max_v = max_v.max(v_samp);
+        sampling.push((h_samp, v_samp));
+    }
+
+    let mcu_cols = u64::from(width.div_ceil(max_h * 8));
+    let mcu_rows = u64::from(height.div_ceil(max_v * 8));
+    let mut total_blocks = 0_u64;
+    for (h_samp, v_samp) in sampling {
+        let comp_blocks = mcu_cols
+            .saturating_mul(u64::from(h_samp))
+            .saturating_mul(mcu_rows)
+            .saturating_mul(u64::from(v_samp));
+        total_blocks = total_blocks.saturating_add(comp_blocks);
+    }
+    let estimated_progressive_coeff_bytes = total_blocks.saturating_mul(128);
+
+    Ok((
+        width,
+        height,
+        is_progressive,
+        comp_count,
+        estimated_progressive_coeff_bytes,
+    ))
+}
+
+pub(crate) fn decode_jpeg_preview(
+    path: &Path,
+    reported_path: &str,
+    header: &JpegHeaderInfo,
+    request: PreviewRequest,
+    max_rgba_bytes: usize,
+    max_decode_bytes: usize,
+) -> Result<(u32, u32, Vec<u8>), ZeexError> {
+    let (display_w, display_h) = header
+        .orientation
+        .oriented_dimensions(header.width, header.height);
+    let (target_w, target_h) =
+        compute_preview_dimensions(display_w, display_h, request, max_rgba_bytes)?;
+    let (pre_w, pre_h) = if header.orientation.swaps_dimensions() {
+        (target_h, target_w)
+    } else {
+        (target_w, target_h)
+    };
+
+    let max_decode_u64 = u64::try_from(max_decode_bytes).unwrap_or(u64::MAX);
+    if header.is_progressive && header.estimated_progressive_coeff_bytes > max_decode_u64 {
+        return Err(jpeg_error(
+            reported_path,
+            format!(
+                "progressive JPEG exceeds preview memory budget ({} bytes > {max_decode_u64} bytes)",
+                header.estimated_progressive_coeff_bytes
+            ),
+        ));
+    }
+
+    let file = File::open(path).map_err(|error| map_io_open_error(reported_path, &error))?;
+    let mut decoder = JpegDecoder::new(BufReader::new(file));
+    decoder.set_max_decoding_buffer_size(max_decode_bytes);
+
+    let scale_width = u16::try_from(pre_w).unwrap_or(u16::MAX);
+    let scale_height = u16::try_from(pre_h).unwrap_or(u16::MAX);
+    let (mut scaled_w, mut scaled_h) = decoder
+        .scale(scale_width, scale_height)
+        .map_err(|error| jpeg_error(reported_path, format!("corrupt JPEG image: {error}")))?;
+
+    let comp_bytes = u64::from(header.component_count);
+    let scaled_bytes = u64::from(scaled_w)
+        .saturating_mul(u64::from(scaled_h))
+        .saturating_mul(comp_bytes);
+    if scaled_bytes > max_decode_u64 {
+        let (min_w, min_h) = decoder
+            .scale(1, 1)
+            .map_err(|error| jpeg_error(reported_path, format!("corrupt JPEG image: {error}")))?;
+        let min_bytes = u64::from(min_w)
+            .saturating_mul(u64::from(min_h))
+            .saturating_mul(comp_bytes);
+        if min_bytes > max_decode_u64 {
+            return Err(jpeg_error(
+                reported_path,
+                format!(
+                    "JPEG image exceeds preview decode memory budget ({min_bytes} bytes > {max_decode_u64} bytes)"
+                ),
+            ));
+        }
+        scaled_w = min_w;
+        scaled_h = min_h;
+    }
+
+    let raw_pixels = decoder
+        .decode()
+        .map_err(|error| jpeg_error(reported_path, format!("corrupt JPEG image data: {error}")))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| jpeg_error(reported_path, "missing JPEG metadata after decode"))?;
+
+    let decoded_w = u32::from(info.width);
+    let decoded_h = u32::from(info.height);
+    if decoded_w == 0
+        || decoded_h == 0
+        || decoded_w != u32::from(scaled_w)
+        || decoded_h != u32::from(scaled_h)
+    {
+        return Err(jpeg_error(
+            reported_path,
+            "decoded JPEG dimensions did not match scaled output",
+        ));
+    }
+
+    let scaled_rgba =
+        convert_jpeg_pixels_to_rgba(&raw_pixels, info.pixel_format, decoded_w, decoded_h)?;
+    let pre_rgba = downsample_rgba_box(&scaled_rgba, decoded_w, decoded_h, pre_w, pre_h)?;
+    apply_orientation_to_pixels(&pre_rgba, pre_w, pre_h, 4, header.orientation)
+}
+
+fn convert_jpeg_pixels_to_rgba(
+    pixels: &[u8],
+    pixel_format: PixelFormat,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ZeexError> {
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| ZeexError::Internal {
+            detail: String::from("decoded JPEG pixel count overflow"),
+        })?;
+    let out_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| ZeexError::Internal {
+            detail: String::from("RGBA preview buffer size overflow"),
+        })?;
+    let mut rgba = Vec::with_capacity(out_len);
+
+    match pixel_format {
+        PixelFormat::L8 => {
+            if pixels.len() != pixel_count {
+                return Err(ZeexError::Internal {
+                    detail: String::from("decoded L8 JPEG length mismatch"),
+                });
+            }
+            for &gray in pixels {
+                rgba.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        PixelFormat::L16 => {
+            if pixels.len() != pixel_count.saturating_mul(2) {
+                return Err(ZeexError::Internal {
+                    detail: String::from("decoded L16 JPEG length mismatch"),
+                });
+            }
+            let (chunks, _) = pixels.as_chunks::<2>();
+            for &[hi, _] in chunks {
+                rgba.extend_from_slice(&[hi, hi, hi, 255]);
+            }
+        }
+        PixelFormat::RGB24 => {
+            if pixels.len() != pixel_count.saturating_mul(3) {
+                return Err(ZeexError::Internal {
+                    detail: String::from("decoded RGB24 JPEG length mismatch"),
+                });
+            }
+            let (chunks, _) = pixels.as_chunks::<3>();
+            for &[red, green, blue] in chunks {
+                rgba.extend_from_slice(&[red, green, blue, 255]);
+            }
+        }
+        PixelFormat::CMYK32 => {
+            if pixels.len() != pixel_count.saturating_mul(4) {
+                return Err(ZeexError::Internal {
+                    detail: String::from("decoded CMYK32 JPEG length mismatch"),
+                });
+            }
+            let (chunks, _) = pixels.as_chunks::<4>();
+            for &[cyan, magenta, yellow, key] in chunks {
+                let key_u16 = u16::from(key);
+                let red = u8::try_from((u16::from(cyan) * key_u16 + 127) / 255).unwrap_or(0);
+                let green = u8::try_from((u16::from(magenta) * key_u16 + 127) / 255).unwrap_or(0);
+                let blue = u8::try_from((u16::from(yellow) * key_u16 + 127) / 255).unwrap_or(0);
+                rgba.extend_from_slice(&[red, green, blue, 255]);
+            }
+        }
+    }
+
+    Ok(rgba)
+}
+
+pub(crate) fn rotate_jpeg_bytes(
+    path: &Path,
+    reported_path: &str,
+    header: &JpegHeaderInfo,
+    direction: RotationDirection,
+    max_dct_memory_bytes: usize,
+) -> Result<JpegRotationBytes, ZeexError> {
+    let metadata = fs::metadata(path).map_err(|error| map_io_open_error(reported_path, &error))?;
+    if metadata.len() > MAX_JPEG_ROTATION_FILE_BYTES {
+        return Err(jpeg_error(
+            reported_path,
+            format!(
+                "JPEG file exceeds rotation file size budget ({} bytes > {MAX_JPEG_ROTATION_FILE_BYTES} bytes)",
+                metadata.len()
+            ),
+        ));
+    }
+
+    let raw_bytes = fs::read(path).map_err(|error| map_io_open_error(reported_path, &error))?;
+    let total_transform = header.orientation.compose_rotation(direction);
+
+    match try_lossless_dct_transform(
+        &raw_bytes,
+        total_transform,
+        max_dct_memory_bytes,
+        reported_path,
+    )? {
+        DctTransformOutcome::Transformed {
+            width,
+            height,
+            bytes,
+        } => Ok(JpegRotationBytes {
+            mode: JpegRotationMode::LosslessDct,
+            width,
+            height,
+            orientation: ExifOrientation::Normal,
+            bytes,
+        }),
+        DctTransformOutcome::FallbackToExif => {
+            let rewritten =
+                rewrite_jpeg_exif_orientation(&raw_bytes, total_transform, reported_path)?;
+            let (display_w, display_h) =
+                total_transform.oriented_dimensions(header.width, header.height);
+            Ok(JpegRotationBytes {
+                mode: JpegRotationMode::LosslessExifOrientation,
+                width: display_w,
+                height: display_h,
+                orientation: total_transform,
+                bytes: rewritten,
+            })
+        }
+    }
+}

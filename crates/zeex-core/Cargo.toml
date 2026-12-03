@@ -6,11 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+jpeg-decoder = { version = "0.3.2", default-features = false }
+png = "0.18.1"
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ts-rs = { workspace = true }
+
+[dev-dependencies]
+jpeg-encoder = "0.7.1"
 
 [[bin]]
 name = "zeex-contracts"
