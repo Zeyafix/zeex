@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use rustls::ServerConfig;
 use thiserror::Error;
-use zeex_core::{PcAccessTransportSettings, TransportSecurityMode, ZeexError};
+use zeex_core::{PcAccessTransportSettings, SessionId, TransportSecurityMode, ZeexError};
 
+use crate::auth::PcAuthManager;
 use crate::transport::perimeter::{PerimeterPolicy, PerimeterViolation, is_local_interface_ip};
 use crate::transport::tls::{TlsCertificateManager, TlsError};
 
@@ -64,6 +65,7 @@ pub struct TransportTransition {
     pub enabled: bool,
     pub effective_mode: TransportSecurityMode,
     pub revoked_http_sessions: bool,
+    pub revoked_http_session_ids: Vec<SessionId>,
     pub certificate_reissued: bool,
     pub leaf_fingerprint_sha256: Option<String>,
 }
@@ -137,34 +139,59 @@ impl TransportController {
             .map_err(TransportError::from)
     }
 
+    pub(crate) fn set_ephemeral_port(&mut self, port: u16) -> Result<(), TransportError> {
+        if port == 0 {
+            return Err(TransportError::Perimeter(PerimeterViolation::InvalidPort));
+        }
+        self.settings.port = port;
+        Ok(())
+    }
+
     pub fn enable(
         &mut self,
         network: NetworkIdentity,
+        auth: &mut PcAuthManager,
     ) -> Result<TransportTransition, TransportError> {
         network.validate()?;
         self.settings.validate()?;
         let _ = PerimeterPolicy::from_settings_with_local_ips(&self.settings, &network.local_ips)?;
 
-        let mut revoked_http_sessions = false;
-        if self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork
+        let auto_reset = self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork
             && self.settings.auto_reset_http_to_tls_on_network_change
-            && let Some(authorized_key) = &self.http_authorized_network_key
-            && *authorized_key != network.network_key
-        {
-            self.settings.security_mode = TransportSecurityMode::Tls;
-            self.settings.allow_http_override_acknowledged = false;
-            self.http_authorized_network_key = None;
-            revoked_http_sessions = true;
-        }
+            && self
+                .http_authorized_network_key
+                .as_ref()
+                .is_some_and(|authorized_key| *authorized_key != network.network_key);
+
+        let target_mode = if auto_reset {
+            TransportSecurityMode::Tls
+        } else {
+            self.settings.security_mode
+        };
 
         let (certificate_reissued, leaf_fingerprint_sha256) =
-            if self.settings.security_mode == TransportSecurityMode::Tls {
+            if target_mode == TransportSecurityMode::Tls {
                 let update = self.tls_manager.ensure_leaf_for_ips(&network.local_ips)?;
                 (update.reissued, Some(update.fingerprint_sha256))
             } else {
-                self.http_authorized_network_key = Some(network.network_key.clone());
                 (false, None)
             };
+
+        if auto_reset {
+            self.settings.security_mode = TransportSecurityMode::Tls;
+            self.settings.allow_http_override_acknowledged = false;
+            self.http_authorized_network_key = None;
+        } else if self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork {
+            self.http_authorized_network_key = Some(network.network_key.clone());
+        }
+
+        let revoked_http_session_ids =
+            if auto_reset || self.settings.security_mode == TransportSecurityMode::Tls {
+                auth.revoke_sessions_by_transport(TransportSecurityMode::HttpTrustedNetwork)
+            } else {
+                Vec::new()
+            };
+        let revoked_http_sessions = auto_reset || !revoked_http_session_ids.is_empty();
 
         self.enabled = true;
         self.active_network = Some(network);
@@ -174,12 +201,13 @@ impl TransportController {
             enabled: self.enabled,
             effective_mode: self.settings.security_mode,
             revoked_http_sessions,
+            revoked_http_session_ids,
             certificate_reissued,
             leaf_fingerprint_sha256,
         })
     }
 
-    pub fn disable(&mut self) -> TransportTransition {
+    pub fn disable(&mut self, auth: &mut PcAuthManager) -> TransportTransition {
         let was_enabled = self.enabled;
         let was_http = self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork;
         let auto_reset = was_http && self.settings.auto_reset_http_to_tls_on_disable;
@@ -191,13 +219,17 @@ impl TransportController {
         }
         self.enabled = false;
 
-        let revoked_http_sessions = auto_reset || (was_enabled && was_http);
+        let revoked_http_session_ids =
+            auth.revoke_sessions_by_transport(TransportSecurityMode::HttpTrustedNetwork);
+        let revoked_http_sessions =
+            auto_reset || (was_enabled && was_http) || !revoked_http_session_ids.is_empty();
 
         TransportTransition {
             settings: self.settings.clone(),
             enabled: self.enabled,
             effective_mode: self.settings.security_mode,
             revoked_http_sessions,
+            revoked_http_session_ids,
             certificate_reissued: false,
             leaf_fingerprint_sha256: None,
         }
@@ -206,20 +238,21 @@ impl TransportController {
     pub fn update_settings(
         &mut self,
         new_settings: PcAccessTransportSettings,
+        auth: &mut PcAuthManager,
     ) -> Result<TransportTransition, TransportError> {
         new_settings.validate()?;
-        let _ = PerimeterPolicy::from_settings(&new_settings)?;
+        let local_ips = self
+            .active_network
+            .as_ref()
+            .map_or(&[][..], |network| network.local_ips.as_slice());
+        let _ = PerimeterPolicy::from_settings_with_local_ips(&new_settings, local_ips)?;
 
         let previous_mode = self.settings.security_mode;
-        let revoked_http_sessions = previous_mode == TransportSecurityMode::HttpTrustedNetwork
+        let leaving_http = previous_mode == TransportSecurityMode::HttpTrustedNetwork
             && new_settings.security_mode == TransportSecurityMode::Tls;
 
         let (certificate_reissued, leaf_fingerprint_sha256) =
             if self.enabled && new_settings.security_mode == TransportSecurityMode::Tls {
-                let local_ips = self
-                    .active_network
-                    .as_ref()
-                    .map_or(&[][..], |network| network.local_ips.as_slice());
                 let update = self.tls_manager.ensure_leaf_for_ips(local_ips)?;
                 (update.reissued, Some(update.fingerprint_sha256))
             } else {
@@ -237,23 +270,36 @@ impl TransportController {
             self.http_authorized_network_key = None;
         }
 
+        let revoked_http_session_ids =
+            if leaving_http || self.settings.security_mode == TransportSecurityMode::Tls {
+                auth.revoke_sessions_by_transport(TransportSecurityMode::HttpTrustedNetwork)
+            } else {
+                Vec::new()
+            };
+        let revoked_http_sessions = leaving_http || !revoked_http_session_ids.is_empty();
+
         Ok(TransportTransition {
             settings: self.settings.clone(),
             enabled: self.enabled,
             effective_mode: self.settings.security_mode,
             revoked_http_sessions,
+            revoked_http_session_ids,
             certificate_reissued,
             leaf_fingerprint_sha256,
         })
     }
 
-    pub fn reset_to_secure_default(&mut self) -> Result<TransportTransition, TransportError> {
-        self.update_settings(PcAccessTransportSettings::secure_default())
+    pub fn reset_to_secure_default(
+        &mut self,
+        auth: &mut PcAuthManager,
+    ) -> Result<TransportTransition, TransportError> {
+        self.update_settings(PcAccessTransportSettings::secure_default(), auth)
     }
 
     pub fn on_network_changed(
         &mut self,
         new_network: NetworkIdentity,
+        auth: &mut PcAuthManager,
     ) -> Result<TransportTransition, TransportError> {
         new_network.validate()?;
         let _ =
@@ -264,19 +310,9 @@ impl TransportController {
             .as_ref()
             .is_none_or(|current| current.network_key != new_network.network_key);
 
-        let mut revoked_http_sessions = false;
         let auto_reset_triggered = network_key_changed
             && self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork
             && self.settings.auto_reset_http_to_tls_on_network_change;
-
-        if auto_reset_triggered {
-            self.settings.security_mode = TransportSecurityMode::Tls;
-            self.settings.allow_http_override_acknowledged = false;
-            self.http_authorized_network_key = None;
-            revoked_http_sessions = true;
-        } else if self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork {
-            self.http_authorized_network_key = Some(new_network.network_key.clone());
-        }
 
         let (certificate_reissued, leaf_fingerprint_sha256) = if auto_reset_triggered {
             let update = self
@@ -292,6 +328,22 @@ impl TransportController {
             (false, None)
         };
 
+        if auto_reset_triggered {
+            self.settings.security_mode = TransportSecurityMode::Tls;
+            self.settings.allow_http_override_acknowledged = false;
+            self.http_authorized_network_key = None;
+        } else if self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork {
+            self.http_authorized_network_key = Some(new_network.network_key.clone());
+        }
+
+        let revoked_http_session_ids =
+            if auto_reset_triggered || self.settings.security_mode == TransportSecurityMode::Tls {
+                auth.revoke_sessions_by_transport(TransportSecurityMode::HttpTrustedNetwork)
+            } else {
+                Vec::new()
+            };
+        let revoked_http_sessions = auto_reset_triggered || !revoked_http_session_ids.is_empty();
+
         self.active_network = Some(new_network);
 
         Ok(TransportTransition {
@@ -299,6 +351,7 @@ impl TransportController {
             enabled: self.enabled,
             effective_mode: self.settings.security_mode,
             revoked_http_sessions,
+            revoked_http_session_ids,
             certificate_reissued,
             leaf_fingerprint_sha256,
         })

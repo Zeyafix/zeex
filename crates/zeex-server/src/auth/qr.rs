@@ -324,6 +324,11 @@ impl QrChallengeStore {
             .count()
     }
 
+    pub(crate) fn revoke_by_transport(&mut self, mode: TransportSecurityMode) {
+        self.challenges
+            .retain(|_, record| record.transport_mode != mode);
+    }
+
     fn evict_expired(&mut self, now_unix_secs: u64) {
         self.challenges
             .retain(|_, record| !record.is_expired(now_unix_secs));
