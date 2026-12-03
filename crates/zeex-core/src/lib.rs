@@ -4,6 +4,7 @@ pub mod contract_export;
 pub mod contracts;
 pub mod fs;
 pub mod text;
+pub mod trash;
 
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
@@ -11,8 +12,9 @@ pub use contracts::{
     TransportSecurityMode, ZeexError, execute_seed_command,
 };
 pub use fs::{
-    CopyReport, INTERNAL_TEMP_DIR_NAME, MoveReport, STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata,
-    StorageRoot, ValidatedPath, validate_entry_name,
+    CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
+    STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, ValidatedPath,
+    validate_entry_name,
 };
 pub use text::{
     BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
@@ -22,4 +24,9 @@ pub use text::{
     TextRevision, TextSaveMode, TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM,
     is_txt_file_name, open_text_document, open_text_document_with_options, read_text_window,
     save_text_document,
+};
+pub use trash::{
+    BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
+    ConflictPrompt, RestoreOutcome, SingleTransferOutcome, TransferEntryOutcome, TransferItem,
+    TrashItemId, TrashItemMetadata, TrashReason, generate_non_conflicting_name,
 };
