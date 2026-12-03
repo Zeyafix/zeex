@@ -18,6 +18,8 @@ fn health_snapshot_reports_secure_defaults() {
     assert_eq!(snapshot.status, "ok");
     assert_eq!(snapshot.contract_version, ContractVersion::current());
     assert_eq!(snapshot.transport.security_mode, TransportSecurityMode::Tls);
+    assert!(snapshot.transport.auto_reset_http_to_tls_on_disable);
+    assert!(snapshot.transport.auto_reset_http_to_tls_on_network_change);
     assert_eq!(snapshot.auth.pairing_mode, PairingMode::LanPin);
     assert!(snapshot.auth.require_token);
 }
@@ -29,6 +31,8 @@ fn transport_config_enforces_http_acknowledgement() -> TestResult {
         bind_host: String::from("127.0.0.1"),
         port: 8080,
         allow_http_override_acknowledged: false,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
     };
     assert!(matches!(
         validate_transport_settings(&invalid),

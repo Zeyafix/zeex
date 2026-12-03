@@ -29,7 +29,9 @@ const DEFAULT_TRANSPORT: PcAccessTransportSettings = {
   securityMode: "tls",
   bindHost: "127.0.0.1",
   port: 8443,
-  allowHttpOverrideAcknowledged: false
+  allowHttpOverrideAcknowledged: false,
+  autoResetHttpToTlsOnDisable: true,
+  autoResetHttpToTlsOnNetworkChange: true
 };
 
 const DEFAULT_ACTIONS: readonly ContextAction[] = [

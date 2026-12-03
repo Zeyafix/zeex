@@ -972,6 +972,10 @@ data class PcAccessTransportSettings (
     var `port`: kotlin.UShort
     ,
     var `allowHttpOverrideAcknowledged`: kotlin.Boolean
+    ,
+    var `autoResetHttpToTlsOnDisable`: kotlin.Boolean
+    ,
+    var `autoResetHttpToTlsOnNetworkChange`: kotlin.Boolean
 
 ){
 
@@ -985,6 +989,8 @@ public object FfiConverterTypePcAccessTransportSettings: FfiConverterRustBuffer<
             FfiConverterString.read(buf),
             FfiConverterUShort.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -992,7 +998,9 @@ public object FfiConverterTypePcAccessTransportSettings: FfiConverterRustBuffer<
             FfiConverterTypeTransportSecurityMode.allocationSize(value.`securityMode`) +
             FfiConverterString.allocationSize(value.`bindHost`) +
             FfiConverterUShort.allocationSize(value.`port`) +
-            FfiConverterBoolean.allocationSize(value.`allowHttpOverrideAcknowledged`)
+            FfiConverterBoolean.allocationSize(value.`allowHttpOverrideAcknowledged`) +
+            FfiConverterBoolean.allocationSize(value.`autoResetHttpToTlsOnDisable`) +
+            FfiConverterBoolean.allocationSize(value.`autoResetHttpToTlsOnNetworkChange`)
     )
 
     override fun write(value: PcAccessTransportSettings, buf: ByteBuffer) {
@@ -1000,6 +1008,8 @@ public object FfiConverterTypePcAccessTransportSettings: FfiConverterRustBuffer<
             FfiConverterString.write(value.`bindHost`, buf)
             FfiConverterUShort.write(value.`port`, buf)
             FfiConverterBoolean.write(value.`allowHttpOverrideAcknowledged`, buf)
+            FfiConverterBoolean.write(value.`autoResetHttpToTlsOnDisable`, buf)
+            FfiConverterBoolean.write(value.`autoResetHttpToTlsOnNetworkChange`, buf)
     }
 }
 
