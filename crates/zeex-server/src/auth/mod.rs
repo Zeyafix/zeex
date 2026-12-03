@@ -1,0 +1,483 @@
+mod crypto;
+mod download_token;
+mod pairing_code;
+mod qr;
+mod session;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use zeex_core::{SessionId, TransportSecurityMode};
+
+pub use crypto::{constant_time_eq, encode_hex, sha256_digest, sha256_hex};
+pub use download_token::{
+    DEFAULT_DOWNLOAD_TOKEN_TTL_SECS, DEFAULT_MAX_DOWNLOAD_TOKENS, DownloadAuthorization,
+    IssuedDownloadToken,
+};
+pub use pairing_code::{
+    DEFAULT_MAX_RATE_LIMIT_CLIENTS, DEFAULT_PAIRING_CODE_DIGITS, DEFAULT_PAIRING_CODE_TTL_SECS,
+    DEFAULT_RATE_LIMIT_MAX_FAILURES, DEFAULT_RATE_LIMIT_WINDOW_SECS, PairingCodeIssued,
+};
+pub use qr::{
+    DEFAULT_MAX_PENDING_QR_CHALLENGES, DEFAULT_QR_CHALLENGE_TTL_SECS, QrChallengeCreated,
+    QrChallengeDetails, QrChallengeStatus, QrClaimOutcome, QrPairingPayload,
+};
+pub use session::{
+    DEFAULT_DISCONNECT_GRACE_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_SESSIONS,
+    IssuedPcSession, PcSessionSummary,
+};
+
+use download_token::DownloadTokenStore;
+use pairing_code::PairingCodeStore;
+use qr::QrChallengeStore;
+use session::SessionRegistry;
+
+const MAX_LABEL_LEN: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingMode {
+    LocalOnly,
+    LanPin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthPolicy {
+    pub pairing_mode: PairingMode,
+    pub require_token: bool,
+}
+
+impl AuthPolicy {
+    #[must_use]
+    pub const fn secure_default() -> Self {
+        Self {
+            pairing_mode: PairingMode::LanPin,
+            require_token: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthConfig {
+    pub qr_challenge_ttl_secs: u64,
+    pub pairing_code_ttl_secs: u64,
+    pub rate_limit_max_failures: usize,
+    pub rate_limit_global_max_failures: usize,
+    pub rate_limit_window_secs: u64,
+    pub disconnect_grace_secs: u64,
+    pub heartbeat_timeout_secs: u64,
+    pub download_token_ttl_secs: u64,
+    pub max_pending_qr_challenges: usize,
+    pub max_active_sessions: usize,
+    pub max_download_tokens: usize,
+    pub max_rate_limit_clients: usize,
+}
+
+impl AuthConfig {
+    #[must_use]
+    pub const fn secure_default() -> Self {
+        Self {
+            qr_challenge_ttl_secs: DEFAULT_QR_CHALLENGE_TTL_SECS,
+            pairing_code_ttl_secs: DEFAULT_PAIRING_CODE_TTL_SECS,
+            rate_limit_max_failures: DEFAULT_RATE_LIMIT_MAX_FAILURES,
+            rate_limit_global_max_failures: DEFAULT_RATE_LIMIT_MAX_FAILURES,
+            rate_limit_window_secs: DEFAULT_RATE_LIMIT_WINDOW_SECS,
+            disconnect_grace_secs: DEFAULT_DISCONNECT_GRACE_SECS,
+            heartbeat_timeout_secs: DEFAULT_HEARTBEAT_TIMEOUT_SECS,
+            download_token_ttl_secs: DEFAULT_DOWNLOAD_TOKEN_TTL_SECS,
+            max_pending_qr_challenges: DEFAULT_MAX_PENDING_QR_CHALLENGES,
+            max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
+            max_download_tokens: DEFAULT_MAX_DOWNLOAD_TOKENS,
+            max_rate_limit_clients: DEFAULT_MAX_RATE_LIMIT_CLIENTS,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), AuthError> {
+        require_positive_u64("qrChallengeTtlSecs", self.qr_challenge_ttl_secs)?;
+        require_positive_u64("pairingCodeTtlSecs", self.pairing_code_ttl_secs)?;
+        require_positive_usize("rateLimitMaxFailures", self.rate_limit_max_failures)?;
+        require_positive_usize(
+            "rateLimitGlobalMaxFailures",
+            self.rate_limit_global_max_failures,
+        )?;
+        require_positive_u64("rateLimitWindowSecs", self.rate_limit_window_secs)?;
+        require_positive_u64("disconnectGraceSecs", self.disconnect_grace_secs)?;
+        require_positive_u64("heartbeatTimeoutSecs", self.heartbeat_timeout_secs)?;
+        require_positive_u64("downloadTokenTtlSecs", self.download_token_ttl_secs)?;
+        require_positive_usize("maxPendingQrChallenges", self.max_pending_qr_challenges)?;
+        require_positive_usize("maxActiveSessions", self.max_active_sessions)?;
+        require_positive_usize("maxDownloadTokens", self.max_download_tokens)?;
+        require_positive_usize("maxRateLimitClients", self.max_rate_limit_clients)?;
+        Ok(())
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self::secure_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum AuthError {
+    #[error("invalid authentication configuration for {field}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidConfig { field: String, reason: String },
+
+    #[error("invalid authentication input for {field}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidInput { field: String, reason: String },
+
+    #[error("cryptographic random number generation failed: {detail}")]
+    #[serde(rename_all = "camelCase")]
+    EntropyUnavailable { detail: String },
+
+    #[error("too many pending authentication challenges (limit: {limit})")]
+    #[serde(rename_all = "camelCase")]
+    TooManyPendingChallenges { limit: usize },
+
+    #[error("too many active PC sessions (limit: {limit})")]
+    #[serde(rename_all = "camelCase")]
+    TooManyActiveSessions { limit: usize },
+
+    #[error("too many pending download tokens (limit: {limit})")]
+    #[serde(rename_all = "camelCase")]
+    TooManyDownloadTokens { limit: usize },
+
+    #[error("QR challenge not found")]
+    ChallengeNotFound,
+
+    #[error("QR challenge expired")]
+    ChallengeExpired,
+
+    #[error("QR challenge verification failed")]
+    ChallengeVerificationFailed,
+
+    #[error("QR challenge already finalized")]
+    ChallengeAlreadyFinalized,
+
+    #[error("invalid QR claim secret")]
+    InvalidClaimSecret,
+
+    #[error("pairing code is missing, expired, or invalid")]
+    InvalidPairingCode,
+
+    #[error("too many failed pairing attempts; retry after {retry_after_secs}s")]
+    #[serde(rename_all = "camelCase")]
+    RateLimited { retry_after_secs: u64 },
+
+    #[error("session token is invalid, expired, or revoked")]
+    UnauthorizedSession,
+
+    #[error("download token is invalid, expired, or already used")]
+    InvalidDownloadToken,
+
+    #[error("download token does not match requested target")]
+    DownloadTargetMismatch,
+}
+
+#[derive(Debug)]
+pub struct PcAuthManager {
+    config: AuthConfig,
+    qr_challenges: QrChallengeStore,
+    pairing_codes: PairingCodeStore,
+    sessions: SessionRegistry,
+    download_tokens: DownloadTokenStore,
+}
+
+impl Default for PcAuthManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PcAuthManager {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: AuthConfig::secure_default(),
+            qr_challenges: QrChallengeStore::default(),
+            pairing_codes: PairingCodeStore::default(),
+            sessions: SessionRegistry::default(),
+            download_tokens: DownloadTokenStore::default(),
+        }
+    }
+
+    pub fn with_config(config: AuthConfig) -> Result<Self, AuthError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            qr_challenges: QrChallengeStore::default(),
+            pairing_codes: PairingCodeStore::default(),
+            sessions: SessionRegistry::default(),
+            download_tokens: DownloadTokenStore::default(),
+        })
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &AuthConfig {
+        &self.config
+    }
+
+    pub fn create_qr_challenge(
+        &mut self,
+        client_label: impl AsRef<str>,
+        transport_mode: TransportSecurityMode,
+        now_unix_secs: u64,
+    ) -> Result<QrChallengeCreated, AuthError> {
+        self.qr_challenges.create_challenge(
+            client_label.as_ref(),
+            transport_mode,
+            now_unix_secs,
+            &self.config,
+        )
+    }
+
+    pub fn inspect_qr_challenge(
+        &self,
+        challenge_id: &str,
+        verification_nonce: &str,
+        now_unix_secs: u64,
+    ) -> Result<QrChallengeDetails, AuthError> {
+        self.qr_challenges
+            .inspect_challenge(challenge_id, verification_nonce, now_unix_secs)
+    }
+
+    pub fn approve_qr_challenge(
+        &mut self,
+        challenge_id: &str,
+        verification_nonce: &str,
+        now_unix_secs: u64,
+    ) -> Result<(), AuthError> {
+        self.qr_challenges
+            .approve_challenge(challenge_id, verification_nonce, now_unix_secs)
+    }
+
+    pub fn reject_qr_challenge(&mut self, challenge_id: &str) -> Result<(), AuthError> {
+        self.qr_challenges.reject_challenge(challenge_id)
+    }
+
+    pub fn claim_qr_challenge(
+        &mut self,
+        challenge_id: &str,
+        claim_secret: &str,
+        now_unix_secs: u64,
+    ) -> Result<QrClaimOutcome, AuthError> {
+        self.qr_challenges.claim_challenge(
+            challenge_id,
+            claim_secret,
+            now_unix_secs,
+            &self.config,
+            &mut self.sessions,
+        )
+    }
+
+    #[must_use]
+    pub fn pending_qr_challenge_count(&self, now_unix_secs: u64) -> usize {
+        self.qr_challenges.pending_count(now_unix_secs)
+    }
+
+    pub fn generate_pairing_code(
+        &mut self,
+        now_unix_secs: u64,
+    ) -> Result<PairingCodeIssued, AuthError> {
+        self.pairing_codes
+            .generate_code(now_unix_secs, &self.config)
+    }
+
+    pub fn clear_pairing_code(&mut self) -> bool {
+        self.pairing_codes.clear_code()
+    }
+
+    #[must_use]
+    pub fn has_active_pairing_code(&self, now_unix_secs: u64) -> bool {
+        self.pairing_codes.has_active_code(now_unix_secs)
+    }
+
+    pub fn exchange_pairing_code(
+        &mut self,
+        client_key: &str,
+        submitted_code: &str,
+        client_label: impl AsRef<str>,
+        transport_mode: TransportSecurityMode,
+        now_unix_secs: u64,
+    ) -> Result<IssuedPcSession, AuthError> {
+        let normalized_client_key = validate_label("clientKey", client_key)?;
+        let normalized_label = validate_label("clientLabel", client_label.as_ref())?;
+        self.pairing_codes.verify_exchange(
+            &normalized_client_key,
+            submitted_code,
+            now_unix_secs,
+            &self.config,
+        )?;
+        let issued = self.sessions.issue_session(
+            &normalized_label,
+            transport_mode,
+            now_unix_secs,
+            &self.config,
+        )?;
+        self.pairing_codes
+            .consume_after_exchange(&normalized_client_key);
+        Ok(issued)
+    }
+
+    pub fn authenticate_bearer(
+        &self,
+        bearer_token: &str,
+        now_unix_secs: u64,
+    ) -> Result<PcSessionSummary, AuthError> {
+        self.sessions
+            .authenticate_bearer(bearer_token, now_unix_secs, &self.config)
+    }
+
+    pub fn mark_ws_connected(
+        &mut self,
+        bearer_token: &str,
+        now_unix_secs: u64,
+    ) -> Result<PcSessionSummary, AuthError> {
+        self.sessions
+            .mark_ws_connected(bearer_token, now_unix_secs, &self.config)
+    }
+
+    pub fn record_heartbeat(
+        &mut self,
+        bearer_token: &str,
+        now_unix_secs: u64,
+    ) -> Result<PcSessionSummary, AuthError> {
+        self.sessions
+            .record_heartbeat(bearer_token, now_unix_secs, &self.config)
+    }
+
+    pub fn mark_ws_disconnected(
+        &mut self,
+        bearer_token: &str,
+        now_unix_secs: u64,
+    ) -> Result<PcSessionSummary, AuthError> {
+        self.sessions
+            .mark_ws_disconnected(bearer_token, now_unix_secs, &self.config)
+    }
+
+    pub fn sweep_expired(&mut self, now_unix_secs: u64) -> Vec<SessionId> {
+        let expired_sessions = self.sessions.sweep_expired(now_unix_secs, &self.config);
+        self.download_tokens.revoke_for_sessions(&expired_sessions);
+        self.download_tokens
+            .evict_stale(now_unix_secs, &self.config, &self.sessions);
+        self.pairing_codes
+            .prune_rate_limits(now_unix_secs, &self.config);
+        expired_sessions
+    }
+
+    #[must_use]
+    pub fn list_active_sessions(&self, now_unix_secs: u64) -> Vec<PcSessionSummary> {
+        self.sessions
+            .list_active_sessions(now_unix_secs, &self.config)
+    }
+
+    pub fn revoke_session(&mut self, session_id: &SessionId) -> bool {
+        let removed = self.sessions.revoke_session(session_id);
+        if removed {
+            self.download_tokens.revoke_for_session(session_id);
+        }
+        removed
+    }
+
+    pub fn revoke_all_sessions(&mut self) -> Vec<SessionId> {
+        let revoked = self.sessions.revoke_all_sessions();
+        self.download_tokens.revoke_all();
+        revoked
+    }
+
+    pub fn revoke_sessions_by_transport(&mut self, mode: TransportSecurityMode) -> Vec<SessionId> {
+        let revoked = self.sessions.revoke_sessions_by_transport(mode);
+        self.download_tokens.revoke_for_sessions(&revoked);
+        revoked
+    }
+
+    pub fn issue_download_token(
+        &mut self,
+        bearer_token: &str,
+        relative_path: &str,
+        is_directory: bool,
+        now_unix_secs: u64,
+    ) -> Result<IssuedDownloadToken, AuthError> {
+        let summary =
+            self.sessions
+                .authenticate_bearer(bearer_token, now_unix_secs, &self.config)?;
+        self.download_tokens.issue_token(
+            summary.session_id,
+            relative_path,
+            is_directory,
+            now_unix_secs,
+            &self.config,
+            &self.sessions,
+        )
+    }
+
+    pub fn consume_download_token(
+        &mut self,
+        download_token: &str,
+        expected_relative_path: &str,
+        expected_is_directory: bool,
+        now_unix_secs: u64,
+    ) -> Result<DownloadAuthorization, AuthError> {
+        self.download_tokens.consume_token(
+            download_token,
+            expected_relative_path,
+            expected_is_directory,
+            now_unix_secs,
+            &self.config,
+            &self.sessions,
+        )
+    }
+
+    #[must_use]
+    pub fn active_download_token_count(&self, now_unix_secs: u64) -> usize {
+        self.download_tokens
+            .active_count(now_unix_secs, &self.config, &self.sessions)
+    }
+}
+
+fn require_positive_u64(field: &str, value: u64) -> Result<(), AuthError> {
+    if value == 0 {
+        return Err(AuthError::InvalidConfig {
+            field: field.to_owned(),
+            reason: String::from("value must be greater than zero"),
+        });
+    }
+    Ok(())
+}
+
+fn require_positive_usize(field: &str, value: usize) -> Result<(), AuthError> {
+    if value == 0 {
+        return Err(AuthError::InvalidConfig {
+            field: field.to_owned(),
+            reason: String::from("value must be greater than zero"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_label(field: &str, value: &str) -> Result<String, AuthError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::InvalidInput {
+            field: field.to_owned(),
+            reason: String::from("value must not be empty"),
+        });
+    }
+    if trimmed.len() > MAX_LABEL_LEN {
+        return Err(AuthError::InvalidInput {
+            field: field.to_owned(),
+            reason: String::from("value exceeds maximum length"),
+        });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AuthError::InvalidInput {
+            field: field.to_owned(),
+            reason: String::from("value must not contain control characters"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
