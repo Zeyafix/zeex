@@ -1,9 +1,16 @@
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use cap_std::fs::Dir;
 
 use crate::contracts::ZeexError;
+use crate::fs::confined::{
+    clone_dir, is_symlink_or_reparse_point, open_confined_dir, open_confined_dir_owned,
+    open_parent_for_segments, open_regular_file_read, open_regular_subdir, open_root_dir,
+};
 use crate::fs::error::map_io_error;
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 
@@ -12,10 +19,19 @@ const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct StorageRoot {
     canonical_root: PathBuf,
+    root_dir: Arc<Dir>,
 }
+
+impl PartialEq for StorageRoot {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_root == other.canonical_root
+    }
+}
+
+impl Eq for StorageRoot {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedPath {
@@ -111,7 +127,10 @@ pub fn validate_entry_name(name: &str) -> Result<(), ZeexError> {
     validate_segment_for_path(name, name)
 }
 
-fn validate_segment_for_path(segment: &str, reported_path: &str) -> Result<(), ZeexError> {
+pub(crate) fn validate_segment_for_path(
+    segment: &str,
+    reported_path: &str,
+) -> Result<(), ZeexError> {
     if segment.is_empty() {
         return Err(ZeexError::InvalidPath {
             path: reported_path.to_owned(),
@@ -177,7 +196,7 @@ fn validate_segment_for_path(segment: &str, reported_path: &str) -> Result<(), Z
     Ok(())
 }
 
-fn parse_relative_segments(relative_path: &str) -> Result<Vec<&str>, ZeexError> {
+pub(crate) fn parse_relative_segments(relative_path: &str) -> Result<Vec<&str>, ZeexError> {
     if relative_path.is_empty() {
         return Ok(Vec::new());
     }
@@ -227,6 +246,17 @@ fn parse_relative_segments(relative_path: &str) -> Result<Vec<&str>, ZeexError> 
     Ok(segments)
 }
 
+pub(crate) fn parse_non_root_segments(relative_path: &str) -> Result<Vec<&str>, ZeexError> {
+    let segments = parse_relative_segments(relative_path)?;
+    if segments.is_empty() {
+        return Err(ZeexError::InvalidPath {
+            path: relative_path.to_owned(),
+            reason: String::from("operation is not allowed on storage root itself"),
+        });
+    }
+    Ok(segments)
+}
+
 impl StorageRoot {
     pub fn new(root_path: impl AsRef<Path>) -> Result<Self, ZeexError> {
         let raw_root = root_path.as_ref();
@@ -241,7 +271,11 @@ impl StorageRoot {
                 reason: String::from("storage root must be a directory"),
             });
         }
-        Ok(Self { canonical_root })
+        let root_dir = Arc::new(open_root_dir(&canonical_root, &display)?);
+        Ok(Self {
+            canonical_root,
+            root_dir,
+        })
     }
 
     #[must_use]
@@ -269,6 +303,14 @@ impl StorageRoot {
         self.canonical_root.join(INTERNAL_TRASH_DIR_NAME)
     }
 
+    pub fn open_file(&self, relative_path: &str) -> Result<File, ZeexError> {
+        let segments = parse_non_root_segments(relative_path)?;
+        let (parent_dir, leaf) =
+            open_parent_for_segments(&self.root_dir, &segments, relative_path)?;
+        let file = open_regular_file_read(&parent_dir, &leaf, relative_path)?;
+        Ok(file.into_std())
+    }
+
     pub fn resolve(&self, relative_path: &str) -> Result<ValidatedPath, ZeexError> {
         let segments = parse_relative_segments(relative_path)?;
         if segments.is_empty() {
@@ -276,33 +318,36 @@ impl StorageRoot {
         }
 
         let segment_count = segments.len();
-        let mut current = self.canonical_root.clone();
-        let mut missing_from_index: Option<usize> = None;
+        let mut current_dir = clone_dir(&self.root_dir, relative_path)?;
 
         for (index, segment) in segments.iter().enumerate() {
-            let candidate = current.join(segment);
             let is_last = index + 1 == segment_count;
-
-            match fs::symlink_metadata(&candidate) {
+            match current_dir.symlink_metadata(segment) {
                 Ok(meta) => {
-                    let canonical =
-                        self.verify_existing_entry_within_root(&candidate, &meta, relative_path)?;
-                    if is_last {
-                        current = candidate;
-                    } else {
-                        let target_meta = fs::metadata(&canonical)
-                            .map_err(|error| map_io_error(relative_path, &error))?;
-                        if !target_meta.is_dir() {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err(ZeexError::InvalidPath {
+                            path: relative_path.to_owned(),
+                            reason: String::from(
+                                "path escapes storage root through symlink or mount",
+                            ),
+                        });
+                    }
+                    if !is_last {
+                        if !meta.is_dir() {
                             return Err(ZeexError::InvalidPath {
                                 path: relative_path.to_owned(),
                                 reason: String::from("parent path component is not a directory"),
                             });
                         }
-                        current = canonical;
+                        current_dir = open_regular_subdir(
+                            &current_dir,
+                            segment,
+                            relative_path,
+                            "parent path component is not a directory",
+                        )?;
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    missing_from_index = Some(index);
                     break;
                 }
                 Err(error) => {
@@ -311,18 +356,12 @@ impl StorageRoot {
             }
         }
 
-        if let Some(start_index) = missing_from_index {
-            let remaining = segments
-                .get(start_index..)
-                .ok_or_else(|| ZeexError::Internal {
-                    detail: String::from("failed to slice remaining relative path segments"),
-                })?;
-            for segment in remaining {
-                current.push(segment);
-            }
+        let mut resolved_path = self.canonical_root.clone();
+        for segment in &segments {
+            resolved_path.push(segment);
         }
 
-        if !current.starts_with(&self.canonical_root) {
+        if !resolved_path.starts_with(&self.canonical_root) {
             return Err(ZeexError::InvalidPath {
                 path: relative_path.to_owned(),
                 reason: String::from("resolved path escapes storage root"),
@@ -332,7 +371,7 @@ impl StorageRoot {
         Ok(ValidatedPath {
             root_path: self.canonical_root.clone(),
             relative_path: segments.join("/"),
-            resolved_path: current,
+            resolved_path,
             is_root: false,
         })
     }
@@ -346,6 +385,27 @@ impl StorageRoot {
             });
         }
         Ok(validated)
+    }
+
+    pub(crate) fn root_dir(&self) -> &Dir {
+        &self.root_dir
+    }
+
+    pub(crate) fn open_confined_dir_for_relative(
+        &self,
+        relative_dir: &str,
+        not_dir_reason: &str,
+    ) -> Result<Dir, ZeexError> {
+        let segments = parse_relative_segments(relative_dir)?;
+        open_confined_dir(&self.root_dir, &segments, relative_dir, not_dir_reason)
+    }
+
+    pub(crate) fn open_parent_for_relative(
+        &self,
+        relative_path: &str,
+    ) -> Result<(Dir, String), ZeexError> {
+        let segments = parse_non_root_segments(relative_path)?;
+        open_parent_for_segments(&self.root_dir, &segments, relative_path)
     }
 
     pub(crate) fn ensure_owned_non_root(
@@ -369,41 +429,98 @@ impl StorageRoot {
         self.resolve_non_root(target.relative_path())
     }
 
+    pub(crate) fn internal_segments_for_resolved_path(
+        &self,
+        resolved: &Path,
+        reported_path: &str,
+    ) -> Result<Vec<String>, ZeexError> {
+        let relative =
+            resolved
+                .strip_prefix(&self.canonical_root)
+                .map_err(|_| ZeexError::InvalidPath {
+                    path: reported_path.to_owned(),
+                    reason: String::from("path does not belong to this storage root"),
+                })?;
+
+        let mut segments = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(raw) => {
+                    let segment = raw.to_str().ok_or_else(|| ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("path contains non-UTF-8 segment"),
+                    })?;
+                    validate_segment_for_path(segment, reported_path)?;
+                    segments.push(segment.to_owned());
+                }
+                Component::ParentDir
+                | Component::CurDir
+                | Component::RootDir
+                | Component::Prefix(_) => {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("non-normal path components are not allowed"),
+                    });
+                }
+            }
+        }
+
+        if segments.is_empty() {
+            return Err(ZeexError::InvalidPath {
+                path: reported_path.to_owned(),
+                reason: String::from("operation is not allowed on storage root itself"),
+            });
+        }
+
+        Ok(segments)
+    }
+
+    pub(crate) fn open_internal_parent_for_resolved_path(
+        &self,
+        resolved: &Path,
+        reported_path: &str,
+    ) -> Result<(Dir, String), ZeexError> {
+        let segments = self.internal_segments_for_resolved_path(resolved, reported_path)?;
+        let (leaf, parent_segments) =
+            segments
+                .split_last()
+                .ok_or_else(|| ZeexError::InvalidPath {
+                    path: reported_path.to_owned(),
+                    reason: String::from("operation is not allowed on storage root itself"),
+                })?;
+        let parent_dir = open_confined_dir_owned(
+            &self.root_dir,
+            parent_segments,
+            reported_path,
+            "parent path is not a directory",
+        )?;
+        Ok((parent_dir, leaf.clone()))
+    }
+
     pub(crate) fn canonicalize_within_root(
         &self,
         path: &Path,
         reported_path: &str,
     ) -> Result<PathBuf, ZeexError> {
-        let meta =
-            fs::symlink_metadata(path).map_err(|error| map_io_error(reported_path, &error))?;
-        self.verify_existing_entry_within_root(path, &meta, reported_path)
-    }
-
-    fn verify_existing_entry_within_root(
-        &self,
-        candidate: &Path,
-        meta: &fs::Metadata,
-        reported_path: &str,
-    ) -> Result<PathBuf, ZeexError> {
-        match fs::canonicalize(candidate) {
-            Ok(canonical) => {
-                if !canonical.starts_with(&self.canonical_root) {
-                    return Err(ZeexError::InvalidPath {
-                        path: reported_path.to_owned(),
-                        reason: String::from("path escapes storage root through symlink or mount"),
-                    });
-                }
-                Ok(canonical)
-            }
-            Err(error) => {
-                if meta.file_type().is_symlink() {
-                    return Err(ZeexError::InvalidPath {
-                        path: reported_path.to_owned(),
-                        reason: String::from("dangling or unresolvable symlink is not allowed"),
-                    });
-                }
-                Err(map_io_error(reported_path, &error))
-            }
+        let (parent_dir, leaf) =
+            self.open_internal_parent_for_resolved_path(path, reported_path)?;
+        let meta = parent_dir
+            .symlink_metadata(&leaf)
+            .map_err(|error| map_io_error(reported_path, &error))?;
+        if is_symlink_or_reparse_point(&meta) {
+            return Err(ZeexError::InvalidPath {
+                path: reported_path.to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
         }
+        let canonical =
+            fs::canonicalize(path).map_err(|error| map_io_error(reported_path, &error))?;
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(ZeexError::InvalidPath {
+                path: reported_path.to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+        Ok(canonical)
     }
 }

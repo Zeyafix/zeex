@@ -4,10 +4,8 @@ use std::io;
 use std::path::Path;
 
 use crate::contracts::{ConflictPolicy, ConflictResolution, StorageEntryKind, ZeexError};
-use crate::fs::atomic::ensure_parent_directory;
 use crate::fs::error::map_io_error;
 use crate::fs::metadata::kind_from_metadata;
-use crate::fs::operations::{is_case_only_same_entry_rename, is_directory_target_inside_source};
 use crate::fs::path::{StorageRoot, ValidatedPath};
 use crate::trash::types::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
@@ -229,13 +227,11 @@ impl StorageRoot {
         let source_kind =
             determine_source_kind(kind, &from, &from_symlink_meta, &from_target_meta)?;
 
-        let _ = ensure_parent_directory(&to)?;
+        let _ = self.ensure_parent_directory_confined(&to)?;
 
         match fs::symlink_metadata(to.resolved_path()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if from_target_meta.is_dir()
-                    && is_directory_target_inside_source(&from_canonical, &to)
-                {
+                if from_target_meta.is_dir() && self.is_directory_target_inside_source(&from, &to) {
                     return Err(ZeexError::InvalidPath {
                         path: to.relative_path().to_owned(),
                         reason: kind.self_containment_reason(),
@@ -251,9 +247,7 @@ impl StorageRoot {
                 Ok(SingleTransferOutcome::Completed { entry })
             }
             Ok(existing_meta) => {
-                if kind == TransferKind::Move
-                    && is_case_only_same_entry_rename(&from, &to, &from_canonical)
-                {
+                if kind == TransferKind::Move && self.is_case_only_same_entry_rename(&from, &to) {
                     let entry = self.execute_direct_transfer(
                         kind,
                         from.relative_path(),
@@ -273,7 +267,7 @@ impl StorageRoot {
                 );
                 if from_target_meta.is_dir()
                     && !same_entry
-                    && is_directory_target_inside_source(&from_canonical, &to)
+                    && self.is_directory_target_inside_source(&from, &to)
                 {
                     return Err(ZeexError::InvalidPath {
                         path: to.relative_path().to_owned(),

@@ -923,3 +923,293 @@ fn rejects_silent_overwrite_on_create_rename_copy_and_move() -> TestResult {
     assert_eq!(fs::read(target_dir_file.resolved_path())?, b"from-b");
     Ok(())
 }
+
+fn create_escape_dir_link(link_path: &Path, target_dir: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        create_windows_junction(link_path, target_dir)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(target_dir, link_path)?;
+        Ok(())
+    }
+}
+
+struct RemoveEscapeLinkOnDrop(PathBuf);
+
+impl Drop for RemoveEscapeLinkOnDrop {
+    fn drop(&mut self) {
+        if fs::remove_dir(&self.0).is_err() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+struct DirectorySwapDuringRead {
+    safe_dir: PathBuf,
+    saved_dir: PathBuf,
+    outside_dir: PathBuf,
+    payload: &'static [u8],
+    swapped: bool,
+    finished: bool,
+}
+
+impl DirectorySwapDuringRead {
+    fn new(
+        safe_dir: PathBuf,
+        saved_dir: PathBuf,
+        outside_dir: PathBuf,
+        payload: &'static [u8],
+    ) -> Self {
+        Self {
+            safe_dir,
+            saved_dir,
+            outside_dir,
+            payload,
+            swapped: false,
+            finished: false,
+        }
+    }
+}
+
+impl Read for DirectorySwapDuringRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
+        if !self.swapped {
+            fs::rename(&self.safe_dir, &self.saved_dir)?;
+            create_escape_dir_link(&self.safe_dir, &self.outside_dir)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            self.swapped = true;
+        }
+        let to_copy = buf.len().min(self.payload.len());
+        let Some(dst) = buf.get_mut(..to_copy) else {
+            return Err(io::Error::other("unexpected destination slice bounds"));
+        };
+        let Some(src) = self.payload.get(..to_copy) else {
+            return Err(io::Error::other("unexpected source slice bounds"));
+        };
+        dst.copy_from_slice(src);
+        self.finished = true;
+        Ok(to_copy)
+    }
+}
+
+struct TargetLinkSwapDuringRead {
+    target_path: PathBuf,
+    outside_target: PathBuf,
+    payload: &'static [u8],
+    swapped: bool,
+    finished: bool,
+}
+
+impl TargetLinkSwapDuringRead {
+    fn new(target_path: PathBuf, outside_target: PathBuf, payload: &'static [u8]) -> Self {
+        Self {
+            target_path,
+            outside_target,
+            payload,
+            swapped: false,
+            finished: false,
+        }
+    }
+}
+
+impl Read for TargetLinkSwapDuringRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
+        if !self.swapped {
+            create_escape_dir_link(&self.target_path, &self.outside_target)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            self.swapped = true;
+        }
+        let to_copy = buf.len().min(self.payload.len());
+        let Some(dst) = buf.get_mut(..to_copy) else {
+            return Err(io::Error::other("unexpected destination slice bounds"));
+        };
+        let Some(src) = self.payload.get(..to_copy) else {
+            return Err(io::Error::other("unexpected source slice bounds"));
+        };
+        dst.copy_from_slice(src);
+        self.finished = true;
+        Ok(to_copy)
+    }
+}
+
+#[test]
+fn atomic_write_stream_rejects_parent_directory_swap_during_read() -> TestResult {
+    let temp = TempTestDir::create("atomic-parent-swap")?;
+    let storage_dir = temp.path().join("storage-repro");
+    let safe_dir = storage_dir.join("safe");
+    let saved_dir = storage_dir.join("saved");
+    let outside_dir = temp.path().join("outside-storage");
+    fs::create_dir_all(&safe_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+
+    let _link_guard = RemoveEscapeLinkOnDrop(safe_dir.clone());
+    let root = StorageRoot::new(&storage_dir)?;
+    let target = root.resolve_non_root("safe/probe.txt")?;
+
+    let mut swap_reader = DirectorySwapDuringRead::new(
+        safe_dir,
+        saved_dir.clone(),
+        outside_dir.clone(),
+        b"escape-test",
+    );
+    let write_result = root.atomic_write_stream(&target, &mut swap_reader);
+
+    assert!(matches!(write_result, Err(ZeexError::InvalidPath { .. })));
+    assert!(!outside_dir.join("probe.txt").exists());
+    assert!(!saved_dir.join("probe.txt").exists());
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    Ok(())
+}
+
+#[test]
+fn atomic_write_stream_rejects_target_replaced_with_link_during_read() -> TestResult {
+    let temp = TempTestDir::create("atomic-target-swap")?;
+    let storage_dir = temp.path().join("storage-repro");
+    let safe_dir = storage_dir.join("safe");
+    let outside_dir = temp.path().join("outside-storage");
+    fs::create_dir_all(&safe_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+
+    let target_link_path = safe_dir.join("probe.txt");
+    let _link_guard = RemoveEscapeLinkOnDrop(target_link_path.clone());
+    let root = StorageRoot::new(&storage_dir)?;
+    let target = root.resolve_non_root("safe/probe.txt")?;
+
+    let mut swap_reader =
+        TargetLinkSwapDuringRead::new(target_link_path, outside_dir.clone(), b"escape-test");
+    let write_result = root.atomic_write_stream(&target, &mut swap_reader);
+
+    assert!(matches!(write_result, Err(ZeexError::InvalidPath { .. })));
+    assert!(!outside_dir.join("probe.txt").exists());
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    Ok(())
+}
+
+#[test]
+fn rejects_symlink_and_junction_escapes_across_read_list_create_rename_copy_move_and_temp()
+-> TestResult {
+    let temp = TempTestDir::create("all-ops-escape")?;
+    let storage_dir = temp.path().join("storage");
+    let safe_dir = storage_dir.join("safe");
+    let saved_dir = storage_dir.join("saved");
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir_all(&safe_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.txt"), b"outside-secret")?;
+
+    let _link_guard = RemoveEscapeLinkOnDrop(safe_dir.clone());
+    let root = StorageRoot::new(&storage_dir)?;
+
+    let inside_path = root.resolve_non_root("inside.txt")?;
+    root.atomic_write_bytes(&inside_path, b"inside-payload")?;
+    let mut opened_inside = root.open_file("inside.txt")?;
+    let mut read_back = Vec::new();
+    opened_inside.read_to_end(&mut read_back)?;
+    assert_eq!(read_back, b"inside-payload");
+    drop(opened_inside);
+
+    assert!(matches!(
+        root.open_file("safe"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+
+    let stale_target = root.resolve_non_root("safe/probe.txt")?;
+
+    fs::rename(&safe_dir, &saved_dir)?;
+    create_escape_dir_link(&safe_dir, &outside_dir)?;
+
+    assert!(matches!(
+        root.atomic_write_bytes(&stale_target, b"escaped"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("probe.txt").exists());
+
+    assert!(matches!(
+        root.open_file("safe/secret.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.entry_metadata("safe/secret.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.list_directory("safe"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.create_file("safe/new.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("new.txt").exists());
+
+    assert!(matches!(
+        root.create_directory("safe/new-dir"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("new-dir").exists());
+
+    assert!(matches!(
+        root.rename_entry("inside.txt", "safe/renamed.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("renamed.txt").exists());
+    assert!(matches!(
+        root.rename_entry("safe/secret.txt", "stolen.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!storage_dir.join("stolen.txt").exists());
+
+    assert!(matches!(
+        root.copy_entry("inside.txt", "safe/copied.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("copied.txt").exists());
+    assert!(matches!(
+        root.copy_entry("safe/secret.txt", "stolen-copy.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!storage_dir.join("stolen-copy.txt").exists());
+
+    assert!(matches!(
+        root.move_entry("inside.txt", "safe/moved.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("moved.txt").exists());
+    assert!(matches!(
+        root.move_entry("safe/secret.txt", "stolen-move.txt"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!storage_dir.join("stolen-move.txt").exists());
+
+    assert_eq!(fs::read(outside_dir.join("secret.txt"))?, b"outside-secret");
+    assert_eq!(fs::read(storage_dir.join("inside.txt"))?, b"inside-payload");
+
+    let temp_escape_dir = TempTestDir::create("temp-dir-link-escape")?;
+    let temp_storage = temp_escape_dir.path().join("storage");
+    let temp_outside = temp_escape_dir.path().join("outside");
+    fs::create_dir_all(&temp_storage)?;
+    fs::create_dir_all(&temp_outside)?;
+    let tampered_temp = temp_storage.join(INTERNAL_TEMP_DIR_NAME);
+    create_escape_dir_link(&tampered_temp, &temp_outside)?;
+    let _temp_link_guard = RemoveEscapeLinkOnDrop(tampered_temp);
+
+    let temp_root = StorageRoot::new(&temp_storage)?;
+    let blocked_target = temp_root.resolve_non_root("report.txt")?;
+    assert!(matches!(
+        temp_root.atomic_write_bytes(&blocked_target, b"blocked"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(count_entries_in_dir(&temp_outside)?, 0);
+    assert!(!temp_storage.join("report.txt").exists());
+
+    Ok(())
+}

@@ -1,15 +1,20 @@
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
 use crate::fs::STREAM_COPY_BUFFER_BYTES;
-use crate::fs::atomic::{PublishMode, ensure_parent_directory};
+use crate::fs::atomic::PublishMode;
+use crate::fs::confined::{
+    clone_dir, is_case_only_same_entry, is_segment_path_same_or_descendant,
+    is_symlink_or_reparse_point, open_confined_dir_owned, open_parent_for_segments,
+    open_regular_file_read, open_regular_subdir, remove_confined_dir_tree, remove_entry_in_dir,
+};
 use crate::fs::error::{is_cross_device_error, map_io_error};
-use crate::fs::metadata::{StorageEntryMetadata, metadata_for_validated_path};
-use crate::fs::path::{StorageRoot, ValidatedPath, validate_entry_name};
+use crate::fs::metadata::{StorageEntryMetadata, metadata_for_entry_in_dir};
+use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments, validate_entry_name};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,13 +39,20 @@ pub struct MoveReport {
 
 #[derive(Debug)]
 struct DirRollbackGuard {
-    path: PathBuf,
+    parent_dir: Dir,
+    dir_name: String,
+    reported_path: String,
     armed: bool,
 }
 
 impl DirRollbackGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+    fn new(parent_dir: Dir, dir_name: String, reported_path: String) -> Self {
+        Self {
+            parent_dir,
+            dir_name,
+            reported_path,
+            armed: true,
+        }
     }
 
     fn disarm(&mut self) {
@@ -51,7 +63,7 @@ impl DirRollbackGuard {
 impl Drop for DirRollbackGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_dir_all(&self.path);
+            let _ = remove_confined_dir_tree(&self.parent_dir, &self.dir_name, &self.reported_path);
         }
     }
 }
@@ -60,83 +72,114 @@ struct CopyDirectoryProgress<'a> {
     files_copied: u64,
     directories_created: u64,
     bytes_copied: u64,
-    active_ancestors: HashSet<PathBuf>,
     work_stack: Vec<CopyWorkItem>,
     buffer: &'a mut [u8],
 }
 
-enum CopyWorkItem {
-    EnterDir {
-        source_canonical: PathBuf,
-        source_relative: String,
-        dest_path: PathBuf,
-        dest_relative: String,
-    },
-    LeaveDir {
-        source_canonical: PathBuf,
-    },
+struct CopyWorkItem {
+    source_segments: Vec<String>,
+    source_relative: String,
+    dest_segments: Vec<String>,
+    dest_relative: String,
 }
 
-pub(crate) fn is_case_only_same_entry_rename(
-    from: &ValidatedPath,
-    to: &ValidatedPath,
-    from_canonical: &Path,
-) -> bool {
-    if from.parent_relative_path() != to.parent_relative_path() {
-        return false;
+fn ensure_target_slot_available(
+    parent_dir: &Dir,
+    leaf: &str,
+    reported_path: &str,
+    allow_existing_same_entry: bool,
+) -> Result<(), ZeexError> {
+    match parent_dir.symlink_metadata(leaf) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(ZeexError::InvalidPath {
+                    path: reported_path.to_owned(),
+                    reason: String::from("path escapes storage root through symlink or mount"),
+                });
+            }
+            if !allow_existing_same_entry {
+                return Err(ZeexError::AlreadyExists {
+                    path: reported_path.to_owned(),
+                });
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(map_io_error(reported_path, &error)),
     }
-    let Some((from_name, to_name)) = from.file_name().zip(to.file_name()) else {
-        return false;
-    };
-    if from_name == to_name || from_name.to_lowercase() != to_name.to_lowercase() {
-        return false;
-    }
-    fs::canonicalize(to.resolved_path()).is_ok_and(|to_canonical| to_canonical == from_canonical)
-}
-
-pub(crate) fn is_directory_target_inside_source(from_canonical: &Path, to: &ValidatedPath) -> bool {
-    if to.resolved_path().starts_with(from_canonical) {
-        return true;
-    }
-    fs::canonicalize(to.resolved_path())
-        .is_ok_and(|to_canonical| to_canonical.starts_with(from_canonical))
 }
 
 impl StorageRoot {
+    pub(crate) fn is_case_only_same_entry_rename(
+        &self,
+        from: &ValidatedPath,
+        to: &ValidatedPath,
+    ) -> bool {
+        let Ok(from_segments) = parse_non_root_segments(from.relative_path()) else {
+            return false;
+        };
+        let Ok(to_segments) = parse_non_root_segments(to.relative_path()) else {
+            return false;
+        };
+        let Ok((parent_dir, _)) =
+            open_parent_for_segments(self.root_dir(), &from_segments, from.relative_path())
+        else {
+            return false;
+        };
+        is_case_only_same_entry(&from_segments, &to_segments, &parent_dir)
+    }
+
+    pub(crate) fn is_directory_target_inside_source(
+        &self,
+        from: &ValidatedPath,
+        to: &ValidatedPath,
+    ) -> bool {
+        let Ok(from_segments) = parse_non_root_segments(from.relative_path()) else {
+            return false;
+        };
+        let Ok(to_segments) = parse_non_root_segments(to.relative_path()) else {
+            return false;
+        };
+        is_segment_path_same_or_descendant(
+            self.root_dir(),
+            &from_segments,
+            &to_segments,
+            to.relative_path(),
+        )
+        .unwrap_or(false)
+    }
+
     pub fn create_file(&self, relative_path: &str) -> Result<StorageEntryMetadata, ZeexError> {
-        let target = self.resolve_non_root(relative_path)?;
-        ensure_parent_directory(&target)?;
+        let segments = parse_non_root_segments(relative_path)?;
+        let canonical_relative = segments.join("/");
+        let (parent_dir, leaf) =
+            open_parent_for_segments(self.root_dir(), &segments, &canonical_relative)?;
 
-        if fs::symlink_metadata(target.resolved_path()).is_ok() {
-            return Err(ZeexError::AlreadyExists {
-                path: target.relative_path().to_owned(),
-            });
-        }
+        ensure_target_slot_available(&parent_dir, &leaf, &canonical_relative, false)?;
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target.resolved_path())
-            .map_err(|error| map_io_error(target.relative_path(), &error))?;
+        let mut options = CapOpenOptions::new();
+        options.write(true).create_new(true);
+        let file = parent_dir
+            .open_with(&leaf, &options)
+            .map_err(|error| map_io_error(&canonical_relative, &error))?;
         drop(file);
 
-        metadata_for_validated_path(&target)
+        metadata_for_entry_in_dir(&parent_dir, &leaf, &canonical_relative)
     }
 
     pub fn create_directory(&self, relative_path: &str) -> Result<StorageEntryMetadata, ZeexError> {
-        let target = self.resolve_non_root(relative_path)?;
-        ensure_parent_directory(&target)?;
+        let segments = parse_non_root_segments(relative_path)?;
+        let canonical_relative = segments.join("/");
+        let (parent_dir, leaf) =
+            open_parent_for_segments(self.root_dir(), &segments, &canonical_relative)?;
 
-        if fs::symlink_metadata(target.resolved_path()).is_ok() {
-            return Err(ZeexError::AlreadyExists {
-                path: target.relative_path().to_owned(),
-            });
-        }
+        ensure_target_slot_available(&parent_dir, &leaf, &canonical_relative, false)?;
 
-        fs::create_dir(target.resolved_path())
-            .map_err(|error| map_io_error(target.relative_path(), &error))?;
+        parent_dir
+            .create_dir(&leaf)
+            .map_err(|error| map_io_error(&canonical_relative, &error))?;
 
-        metadata_for_validated_path(&target)
+        metadata_for_entry_in_dir(&parent_dir, &leaf, &canonical_relative)
     }
 
     pub fn rename_entry(
@@ -144,38 +187,50 @@ impl StorageRoot {
         from_relative: &str,
         to_relative: &str,
     ) -> Result<StorageEntryMetadata, ZeexError> {
-        let from = self.resolve_non_root(from_relative)?;
-        let to = self.resolve_non_root(to_relative)?;
+        let from_segments = parse_non_root_segments(from_relative)?;
+        let to_segments = parse_non_root_segments(to_relative)?;
+        let from_canonical_rel = from_segments.join("/");
+        let to_canonical_rel = to_segments.join("/");
 
-        let from_canonical =
-            self.canonicalize_within_root(from.resolved_path(), from.relative_path())?;
-        let from_target_meta = fs::metadata(&from_canonical)
-            .map_err(|error| map_io_error(from.relative_path(), &error))?;
+        let (from_parent, from_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, &from_canonical_rel)?;
+        let from_meta = from_parent
+            .symlink_metadata(&from_leaf)
+            .map_err(|error| map_io_error(&from_canonical_rel, &error))?;
+        if is_symlink_or_reparse_point(&from_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: from_canonical_rel,
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
 
-        ensure_parent_directory(&to)?;
+        let (to_parent, to_leaf) =
+            open_parent_for_segments(self.root_dir(), &to_segments, &to_canonical_rel)?;
 
-        if from_target_meta.is_dir()
-            && is_directory_target_inside_source(&from_canonical, &to)
-            && !is_case_only_same_entry_rename(&from, &to, &from_canonical)
+        let case_only_same = is_case_only_same_entry(&from_segments, &to_segments, &from_parent);
+
+        if from_meta.is_dir()
+            && is_segment_path_same_or_descendant(
+                self.root_dir(),
+                &from_segments,
+                &to_segments,
+                &to_canonical_rel,
+            )?
+            && !case_only_same
         {
             return Err(ZeexError::InvalidPath {
-                path: to.relative_path().to_owned(),
+                path: to_canonical_rel,
                 reason: String::from("cannot rename a directory into itself or its descendant"),
             });
         }
 
-        if fs::symlink_metadata(to.resolved_path()).is_ok()
-            && !is_case_only_same_entry_rename(&from, &to, &from_canonical)
-        {
-            return Err(ZeexError::AlreadyExists {
-                path: to.relative_path().to_owned(),
-            });
-        }
+        ensure_target_slot_available(&to_parent, &to_leaf, &to_canonical_rel, case_only_same)?;
 
-        fs::rename(from.resolved_path(), to.resolved_path())
-            .map_err(|error| map_io_error(to.relative_path(), &error))?;
+        from_parent
+            .rename(&from_leaf, &to_parent, &to_leaf)
+            .map_err(|error| map_io_error(&to_canonical_rel, &error))?;
 
-        metadata_for_validated_path(&to)
+        metadata_for_entry_in_dir(&to_parent, &to_leaf, &to_canonical_rel)
     }
 
     pub fn copy_entry(
@@ -195,19 +250,34 @@ impl StorageRoot {
     ) -> Result<MoveReport, ZeexError> {
         let from = self.resolve_non_root(from_relative)?;
         let to = self.resolve_non_root(to_relative)?;
+        let from_segments = parse_non_root_segments(from.relative_path())?;
+        let to_segments = parse_non_root_segments(to.relative_path())?;
 
-        let from_meta = fs::symlink_metadata(from.resolved_path())
+        let (from_parent, from_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, from.relative_path())?;
+        let from_meta = from_parent
+            .symlink_metadata(&from_leaf)
             .map_err(|error| map_io_error(from.relative_path(), &error))?;
-        let from_canonical =
-            self.canonicalize_within_root(from.resolved_path(), from.relative_path())?;
-        let from_target_meta = fs::metadata(&from_canonical)
-            .map_err(|error| map_io_error(from.relative_path(), &error))?;
+        if is_symlink_or_reparse_point(&from_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: from.relative_path().to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
 
-        ensure_parent_directory(&to)?;
+        let (to_parent, to_leaf) =
+            open_parent_for_segments(self.root_dir(), &to_segments, to.relative_path())?;
 
-        if from_target_meta.is_dir()
-            && is_directory_target_inside_source(&from_canonical, &to)
-            && !is_case_only_same_entry_rename(&from, &to, &from_canonical)
+        let case_only_same = is_case_only_same_entry(&from_segments, &to_segments, &from_parent);
+
+        if from_meta.is_dir()
+            && is_segment_path_same_or_descendant(
+                self.root_dir(),
+                &from_segments,
+                &to_segments,
+                to.relative_path(),
+            )?
+            && !case_only_same
         {
             return Err(ZeexError::InvalidPath {
                 path: to.relative_path().to_owned(),
@@ -215,17 +285,11 @@ impl StorageRoot {
             });
         }
 
-        if fs::symlink_metadata(to.resolved_path()).is_ok()
-            && !is_case_only_same_entry_rename(&from, &to, &from_canonical)
-        {
-            return Err(ZeexError::AlreadyExists {
-                path: to.relative_path().to_owned(),
-            });
-        }
+        ensure_target_slot_available(&to_parent, &to_leaf, to.relative_path(), case_only_same)?;
 
-        match fs::rename(from.resolved_path(), to.resolved_path()) {
+        match from_parent.rename(&from_leaf, &to_parent, &to_leaf) {
             Ok(()) => {
-                let (files_moved, bytes_moved) = if from_meta.file_type().is_file() {
+                let (files_moved, bytes_moved) = if from_meta.is_file() {
                     (1, from_meta.len())
                 } else {
                     (0, 0)
@@ -240,6 +304,8 @@ impl StorageRoot {
                 })
             }
             Err(error) if is_cross_device_error(&error) => {
+                drop(from_parent);
+                drop(to_parent);
                 self.move_via_streaming_fallback(&from, &to)
             }
             Err(error) => Err(map_io_error(to.relative_path(), &error)),
@@ -251,136 +317,130 @@ impl StorageRoot {
         from: &ValidatedPath,
         to: &ValidatedPath,
     ) -> Result<CopyReport, ZeexError> {
-        let from_canonical =
-            self.canonicalize_within_root(from.resolved_path(), from.relative_path())?;
-        let from_target_meta = fs::metadata(&from_canonical)
-            .map_err(|error| map_io_error(from.relative_path(), &error))?;
+        let fresh_from = self.ensure_owned_non_root(from)?;
+        let fresh_to = self.ensure_owned_non_root(to)?;
+        let from_segments = parse_non_root_segments(fresh_from.relative_path())?;
+        let to_segments = parse_non_root_segments(fresh_to.relative_path())?;
 
-        ensure_parent_directory(to)?;
-
-        if from_target_meta.is_dir() && is_directory_target_inside_source(&from_canonical, to) {
+        let (from_parent, from_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, fresh_from.relative_path())?;
+        let from_meta = from_parent
+            .symlink_metadata(&from_leaf)
+            .map_err(|error| map_io_error(fresh_from.relative_path(), &error))?;
+        if is_symlink_or_reparse_point(&from_meta) {
             return Err(ZeexError::InvalidPath {
-                path: to.relative_path().to_owned(),
+                path: fresh_from.relative_path().to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+
+        let (to_parent, to_leaf) =
+            open_parent_for_segments(self.root_dir(), &to_segments, fresh_to.relative_path())?;
+
+        if from_meta.is_dir()
+            && is_segment_path_same_or_descendant(
+                self.root_dir(),
+                &from_segments,
+                &to_segments,
+                fresh_to.relative_path(),
+            )?
+        {
+            return Err(ZeexError::InvalidPath {
+                path: fresh_to.relative_path().to_owned(),
                 reason: String::from("cannot copy a directory into itself or its descendant"),
             });
         }
 
-        if fs::symlink_metadata(to.resolved_path()).is_ok() {
-            return Err(ZeexError::AlreadyExists {
-                path: to.relative_path().to_owned(),
-            });
-        }
+        ensure_target_slot_available(&to_parent, &to_leaf, fresh_to.relative_path(), false)?;
 
         let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
 
-        if from_target_meta.is_file() {
-            let bytes_copied = self.copy_single_file(
-                &from_canonical,
-                from.relative_path(),
-                to.resolved_path(),
-                to.relative_path(),
+        if from_meta.is_file() {
+            let mut source_file =
+                open_regular_file_read(&from_parent, &from_leaf, fresh_from.relative_path())?;
+            drop(to_parent);
+            let bytes_copied = self.atomic_write_to_segments_reopening(
+                &to_segments,
+                fresh_to.relative_path(),
+                &mut source_file,
                 &mut buffer,
+                PublishMode::CreateNewOnly,
             )?;
             return Ok(CopyReport {
-                source_relative_path: from.relative_path().to_owned(),
-                destination_relative_path: to.relative_path().to_owned(),
+                source_relative_path: fresh_from.relative_path().to_owned(),
+                destination_relative_path: fresh_to.relative_path().to_owned(),
                 files_copied: 1,
                 directories_created: 0,
                 bytes_copied,
             });
         }
 
-        if from_target_meta.is_dir() {
+        if from_meta.is_dir() {
+            let _ = open_regular_subdir(
+                &from_parent,
+                &from_leaf,
+                fresh_from.relative_path(),
+                "source path is not a directory",
+            )?;
+            drop(from_parent);
+            let source_owned: Vec<String> = from_segments
+                .iter()
+                .map(|segment| (*segment).to_owned())
+                .collect();
+            let dest_owned: Vec<String> = to_segments
+                .iter()
+                .map(|segment| (*segment).to_owned())
+                .collect();
             return self.copy_directory_iterative(
-                &from_canonical,
-                from.relative_path(),
-                to.resolved_path(),
-                to.relative_path(),
+                source_owned,
+                fresh_from.relative_path(),
+                &to_parent,
+                &to_leaf,
+                dest_owned,
+                fresh_to.relative_path(),
                 &mut buffer,
             );
         }
 
         Err(ZeexError::InvalidPath {
-            path: from.relative_path().to_owned(),
+            path: fresh_from.relative_path().to_owned(),
             reason: String::from("unsupported filesystem entry type for copy"),
         })
     }
 
-    fn copy_single_file(
-        &self,
-        source_canonical: &Path,
-        source_relative: &str,
-        dest_path: &Path,
-        dest_relative: &str,
-        buffer: &mut [u8],
-    ) -> Result<u64, ZeexError> {
-        let mut source_file =
-            File::open(source_canonical).map_err(|error| map_io_error(source_relative, &error))?;
-        self.atomic_write_to_resolved_path(
-            dest_path,
-            dest_relative,
-            &mut source_file,
-            buffer,
-            PublishMode::CreateNewOnly,
-        )
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn copy_directory_iterative(
         &self,
-        source_canonical: &Path,
+        source_segments: Vec<String>,
         source_relative: &str,
-        dest_root: &Path,
+        dest_parent: &Dir,
+        dest_leaf: &str,
+        dest_segments: Vec<String>,
         dest_relative: &str,
         buffer: &mut [u8],
     ) -> Result<CopyReport, ZeexError> {
-        fs::create_dir(dest_root).map_err(|error| map_io_error(dest_relative, &error))?;
-        let mut rollback_guard = DirRollbackGuard::new(dest_root.to_path_buf());
+        dest_parent
+            .create_dir(dest_leaf)
+            .map_err(|error| map_io_error(dest_relative, &error))?;
+        let guard_parent = clone_dir(dest_parent, dest_relative)?;
+        let mut rollback_guard =
+            DirRollbackGuard::new(guard_parent, dest_leaf.to_owned(), dest_relative.to_owned());
 
         let mut progress = CopyDirectoryProgress {
             files_copied: 0,
             directories_created: 1,
             bytes_copied: 0,
-            active_ancestors: HashSet::new(),
-            work_stack: vec![CopyWorkItem::EnterDir {
-                source_canonical: source_canonical.to_path_buf(),
+            work_stack: vec![CopyWorkItem {
+                source_segments,
                 source_relative: source_relative.to_owned(),
-                dest_path: dest_root.to_path_buf(),
+                dest_segments,
                 dest_relative: dest_relative.to_owned(),
             }],
             buffer,
         };
 
         while let Some(item) = progress.work_stack.pop() {
-            match item {
-                CopyWorkItem::LeaveDir {
-                    source_canonical: dir_canonical,
-                } => {
-                    progress.active_ancestors.remove(&dir_canonical);
-                }
-                CopyWorkItem::EnterDir {
-                    source_canonical: dir_canonical,
-                    source_relative: dir_relative,
-                    dest_path: current_dest,
-                    dest_relative: current_dest_relative,
-                } => {
-                    if !progress.active_ancestors.insert(dir_canonical.clone()) {
-                        return Err(ZeexError::InvalidPath {
-                            path: dir_relative,
-                            reason: String::from("symlink cycle detected during directory copy"),
-                        });
-                    }
-                    progress.work_stack.push(CopyWorkItem::LeaveDir {
-                        source_canonical: dir_canonical.clone(),
-                    });
-                    self.copy_directory_children(
-                        &dir_canonical,
-                        &dir_relative,
-                        &current_dest,
-                        &current_dest_relative,
-                        &mut progress,
-                    )?;
-                }
-            }
+            self.copy_directory_children(&item, &mut progress)?;
         }
 
         rollback_guard.disarm();
@@ -396,49 +456,79 @@ impl StorageRoot {
 
     fn copy_directory_children(
         &self,
-        dir_canonical: &Path,
-        dir_relative: &str,
-        current_dest: &Path,
-        current_dest_relative: &str,
+        item: &CopyWorkItem,
         progress: &mut CopyDirectoryProgress<'_>,
     ) -> Result<(), ZeexError> {
-        let entries =
-            fs::read_dir(dir_canonical).map_err(|error| map_io_error(dir_relative, &error))?;
+        let source_dir = open_confined_dir_owned(
+            self.root_dir(),
+            &item.source_segments,
+            &item.source_relative,
+            "source path is not a directory",
+        )?;
+        let dest_dir = open_confined_dir_owned(
+            self.root_dir(),
+            &item.dest_segments,
+            &item.dest_relative,
+            "destination path is not a directory",
+        )?;
+
+        let entries = source_dir
+            .entries()
+            .map_err(|error| map_io_error(&item.source_relative, &error))?;
         for entry_result in entries {
-            let entry = entry_result.map_err(|error| map_io_error(dir_relative, &error))?;
+            let entry =
+                entry_result.map_err(|error| map_io_error(&item.source_relative, &error))?;
             let entry_name =
                 entry
                     .file_name()
                     .into_string()
                     .map_err(|_| ZeexError::InvalidPath {
-                        path: dir_relative.to_owned(),
+                        path: item.source_relative.clone(),
                         reason: String::from("directory contains an entry with a non-UTF-8 name"),
                     })?;
             validate_entry_name(&entry_name)?;
 
-            let child_source_relative = format!("{dir_relative}/{entry_name}");
-            let child_dest_relative = format!("{current_dest_relative}/{entry_name}");
-            let child_dest_path = current_dest.join(&entry_name);
+            let child_source_relative = format!("{}/{entry_name}", item.source_relative);
+            let child_dest_relative = format!("{}/{entry_name}", item.dest_relative);
 
-            let child_canonical =
-                self.canonicalize_within_root(&entry.path(), &child_source_relative)?;
-            let child_target_meta = fs::metadata(&child_canonical)
+            let child_meta = source_dir
+                .symlink_metadata(&entry_name)
                 .map_err(|error| map_io_error(&child_source_relative, &error))?;
+            if is_symlink_or_reparse_point(&child_meta) {
+                return Err(ZeexError::InvalidPath {
+                    path: child_source_relative,
+                    reason: String::from("path escapes storage root through symlink or mount"),
+                });
+            }
 
-            if child_target_meta.is_file() {
-                let written = self.copy_single_file(
-                    &child_canonical,
-                    &child_source_relative,
-                    &child_dest_path,
+            if child_meta.is_file() {
+                let mut source_file =
+                    open_regular_file_read(&source_dir, &entry_name, &child_source_relative)?;
+                let written = self.atomic_write_into_dir(
+                    &dest_dir,
+                    &entry_name,
                     &child_dest_relative,
+                    &mut source_file,
                     progress.buffer,
+                    PublishMode::CreateNewOnly,
                 )?;
                 progress.files_copied = progress.files_copied.saturating_add(1);
                 progress.bytes_copied = progress.bytes_copied.saturating_add(written);
-            } else if child_target_meta.is_dir() {
-                if progress.active_ancestors.contains(&child_canonical)
-                    || child_dest_path.starts_with(&child_canonical)
-                {
+            } else if child_meta.is_dir() {
+                let mut child_source_segments = item.source_segments.clone();
+                child_source_segments.push(entry_name.clone());
+                let mut child_dest_segments = item.dest_segments.clone();
+                child_dest_segments.push(entry_name.clone());
+
+                let source_refs: Vec<&str> =
+                    child_source_segments.iter().map(String::as_str).collect();
+                let dest_refs: Vec<&str> = child_dest_segments.iter().map(String::as_str).collect();
+                if is_segment_path_same_or_descendant(
+                    self.root_dir(),
+                    &source_refs,
+                    &dest_refs,
+                    &child_source_relative,
+                )? {
                     return Err(ZeexError::InvalidPath {
                         path: child_source_relative,
                         reason: String::from(
@@ -446,13 +536,15 @@ impl StorageRoot {
                         ),
                     });
                 }
-                fs::create_dir(&child_dest_path)
+
+                dest_dir
+                    .create_dir(&entry_name)
                     .map_err(|error| map_io_error(&child_dest_relative, &error))?;
                 progress.directories_created = progress.directories_created.saturating_add(1);
-                progress.work_stack.push(CopyWorkItem::EnterDir {
-                    source_canonical: child_canonical,
+                progress.work_stack.push(CopyWorkItem {
+                    source_segments: child_source_segments,
                     source_relative: child_source_relative,
-                    dest_path: child_dest_path,
+                    dest_segments: child_dest_segments,
                     dest_relative: child_dest_relative,
                 });
             } else {
@@ -470,39 +562,45 @@ impl StorageRoot {
         from: &ValidatedPath,
         to: &ValidatedPath,
     ) -> Result<MoveReport, ZeexError> {
-        let from_meta = fs::symlink_metadata(from.resolved_path())
-            .map_err(|error| map_io_error(from.relative_path(), &error))?;
-        let report = self.copy_validated_entry(from, to)?;
+        let fresh_from = self.ensure_owned_non_root(from)?;
+        let fresh_to = self.ensure_owned_non_root(to)?;
+        let from_segments = parse_non_root_segments(fresh_from.relative_path())?;
+        let to_segments = parse_non_root_segments(fresh_to.relative_path())?;
 
-        let dest_meta = fs::symlink_metadata(to.resolved_path())
-            .map_err(|error| map_io_error(to.relative_path(), &error))?;
-        if from_meta.file_type().is_file() && dest_meta.len() != report.bytes_copied {
+        let (from_parent, from_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, fresh_from.relative_path())?;
+        let from_meta = from_parent
+            .symlink_metadata(&from_leaf)
+            .map_err(|error| map_io_error(fresh_from.relative_path(), &error))?;
+        if is_symlink_or_reparse_point(&from_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: fresh_from.relative_path().to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+        let from_is_file = from_meta.is_file();
+        drop(from_parent);
+
+        let report = self.copy_validated_entry(&fresh_from, &fresh_to)?;
+
+        let (to_parent, to_leaf) =
+            open_parent_for_segments(self.root_dir(), &to_segments, fresh_to.relative_path())?;
+        let dest_meta = to_parent
+            .symlink_metadata(&to_leaf)
+            .map_err(|error| map_io_error(fresh_to.relative_path(), &error))?;
+        if from_is_file && dest_meta.len() != report.bytes_copied {
             return Err(ZeexError::Internal {
                 detail: format!(
                     "destination size verification failed after streaming move of {}",
-                    to.relative_path()
+                    fresh_to.relative_path()
                 ),
             });
         }
+        drop(to_parent);
 
-        if from_meta.file_type().is_file() {
-            fs::remove_file(from.resolved_path())
-                .map_err(|error| map_io_error(from.relative_path(), &error))?;
-        } else if from_meta.file_type().is_symlink() {
-            if let Err(file_error) = fs::remove_file(from.resolved_path())
-                && fs::remove_dir(from.resolved_path()).is_err()
-            {
-                return Err(map_io_error(from.relative_path(), &file_error));
-            }
-        } else if from_meta.file_type().is_dir() {
-            fs::remove_dir_all(from.resolved_path())
-                .map_err(|error| map_io_error(from.relative_path(), &error))?;
-        } else {
-            return Err(ZeexError::InvalidPath {
-                path: from.relative_path().to_owned(),
-                reason: String::from("unsupported filesystem entry type for move"),
-            });
-        }
+        let (remove_parent, remove_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, fresh_from.relative_path())?;
+        remove_entry_in_dir(&remove_parent, &remove_leaf, fresh_from.relative_path())?;
 
         Ok(MoveReport {
             source_relative_path: report.source_relative_path,
@@ -521,22 +619,41 @@ impl StorageRoot {
         to_path: &Path,
         to_reported: &str,
     ) -> Result<(), ZeexError> {
-        match fs::rename(from_path, to_path) {
+        let from_segments = self.internal_segments_for_resolved_path(from_path, from_reported)?;
+        let to_segments = self.internal_segments_for_resolved_path(to_path, to_reported)?;
+        let (from_parent, from_leaf) =
+            self.open_internal_parent_for_resolved_path(from_path, from_reported)?;
+        let (to_parent, to_leaf) =
+            self.open_internal_parent_for_resolved_path(to_path, to_reported)?;
+
+        let from_meta = from_parent
+            .symlink_metadata(&from_leaf)
+            .map_err(|error| map_io_error(from_reported, &error))?;
+        if is_symlink_or_reparse_point(&from_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: from_reported.to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+
+        match from_parent.rename(&from_leaf, &to_parent, &to_leaf) {
             Ok(()) => Ok(()),
             Err(error) if is_cross_device_error(&error) => {
-                let from_meta = fs::symlink_metadata(from_path)
-                    .map_err(|meta_error| map_io_error(from_reported, &meta_error))?;
                 let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
-                if from_meta.file_type().is_file() {
-                    let from_canonical = self.canonicalize_within_root(from_path, from_reported)?;
-                    let bytes_copied = self.copy_single_file(
-                        &from_canonical,
-                        from_reported,
-                        to_path,
+                if from_meta.is_file() {
+                    let mut source_file =
+                        open_regular_file_read(&from_parent, &from_leaf, from_reported)?;
+                    let bytes_copied = self.atomic_write_into_dir(
+                        &to_parent,
+                        &to_leaf,
                         to_reported,
+                        &mut source_file,
                         &mut buffer,
+                        PublishMode::CreateNewOnly,
                     )?;
-                    let dest_meta = fs::symlink_metadata(to_path)
+                    drop(source_file);
+                    let dest_meta = to_parent
+                        .symlink_metadata(&to_leaf)
                         .map_err(|meta_error| map_io_error(to_reported, &meta_error))?;
                     if dest_meta.len() != bytes_copied {
                         return Err(ZeexError::Internal {
@@ -545,20 +662,25 @@ impl StorageRoot {
                             ),
                         });
                     }
-                    fs::remove_file(from_path)
-                        .map_err(|remove_error| map_io_error(from_reported, &remove_error))?;
+                    remove_entry_in_dir(&from_parent, &from_leaf, from_reported)?;
                     Ok(())
-                } else if from_meta.file_type().is_dir() {
-                    let from_canonical = self.canonicalize_within_root(from_path, from_reported)?;
-                    let _ = self.copy_directory_iterative(
-                        &from_canonical,
+                } else if from_meta.is_dir() {
+                    let _ = open_regular_subdir(
+                        &from_parent,
+                        &from_leaf,
                         from_reported,
-                        to_path,
+                        "source path is not a directory",
+                    )?;
+                    let _ = self.copy_directory_iterative(
+                        from_segments,
+                        from_reported,
+                        &to_parent,
+                        &to_leaf,
+                        to_segments,
                         to_reported,
                         &mut buffer,
                     )?;
-                    fs::remove_dir_all(from_path)
-                        .map_err(|remove_error| map_io_error(from_reported, &remove_error))?;
+                    remove_entry_in_dir(&from_parent, &from_leaf, from_reported)?;
                     Ok(())
                 } else {
                     Err(ZeexError::InvalidPath {
