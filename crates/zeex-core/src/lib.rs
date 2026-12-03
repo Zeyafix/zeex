@@ -3,6 +3,9 @@
 pub mod contract_export;
 pub mod contracts;
 pub mod fs;
+pub mod image;
+pub mod session;
+pub mod text;
 pub mod trash;
 
 pub use contracts::{
@@ -14,6 +17,29 @@ pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
     STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, ValidatedPath,
     validate_entry_name,
+};
+pub use image::{
+    DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation, ImageChangeEvent, ImageEngine,
+    ImageEngineConfig, ImageFormat, ImageMetadata, ImagePreview, ImagePreviewCache,
+    ImageRotationReport, JpegRotationMode, MAX_JPEG_DCT_ROTATION_MEMORY_BYTES,
+    MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES, MAX_PREVIEW_DIMENSION,
+    MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
+    PreviewRequest, RotationDirection,
+};
+pub use session::{
+    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
+    FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,
+    NavigateUpOutcome, SelectionContextAction, SelectionState, SessionClipboard,
+    SessionContextActions, SessionEvent, SessionManager, SessionSnapshot, TabSnapshot,
+};
+pub use text::{
+    BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
+    DEFAULT_MAX_UNDO_MEMORY_BYTES, DEFAULT_TEXT_WINDOW_BYTES, LineEndingStyle,
+    MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, ReadOnlyTextDocument, TextBufferLimits, TextDocument,
+    TextEditorBuffer, TextEditorSnapshot, TextError, TextOpenOptions, TextOpenOutcome,
+    TextRevision, TextSaveMode, TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM,
+    is_txt_file_name, open_text_document, open_text_document_with_options, read_text_window,
+    save_text_document,
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
