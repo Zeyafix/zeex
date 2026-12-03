@@ -28,11 +28,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import com.zeex.core.uniffi.ContractVersion
-import com.zeex.core.uniffi.PcAccessTransportSettings
-import com.zeex.core.uniffi.TransportSecurityMode
 import com.zeex.core.uniffi.contractVersion
+import com.zeex.core.uniffi.contracts.ContractVersion
+import com.zeex.core.uniffi.contracts.CoreCommand
+import com.zeex.core.uniffi.contracts.CoreEvent
+import com.zeex.core.uniffi.contracts.PcAccessTransportSettings
+import com.zeex.core.uniffi.contracts.TabId
 import com.zeex.core.uniffi.defaultPcAccessTransportSettings
+import com.zeex.core.uniffi.dispatchCoreCommand
+
+private const val ANDROID_SESSION_ID = "android-main"
+private const val DEFAULT_ROOT_PATH = "/"
 
 private val ZeExLightColors =
     lightColorScheme(
@@ -57,31 +63,35 @@ private val ZeExDarkColors =
 private data class NativeCoreSummary(
     val version: ContractVersion,
     val transport: PcAccessTransportSettings,
-    val nativeLoaded: Boolean,
 )
 
 private fun loadNativeCoreSummary(): NativeCoreSummary =
-    try {
-        NativeCoreSummary(
-            version = contractVersion(),
-            transport = defaultPcAccessTransportSettings(),
-            nativeLoaded = true,
+    NativeCoreSummary(
+        version = contractVersion(),
+        transport = defaultPcAccessTransportSettings(),
+    )
+
+private fun openSeedTab(): TabId? {
+    val event =
+        dispatchCoreCommand(
+            CoreCommand.OpenTab(
+                sessionId = ANDROID_SESSION_ID,
+                path = DEFAULT_ROOT_PATH,
+            ),
         )
-    } catch (_: UnsatisfiedLinkError) {
-        NativeCoreSummary(
-            version = ContractVersion(major = 0u, minor = 1u, patch = 0u),
-            transport =
-                PcAccessTransportSettings(
-                    securityMode = TransportSecurityMode.TLS,
-                    bindHost = "127.0.0.1",
-                    port = 8443u,
-                    allowHttpOverrideAcknowledged = false,
-                    autoResetHttpToTlsOnDisable = true,
-                    autoResetHttpToTlsOnNetworkChange = true,
-                ),
-            nativeLoaded = false,
+    return if (event is CoreEvent.TabOpened) event.tabId else null
+}
+
+private fun closeSeedTab(tabId: TabId): Boolean {
+    val event =
+        dispatchCoreCommand(
+            CoreCommand.CloseTab(
+                sessionId = ANDROID_SESSION_ID,
+                tabId = tabId,
+            ),
         )
-    }
+    return event is CoreEvent.TabClosed
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -98,11 +108,10 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun ZeExSeedScreen(summary: NativeCoreSummary) {
-    var activeTabId by remember { mutableStateOf<String?>(null) }
+    var activeTabId by remember { mutableStateOf<TabId?>(null) }
     val versionLabel = "${summary.version.major}.${summary.version.minor}.${summary.version.patch}"
     val transportLabel =
         "${summary.transport.securityMode.name.lowercase()} ${summary.transport.bindHost}:${summary.transport.port}"
-    val coreStatus = if (summary.nativeLoaded) "Native core linked" else "Contract fallback active"
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -137,13 +146,18 @@ private fun ZeExSeedScreen(summary: NativeCoreSummary) {
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
-                text = coreStatus,
+                text = "Native core linked",
                 style = MaterialTheme.typography.bodySmall,
             )
             ZeExSeedActions(
                 activeTabId = activeTabId,
-                onOpenTab = { activeTabId = "tab-1" },
-                onCloseTab = { activeTabId = null },
+                onOpenTab = { activeTabId = openSeedTab() },
+                onCloseTab = {
+                    val currentTabId = activeTabId
+                    if (currentTabId != null && closeSeedTab(currentTabId)) {
+                        activeTabId = null
+                    }
+                },
             )
         }
     }
@@ -151,7 +165,7 @@ private fun ZeExSeedScreen(summary: NativeCoreSummary) {
 
 @Composable
 private fun ZeExSeedActions(
-    activeTabId: String?,
+    activeTabId: TabId?,
     onOpenTab: () -> Unit,
     onCloseTab: () -> Unit,
 ) {
