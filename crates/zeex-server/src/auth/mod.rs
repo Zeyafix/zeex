@@ -390,6 +390,7 @@ impl PcAuthManager {
     }
 
     pub fn revoke_sessions_by_transport(&mut self, mode: TransportSecurityMode) -> Vec<SessionId> {
+        self.qr_challenges.revoke_by_transport(mode);
         let revoked = self.sessions.revoke_sessions_by_transport(mode);
         self.download_tokens.revoke_for_sessions(&revoked);
         revoked

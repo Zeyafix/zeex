@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -17,7 +17,18 @@ use rustls::{
     StreamOwned,
 };
 use rustls_pki_types::{CertificateDer, ServerName};
-use zeex_core::{PcAccessTransportSettings, TransportSecurityMode, ZeexError};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream as TokioTcpStream;
+use tokio_rustls::TlsConnector;
+use zeex_core::{
+    ContractVersion, CoreCommand, CoreEvent, PcAccessTransportSettings, TransportSecurityMode,
+    ZeexError,
+};
+use zeex_server::api::{ApiEnvelope, HealthSnapshot};
+use zeex_server::auth::{
+    AuthError, IssuedPcSession, PcAuthManager, PcSessionSummary, QrClaimOutcome, QrPairingPayload,
+};
+use zeex_server::server::{ApiErrorResponse, PcAccessServer};
 use zeex_server::transport::{
     CA_CERT_FILE_NAME, CA_KEY_FILE_NAME, LocalBindHost, NetworkIdentity, PerimeterPolicy,
     PerimeterViolation, TlsCertificateManager, TlsError, TransportController, TransportError,
@@ -363,10 +374,31 @@ fn leaf_certificate_caches_for_same_ips_and_reissues_when_local_ip_changes() -> 
     Ok(())
 }
 
+fn pair_session_via_qr(
+    auth: &mut PcAuthManager,
+    label: &str,
+    mode: TransportSecurityMode,
+    now_unix_secs: u64,
+) -> Result<IssuedPcSession, Box<dyn Error>> {
+    let created = auth.create_qr_challenge(label, mode, now_unix_secs)?;
+    let parsed = QrPairingPayload::parse(&created.qr_payload)?;
+    auth.approve_qr_challenge(
+        &parsed.challenge_id,
+        &parsed.verification_nonce,
+        now_unix_secs,
+    )?;
+    match auth.claim_qr_challenge(&created.challenge_id, &created.claim_secret, now_unix_secs)? {
+        QrClaimOutcome::Approved(session) => Ok(session),
+        other => Err(format!("expected approved QR claim, got {other:?}").into()),
+    }
+}
+
 #[test]
 fn controller_enforces_http_acknowledgement_and_auto_reset_on_disable() -> TestResult {
     let temp = TempTestDir::create("zeex-controller-disable")?;
     let mut controller = TransportController::with_state_dir(temp.path())?;
+    let mut auth = PcAuthManager::new();
+    let now = PcAccessServer::now_unix_secs();
 
     assert!(!controller.is_enabled());
     assert_eq!(controller.effective_mode(), TransportSecurityMode::Tls);
@@ -382,10 +414,11 @@ fn controller_enforces_http_acknowledgement_and_auto_reset_on_disable() -> TestR
         "wifi:home",
         vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))],
     )?;
-    let enabled_tls = controller.enable(home_network.clone())?;
+    let enabled_tls = controller.enable(home_network.clone(), &mut auth)?;
     assert!(enabled_tls.enabled);
     assert_eq!(enabled_tls.effective_mode, TransportSecurityMode::Tls);
     assert!(!enabled_tls.revoked_http_sessions);
+    assert_eq!(enabled_tls.revoked_http_session_ids.len(), 0);
     assert!(enabled_tls.certificate_reissued);
     assert!(enabled_tls.leaf_fingerprint_sha256.is_some());
     assert!(controller.server_config().is_some());
@@ -399,7 +432,7 @@ fn controller_enforces_http_acknowledgement_and_auto_reset_on_disable() -> TestR
         auto_reset_http_to_tls_on_network_change: true,
     };
     assert!(matches!(
-        controller.update_settings(unacknowledged_http.clone()),
+        controller.update_settings(unacknowledged_http.clone(), &mut auth),
         Err(TransportError::Core(
             ZeexError::TransportSecurityViolation {
                 mode: TransportSecurityMode::HttpTrustedNetwork,
@@ -413,7 +446,7 @@ fn controller_enforces_http_acknowledgement_and_auto_reset_on_disable() -> TestR
         allow_http_override_acknowledged: true,
         ..unacknowledged_http
     };
-    let switched_to_http = controller.update_settings(http_auto_reset)?;
+    let switched_to_http = controller.update_settings(http_auto_reset, &mut auth)?;
     assert!(switched_to_http.enabled);
     assert_eq!(
         switched_to_http.effective_mode,
@@ -422,7 +455,18 @@ fn controller_enforces_http_acknowledgement_and_auto_reset_on_disable() -> TestR
     assert!(!switched_to_http.revoked_http_sessions);
     assert!(controller.server_config().is_none());
 
-    let disabled_with_reset = controller.disable();
+    let http_session = pair_session_via_qr(
+        &mut auth,
+        "HTTP Disable Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    assert!(
+        auth.authenticate_bearer(&http_session.bearer_token, now)
+            .is_ok()
+    );
+
+    let disabled_with_reset = controller.disable(&mut auth);
     assert!(!disabled_with_reset.enabled);
     assert_eq!(
         disabled_with_reset.effective_mode,
@@ -434,6 +478,14 @@ fn controller_enforces_http_acknowledgement_and_auto_reset_on_disable() -> TestR
             .allow_http_override_acknowledged
     );
     assert!(disabled_with_reset.revoked_http_sessions);
+    assert_eq!(
+        disabled_with_reset.revoked_http_session_ids,
+        vec![http_session.summary.session_id]
+    );
+    assert_eq!(
+        auth.authenticate_bearer(&http_session.bearer_token, now),
+        Err(AuthError::UnauthorizedSession)
+    );
 
     Ok(())
 }
@@ -443,6 +495,8 @@ fn controller_preserves_http_when_disable_auto_reset_is_off_and_supports_reset_d
 -> TestResult {
     let temp = TempTestDir::create("zeex-controller-disable-opt-out")?;
     let mut controller = TransportController::with_state_dir(temp.path())?;
+    let mut auth = PcAuthManager::new();
+    let now = PcAccessServer::now_unix_secs();
     let home_network = NetworkIdentity::new(
         "wifi:home",
         vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))],
@@ -456,14 +510,15 @@ fn controller_preserves_http_when_disable_auto_reset_is_off_and_supports_reset_d
         auto_reset_http_to_tls_on_disable: false,
         auto_reset_http_to_tls_on_network_change: true,
     };
-    let updated_before_enable = controller.update_settings(http_without_disable_reset)?;
+    let updated_before_enable =
+        controller.update_settings(http_without_disable_reset, &mut auth)?;
     assert!(!updated_before_enable.enabled);
     assert_eq!(
         updated_before_enable.effective_mode,
         TransportSecurityMode::HttpTrustedNetwork
     );
 
-    let reenabled_http = controller.enable(home_network.clone())?;
+    let reenabled_http = controller.enable(home_network.clone(), &mut auth)?;
     assert!(reenabled_http.enabled);
     assert_eq!(
         reenabled_http.effective_mode,
@@ -471,7 +526,13 @@ fn controller_preserves_http_when_disable_auto_reset_is_off_and_supports_reset_d
     );
     assert!(!reenabled_http.revoked_http_sessions);
 
-    let disabled_keeping_http = controller.disable();
+    let http_before_disable = pair_session_via_qr(
+        &mut auth,
+        "HTTP Opt-Out Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let disabled_keeping_http = controller.disable(&mut auth);
     assert!(!disabled_keeping_http.enabled);
     assert_eq!(
         disabled_keeping_http.effective_mode,
@@ -483,19 +544,110 @@ fn controller_preserves_http_when_disable_auto_reset_is_off_and_supports_reset_d
             .allow_http_override_acknowledged
     );
     assert!(disabled_keeping_http.revoked_http_sessions);
+    assert_eq!(
+        disabled_keeping_http.revoked_http_session_ids,
+        vec![http_before_disable.summary.session_id]
+    );
+    assert_eq!(
+        auth.authenticate_bearer(&http_before_disable.bearer_token, now),
+        Err(AuthError::UnauthorizedSession)
+    );
 
-    let reenabled_same_network = controller.enable(home_network)?;
+    let reenabled_same_network = controller.enable(home_network, &mut auth)?;
     assert_eq!(
         reenabled_same_network.effective_mode,
         TransportSecurityMode::HttpTrustedNetwork
     );
 
-    let reset_transition = controller.reset_to_secure_default()?;
+    let http_before_reset = pair_session_via_qr(
+        &mut auth,
+        "HTTP Before Reset",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let reset_transition = controller.reset_to_secure_default(&mut auth)?;
     assert_eq!(reset_transition.effective_mode, TransportSecurityMode::Tls);
     assert!(reset_transition.revoked_http_sessions);
+    assert_eq!(
+        reset_transition.revoked_http_session_ids,
+        vec![http_before_reset.summary.session_id]
+    );
     assert!(reset_transition.leaf_fingerprint_sha256.is_some());
     assert!(controller.server_config().is_some());
+    assert_eq!(
+        auth.authenticate_bearer(&http_before_reset.bearer_token, now),
+        Err(AuthError::UnauthorizedSession)
+    );
 
+    Ok(())
+}
+
+fn assert_same_ip_reset_and_opt_out_netchange(
+    controller: &mut TransportController,
+    auth: &mut PcAuthManager,
+    now: u64,
+) -> TestResult {
+    let same_ip_other_ssid = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("10.0.5.99"),
+        port: 8080,
+        allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
+    };
+    let _ = controller.update_settings(same_ip_other_ssid, auth)?;
+    let hotel_http_session = pair_session_via_qr(
+        auth,
+        "Hotel HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let hotel_same_ip =
+        NetworkIdentity::new("wifi:hotel", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 5, 99))])?;
+    let hotel_reset = controller.on_network_changed(hotel_same_ip, auth)?;
+    assert_eq!(hotel_reset.effective_mode, TransportSecurityMode::Tls);
+    assert!(!hotel_reset.settings.allow_http_override_acknowledged);
+    assert!(hotel_reset.revoked_http_sessions);
+    assert_eq!(
+        hotel_reset.revoked_http_session_ids,
+        vec![hotel_http_session.summary.session_id]
+    );
+    assert_eq!(
+        auth.authenticate_bearer(&hotel_http_session.bearer_token, now),
+        Err(AuthError::UnauthorizedSession)
+    );
+    assert!(hotel_reset.certificate_reissued);
+
+    let sticky_http = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("10.0.5.99"),
+        port: 8080,
+        allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: false,
+    };
+    let _ = controller.update_settings(sticky_http, auth)?;
+    let sticky_session = pair_session_via_qr(
+        auth,
+        "Sticky HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    let office_network = NetworkIdentity::new(
+        "wifi:office",
+        vec![IpAddr::V4(Ipv4Addr::new(172, 16, 0, 12))],
+    )?;
+    let stayed_http = controller.on_network_changed(office_network, auth)?;
+    assert_eq!(
+        stayed_http.effective_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert!(!stayed_http.revoked_http_sessions);
+    assert!(!stayed_http.certificate_reissued);
+    assert!(
+        auth.authenticate_bearer(&sticky_session.bearer_token, now)
+            .is_ok()
+    );
     Ok(())
 }
 
@@ -503,12 +655,14 @@ fn controller_preserves_http_when_disable_auto_reset_is_off_and_supports_reset_d
 fn controller_auto_resets_http_to_tls_and_reissues_leaf_on_network_change() -> TestResult {
     let temp = TempTestDir::create("zeex-controller-netchange")?;
     let mut controller = TransportController::with_state_dir(temp.path())?;
+    let mut auth = PcAuthManager::new();
+    let now = PcAccessServer::now_unix_secs();
 
     let home_network = NetworkIdentity::new(
         "wifi:home",
         vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30))],
     )?;
-    let initial = controller.enable(home_network)?;
+    let initial = controller.enable(home_network, &mut auth)?;
     let initial_fingerprint = initial
         .leaf_fingerprint_sha256
         .ok_or("expected initial TLS leaf fingerprint")?;
@@ -521,19 +675,38 @@ fn controller_auto_resets_http_to_tls_and_reissues_leaf_on_network_change() -> T
         auto_reset_http_to_tls_on_disable: true,
         auto_reset_http_to_tls_on_network_change: true,
     };
-    let _ = controller.update_settings(http_settings)?;
+    let _ = controller.update_settings(http_settings, &mut auth)?;
     assert_eq!(
         controller.effective_mode(),
         TransportSecurityMode::HttpTrustedNetwork
     );
 
+    let http_session = pair_session_via_qr(
+        &mut auth,
+        "HTTP Roaming Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+        now,
+    )?;
+    assert!(
+        auth.authenticate_bearer(&http_session.bearer_token, now)
+            .is_ok()
+    );
+
     let cafe_network =
         NetworkIdentity::new("wifi:cafe", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 5, 14))])?;
-    let changed = controller.on_network_changed(cafe_network.clone())?;
+    let changed = controller.on_network_changed(cafe_network.clone(), &mut auth)?;
     assert!(changed.enabled);
     assert_eq!(changed.effective_mode, TransportSecurityMode::Tls);
     assert!(!changed.settings.allow_http_override_acknowledged);
     assert!(changed.revoked_http_sessions);
+    assert_eq!(
+        changed.revoked_http_session_ids,
+        vec![http_session.summary.session_id]
+    );
+    assert_eq!(
+        auth.authenticate_bearer(&http_session.bearer_token, now),
+        Err(AuthError::UnauthorizedSession)
+    );
     assert!(changed.certificate_reissued);
     let cafe_fingerprint = changed
         .leaf_fingerprint_sha256
@@ -541,7 +714,7 @@ fn controller_auto_resets_http_to_tls_and_reissues_leaf_on_network_change() -> T
     assert_ne!(cafe_fingerprint, initial_fingerprint);
     assert!(controller.server_config().is_some());
 
-    let duplicate_callback = controller.on_network_changed(cafe_network)?;
+    let duplicate_callback = controller.on_network_changed(cafe_network, &mut auth)?;
     assert!(!duplicate_callback.revoked_http_sessions);
     assert!(!duplicate_callback.certificate_reissued);
     assert_eq!(
@@ -551,7 +724,7 @@ fn controller_auto_resets_http_to_tls_and_reissues_leaf_on_network_change() -> T
 
     let dhcp_ip_change =
         NetworkIdentity::new("wifi:cafe", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 5, 99))])?;
-    let reissued_on_ip_change = controller.on_network_changed(dhcp_ip_change)?;
+    let reissued_on_ip_change = controller.on_network_changed(dhcp_ip_change, &mut auth)?;
     assert!(!reissued_on_ip_change.revoked_http_sessions);
     assert!(reissued_on_ip_change.certificate_reissued);
     let dhcp_fingerprint = reissued_on_ip_change
@@ -559,45 +732,7 @@ fn controller_auto_resets_http_to_tls_and_reissues_leaf_on_network_change() -> T
         .ok_or("expected reissued TLS leaf fingerprint after IP change")?;
     assert_ne!(dhcp_fingerprint, cafe_fingerprint);
 
-    let same_ip_other_ssid = PcAccessTransportSettings {
-        security_mode: TransportSecurityMode::HttpTrustedNetwork,
-        bind_host: String::from("10.0.5.99"),
-        port: 8080,
-        allow_http_override_acknowledged: true,
-        auto_reset_http_to_tls_on_disable: true,
-        auto_reset_http_to_tls_on_network_change: true,
-    };
-    let _ = controller.update_settings(same_ip_other_ssid)?;
-    let hotel_same_ip =
-        NetworkIdentity::new("wifi:hotel", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 5, 99))])?;
-    let hotel_reset = controller.on_network_changed(hotel_same_ip)?;
-    assert_eq!(hotel_reset.effective_mode, TransportSecurityMode::Tls);
-    assert!(!hotel_reset.settings.allow_http_override_acknowledged);
-    assert!(hotel_reset.revoked_http_sessions);
-    assert!(hotel_reset.certificate_reissued);
-
-    let sticky_http = PcAccessTransportSettings {
-        security_mode: TransportSecurityMode::HttpTrustedNetwork,
-        bind_host: String::from("10.0.5.99"),
-        port: 8080,
-        allow_http_override_acknowledged: true,
-        auto_reset_http_to_tls_on_disable: true,
-        auto_reset_http_to_tls_on_network_change: false,
-    };
-    let _ = controller.update_settings(sticky_http)?;
-    let office_network = NetworkIdentity::new(
-        "wifi:office",
-        vec![IpAddr::V4(Ipv4Addr::new(172, 16, 0, 12))],
-    )?;
-    let stayed_http = controller.on_network_changed(office_network)?;
-    assert_eq!(
-        stayed_http.effective_mode,
-        TransportSecurityMode::HttpTrustedNetwork
-    );
-    assert!(!stayed_http.revoked_http_sessions);
-    assert!(!stayed_http.certificate_reissued);
-
-    Ok(())
+    assert_same_ip_reset_and_opt_out_netchange(&mut controller, &mut auth, now)
 }
 
 #[test]
@@ -812,5 +947,920 @@ fn perimeter_policy_blocks_csrf_and_cross_scheme_origins() -> TestResult {
             .is_err()
     );
 
+    Ok(())
+}
+
+struct RawHttpResponse {
+    status: u16,
+    body: String,
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+fn parse_status_code(header_section: &str) -> Result<u16, Box<dyn Error>> {
+    let status_line = header_section
+        .lines()
+        .next()
+        .ok_or("missing HTTP status line")?;
+    let mut parts = status_line.split_whitespace();
+    let _version = parts.next().ok_or("missing HTTP version")?;
+    let code_str = parts.next().ok_or("missing HTTP status code")?;
+    Ok(code_str.parse::<u16>()?)
+}
+
+fn parse_content_length(header_section: &str) -> Result<Option<usize>, Box<dyn Error>> {
+    for line in header_section.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            return Ok(Some(value.trim().parse::<usize>()?));
+        }
+    }
+    Ok(None)
+}
+
+async fn read_http1_response<S>(stream: &mut S) -> Result<RawHttpResponse, Box<dyn Error>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 2048];
+    let header_end = loop {
+        if let Some(end) = find_header_end(&buffer) {
+            break end;
+        }
+        let read_count = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .map_err(|_| "timed out reading HTTP response headers")??;
+        if read_count == 0 {
+            return Err("connection closed before HTTP response headers completed".into());
+        }
+        if let Some(slice) = chunk.get(..read_count) {
+            buffer.extend_from_slice(slice);
+        }
+    };
+
+    let header_bytes = buffer
+        .get(..header_end)
+        .ok_or("header boundary out of range")?;
+    let header_section = std::str::from_utf8(header_bytes)?;
+    let status = parse_status_code(header_section)?;
+    let content_length = parse_content_length(header_section)?;
+
+    let mut body_bytes = buffer.get(header_end..).unwrap_or_default().to_vec();
+    if let Some(expected_len) = content_length {
+        while body_bytes.len() < expected_len {
+            let read_count = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .map_err(|_| "timed out reading HTTP response body")??;
+            if read_count == 0 {
+                return Err("connection closed before HTTP response body completed".into());
+            }
+            if let Some(slice) = chunk.get(..read_count) {
+                body_bytes.extend_from_slice(slice);
+            }
+        }
+        body_bytes.truncate(expected_len);
+    }
+
+    Ok(RawHttpResponse {
+        status,
+        body: String::from_utf8(body_bytes)?,
+    })
+}
+
+async fn send_http1_request<S>(
+    stream: &mut S,
+    raw_request: &str,
+) -> Result<RawHttpResponse, Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.write_all(raw_request.as_bytes()),
+    )
+    .await
+    .map_err(|_| "timed out writing HTTP request")??;
+    tokio::time::timeout(Duration::from_secs(5), stream.flush())
+        .await
+        .map_err(|_| "timed out flushing HTTP request")??;
+    read_http1_response(stream).await
+}
+
+async fn send_https_once(
+    addr: SocketAddr,
+    trusted_ca: CertificateDer<'static>,
+    server_name: ServerName<'static>,
+    raw_request: &str,
+) -> Result<RawHttpResponse, Box<dyn Error>> {
+    let client_config = build_client_config(trusted_ca, &[&TLS13, &TLS12])?;
+    let connector = TlsConnector::from(client_config);
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TokioTcpStream::connect(addr))
+        .await
+        .map_err(|_| "timed out connecting TCP for HTTPS")??;
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "timed out during TLS handshake")??;
+    send_http1_request(&mut tls, raw_request).await
+}
+
+async fn send_plain_http_once(
+    addr: SocketAddr,
+    raw_request: &str,
+) -> Result<RawHttpResponse, Box<dyn Error>> {
+    let mut tcp = tokio::time::timeout(Duration::from_secs(5), TokioTcpStream::connect(addr))
+        .await
+        .map_err(|_| "timed out connecting TCP for HTTP")??;
+    send_http1_request(&mut tcp, raw_request).await
+}
+
+async fn pair_server_session(
+    server: &PcAccessServer,
+    label: &str,
+    mode: TransportSecurityMode,
+) -> Result<IssuedPcSession, Box<dyn Error>> {
+    let now = PcAccessServer::now_unix_secs();
+    server
+        .with_auth_mut(|auth| pair_session_via_qr(auth, label, mode, now))
+        .await
+}
+
+#[tokio::test]
+async fn live_server_starts_exclusively_over_https_by_default_and_rejects_plain_http() -> TestResult
+{
+    let temp = TempTestDir::create("zeex-live-https-default")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+
+    let home_network = NetworkIdentity::new(
+        "wifi:home",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))],
+    )?;
+    let transition = server.enable_with_ephemeral_port(home_network).await?;
+    assert!(transition.enabled);
+    assert_eq!(transition.effective_mode, TransportSecurityMode::Tls);
+    assert!(transition.certificate_reissued);
+    assert!(transition.leaf_fingerprint_sha256.is_some());
+    assert_eq!(server.effective_mode().await, TransportSecurityMode::Tls);
+
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let host_header = format!("127.0.0.1:{}", addr.port());
+    let health_request = format!(
+        "GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nOrigin: https://{host_header}\r\nConnection: close\r\n\r\n"
+    );
+
+    let plain_http_attempt = send_plain_http_once(addr, &health_request).await;
+    assert!(plain_http_attempt.is_err());
+
+    let ca_der = server.ca_cert_der().await;
+    let https_health = send_https_once(
+        addr,
+        ca_der.clone(),
+        ServerName::try_from("localhost")?,
+        &health_request,
+    )
+    .await?;
+    assert_eq!(https_health.status, 200);
+    let parsed_health: ApiEnvelope<HealthSnapshot> = serde_json::from_str(&https_health.body)?;
+    assert_eq!(parsed_health.data.status, "ok");
+    assert_eq!(
+        parsed_health.data.transport.security_mode,
+        TransportSecurityMode::Tls
+    );
+    assert_eq!(parsed_health.data.transport.port, addr.port());
+
+    let unauthenticated_status = format!(
+        "GET /api/session/status HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+    );
+    let unauth_response = send_https_once(
+        addr,
+        ca_der.clone(),
+        ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into()),
+        &unauthenticated_status,
+    )
+    .await?;
+    assert_eq!(unauth_response.status, 401);
+
+    let tls_session =
+        pair_server_session(&server, "Default TLS Browser", TransportSecurityMode::Tls).await?;
+    let auth_status_request = format!(
+        "GET /api/session/status HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        tls_session.bearer_token
+    );
+    let auth_status_response = send_https_once(
+        addr,
+        ca_der.clone(),
+        ServerName::try_from("localhost")?,
+        &auth_status_request,
+    )
+    .await?;
+    assert_eq!(auth_status_response.status, 200);
+    let session_envelope: ApiEnvelope<PcSessionSummary> =
+        serde_json::from_str(&auth_status_response.body)?;
+    assert_eq!(
+        session_envelope.data.session_id,
+        tls_session.summary.session_id
+    );
+    assert_eq!(
+        session_envelope.data.transport_mode,
+        TransportSecurityMode::Tls
+    );
+
+    let command_body = serde_json::to_string(&CoreCommand::GetContractVersion)?;
+    let command_request = format!(
+        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{command_body}",
+        tls_session.bearer_token,
+        command_body.len()
+    );
+    let command_response = send_https_once(
+        addr,
+        ca_der,
+        ServerName::try_from("localhost")?,
+        &command_request,
+    )
+    .await?;
+    assert_eq!(command_response.status, 200);
+    let command_envelope: ApiEnvelope<CoreEvent> = serde_json::from_str(&command_response.body)?;
+    assert_eq!(
+        command_envelope.data,
+        CoreEvent::ContractVersionReported {
+            version: ContractVersion::current(),
+        }
+    );
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+fn loopback_http_settings(port: u16, acknowledged: bool) -> PcAccessTransportSettings {
+    PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("127.0.0.1"),
+        port,
+        allow_http_override_acknowledged: acknowledged,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
+    }
+}
+
+fn loopback_tls_settings(port: u16) -> PcAccessTransportSettings {
+    PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::Tls,
+        bind_host: String::from("127.0.0.1"),
+        port,
+        allow_http_override_acknowledged: false,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
+    }
+}
+
+fn status_request(host: &str, bearer_token: &str, connection: &str) -> String {
+    format!(
+        "GET /api/session/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer_token}\r\nConnection: {connection}\r\n\r\n"
+    )
+}
+
+async fn assert_tls_recovery_after_http_switch(
+    server: &PcAccessServer,
+    addr: SocketAddr,
+    ca_der: CertificateDer<'static>,
+    health_req: &str,
+    http_session: &IssuedPcSession,
+    http_status_req: &str,
+    tls_token_req: &str,
+) -> TestResult {
+    let switched_tls = server
+        .update_settings(loopback_tls_settings(addr.port()))
+        .await?;
+    assert_eq!(switched_tls.effective_mode, TransportSecurityMode::Tls);
+    assert!(switched_tls.revoked_http_sessions);
+    assert_eq!(
+        switched_tls.revoked_http_session_ids,
+        vec![http_session.summary.session_id.clone()]
+    );
+    assert_eq!(
+        server
+            .authenticate_bearer(&http_session.bearer_token, PcAccessServer::now_unix_secs())
+            .await,
+        Err(AuthError::UnauthorizedSession)
+    );
+    assert!(send_plain_http_once(addr, health_req).await.is_err());
+
+    assert_eq!(
+        send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::try_from("localhost")?,
+            http_status_req,
+        )
+        .await?
+        .status,
+        401
+    );
+    assert_eq!(
+        send_https_once(
+            addr,
+            ca_der,
+            ServerName::try_from("localhost")?,
+            tls_token_req,
+        )
+        .await?
+        .status,
+        200
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_server_switches_between_https_and_trusted_http_with_acknowledgement_and_token_isolation()
+-> TestResult {
+    let temp = TempTestDir::create("zeex-live-mode-switch")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+    let home_network = NetworkIdentity::new(
+        "wifi:home",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51))],
+    )?;
+    let _ = server.enable_with_ephemeral_port(home_network).await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let host_header = format!("127.0.0.1:{}", addr.port());
+    let ca_der = server.ca_cert_der().await;
+
+    let tls_session = pair_server_session(&server, "TLS Tab", TransportSecurityMode::Tls).await?;
+    assert!(
+        server
+            .update_settings(loopback_http_settings(addr.port(), false))
+            .await
+            .is_err()
+    );
+    assert_eq!(server.effective_mode().await, TransportSecurityMode::Tls);
+
+    let health_req =
+        format!("GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+    assert!(send_plain_http_once(addr, &health_req).await.is_err());
+
+    let to_http = server
+        .update_settings(loopback_http_settings(addr.port(), true))
+        .await?;
+    assert_eq!(
+        to_http.effective_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert!(
+        send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::try_from("localhost")?,
+            &health_req,
+        )
+        .await
+        .is_err()
+    );
+
+    let http_health = send_plain_http_once(addr, &health_req).await?;
+    assert_eq!(http_health.status, 200);
+    let parsed_http_health: ApiEnvelope<HealthSnapshot> = serde_json::from_str(&http_health.body)?;
+    assert_eq!(
+        parsed_http_health.data.transport.security_mode,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+
+    let tls_token_req = status_request(&host_header, &tls_session.bearer_token, "close");
+    assert_eq!(
+        send_plain_http_once(addr, &tls_token_req).await?.status,
+        401
+    );
+
+    let http_session = pair_server_session(
+        &server,
+        "Trusted HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+    )
+    .await?;
+    let http_status_req = status_request(&host_header, &http_session.bearer_token, "close");
+    assert_eq!(
+        send_plain_http_once(addr, &http_status_req).await?.status,
+        200
+    );
+
+    assert_tls_recovery_after_http_switch(
+        &server,
+        addr,
+        ca_der,
+        &health_req,
+        &http_session,
+        &http_status_req,
+        &tls_token_req,
+    )
+    .await?;
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+async fn assert_post_network_change_tls_enforcement(
+    server: &PcAccessServer,
+    addr: SocketAddr,
+    ca_der: CertificateDer<'static>,
+    home_ip: IpAddr,
+    cafe_ip: IpAddr,
+    old_http_bearer: &str,
+) -> TestResult {
+    let loopback_host = format!("127.0.0.1:{}", addr.port());
+    let cafe_host = format!("10.0.5.14:{}", addr.port());
+    let cafe_health_req =
+        format!("GET /api/health HTTP/1.1\r\nHost: {cafe_host}\r\nConnection: close\r\n\r\n");
+
+    let cafe_health = send_https_once(
+        addr,
+        ca_der.clone(),
+        ServerName::IpAddress(cafe_ip.into()),
+        &cafe_health_req,
+    )
+    .await?;
+    assert_eq!(cafe_health.status, 200);
+    let parsed_health: ApiEnvelope<HealthSnapshot> = serde_json::from_str(&cafe_health.body)?;
+    assert_eq!(
+        parsed_health.data.transport.security_mode,
+        TransportSecurityMode::Tls
+    );
+
+    assert!(
+        send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::IpAddress(home_ip.into()),
+            &cafe_health_req,
+        )
+        .await
+        .is_err()
+    );
+
+    let old_ip_host_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 192.168.1.30:{}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    assert_eq!(
+        send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::IpAddress(cafe_ip.into()),
+            &old_ip_host_req,
+        )
+        .await?
+        .status,
+        403
+    );
+
+    let old_status_req = status_request(&loopback_host, old_http_bearer, "close");
+    assert_eq!(
+        send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::IpAddress(cafe_ip.into()),
+            &old_status_req,
+        )
+        .await?
+        .status,
+        401
+    );
+
+    let command_body = serde_json::to_string(&CoreCommand::GetContractVersion)?;
+    let old_command_req = format!(
+        "POST /api/commands HTTP/1.1\r\nHost: {loopback_host}\r\nAuthorization: Bearer {old_http_bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{command_body}",
+        command_body.len()
+    );
+    assert_eq!(
+        send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::IpAddress(cafe_ip.into()),
+            &old_command_req,
+        )
+        .await?
+        .status,
+        401
+    );
+
+    let fresh_tls_session =
+        pair_server_session(server, "Cafe TLS Tab", TransportSecurityMode::Tls).await?;
+    let fresh_status_req = status_request(&cafe_host, &fresh_tls_session.bearer_token, "close");
+    assert_eq!(
+        send_https_once(
+            addr,
+            ca_der,
+            ServerName::IpAddress(cafe_ip.into()),
+            &fresh_status_req,
+        )
+        .await?
+        .status,
+        200
+    );
+    Ok(())
+}
+
+async fn assert_http_auth_artifacts_revoked(
+    server: &PcAccessServer,
+    http_bearer: &str,
+    download_token: &str,
+    qr_challenge_id: &str,
+    qr_claim_secret: &str,
+) {
+    let after_now = PcAccessServer::now_unix_secs();
+    assert_eq!(
+        server.authenticate_bearer(http_bearer, after_now).await,
+        Err(AuthError::UnauthorizedSession)
+    );
+    assert_eq!(
+        server
+            .with_auth_mut(|auth| {
+                auth.consume_download_token(download_token, "docs/note.txt", false, after_now)
+            })
+            .await,
+        Err(AuthError::InvalidDownloadToken)
+    );
+    assert_eq!(
+        server
+            .with_auth_mut(|auth| {
+                auth.claim_qr_challenge(qr_challenge_id, qr_claim_secret, after_now)
+            })
+            .await,
+        Err(AuthError::ChallengeNotFound)
+    );
+}
+
+#[tokio::test]
+async fn live_server_auto_resets_to_tls_reissues_cert_and_revokes_http_sessions_on_network_change()
+-> TestResult {
+    let temp = TempTestDir::create("zeex-live-netchange-reset")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+
+    let home_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30));
+    let home_network = NetworkIdentity::new("wifi:home", vec![home_ip])?;
+    let initial = server.enable_with_ephemeral_port(home_network).await?;
+    let initial_fingerprint = initial
+        .leaf_fingerprint_sha256
+        .ok_or("expected initial TLS leaf fingerprint")?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let loopback_host = format!("127.0.0.1:{}", addr.port());
+    let ca_der = server.ca_cert_der().await;
+
+    let _ = server
+        .update_settings(loopback_http_settings(addr.port(), true))
+        .await?;
+
+    let now = PcAccessServer::now_unix_secs();
+    let http_session = pair_server_session(
+        &server,
+        "Roaming HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+    )
+    .await?;
+    let http_download_token = server
+        .with_auth_mut(|auth| {
+            auth.issue_download_token(&http_session.bearer_token, "docs/note.txt", false, now)
+        })
+        .await?;
+    let pending_http_qr = server
+        .with_auth_mut(|auth| {
+            auth.create_qr_challenge(
+                "Pending HTTP QR",
+                TransportSecurityMode::HttpTrustedNetwork,
+                now,
+            )
+        })
+        .await?;
+
+    let keep_alive_request =
+        status_request(&loopback_host, &http_session.bearer_token, "keep-alive");
+    let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
+    assert_eq!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_request)
+            .await?
+            .status,
+        200
+    );
+
+    let cafe_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 14));
+    let changed = server
+        .on_network_changed(NetworkIdentity::new("wifi:cafe", vec![cafe_ip])?)
+        .await?;
+    assert!(changed.enabled);
+    assert_eq!(changed.effective_mode, TransportSecurityMode::Tls);
+    assert!(!changed.settings.allow_http_override_acknowledged);
+    assert!(changed.revoked_http_sessions);
+    assert_eq!(
+        changed.revoked_http_session_ids,
+        vec![http_session.summary.session_id]
+    );
+    assert!(changed.certificate_reissued);
+    let cafe_fingerprint = changed
+        .leaf_fingerprint_sha256
+        .ok_or("expected reissued TLS leaf fingerprint after network change")?;
+    assert_ne!(cafe_fingerprint, initial_fingerprint);
+
+    assert_http_auth_artifacts_revoked(
+        &server,
+        &http_session.bearer_token,
+        &http_download_token.token,
+        &pending_http_qr.challenge_id,
+        &pending_http_qr.claim_secret,
+    )
+    .await;
+    assert!(
+        send_http1_request(&mut keep_alive_stream, &keep_alive_request)
+            .await
+            .is_err()
+    );
+    assert!(
+        send_plain_http_once(addr, &keep_alive_request)
+            .await
+            .is_err()
+    );
+
+    assert_post_network_change_tls_enforcement(
+        &server,
+        addr,
+        ca_der,
+        home_ip,
+        cafe_ip,
+        &http_session.bearer_token,
+    )
+    .await?;
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_server_auto_resets_to_tls_closes_listener_and_revokes_http_sessions_on_disable()
+-> TestResult {
+    let temp = TempTestDir::create("zeex-live-disable-reset")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+
+    let home_network = NetworkIdentity::new(
+        "wifi:home",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 60))],
+    )?;
+    let _ = server
+        .enable_with_ephemeral_port(home_network.clone())
+        .await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let host_header = format!("127.0.0.1:{}", addr.port());
+    let ca_der = server.ca_cert_der().await;
+
+    let http_settings = PcAccessTransportSettings {
+        security_mode: TransportSecurityMode::HttpTrustedNetwork,
+        bind_host: String::from("127.0.0.1"),
+        port: addr.port(),
+        allow_http_override_acknowledged: true,
+        auto_reset_http_to_tls_on_disable: true,
+        auto_reset_http_to_tls_on_network_change: true,
+    };
+    let _ = server.update_settings(http_settings).await?;
+
+    let http_session = pair_server_session(
+        &server,
+        "Disable HTTP Tab",
+        TransportSecurityMode::HttpTrustedNetwork,
+    )
+    .await?;
+    let status_req = format!(
+        "GET /api/session/status HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nConnection: keep-alive\r\n\r\n",
+        http_session.bearer_token
+    );
+    let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
+    let before_disable = send_http1_request(&mut keep_alive_stream, &status_req).await?;
+    assert_eq!(before_disable.status, 200);
+
+    let disabled = server.disable().await;
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.effective_mode, TransportSecurityMode::Tls);
+    assert!(!disabled.settings.allow_http_override_acknowledged);
+    assert!(disabled.revoked_http_sessions);
+    assert_eq!(
+        disabled.revoked_http_session_ids,
+        vec![http_session.summary.session_id]
+    );
+    assert!(server.local_addr().await.is_none());
+    assert_eq!(
+        server
+            .authenticate_bearer(&http_session.bearer_token, PcAccessServer::now_unix_secs())
+            .await,
+        Err(AuthError::UnauthorizedSession)
+    );
+
+    assert!(
+        send_http1_request(&mut keep_alive_stream, &status_req)
+            .await
+            .is_err()
+    );
+    assert!(TokioTcpStream::connect(addr).await.is_err());
+
+    let reenabled = server.enable(home_network).await?;
+    assert!(reenabled.enabled);
+    assert_eq!(reenabled.effective_mode, TransportSecurityMode::Tls);
+    let reenabled_addr = server
+        .local_addr()
+        .await
+        .ok_or("expected re-enabled server address")?;
+    assert_eq!(reenabled_addr, addr);
+
+    assert!(send_plain_http_once(addr, &status_req).await.is_err());
+
+    let old_token_after_reenable = send_https_once(
+        addr,
+        ca_der,
+        ServerName::try_from("localhost")?,
+        &format!(
+            "GET /api/session/status HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            http_session.bearer_token
+        ),
+    )
+    .await?;
+    assert_eq!(old_token_after_reenable.status, 401);
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+async fn assert_https_perimeter_enforcement(
+    addr: SocketAddr,
+    ca_der: CertificateDer<'static>,
+    tls_bearer: &str,
+) -> TestResult {
+    let port = addr.port();
+    for valid_host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("192.168.1.42:{port}"),
+    ] {
+        let req = format!(
+            "GET /api/health HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: https://{valid_host}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::try_from("localhost")?,
+            &req,
+        )
+        .await?;
+        assert_eq!(resp.status, 200);
+    }
+
+    for forged_host in [
+        format!("evil.example:{port}"),
+        String::from("127.0.0.1:9999"),
+        String::from("localhost"),
+        format!("192.168.1.99:{port}"),
+    ] {
+        let health_req =
+            format!("GET /api/health HTTP/1.1\r\nHost: {forged_host}\r\nConnection: close\r\n\r\n");
+        let health_resp = send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::try_from("localhost")?,
+            &health_req,
+        )
+        .await?;
+        assert_eq!(health_resp.status, 403);
+        let err_body: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&health_resp.body)?;
+        assert_eq!(err_body.data.code, "perimeter_violation");
+
+        let auth_req = status_request(&forged_host, tls_bearer, "close");
+        let auth_resp = send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::try_from("localhost")?,
+            &auth_req,
+        )
+        .await?;
+        assert_eq!(auth_resp.status, 403);
+    }
+
+    let valid_host = format!("127.0.0.1:{port}");
+    for forged_origin in [
+        format!("https://evil.example:{port}"),
+        format!("http://127.0.0.1:{port}"),
+        String::from("null"),
+        format!("https://127.0.0.1:{port}/"),
+        format!("https://192.168.1.99:{port}"),
+    ] {
+        let req = format!(
+            "GET /api/session/status HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: {forged_origin}\r\nAuthorization: Bearer {tls_bearer}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_https_once(
+            addr,
+            ca_der.clone(),
+            ServerName::try_from("localhost")?,
+            &req,
+        )
+        .await?;
+        assert_eq!(resp.status, 403);
+    }
+
+    let duplicate_origin_req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: https://{valid_host}\r\nOrigin: https://evil.example:{port}\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(
+        send_https_once(
+            addr,
+            ca_der,
+            ServerName::try_from("localhost")?,
+            &duplicate_origin_req,
+        )
+        .await?
+        .status,
+        403
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_server_enforces_host_and_origin_perimeter_guards_over_https_and_http() -> TestResult {
+    let temp = TempTestDir::create("zeex-live-perimeter")?;
+    let server = PcAccessServer::with_state_dir(temp.path())?;
+
+    let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+    let home_network = NetworkIdentity::new("wifi:home", vec![lan_ip])?;
+    let _ = server.enable_with_ephemeral_port(home_network).await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("expected bound server address")?;
+    let port = addr.port();
+    let ca_der = server.ca_cert_der().await;
+
+    let tls_session =
+        pair_server_session(&server, "Perimeter TLS Tab", TransportSecurityMode::Tls).await?;
+    assert_https_perimeter_enforcement(addr, ca_der, &tls_session.bearer_token).await?;
+
+    let _ = server
+        .update_settings(loopback_http_settings(port, true))
+        .await?;
+    let valid_host = format!("127.0.0.1:{port}");
+
+    assert_eq!(
+        send_plain_http_once(
+            addr,
+            &format!(
+                "GET /api/health HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: http://{valid_host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await?
+        .status,
+        200
+    );
+    assert_eq!(
+        send_plain_http_once(
+            addr,
+            &format!(
+                "GET /api/health HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: https://{valid_host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await?
+        .status,
+        403
+    );
+    assert_eq!(
+        send_plain_http_once(
+            addr,
+            &format!(
+                "GET /api/health HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await?
+        .status,
+        403
+    );
+    assert_eq!(
+        send_plain_http_once(
+            addr,
+            &format!(
+                "GET /api/health HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: http://evil.example:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await?
+        .status,
+        403
+    );
+
+    let _ = server.disable().await;
     Ok(())
 }

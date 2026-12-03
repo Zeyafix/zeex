@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -10,10 +10,11 @@ use uniffi::{GenerateOptions, TargetLanguage};
 
 pub const KOTLIN_PACKAGE_REL_DIR: &str = "android/app/src/main/java/com/zeex/core/uniffi";
 pub const KOTLIN_BINDINGS_FILE_NAME: &str = "zeex_uniffi.kt";
+pub const KOTLIN_CORE_CONTRACTS_REL_PATH: &str = "contracts/zeex_core.kt";
 
 #[derive(Debug, Error)]
 pub enum BindgenError {
-    #[error("compiled zeex_uniffi library artifact not found under {search_root}")]
+    #[error("compiled zeex_uniffi cdylib artifact not found under {search_root}")]
     LibraryNotFound { search_root: PathBuf },
 
     #[error("path is not valid UTF-8: {path}")]
@@ -21,6 +22,9 @@ pub enum BindgenError {
 
     #[error("uniffi Kotlin generation failed: {message}")]
     GenerationFailed { message: String },
+
+    #[error("expected generated Kotlin binding file missing: {relative_path}")]
+    MissingExpectedBinding { relative_path: &'static str },
 
     #[error("forbidden Kotlin token `{token}` remained at line {line}")]
     ForbiddenKotlinToken { token: &'static str, line: usize },
@@ -80,7 +84,18 @@ pub fn default_repo_root() -> PathBuf {
         .map_or_else(|| manifest_dir.clone(), Path::to_path_buf)
 }
 
-fn collect_library_candidates(directory: &Path, candidates: &mut Vec<PathBuf>) {
+fn is_zeex_uniffi_cdylib(name: &str) -> bool {
+    (name.starts_with("zeex_uniffi")
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
+        || (name.starts_with("libzeex_uniffi")
+            && Path::new(name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib")
+            }))
+}
+
+fn collect_cdylib_candidates(directory: &Path, candidates: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
@@ -92,19 +107,7 @@ fn collect_library_candidates(directory: &Path, candidates: &mut Vec<PathBuf>) {
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        let is_cdylib = (name.starts_with("zeex_uniffi")
-            && Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
-            || (name.starts_with("libzeex_uniffi")
-                && Path::new(name).extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib")
-                }));
-        let is_rlib = name.starts_with("libzeex_uniffi")
-            && Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"));
-        if is_cdylib || is_rlib {
+        if is_zeex_uniffi_cdylib(name) {
             candidates.push(path);
         }
     }
@@ -148,7 +151,7 @@ pub fn discover_library_path(repo_root: &Path) -> Result<PathBuf, BindgenError> 
 
     let mut candidates = Vec::new();
     for dir in search_dirs {
-        collect_library_candidates(&dir, &mut candidates);
+        collect_cdylib_candidates(&dir, &mut candidates);
     }
 
     candidates
@@ -402,10 +405,80 @@ pub fn sanitize_kotlin_source(raw: &str) -> Result<String, BindgenError> {
     Ok(normalized)
 }
 
+fn normalize_relative_path(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn collect_files_recursive(
+    root: &Path,
+    current_dir: &Path,
+    files: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), BindgenError> {
+    let entries = fs::read_dir(current_dir).map_err(|source| BindgenError::Io {
+        path: current_dir.to_path_buf(),
+        source,
+    })?;
+
+    for entry_result in entries {
+        let entry = entry_result.map_err(|source| BindgenError::Io {
+            path: current_dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(root, &path, files)?;
+        } else if path.is_file() {
+            let rel = normalize_relative_path(root, &path);
+            files.insert(rel, path);
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty_subdirs(root: &Path, current_dir: &Path) -> Result<(), BindgenError> {
+    let entries = fs::read_dir(current_dir).map_err(|source| BindgenError::Io {
+        path: current_dir.to_path_buf(),
+        source,
+    })?;
+
+    for entry_result in entries {
+        let entry = entry_result.map_err(|source| BindgenError::Io {
+            path: current_dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            remove_empty_subdirs(root, &path)?;
+        }
+    }
+
+    if current_dir != root {
+        let is_empty = fs::read_dir(current_dir)
+            .map_err(|source| BindgenError::Io {
+                path: current_dir.to_path_buf(),
+                source,
+            })?
+            .next()
+            .is_none();
+        if is_empty {
+            fs::remove_dir(current_dir).map_err(|source| BindgenError::Io {
+                path: current_dir.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
+}
+
 pub fn render_kotlin_bindings(
     repo_root: &Path,
     library_path: &Path,
-) -> Result<String, BindgenError> {
+) -> Result<BTreeMap<String, String>, BindgenError> {
     let temp_dir = TempDirGuard::create(repo_root, "uniffi-bindgen")?;
     let options = GenerateOptions {
         languages: vec![TargetLanguage::Kotlin],
@@ -419,25 +492,39 @@ pub fn render_kotlin_bindings(
         message: error.to_string(),
     })?;
 
-    let generated_file = temp_dir
+    let generated_root = temp_dir
         .path()
         .join("com")
         .join("zeex")
         .join("core")
-        .join("uniffi")
-        .join(KOTLIN_BINDINGS_FILE_NAME);
-    let raw = fs::read_to_string(&generated_file).map_err(|source| BindgenError::Io {
-        path: generated_file,
-        source,
-    })?;
+        .join("uniffi");
+    let mut raw_files = BTreeMap::new();
+    collect_files_recursive(&generated_root, &generated_root, &mut raw_files)?;
 
-    sanitize_kotlin_source(&raw)
+    let mut rendered = BTreeMap::new();
+    for (relative_path, file_path) in raw_files {
+        let raw = fs::read_to_string(&file_path).map_err(|source| BindgenError::Io {
+            path: file_path,
+            source,
+        })?;
+        rendered.insert(relative_path, sanitize_kotlin_source(&raw)?);
+    }
+
+    for required in [KOTLIN_BINDINGS_FILE_NAME, KOTLIN_CORE_CONTRACTS_REL_PATH] {
+        if !rendered.contains_key(required) {
+            return Err(BindgenError::MissingExpectedBinding {
+                relative_path: required,
+            });
+        }
+    }
+
+    Ok(rendered)
 }
 
 pub fn write_kotlin_bindings(
     repo_root: &Path,
     library_path: &Path,
-) -> Result<PathBuf, BindgenError> {
+) -> Result<Vec<PathBuf>, BindgenError> {
     let rendered = render_kotlin_bindings(repo_root, library_path)?;
     let target_dir = repo_root.join(KOTLIN_PACKAGE_REL_DIR);
     fs::create_dir_all(&target_dir).map_err(|source| BindgenError::Io {
@@ -445,27 +532,36 @@ pub fn write_kotlin_bindings(
         source,
     })?;
 
-    let entries = fs::read_dir(&target_dir).map_err(|source| BindgenError::Io {
-        path: target_dir.clone(),
-        source,
-    })?;
-    for entry_result in entries {
-        let entry = entry_result.map_err(|source| BindgenError::Io {
-            path: target_dir.clone(),
-            source,
-        })?;
-        let path = entry.path();
-        if path.is_file() && entry.file_name().to_str() != Some(KOTLIN_BINDINGS_FILE_NAME) {
-            fs::remove_file(&path).map_err(|source| BindgenError::Io { path, source })?;
+    let expected_paths: BTreeSet<&str> = rendered.keys().map(String::as_str).collect();
+    let mut existing = BTreeMap::new();
+    collect_files_recursive(&target_dir, &target_dir, &mut existing)?;
+    for (relative_path, full_path) in existing {
+        if !expected_paths.contains(relative_path.as_str()) {
+            fs::remove_file(&full_path).map_err(|source| BindgenError::Io {
+                path: full_path,
+                source,
+            })?;
         }
     }
+    remove_empty_subdirs(&target_dir, &target_dir)?;
 
-    let target_file = target_dir.join(KOTLIN_BINDINGS_FILE_NAME);
-    fs::write(&target_file, rendered.as_bytes()).map_err(|source| BindgenError::Io {
-        path: target_file.clone(),
-        source,
-    })?;
-    Ok(target_file)
+    let mut written = Vec::with_capacity(rendered.len());
+    for (relative_path, content) in rendered {
+        let target_file = target_dir.join(&relative_path);
+        if let Some(parent) = target_file.parent() {
+            fs::create_dir_all(parent).map_err(|source| BindgenError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(&target_file, content.as_bytes()).map_err(|source| BindgenError::Io {
+            path: target_file.clone(),
+            source,
+        })?;
+        written.push(target_file);
+    }
+
+    Ok(written)
 }
 
 pub fn check_kotlin_bindings(repo_root: &Path, library_path: &Path) -> Result<(), BindgenError> {
@@ -478,46 +574,36 @@ pub fn check_kotlin_bindings(repo_root: &Path, library_path: &Path) -> Result<()
         return Err(BindgenError::DriftDetected { differences });
     }
 
-    let mut actual_files = BTreeSet::new();
-    let entries = fs::read_dir(&target_dir).map_err(|source| BindgenError::Io {
-        path: target_dir.clone(),
-        source,
-    })?;
-    for entry_result in entries {
-        let entry = entry_result.map_err(|source| BindgenError::Io {
-            path: target_dir.clone(),
-            source,
-        })?;
-        let path = entry.path();
-        if path.is_file() {
-            actual_files.insert(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
+    let mut actual_files = BTreeMap::new();
+    collect_files_recursive(&target_dir, &target_dir, &mut actual_files)?;
 
-    let target_file = target_dir.join(KOTLIN_BINDINGS_FILE_NAME);
-    if actual_files.remove(KOTLIN_BINDINGS_FILE_NAME) {
-        let actual_raw = fs::read_to_string(&target_file).map_err(|source| BindgenError::Io {
-            path: target_file.clone(),
-            source,
-        })?;
-        let actual_normalized = actual_raw.replace("\r\n", "\n");
-        if actual_normalized != expected {
+    for (relative_path, expected_content) in &expected {
+        let target_file = target_dir.join(relative_path);
+        if actual_files.remove(relative_path).is_some() {
+            let actual_raw =
+                fs::read_to_string(&target_file).map_err(|source| BindgenError::Io {
+                    path: target_file.clone(),
+                    source,
+                })?;
+            let actual_normalized = actual_raw.replace("\r\n", "\n");
+            if actual_normalized != *expected_content {
+                differences.push(format!(
+                    "outdated Kotlin bindings file: {}",
+                    target_file.display()
+                ));
+            }
+        } else {
             differences.push(format!(
-                "outdated Kotlin bindings file: {}",
+                "missing Kotlin bindings file: {}",
                 target_file.display()
             ));
         }
-    } else {
-        differences.push(format!(
-            "missing Kotlin bindings file: {}",
-            target_file.display()
-        ));
     }
 
-    for stale in actual_files {
+    for stale_path in actual_files.into_values() {
         differences.push(format!(
             "stale generated Kotlin file: {}",
-            target_dir.join(stale).display()
+            stale_path.display()
         ));
     }
 
