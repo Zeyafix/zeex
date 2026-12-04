@@ -1176,3 +1176,206 @@ fn trash_operations_reject_symlink_and_junction_targets_parents_and_payloads() -
 
     Ok(())
 }
+
+fn write_orphan_trash_metadata(
+    root: &StorageRoot,
+    id_str: &str,
+    original_relative_path: &str,
+    original_name: &str,
+    kind: StorageEntryKind,
+    size_bytes: u64,
+) -> Result<(TrashItemId, PathBuf), Box<dyn Error>> {
+    let meta_dir = root.internal_trash_dir().join("meta");
+    let items_dir = root.internal_trash_dir().join("items");
+    fs::create_dir_all(&meta_dir)?;
+    fs::create_dir_all(&items_dir)?;
+
+    let id = TrashItemId::new(id_str)?;
+    let metadata = TrashItemMetadata {
+        id: id.clone(),
+        original_relative_path: original_relative_path.to_owned(),
+        original_name: original_name.to_owned(),
+        kind,
+        size_bytes,
+        deleted_unix_secs: 1_700_000_000,
+        reason: TrashReason::Deleted,
+    };
+    let meta_path = meta_dir.join(format!("{id_str}.json"));
+    fs::write(&meta_path, serde_json::to_vec_pretty(&metadata)?)?;
+    Ok((id, meta_path))
+}
+
+#[test]
+fn pre_move_crash_orphan_metadata_is_reconciled_without_breaking_valid_items_or_original_file()
+-> TestResult {
+    let temp = TempTestDir::create("trash-pre-move-crash")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    write_storage_file(&root, "original.txt", b"untouched-original")?;
+    write_storage_file(&root, "valid.txt", b"really-trashed")?;
+    let valid_item = root.move_to_trash("valid.txt", TrashReason::Deleted)?;
+
+    let (orphan_list_id, orphan_list_meta) = write_orphan_trash_metadata(
+        &root,
+        "trash-0000000000000001-00000001-0000000000000001-00000001",
+        "original.txt",
+        "original.txt",
+        StorageEntryKind::File,
+        18,
+    )?;
+
+    let listed = root.list_trash()?;
+    assert_eq!(listed, vec![valid_item.clone()]);
+    assert!(!orphan_list_meta.exists());
+    assert_eq!(
+        read_storage_file(&root, "original.txt")?,
+        b"untouched-original"
+    );
+    assert!(matches!(
+        root.get_trash_item(&orphan_list_id),
+        Err(ZeexError::NotFound { .. })
+    ));
+
+    let (orphan_restore_id, orphan_restore_meta) = write_orphan_trash_metadata(
+        &root,
+        "trash-0000000000000002-00000002-0000000000000002-00000002",
+        "original.txt",
+        "original.txt",
+        StorageEntryKind::File,
+        18,
+    )?;
+    assert!(matches!(
+        root.restore_from_trash(&orphan_restore_id, None),
+        Err(ZeexError::NotFound { .. })
+    ));
+    assert!(!orphan_restore_meta.exists());
+    assert_eq!(
+        read_storage_file(&root, "original.txt")?,
+        b"untouched-original"
+    );
+
+    let (orphan_get_id, orphan_get_meta) = write_orphan_trash_metadata(
+        &root,
+        "trash-0000000000000003-00000003-0000000000000003-00000003",
+        "original.txt",
+        "original.txt",
+        StorageEntryKind::File,
+        18,
+    )?;
+    assert!(matches!(
+        root.get_trash_item(&orphan_get_id),
+        Err(ZeexError::NotFound { .. })
+    ));
+    assert!(!orphan_get_meta.exists());
+    assert_eq!(
+        read_storage_file(&root, "original.txt")?,
+        b"untouched-original"
+    );
+
+    let restored = root.restore_from_trash(&valid_item.id, None)?;
+    assert!(matches!(restored, RestoreOutcome::Restored { .. }));
+    assert_eq!(read_storage_file(&root, "valid.txt")?, b"really-trashed");
+    assert_trash_empty(&root)?;
+    Ok(())
+}
+
+#[test]
+fn post_move_state_remains_listable_and_restorable_after_reopening_storage_root() -> TestResult {
+    let temp = TempTestDir::create("trash-post-move-restart")?;
+    let (file_item, dir_item) = {
+        let root = StorageRoot::new(temp.path())?;
+        write_storage_file(&root, "photo.bin", b"durable-photo-bytes")?;
+        root.create_directory("archive")?;
+        root.create_directory("archive/sub")?;
+        write_storage_file(&root, "archive/sub/report.txt", b"durable-report")?;
+
+        let file_item = root.move_to_trash("photo.bin", TrashReason::Deleted)?;
+        let dir_item = root.move_to_trash("archive", TrashReason::Deleted)?;
+        (file_item, dir_item)
+    };
+
+    let reopened = StorageRoot::new(temp.path())?;
+    let listed = reopened.list_trash()?;
+    assert_eq!(listed, vec![dir_item.clone(), file_item.clone()]);
+
+    let restored_file = reopened.restore_from_trash(&file_item.id, None)?;
+    assert!(matches!(restored_file, RestoreOutcome::Restored { .. }));
+    assert_eq!(
+        read_storage_file(&reopened, "photo.bin")?,
+        b"durable-photo-bytes"
+    );
+
+    let restored_dir = reopened.restore_from_trash(&dir_item.id, None)?;
+    assert!(matches!(restored_dir, RestoreOutcome::Restored { .. }));
+    assert_eq!(
+        read_storage_file(&reopened, "archive/sub/report.txt")?,
+        b"durable-report"
+    );
+    assert_trash_empty(&reopened)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_permanent_delete_and_interrupted_restore_reconcile_cleanly() -> TestResult {
+    let temp = TempTestDir::create("trash-interrupted-delete-restore")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    write_storage_file(&root, "doomed1.txt", b"d1")?;
+    write_storage_file(&root, "doomed2.txt", b"d2")?;
+    write_storage_file(&root, "doomed3.txt", b"d3")?;
+    write_storage_file(&root, "keeper.txt", b"keep")?;
+
+    let doomed1 = root.move_to_trash("doomed1.txt", TrashReason::Deleted)?;
+    let doomed2 = root.move_to_trash("doomed2.txt", TrashReason::Deleted)?;
+    let doomed3 = root.move_to_trash("doomed3.txt", TrashReason::Deleted)?;
+    let keeper = root.move_to_trash("keeper.txt", TrashReason::Deleted)?;
+
+    let items_dir = root.internal_trash_dir().join("items");
+    let meta_dir = root.internal_trash_dir().join("meta");
+
+    fs::remove_file(items_dir.join(doomed1.id.as_str()))?;
+    root.delete_trash_item_permanently(&doomed1.id)?;
+    assert!(
+        !meta_dir
+            .join(format!("{}.json", doomed1.id.as_str()))
+            .exists()
+    );
+    assert_eq!(root.get_trash_item(&keeper.id)?, keeper);
+
+    fs::remove_file(items_dir.join(doomed2.id.as_str()))?;
+    let listed_after_interrupted_delete = root.list_trash()?;
+    assert_eq!(
+        listed_after_interrupted_delete,
+        vec![keeper.clone(), doomed3.clone()]
+    );
+    assert!(
+        !meta_dir
+            .join(format!("{}.json", doomed2.id.as_str()))
+            .exists()
+    );
+
+    fs::remove_file(items_dir.join(doomed3.id.as_str()))?;
+    let emptied = root.empty_trash()?;
+    assert_eq!(emptied, 1);
+    assert_eq!(count_entries_in_dir(&items_dir)?, 0);
+    assert_eq!(count_entries_in_dir(&meta_dir)?, 0);
+    assert_trash_empty(&root)?;
+
+    write_storage_file(&root, "recovered.txt", b"restored-content")?;
+    let recovered = root.move_to_trash("recovered.txt", TrashReason::Deleted)?;
+    fs::rename(
+        items_dir.join(recovered.id.as_str()),
+        temp.path().join("recovered.txt"),
+    )?;
+    let recovered_meta = meta_dir.join(format!("{}.json", recovered.id.as_str()));
+    assert!(recovered_meta.is_file());
+
+    let reopened = StorageRoot::new(temp.path())?;
+    assert_trash_empty(&reopened)?;
+    assert!(!recovered_meta.exists());
+    assert_eq!(
+        read_storage_file(&reopened, "recovered.txt")?,
+        b"restored-content"
+    );
+    Ok(())
+}

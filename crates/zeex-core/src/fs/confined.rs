@@ -224,7 +224,9 @@ pub(crate) fn ensure_regular_subdir(
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => match parent.create_dir(segment) {
-            Ok(()) => {}
+            Ok(()) => {
+                sync_dir_handle(parent);
+            }
             Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(create_error) => return Err(map_io_error(reported_path, &create_error)),
         },

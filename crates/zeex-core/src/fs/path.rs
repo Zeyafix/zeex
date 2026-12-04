@@ -273,10 +273,12 @@ impl StorageRoot {
             });
         }
         let root_dir = Arc::new(open_root_dir(&canonical_root, &display)?);
-        Ok(Self {
+        let root = Self {
             canonical_root,
             root_dir,
-        })
+        };
+        let _ = root.cleanup_stale_staging();
+        Ok(root)
     }
 
     #[must_use]

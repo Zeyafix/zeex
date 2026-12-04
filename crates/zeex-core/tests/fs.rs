@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeex_core::fs::{
     INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot, validate_entry_name,
 };
-use zeex_core::{StorageEntryKind, ZeexError};
+use zeex_core::{LOCAL_RUNTIME_STATE_FILE_NAME, StorageEntryKind, ZeexError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1210,6 +1210,119 @@ fn rejects_symlink_and_junction_escapes_across_read_list_create_rename_copy_move
     ));
     assert_eq!(count_entries_in_dir(&temp_outside)?, 0);
     assert!(!temp_storage.join("report.txt").exists());
+
+    Ok(())
+}
+
+#[test]
+fn staged_directory_copy_leaves_destination_absent_and_cleans_staging_on_mid_tree_failure()
+-> TestResult {
+    let temp = TempTestDir::create("staged-dir-mid-failure")?;
+    let storage_dir = temp.path().join("storage");
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir_all(&storage_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.txt"), b"outside-secret")?;
+
+    let root = StorageRoot::new(&storage_dir)?;
+    root.create_directory("bundle")?;
+    root.create_directory("bundle/a_data")?;
+    root.create_directory("bundle/b_nested")?;
+    root.create_directory("bundle/z_broken")?;
+
+    let chunked_bytes = vec![0x42_u8; STREAM_COPY_BUFFER_BYTES * 2 + 17];
+    let file_a = root.resolve_non_root("bundle/a_data/large.bin")?;
+    root.atomic_write_bytes(&file_a, &chunked_bytes)?;
+    let file_b = root.resolve_non_root("bundle/b_nested/note.txt")?;
+    root.atomic_write_bytes(&file_b, b"staged-note")?;
+
+    let escape_link = storage_dir.join("bundle").join("z_broken").join("escape");
+    create_escape_dir_link(&escape_link, &outside_dir)?;
+    let _link_guard = RemoveEscapeLinkOnDrop(escape_link);
+
+    assert!(matches!(
+        root.copy_entry("bundle", "bundle_copy"),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!storage_dir.join("bundle_copy").exists());
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(fs::read(file_a.resolved_path())?, chunked_bytes);
+    assert_eq!(fs::read(file_b.resolved_path())?, b"staged-note");
+    assert_eq!(fs::read(outside_dir.join("secret.txt"))?, b"outside-secret");
+
+    root.create_directory("clean_src")?;
+    let clean_file = root.resolve_non_root("clean_src/ok.txt")?;
+    root.atomic_write_bytes(&clean_file, b"ok-payload")?;
+    root.create_directory("existing_dst")?;
+    let existing_file = root.resolve_non_root("existing_dst/keep.txt")?;
+    root.atomic_write_bytes(&existing_file, b"untouched")?;
+
+    assert!(matches!(
+        root.copy_entry("clean_src", "existing_dst"),
+        Err(ZeexError::AlreadyExists { .. })
+    ));
+    assert_eq!(fs::read(existing_file.resolved_path())?, b"untouched");
+    assert!(!storage_dir.join("existing_dst").join("ok.txt").exists());
+    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+
+    Ok(())
+}
+
+#[test]
+fn cleanup_stale_staging_removes_leftover_stage_dirs_preserving_runtime_state_and_temp_files()
+-> TestResult {
+    let temp = TempTestDir::create("stale-staging-cleanup")?;
+    let storage_dir = temp.path().join("storage");
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir_all(&storage_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.txt"), b"outside-secret")?;
+
+    fs::create_dir_all(storage_dir.join("docs"))?;
+    fs::write(storage_dir.join("docs").join("keep.txt"), b"user-data")?;
+
+    let temp_dir = storage_dir.join(INTERNAL_TEMP_DIR_NAME);
+    let stale_one = temp_dir.join("stage-999999-111-0").join("nested");
+    let stale_two = temp_dir.join("stage-999999-222-1").join("empty");
+    fs::create_dir_all(&stale_one)?;
+    fs::create_dir_all(&stale_two)?;
+    fs::write(stale_one.join("partial.bin"), b"incomplete-tree")?;
+
+    let runtime_state_path = temp_dir.join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    let runtime_state_bytes = b"{\"schemaVersion\":1}";
+    fs::write(&runtime_state_path, runtime_state_bytes)?;
+
+    let active_temp_file = temp_dir.join("atomic-999999-333-0.tmp");
+    fs::write(&active_temp_file, b"in-flight-file")?;
+
+    let root = StorageRoot::new(&storage_dir)?;
+    assert!(!temp_dir.join("stage-999999-111-0").exists());
+    assert!(!temp_dir.join("stage-999999-222-1").exists());
+    assert_eq!(fs::read(&runtime_state_path)?, runtime_state_bytes);
+    assert_eq!(fs::read(&active_temp_file)?, b"in-flight-file");
+    assert_eq!(
+        fs::read(storage_dir.join("docs").join("keep.txt"))?,
+        b"user-data"
+    );
+
+    let stale_three = temp_dir.join("stage-888888-444-2").join("deep");
+    fs::create_dir_all(&stale_three)?;
+    fs::write(stale_three.join("leftover.txt"), b"after-crash")?;
+
+    let removed = root.cleanup_stale_staging()?;
+    assert_eq!(removed, 1);
+    assert!(!temp_dir.join("stage-888888-444-2").exists());
+    assert_eq!(fs::read(&runtime_state_path)?, runtime_state_bytes);
+    assert_eq!(fs::read(&active_temp_file)?, b"in-flight-file");
+
+    let tampered_stage = temp_dir.join("stage-tampered");
+    create_escape_dir_link(&tampered_stage, &outside_dir)?;
+    let _tampered_guard = RemoveEscapeLinkOnDrop(tampered_stage);
+    assert!(matches!(
+        root.cleanup_stale_staging(),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(fs::read(outside_dir.join("secret.txt"))?, b"outside-secret");
 
     Ok(())
 }
