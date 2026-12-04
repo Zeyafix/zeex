@@ -65,10 +65,10 @@
     {
       "type": "object",
       "properties": {
-        "entryKinds": {
+        "entries": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/StorageEntryKind"
+            "$ref": "#/$defs/StorageEntryMetadata"
           }
         },
         "path": {
@@ -90,27 +90,307 @@
         "sessionId",
         "tabId",
         "path",
-        "entryKinds"
+        "entries"
       ]
     },
     {
       "type": "object",
       "properties": {
-        "resolution": {
-          "$ref": "#/$defs/ConflictResolution"
+        "entry": {
+          "$ref": "#/$defs/StorageEntryMetadata"
         },
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
         "type": {
           "type": "string",
-          "const": "conflict_resolved"
+          "const": "entry_created"
         }
       },
       "required": [
         "type",
         "sessionId",
-        "resolution"
+        "entry"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/StorageEntryMetadata"
+        },
+        "fromPath": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "entry_renamed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "fromPath",
+        "entry"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "clipboard": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionClipboard"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "clipboard_updated"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "appliedToAllPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TransferEntryOutcome"
+          }
+        },
+        "operation": {
+          "$ref": "#/$defs/ConflictOperation"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "transfer_completed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "operation",
+        "entries"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrashItemMetadata"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "trash_items_moved"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "items"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrashItemMetadata"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "trash_listed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "items"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "appliedToAllPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RestoreEntryOutcome"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "trash_restored"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "entries"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "itemId": {
+          "$ref": "#/$defs/TrashItemId"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "trash_item_deleted_permanently"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "itemId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "removedCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "trash_emptied"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "removedCount"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "completedCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "conflictId": {
+          "type": "string"
+        },
+        "prompt": {
+          "$ref": "#/$defs/ConflictPrompt"
+        },
+        "remainingItems": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "conflict_required"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "conflictId",
+        "prompt",
+        "completedCount",
+        "remainingItems"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "cancelledItems": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "completedCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "conflictId": {
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/ConflictOperation"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "conflict_cancelled"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "conflictId",
+        "operation",
+        "completedCount",
+        "cancelledItems"
       ]
     },
     {
@@ -161,6 +441,21 @@
     }
   ],
   "$defs": {
+    "ClipboardMode": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "cut"
+      ]
+    },
+    "ConflictOperation": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "move",
+        "restore"
+      ]
+    },
     "ConflictPolicy": {
       "type": "string",
       "enum": [
@@ -169,19 +464,45 @@
         "rename"
       ]
     },
-    "ConflictResolution": {
+    "ConflictPrompt": {
       "type": "object",
       "properties": {
-        "applyToAll": {
-          "type": "boolean"
+        "destinationRelativePath": {
+          "type": "string"
         },
-        "policy": {
-          "$ref": "#/$defs/ConflictPolicy"
+        "existingKind": {
+          "$ref": "#/$defs/StorageEntryKind"
+        },
+        "operation": {
+          "$ref": "#/$defs/ConflictOperation"
+        },
+        "sourceKind": {
+          "$ref": "#/$defs/StorageEntryKind"
+        },
+        "sourceRelativePath": {
+          "type": "string"
+        },
+        "suggestedRenameRelativePath": {
+          "type": "string"
+        },
+        "trashItemId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrashItemId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
-        "policy",
-        "applyToAll"
+        "operation",
+        "sourceRelativePath",
+        "destinationRelativePath",
+        "sourceKind",
+        "existingKind",
+        "suggestedRenameRelativePath"
       ]
     },
     "ContextAction": {
@@ -226,6 +547,76 @@
         "patch"
       ]
     },
+    "CopyReport": {
+      "type": "object",
+      "properties": {
+        "bytesCopied": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "destinationRelativePath": {
+          "type": "string"
+        },
+        "directoriesCreated": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "filesCopied": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sourceRelativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sourceRelativePath",
+        "destinationRelativePath",
+        "filesCopied",
+        "directoriesCreated",
+        "bytesCopied"
+      ]
+    },
+    "MoveReport": {
+      "type": "object",
+      "properties": {
+        "bytesMoved": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "destinationRelativePath": {
+          "type": "string"
+        },
+        "directoriesCreated": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "filesMoved": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sourceRelativePath": {
+          "type": "string"
+        },
+        "usedStreamingFallback": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sourceRelativePath",
+        "destinationRelativePath",
+        "usedStreamingFallback",
+        "filesMoved",
+        "directoriesCreated",
+        "bytesMoved"
+      ]
+    },
     "PcAccessTransportSettings": {
       "type": "object",
       "properties": {
@@ -260,6 +651,88 @@
         "autoResetHttpToTlsOnNetworkChange"
       ]
     },
+    "RestoreEntryOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "appliedPolicy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConflictPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "item": {
+              "$ref": "#/$defs/TrashItemMetadata"
+            },
+            "overwrittenTrashItemId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TrashItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "restoredRelativePath": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "restored"
+            }
+          },
+          "required": [
+            "status",
+            "item",
+            "restoredRelativePath"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "existingRelativePath": {
+              "type": "string"
+            },
+            "item": {
+              "$ref": "#/$defs/TrashItemMetadata"
+            },
+            "status": {
+              "type": "string",
+              "const": "skipped"
+            }
+          },
+          "required": [
+            "status",
+            "item",
+            "existingRelativePath"
+          ]
+        }
+      ]
+    },
+    "SessionClipboard": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mode": {
+          "$ref": "#/$defs/ClipboardMode"
+        }
+      },
+      "required": [
+        "mode",
+        "entries"
+      ]
+    },
     "SessionId": {
       "type": "string"
     },
@@ -271,14 +744,198 @@
         "symlink"
       ]
     },
+    "StorageEntryMetadata": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/StorageEntryKind"
+        },
+        "modifiedUnixSecs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "readonly": {
+          "type": "boolean"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "relativePath",
+        "kind",
+        "sizeBytes",
+        "readonly"
+      ]
+    },
     "TabId": {
       "type": "string"
+    },
+    "TransferEntryOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "appliedPolicy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConflictPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "overwrittenTrashItemId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TrashItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "report": {
+              "$ref": "#/$defs/CopyReport"
+            },
+            "status": {
+              "type": "string",
+              "const": "copied"
+            }
+          },
+          "required": [
+            "status",
+            "report"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "appliedPolicy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConflictPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "overwrittenTrashItemId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TrashItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "report": {
+              "$ref": "#/$defs/MoveReport"
+            },
+            "status": {
+              "type": "string",
+              "const": "moved"
+            }
+          },
+          "required": [
+            "status",
+            "report"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "destinationRelativePath": {
+              "type": "string"
+            },
+            "sourceRelativePath": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "skipped"
+            }
+          },
+          "required": [
+            "status",
+            "sourceRelativePath",
+            "destinationRelativePath"
+          ]
+        }
+      ]
     },
     "TransportSecurityMode": {
       "type": "string",
       "enum": [
         "tls",
         "http_trusted_network"
+      ]
+    },
+    "TrashItemId": {
+      "type": "string"
+    },
+    "TrashItemMetadata": {
+      "type": "object",
+      "properties": {
+        "deletedUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "$ref": "#/$defs/TrashItemId"
+        },
+        "kind": {
+          "$ref": "#/$defs/StorageEntryKind"
+        },
+        "originalName": {
+          "type": "string"
+        },
+        "originalRelativePath": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/TrashReason"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "originalRelativePath",
+        "originalName",
+        "kind",
+        "sizeBytes",
+        "deletedUnixSecs",
+        "reason"
+      ]
+    },
+    "TrashReason": {
+      "type": "string",
+      "enum": [
+        "deleted",
+        "overwritten_by_copy",
+        "overwritten_by_move",
+        "overwritten_by_restore"
       ]
     },
     "ZeexError": {

@@ -5,17 +5,30 @@
     "patch": 0
   },
   "schemas": [
+    "clipboard-mode.schema.json",
+    "conflict-operation.schema.json",
     "conflict-policy.schema.json",
+    "conflict-prompt.schema.json",
     "conflict-resolution.schema.json",
     "context-action.schema.json",
     "contract-version.schema.json",
+    "copy-report.schema.json",
     "core-command.schema.json",
     "core-event.schema.json",
+    "move-report.schema.json",
     "pc-access-transport-settings.schema.json",
+    "restore-entry-outcome.schema.json",
+    "restore-outcome.schema.json",
+    "session-clipboard.schema.json",
     "session-id.schema.json",
     "storage-entry-kind.schema.json",
+    "storage-entry-metadata.schema.json",
     "tab-id.schema.json",
+    "transfer-entry-outcome.schema.json",
     "transport-security-mode.schema.json",
+    "trash-item-id.schema.json",
+    "trash-item-metadata.schema.json",
+    "trash-reason.schema.json",
     "zeex-error.schema.json"
   ]
 }

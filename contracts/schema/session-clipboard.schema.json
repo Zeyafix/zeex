@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionClipboard",
+  "type": "object",
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "mode": {
+      "$ref": "#/$defs/ClipboardMode"
+    }
+  },
+  "required": [
+    "mode",
+    "entries"
+  ],
+  "$defs": {
+    "ClipboardMode": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "cut"
+      ]
+    }
+  }
+}

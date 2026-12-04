@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RestoreEntryOutcome",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "appliedPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "item": {
+          "$ref": "#/$defs/TrashItemMetadata"
+        },
+        "overwrittenTrashItemId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrashItemId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "restoredRelativePath": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "const": "restored"
+        }
+      },
+      "required": [
+        "status",
+        "item",
+        "restoredRelativePath"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "existingRelativePath": {
+          "type": "string"
+        },
+        "item": {
+          "$ref": "#/$defs/TrashItemMetadata"
+        },
+        "status": {
+          "type": "string",
+          "const": "skipped"
+        }
+      },
+      "required": [
+        "status",
+        "item",
+        "existingRelativePath"
+      ]
+    }
+  ],
+  "$defs": {
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "overwrite",
+        "skip",
+        "rename"
+      ]
+    },
+    "StorageEntryKind": {
+      "type": "string",
+      "enum": [
+        "file",
+        "directory",
+        "symlink"
+      ]
+    },
+    "TrashItemId": {
+      "type": "string"
+    },
+    "TrashItemMetadata": {
+      "type": "object",
+      "properties": {
+        "deletedUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "$ref": "#/$defs/TrashItemId"
+        },
+        "kind": {
+          "$ref": "#/$defs/StorageEntryKind"
+        },
+        "originalName": {
+          "type": "string"
+        },
+        "originalRelativePath": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/TrashReason"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "originalRelativePath",
+        "originalName",
+        "kind",
+        "sizeBytes",
+        "deletedUnixSecs",
+        "reason"
+      ]
+    },
+    "TrashReason": {
+      "type": "string",
+      "enum": [
+        "deleted",
+        "overwritten_by_copy",
+        "overwritten_by_move",
+        "overwritten_by_restore"
+      ]
+    }
+  }
+}

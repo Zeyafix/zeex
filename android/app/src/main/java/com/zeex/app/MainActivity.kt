@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.zeex.core.uniffi.ZeexCoreRuntime
 import com.zeex.core.uniffi.contractVersion
 import com.zeex.core.uniffi.contracts.ContractVersion
 import com.zeex.core.uniffi.contracts.CoreCommand
@@ -35,10 +36,9 @@ import com.zeex.core.uniffi.contracts.CoreEvent
 import com.zeex.core.uniffi.contracts.PcAccessTransportSettings
 import com.zeex.core.uniffi.contracts.TabId
 import com.zeex.core.uniffi.defaultPcAccessTransportSettings
-import com.zeex.core.uniffi.dispatchCoreCommand
 
 private const val ANDROID_SESSION_ID = "android-main"
-private const val DEFAULT_ROOT_PATH = "/"
+private const val DEFAULT_ROOT_PATH = ""
 
 private val ZeExLightColors =
     lightColorScheme(
@@ -71,9 +71,9 @@ private fun loadNativeCoreSummary(): NativeCoreSummary =
         transport = defaultPcAccessTransportSettings(),
     )
 
-private fun openSeedTab(): TabId? {
+private fun openRuntimeTab(runtime: ZeexCoreRuntime): TabId? {
     val event =
-        dispatchCoreCommand(
+        runtime.execute(
             CoreCommand.OpenTab(
                 sessionId = ANDROID_SESSION_ID,
                 path = DEFAULT_ROOT_PATH,
@@ -82,9 +82,12 @@ private fun openSeedTab(): TabId? {
     return if (event is CoreEvent.TabOpened) event.tabId else null
 }
 
-private fun closeSeedTab(tabId: TabId): Boolean {
+private fun closeRuntimeTab(
+    runtime: ZeexCoreRuntime,
+    tabId: TabId,
+): Boolean {
     val event =
-        dispatchCoreCommand(
+        runtime.execute(
             CoreCommand.CloseTab(
                 sessionId = ANDROID_SESSION_ID,
                 tabId = tabId,
@@ -94,20 +97,38 @@ private fun closeSeedTab(tabId: TabId): Boolean {
 }
 
 class MainActivity : ComponentActivity() {
+    private var coreRuntime: ZeexCoreRuntime? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val summary = loadNativeCoreSummary()
+        val runtime = ZeexCoreRuntime.open(filesDir.absolutePath)
+        coreRuntime = runtime
         setContent {
             val colors = if (isSystemInDarkTheme()) ZeExDarkColors else ZeExLightColors
             MaterialTheme(colorScheme = colors) {
-                ZeExSeedScreen(summary = summary)
+                ZeExSeedScreen(
+                    summary = summary,
+                    onOpenTabCommand = { openRuntimeTab(runtime) },
+                    onCloseTabCommand = { tabId -> closeRuntimeTab(runtime, tabId) },
+                )
             }
         }
+    }
+
+    override fun onDestroy() {
+        coreRuntime?.close()
+        coreRuntime = null
+        super.onDestroy()
     }
 }
 
 @Composable
-private fun ZeExSeedScreen(summary: NativeCoreSummary) {
+private fun ZeExSeedScreen(
+    summary: NativeCoreSummary,
+    onOpenTabCommand: () -> TabId?,
+    onCloseTabCommand: (TabId) -> Boolean,
+) {
     var activeTabId by remember { mutableStateOf<TabId?>(null) }
     val versionLabel = "${summary.version.major}.${summary.version.minor}.${summary.version.patch}"
     val transportLabel =
@@ -151,10 +172,10 @@ private fun ZeExSeedScreen(summary: NativeCoreSummary) {
             )
             ZeExSeedActions(
                 activeTabId = activeTabId,
-                onOpenTab = { activeTabId = openSeedTab() },
+                onOpenTab = { activeTabId = onOpenTabCommand() },
                 onCloseTab = {
                     val currentTabId = activeTabId
-                    if (currentTabId != null && closeSeedTab(currentTabId)) {
+                    if (currentTabId != null && onCloseTabCommand(currentTabId)) {
                         activeTabId = null
                     }
                 },

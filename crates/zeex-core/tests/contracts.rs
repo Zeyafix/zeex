@@ -173,17 +173,12 @@ fn seed_commands_support_reversible_tab_and_transport_transitions() -> TestResul
         policy: ConflictPolicy::Rename,
         apply_to_all: true,
     };
-    let resolved = execute_seed_command(CoreCommand::ResolveConflict {
-        session_id: session_id.clone(),
+    let rejected = execute_seed_command(CoreCommand::ResolveConflict {
+        session_id,
+        conflict_id: String::from("conflict-1"),
         resolution,
-    })?;
-    assert_eq!(
-        resolved,
-        CoreEvent::ConflictResolved {
-            session_id,
-            resolution,
-        }
-    );
+    });
+    assert!(matches!(rejected, Err(ZeexError::Internal { .. })));
     Ok(())
 }
 

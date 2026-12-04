@@ -12,6 +12,12 @@ use crate::contracts::{
     PcAccessTransportSettings, SessionId, StorageEntryKind, TabId, TransportSecurityMode,
     ZeexError,
 };
+use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
+use crate::session::{ClipboardMode, SessionClipboard};
+use crate::trash::{
+    ConflictOperation, ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, TransferEntryOutcome,
+    TrashItemId, TrashItemMetadata, TrashReason,
+};
 
 pub const TYPESCRIPT_CONTRACTS_REL_DIR: &str = "web/src/contracts";
 pub const JSON_SCHEMA_REL_DIR: &str = "contracts/schema";
@@ -103,9 +109,22 @@ pub fn render_typescript_files() -> Result<BTreeMap<String, String>, ContractExp
     export_ts_type::<ContractVersion>(&config, "ContractVersion.ts", &mut files)?;
     export_ts_type::<SessionId>(&config, "SessionId.ts", &mut files)?;
     export_ts_type::<TabId>(&config, "TabId.ts", &mut files)?;
+    export_ts_type::<TrashItemId>(&config, "TrashItemId.ts", &mut files)?;
     export_ts_type::<StorageEntryKind>(&config, "StorageEntryKind.ts", &mut files)?;
+    export_ts_type::<StorageEntryMetadata>(&config, "StorageEntryMetadata.ts", &mut files)?;
+    export_ts_type::<CopyReport>(&config, "CopyReport.ts", &mut files)?;
+    export_ts_type::<MoveReport>(&config, "MoveReport.ts", &mut files)?;
+    export_ts_type::<ClipboardMode>(&config, "ClipboardMode.ts", &mut files)?;
+    export_ts_type::<SessionClipboard>(&config, "SessionClipboard.ts", &mut files)?;
+    export_ts_type::<TrashReason>(&config, "TrashReason.ts", &mut files)?;
+    export_ts_type::<TrashItemMetadata>(&config, "TrashItemMetadata.ts", &mut files)?;
+    export_ts_type::<ConflictOperation>(&config, "ConflictOperation.ts", &mut files)?;
     export_ts_type::<ConflictPolicy>(&config, "ConflictPolicy.ts", &mut files)?;
     export_ts_type::<ConflictResolution>(&config, "ConflictResolution.ts", &mut files)?;
+    export_ts_type::<ConflictPrompt>(&config, "ConflictPrompt.ts", &mut files)?;
+    export_ts_type::<TransferEntryOutcome>(&config, "TransferEntryOutcome.ts", &mut files)?;
+    export_ts_type::<RestoreEntryOutcome>(&config, "RestoreEntryOutcome.ts", &mut files)?;
+    export_ts_type::<RestoreOutcome>(&config, "RestoreOutcome.ts", &mut files)?;
     export_ts_type::<TransportSecurityMode>(&config, "TransportSecurityMode.ts", &mut files)?;
     export_ts_type::<PcAccessTransportSettings>(
         &config,
@@ -137,9 +156,22 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<ContractVersion>("contract-version.schema.json", &mut files)?;
     export_json_schema::<SessionId>("session-id.schema.json", &mut files)?;
     export_json_schema::<TabId>("tab-id.schema.json", &mut files)?;
+    export_json_schema::<TrashItemId>("trash-item-id.schema.json", &mut files)?;
     export_json_schema::<StorageEntryKind>("storage-entry-kind.schema.json", &mut files)?;
+    export_json_schema::<StorageEntryMetadata>("storage-entry-metadata.schema.json", &mut files)?;
+    export_json_schema::<CopyReport>("copy-report.schema.json", &mut files)?;
+    export_json_schema::<MoveReport>("move-report.schema.json", &mut files)?;
+    export_json_schema::<ClipboardMode>("clipboard-mode.schema.json", &mut files)?;
+    export_json_schema::<SessionClipboard>("session-clipboard.schema.json", &mut files)?;
+    export_json_schema::<TrashReason>("trash-reason.schema.json", &mut files)?;
+    export_json_schema::<TrashItemMetadata>("trash-item-metadata.schema.json", &mut files)?;
+    export_json_schema::<ConflictOperation>("conflict-operation.schema.json", &mut files)?;
     export_json_schema::<ConflictPolicy>("conflict-policy.schema.json", &mut files)?;
     export_json_schema::<ConflictResolution>("conflict-resolution.schema.json", &mut files)?;
+    export_json_schema::<ConflictPrompt>("conflict-prompt.schema.json", &mut files)?;
+    export_json_schema::<TransferEntryOutcome>("transfer-entry-outcome.schema.json", &mut files)?;
+    export_json_schema::<RestoreEntryOutcome>("restore-entry-outcome.schema.json", &mut files)?;
+    export_json_schema::<RestoreOutcome>("restore-outcome.schema.json", &mut files)?;
     export_json_schema::<TransportSecurityMode>("transport-security-mode.schema.json", &mut files)?;
     export_json_schema::<PcAccessTransportSettings>(
         "pc-access-transport-settings.schema.json",

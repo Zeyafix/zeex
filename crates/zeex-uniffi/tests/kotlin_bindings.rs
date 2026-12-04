@@ -13,9 +13,10 @@ use zeex_uniffi::bindgen::{
     render_kotlin_bindings, sanitize_kotlin_source, write_kotlin_bindings,
 };
 use zeex_uniffi::{
-    ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
-    PcAccessTransportSettings, SessionId, StorageEntryKind, TabId, TransportSecurityMode,
-    ZeexError, contract_version, default_pc_access_transport_settings, dispatch_core_command,
+    ConflictOperation, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
+    CoreCommand, CoreEvent, PcAccessTransportSettings, SessionId, StorageEntryKind, TabId,
+    TransferEntryOutcome, TransportSecurityMode, ZeexCoreRuntime, ZeexError, contract_version,
+    default_pc_access_transport_settings, dispatch_core_command,
     validate_pc_access_transport_settings,
 };
 
@@ -148,6 +149,81 @@ fn uniffi_entrypoints_mirror_core_behavior() -> TestResult {
 }
 
 #[test]
+fn uniffi_core_runtime_executes_conflict_aware_copy_trash_and_restore() -> TestResult {
+    let root = default_repo_root();
+    let temp = TempTestDir::create(&root, "zeex-uniffi-runtime")?;
+    let storage_root = temp.path().to_string_lossy().into_owned();
+    let runtime = ZeexCoreRuntime::open(storage_root)?;
+    let session_id = SessionId::new("android-ffi")?;
+
+    runtime.execute(CoreCommand::CreateDirectory {
+        session_id: session_id.clone(),
+        path: String::from("src"),
+    })?;
+    runtime.execute(CoreCommand::CreateDirectory {
+        session_id: session_id.clone(),
+        path: String::from("dst"),
+    })?;
+    fs::write(temp.path().join("src").join("doc.txt"), b"v2-from-android")?;
+    fs::write(temp.path().join("dst").join("doc.txt"), b"v1-original")?;
+
+    let paused = runtime.execute(CoreCommand::CopyEntries {
+        session_id: session_id.clone(),
+        sources: vec![String::from("src/doc.txt")],
+        destination_dir: String::from("dst"),
+        conflict_resolution: None,
+    })?;
+    let CoreEvent::ConflictRequired {
+        conflict_id,
+        prompt,
+        ..
+    } = paused
+    else {
+        return Err("expected ConflictRequired from ZeexCoreRuntime".into());
+    };
+    assert_eq!(prompt.operation, ConflictOperation::Copy);
+    assert_eq!(prompt.destination_relative_path, "dst/doc.txt");
+
+    let resolved = runtime.execute(CoreCommand::ResolveConflict {
+        session_id: session_id.clone(),
+        conflict_id,
+        resolution: ConflictResolution {
+            policy: ConflictPolicy::Overwrite,
+            apply_to_all: false,
+        },
+    })?;
+    let CoreEvent::TransferCompleted { entries, .. } = resolved else {
+        return Err("expected TransferCompleted after ResolveConflict".into());
+    };
+    let Some(TransferEntryOutcome::Copied {
+        overwritten_trash_item_id: Some(replaced_id),
+        ..
+    }) = entries.first()
+    else {
+        return Err("expected Copied outcome with overwritten trash id".into());
+    };
+    assert_eq!(
+        fs::read(temp.path().join("dst").join("doc.txt"))?,
+        b"v2-from-android"
+    );
+
+    let restored = runtime.execute(CoreCommand::RestoreFromTrash {
+        session_id,
+        item_ids: vec![replaced_id.clone()],
+        conflict_resolution: Some(ConflictResolution {
+            policy: ConflictPolicy::Overwrite,
+            apply_to_all: false,
+        }),
+    })?;
+    assert!(matches!(restored, CoreEvent::TrashRestored { .. }));
+    assert_eq!(
+        fs::read(temp.path().join("dst").join("doc.txt"))?,
+        b"v1-original"
+    );
+    Ok(())
+}
+
+#[test]
 fn kotlin_sanitizer_strips_comments_and_keeps_string_literals() -> TestResult {
     let sample = concat!(
         "// header comment\n",
@@ -199,6 +275,7 @@ fn generated_kotlin_bindings_reflect_authoritative_core_contracts() -> TestResul
     assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.ContractVersion"));
     assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.CoreCommand"));
     assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.CoreEvent"));
+    assert!(uniffi_kt.contains("open class ZeexCoreRuntime"));
     assert!(!uniffi_kt.contains("data class ContractVersion"));
     assert!(!uniffi_kt.contains("sealed class CoreCommand"));
     Ok(())

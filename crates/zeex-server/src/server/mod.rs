@@ -3,9 +3,10 @@ mod listener;
 mod router;
 
 use std::fmt;
+use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustls_pki_types::CertificateDer;
@@ -13,7 +14,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 use tokio_rustls::TlsAcceptor;
-use zeex_core::{PcAccessTransportSettings, TransportSecurityMode};
+use zeex_core::{CoreRuntime, PcAccessTransportSettings, TransportSecurityMode, ZeexError};
 
 use crate::auth::{AuthError, PcAuthManager, PcSessionSummary};
 use crate::server::guard::current_unix_secs;
@@ -33,6 +34,16 @@ pub enum ServerError {
 
     #[error(transparent)]
     Auth(#[from] AuthError),
+
+    #[error(transparent)]
+    Core(#[from] ZeexError),
+
+    #[error("failed to initialize storage directory at {path}: {source}")]
+    StorageDirInit {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 
     #[error("failed to bind PC access listener on {addr}: {source}")]
     Bind {
@@ -136,6 +147,7 @@ impl PcAccessCoordinator {
 
 pub struct PcAccessServer {
     coordinator: Arc<RwLock<PcAccessCoordinator>>,
+    runtime: Arc<RwLock<CoreRuntime>>,
     listener: Mutex<Option<RunningListener>>,
 }
 
@@ -149,16 +161,31 @@ impl fmt::Debug for PcAccessServer {
 
 impl PcAccessServer {
     #[must_use]
-    pub fn new(coordinator: PcAccessCoordinator) -> Self {
+    pub fn new(coordinator: PcAccessCoordinator, runtime: CoreRuntime) -> Self {
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
+            runtime: Arc::new(RwLock::new(runtime)),
             listener: Mutex::new(None),
         }
     }
 
     pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Result<Self, ServerError> {
+        let state_dir_path = state_dir.into();
+        let storage_root = state_dir_path.join("storage");
+        fs::create_dir_all(&storage_root).map_err(|source| ServerError::StorageDirInit {
+            path: storage_root.clone(),
+            source,
+        })?;
+        Self::with_state_and_storage_dir(state_dir_path, storage_root)
+    }
+
+    pub fn with_state_and_storage_dir(
+        state_dir: impl Into<PathBuf>,
+        storage_root: impl AsRef<Path>,
+    ) -> Result<Self, ServerError> {
         let coordinator = PcAccessCoordinator::with_state_dir(state_dir)?;
-        Ok(Self::new(coordinator))
+        let runtime = CoreRuntime::open(storage_root)?;
+        Ok(Self::new(coordinator, runtime))
     }
 
     #[must_use]
@@ -234,6 +261,16 @@ impl PcAccessServer {
     pub async fn with_auth_mut<R>(&self, f: impl FnOnce(&mut PcAuthManager) -> R) -> R {
         let mut coordinator = self.coordinator.write().await;
         f(coordinator.auth_mut())
+    }
+
+    pub async fn with_runtime<R>(&self, f: impl FnOnce(&CoreRuntime) -> R) -> R {
+        let runtime = self.runtime.read().await;
+        f(&runtime)
+    }
+
+    pub async fn with_runtime_mut<R>(&self, f: impl FnOnce(&mut CoreRuntime) -> R) -> R {
+        let mut runtime = self.runtime.write().await;
+        f(&mut runtime)
     }
 
     pub async fn enable(
@@ -512,6 +549,7 @@ impl PcAccessServer {
             .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
         let router = build_router(AppState {
             coordinator: Arc::clone(&self.coordinator),
+            runtime: Arc::clone(&self.runtime),
         });
         let config = LiveTransportConfig {
             generation: 1,

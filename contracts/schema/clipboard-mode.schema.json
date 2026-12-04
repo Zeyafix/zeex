@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ClipboardMode",
+  "type": "string",
+  "enum": [
+    "copy",
+    "cut"
+  ]
+}
