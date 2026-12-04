@@ -40,11 +40,11 @@ pub use session::{
 pub use text::{
     BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
     DEFAULT_MAX_UNDO_MEMORY_BYTES, DEFAULT_TEXT_WINDOW_BYTES, LineEndingStyle,
-    MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, ReadOnlyTextDocument, TextBufferLimits, TextDocument,
-    TextEditorBuffer, TextEditorSnapshot, TextError, TextOpenOptions, TextOpenOutcome,
-    TextRevision, TextSaveMode, TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM,
-    is_txt_file_name, open_text_document, open_text_document_with_options, read_text_window,
-    save_text_document,
+    MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, OpenedTextDocument, ReadOnlyTextDocument,
+    TextBufferLimits, TextDocument, TextDocumentSaveMode, TextEditorBuffer, TextEditorSnapshot,
+    TextError, TextOpenOptions, TextOpenOutcome, TextRevision, TextSaveMode, TextSaveReport,
+    TextSaveRequest, TextWindow, UTF8_BOM, is_txt_file_name, open_text_document,
+    open_text_document_with_options, read_text_window, save_text_document,
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,

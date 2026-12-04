@@ -129,7 +129,11 @@ const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
     match error {
         ZeexError::InvalidIdentifier { .. }
         | ZeexError::InvalidPath { .. }
-        | ZeexError::UnsupportedAction { .. } => StatusCode::BAD_REQUEST,
+        | ZeexError::UnsupportedAction { .. }
+        | ZeexError::InvalidTextWindow { .. } => StatusCode::BAD_REQUEST,
+        ZeexError::UnsupportedTextExtension { .. }
+        | ZeexError::BinaryTextFile { .. }
+        | ZeexError::InvalidTextEncoding { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         ZeexError::NotFound { .. } => StatusCode::NOT_FOUND,
         ZeexError::AlreadyExists { .. } | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
         ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {

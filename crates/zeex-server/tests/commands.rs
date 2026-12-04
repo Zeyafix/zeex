@@ -16,8 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeex_core::{
-    ClipboardMode, ConflictOperation, ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent,
-    SessionId, TransferEntryOutcome, TransportSecurityMode,
+    ClipboardMode, ConflictActualState, ConflictOperation, ConflictPolicy, ConflictResolution,
+    CoreCommand, CoreEvent, LineEndingStyle, OpenedTextDocument, SessionId, TextDocumentSaveMode,
+    TransferEntryOutcome, TransportSecurityMode, UTF8_BOM, ZeexError,
 };
 use zeex_server::api::ApiEnvelope;
 use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
@@ -158,6 +159,23 @@ impl LiveCommandClient {
         let envelope: ApiEnvelope<CoreEvent> = serde_json::from_str(&body)?;
         Ok(envelope.data)
     }
+
+    async fn execute_error(
+        &self,
+        command: &CoreCommand,
+        expected_status: u16,
+    ) -> Result<ZeexError, Box<dyn Error>> {
+        let (status, body) = post_command_https(
+            self.addr,
+            Arc::clone(&self.client_config),
+            Some(&self.bearer_token),
+            command,
+        )
+        .await?;
+        assert_eq!(status, expected_status);
+        let envelope: ApiEnvelope<ZeexError> = serde_json::from_str(&body)?;
+        Ok(envelope.data)
+    }
 }
 
 async fn setup_live_server(
@@ -293,6 +311,219 @@ async fn live_https_commands_endpoint_executes_conflict_aware_copy_paste_trash_a
         b"v1-disk"
     );
 
+    let _ = server.disable().await;
+    Ok(())
+}
+
+async fn verify_https_text_conflict_and_guards(
+    client: &LiveCommandClient,
+    session_id: &SessionId,
+    document_id: &str,
+    note_path: &Path,
+) -> TestResult {
+    fs::write(note_path, b"external-disk-edit\r\n")?;
+    let _ = client
+        .execute(&CoreCommand::UpdateTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.to_owned(),
+            content: String::from("pc-resolved\n"),
+        })
+        .await?;
+    let conflict = client
+        .execute(&CoreCommand::SaveTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.to_owned(),
+            mode: TextDocumentSaveMode::StrictRevision,
+        })
+        .await?;
+    assert!(matches!(
+        conflict,
+        CoreEvent::TextDocumentExternalConflict {
+            actual_state: ConflictActualState::Modified { .. },
+            ..
+        }
+    ));
+    assert_eq!(fs::read(note_path)?, b"external-disk-edit\r\n");
+
+    let forced = client
+        .execute(&CoreCommand::SaveTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.to_owned(),
+            mode: TextDocumentSaveMode::ForceOverwrite,
+        })
+        .await?;
+    assert!(matches!(forced, CoreEvent::TextDocumentSaved { .. }));
+
+    let mut expected_forced = Vec::from(UTF8_BOM);
+    expected_forced.extend_from_slice(b"pc-resolved\r\n");
+    assert_eq!(fs::read(note_path)?, expected_forced);
+
+    let wrong_session = SessionId::new("other-pc-tab")?;
+    let denied = client
+        .execute_error(
+            &CoreCommand::UpdateTextDocument {
+                session_id: wrong_session,
+                document_id: document_id.to_owned(),
+                content: String::from("forbidden\n"),
+            },
+            403,
+        )
+        .await?;
+    assert!(matches!(denied, ZeexError::PermissionDenied { .. }));
+
+    let closed = client
+        .execute(&CoreCommand::CloseTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.to_owned(),
+        })
+        .await?;
+    assert!(matches!(closed, CoreEvent::TextDocumentClosed { .. }));
+
+    let missing = client
+        .execute_error(
+            &CoreCommand::UndoTextDocument {
+                session_id: session_id.clone(),
+                document_id: document_id.to_owned(),
+            },
+            404,
+        )
+        .await?;
+    assert!(matches!(missing, ZeexError::NotFound { .. }));
+    Ok(())
+}
+
+async fn verify_https_text_validation_errors(
+    client: &LiveCommandClient,
+    session_id: &SessionId,
+) -> TestResult {
+    let binary_err = client
+        .execute_error(
+            &CoreCommand::OpenTextDocument {
+                session_id: session_id.clone(),
+                path: String::from("binary.txt"),
+                max_editable_bytes: None,
+                window_bytes: None,
+            },
+            422,
+        )
+        .await?;
+    assert!(matches!(binary_err, ZeexError::BinaryTextFile { .. }));
+
+    let invalid_window_err = client
+        .execute_error(
+            &CoreCommand::ReadTextWindow {
+                session_id: session_id.clone(),
+                path: String::from("pc-note.txt"),
+                offset_bytes: 0,
+                max_bytes: Some(0),
+            },
+            400,
+        )
+        .await?;
+    assert!(matches!(
+        invalid_window_err,
+        ZeexError::InvalidTextWindow { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_https_commands_endpoint_executes_text_edit_undo_redo_save_and_conflict_detection()
+-> TestResult {
+    let state_dir = TempTestDir::create("text-state")?;
+    let storage_dir = TempTestDir::create("text-storage")?;
+    let note_path = storage_dir.path().join("pc-note.txt");
+    let mut bom_crlf = Vec::from(UTF8_BOM);
+    bom_crlf.extend_from_slice("Строка 1\r\nСтрока 2\r\n".as_bytes());
+    fs::write(&note_path, &bom_crlf)?;
+    fs::write(
+        storage_dir.path().join("binary.txt"),
+        [0x89, b'P', b'N', b'G', 0x00, 0x02],
+    )?;
+
+    let (server, client) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
+    let session_id = SessionId::new("pc-text-session")?;
+    verify_https_text_validation_errors(&client, &session_id).await?;
+
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::Editable {
+                document_id,
+                snapshot: opened,
+            },
+        ..
+    } = client
+        .execute(&CoreCommand::OpenTextDocument {
+            session_id: session_id.clone(),
+            path: String::from("pc-note.txt"),
+            max_editable_bytes: None,
+            window_bytes: None,
+        })
+        .await?
+    else {
+        return Err("expected Editable TextDocumentOpened over HTTPS".into());
+    };
+    assert_eq!(opened.line_ending, LineEndingStyle::Crlf);
+    assert!(opened.has_utf8_bom);
+
+    let _ = client
+        .execute(&CoreCommand::UpdateTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.clone(),
+            content: String::from("Строка 1\nШаг 1\n"),
+        })
+        .await?;
+    let _ = client
+        .execute(&CoreCommand::UpdateTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.clone(),
+            content: String::from("Строка 1\nШаг 2\n"),
+        })
+        .await?;
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: undone, ..
+    } = client
+        .execute(&CoreCommand::UndoTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.clone(),
+        })
+        .await?
+    else {
+        return Err("expected TextDocumentUpdated after undo".into());
+    };
+    assert_eq!(undone.content, "Строка 1\nШаг 1\n");
+
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: redone, ..
+    } = client
+        .execute(&CoreCommand::RedoTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.clone(),
+        })
+        .await?
+    else {
+        return Err("expected TextDocumentUpdated after redo".into());
+    };
+    assert_eq!(redone.content, "Строка 1\nШаг 2\n");
+
+    let CoreEvent::TextDocumentSaved { report, .. } = client
+        .execute(&CoreCommand::SaveTextDocument {
+            session_id: session_id.clone(),
+            document_id: document_id.clone(),
+            mode: TextDocumentSaveMode::StrictRevision,
+        })
+        .await?
+    else {
+        return Err("expected TextDocumentSaved over HTTPS".into());
+    };
+    assert_eq!(report.line_ending, LineEndingStyle::Crlf);
+    assert!(report.has_utf8_bom);
+
+    let mut expected_saved = Vec::from(UTF8_BOM);
+    expected_saved.extend_from_slice("Строка 1\r\nШаг 2\r\n".as_bytes());
+    assert_eq!(fs::read(&note_path)?, expected_saved);
+
+    verify_https_text_conflict_and_guards(&client, &session_id, &document_id, &note_path).await?;
     let _ = server.disable().await;
     Ok(())
 }

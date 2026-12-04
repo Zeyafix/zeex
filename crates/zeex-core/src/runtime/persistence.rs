@@ -15,6 +15,9 @@ use crate::runtime::CoreRuntime;
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
+use crate::runtime::text::{
+    PersistedOpenTextDocument, export_open_text_documents, validate_open_text_documents,
+};
 use crate::session::{PersistedSessionManagerState, ValidatedSessionManagerState};
 use crate::trash::{
     ConflictOperation, RestoreEntryOutcome, TransferEntryOutcome, TransferItem, TrashItemId,
@@ -33,6 +36,10 @@ struct PersistedRuntimeState {
     transport_settings: PcAccessTransportSettings,
     pending_conflicts: BTreeMap<String, PendingConflict>,
     next_conflict_sequence: u64,
+    #[serde(default)]
+    open_text_documents: BTreeMap<String, PersistedOpenTextDocument>,
+    #[serde(default)]
+    next_text_document_sequence: u64,
 }
 
 fn parse_conflict_sequence(conflict_id: &str) -> Option<u64> {
@@ -340,11 +347,19 @@ impl CoreRuntime {
             parsed.pending_conflicts,
             parsed.next_conflict_sequence,
         )?;
+        let (validated_text_documents, next_text_document_sequence) = validate_open_text_documents(
+            self.root(),
+            &validated_sessions,
+            parsed.open_text_documents,
+            parsed.next_text_document_sequence,
+        )?;
 
         self.sessions.apply_validated_state(validated_sessions);
         self.transport_settings = parsed.transport_settings;
         self.pending_conflicts = validated_conflicts;
         self.next_conflict_sequence = next_conflict_sequence;
+        self.open_text_documents = validated_text_documents;
+        self.next_text_document_sequence = next_text_document_sequence;
         Ok(true)
     }
 
@@ -355,6 +370,8 @@ impl CoreRuntime {
             transport_settings: self.transport_settings.clone(),
             pending_conflicts: self.pending_conflicts.clone(),
             next_conflict_sequence: self.next_conflict_sequence,
+            open_text_documents: export_open_text_documents(&self.open_text_documents),
+            next_text_document_sequence: self.next_text_document_sequence,
         };
         let encoded = serde_json::to_vec_pretty(&state).map_err(|error| ZeexError::Internal {
             detail: format!("failed to serialize persisted runtime state: {error}"),

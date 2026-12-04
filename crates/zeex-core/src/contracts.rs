@@ -7,6 +7,10 @@ use ts_rs::TS;
 
 use crate::fs::StorageEntryMetadata;
 use crate::session::{ClipboardMode, SessionClipboard};
+use crate::text::{
+    ConflictActualState, OpenedTextDocument, TextDocumentSaveMode, TextEditorSnapshot,
+    TextRevision, TextSaveReport, TextWindow,
+};
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, TransferEntryOutcome, TrashItemId,
     TrashItemMetadata,
@@ -249,6 +253,26 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     UnsupportedAction { action: ContextAction },
 
+    #[error("unsupported text file extension at {path}: only .txt files are supported")]
+    #[serde(rename_all = "camelCase")]
+    UnsupportedTextExtension { path: String },
+
+    #[error("binary content detected in {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    BinaryTextFile { path: String, reason: String },
+
+    #[error("invalid UTF-8 encoding in {path} at byte offset {valid_up_to}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidTextEncoding {
+        path: String,
+        #[ts(type = "number")]
+        valid_up_to: u64,
+    },
+
+    #[error("invalid text window request for {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidTextWindow { path: String, reason: String },
+
     #[error("transport security violation for {mode:?}: {reason}")]
     #[serde(rename_all = "camelCase")]
     TransportSecurityViolation {
@@ -383,6 +407,58 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    OpenTextDocument {
+        session_id: SessionId,
+        path: String,
+        #[ts(type = "number | null")]
+        max_editable_bytes: Option<u64>,
+        #[ts(type = "number | null")]
+        window_bytes: Option<u64>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ReadTextWindow {
+        session_id: SessionId,
+        path: String,
+        #[ts(type = "number")]
+        offset_bytes: u64,
+        #[ts(type = "number | null")]
+        max_bytes: Option<u64>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    UpdateTextDocument {
+        session_id: SessionId,
+        document_id: String,
+        content: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    UndoTextDocument {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RedoTextDocument {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    SaveTextDocument {
+        session_id: SessionId,
+        document_id: String,
+        mode: TextDocumentSaveMode,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CloseTextDocument {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
     UpdatePcAccessTransport {
         session_id: SessionId,
         settings: PcAccessTransportSettings,
@@ -504,6 +580,48 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
+    TextDocumentOpened {
+        session_id: SessionId,
+        outcome: OpenedTextDocument,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextWindowRead {
+        session_id: SessionId,
+        window: TextWindow,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentUpdated {
+        session_id: SessionId,
+        document_id: String,
+        snapshot: TextEditorSnapshot,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentSaved {
+        session_id: SessionId,
+        document_id: String,
+        report: TextSaveReport,
+        snapshot: TextEditorSnapshot,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentExternalConflict {
+        session_id: SessionId,
+        document_id: String,
+        relative_path: String,
+        expected_revision: TextRevision,
+        actual_state: ConflictActualState,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentClosed {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
     PcAccessTransportUpdated {
         session_id: SessionId,
         settings: PcAccessTransportSettings,
@@ -593,7 +711,14 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::DeleteTrashItemPermanently { .. }
         | CoreCommand::EmptyTrash { .. }
         | CoreCommand::ResolveConflict { .. }
-        | CoreCommand::CancelConflict { .. } => Err(ZeexError::Internal {
+        | CoreCommand::CancelConflict { .. }
+        | CoreCommand::OpenTextDocument { .. }
+        | CoreCommand::ReadTextWindow { .. }
+        | CoreCommand::UpdateTextDocument { .. }
+        | CoreCommand::UndoTextDocument { .. }
+        | CoreCommand::RedoTextDocument { .. }
+        | CoreCommand::SaveTextDocument { .. }
+        | CoreCommand::CloseTextDocument { .. } => Err(ZeexError::Internal {
             detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
         }),
     }

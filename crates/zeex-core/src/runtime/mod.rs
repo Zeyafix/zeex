@@ -1,5 +1,6 @@
 mod pending;
 mod persistence;
+mod text;
 
 pub use persistence::LOCAL_RUNTIME_STATE_FILE_NAME;
 
@@ -14,6 +15,7 @@ use crate::fs::StorageRoot;
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
+use crate::runtime::text::OpenTextDocumentEntry;
 use crate::session::{ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager};
 use crate::trash::{
     BatchTransferOutcome, ConflictActionInput, ConflictOperation, RestoreEntryOutcome,
@@ -26,6 +28,8 @@ pub struct CoreRuntime {
     transport_settings: PcAccessTransportSettings,
     pending_conflicts: BTreeMap<String, PendingConflict>,
     next_conflict_sequence: u64,
+    open_text_documents: BTreeMap<String, OpenTextDocumentEntry>,
+    next_text_document_sequence: u64,
 }
 
 impl CoreRuntime {
@@ -41,6 +45,8 @@ impl CoreRuntime {
             transport_settings: PcAccessTransportSettings::secure_default(),
             pending_conflicts: BTreeMap::new(),
             next_conflict_sequence: 0,
+            open_text_documents: BTreeMap::new(),
+            next_text_document_sequence: 0,
         }
     }
 
@@ -67,6 +73,20 @@ impl CoreRuntime {
     #[must_use]
     pub fn pending_conflict_count(&self) -> usize {
         self.pending_conflicts.len()
+    }
+
+    #[must_use]
+    pub fn open_text_document_count(&self) -> usize {
+        self.open_text_documents.len()
+    }
+
+    pub fn close_session(&mut self, session_id: &SessionId) -> Result<(), ZeexError> {
+        self.sessions.destroy_session(session_id)?;
+        self.pending_conflicts
+            .retain(|_, conflict| conflict.session_id != *session_id);
+        self.open_text_documents
+            .retain(|_, document| document.session_id != *session_id);
+        Ok(())
     }
 
     pub fn execute(&mut self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
@@ -161,6 +181,7 @@ impl CoreRuntime {
             CoreCommand::ResetPcAccessTransport { session_id } => {
                 self.handle_reset_transport(session_id)
             }
+            text_command => self.execute_text_command(text_command),
         }
     }
 
