@@ -1,9 +1,17 @@
 use std::collections::VecDeque;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
+use crate::contracts::ZeexError;
+use crate::fs::StorageRoot;
 use crate::text::document::{TextDocument, TextSaveMode, TextSaveRequest};
-use crate::text::format::{LineEndingStyle, normalize_line_endings_to_lf};
+use crate::text::error::TextError;
+use crate::text::format::{
+    LineEndingStyle, check_control_byte_ratio, check_no_nul_bytes, is_txt_file_name,
+    normalize_line_endings_to_lf,
+};
 use crate::text::revision::TextRevision;
 
 pub const MAX_UNDO_HISTORY: usize = 64;
@@ -25,7 +33,9 @@ impl Default for TextBufferLimits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TextEditorSnapshot {
     pub relative_path: String,
@@ -34,20 +44,47 @@ pub struct TextEditorSnapshot {
     pub has_utf8_bom: bool,
     pub revision: TextRevision,
     pub is_dirty: bool,
-    pub undo_depth: usize,
-    pub redo_depth: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    #[ts(type = "number")]
+    pub undo_depth: u64,
+    #[ts(type = "number")]
+    pub redo_depth: u64,
 }
 
 impl TextEditorSnapshot {
     #[must_use]
     pub const fn can_undo(&self) -> bool {
-        self.undo_depth > 0
+        self.can_undo
     }
 
     #[must_use]
     pub const fn can_redo(&self) -> bool {
-        self.redo_depth > 0
+        self.can_redo
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedBufferHistoryEntry {
+    pub(crate) version_id: u64,
+    pub(crate) content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedTextEditorBuffer {
+    pub(crate) relative_path: String,
+    pub(crate) content: String,
+    pub(crate) line_ending: LineEndingStyle,
+    pub(crate) has_utf8_bom: bool,
+    pub(crate) revision: TextRevision,
+    pub(crate) version_id: u64,
+    pub(crate) next_version_id: u64,
+    pub(crate) saved_version_id: u64,
+    pub(crate) limits: TextBufferLimits,
+    pub(crate) undo_stack: Vec<PersistedBufferHistoryEntry>,
+    pub(crate) redo_stack: Vec<PersistedBufferHistoryEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +277,8 @@ impl TextEditorBuffer {
 
     #[must_use]
     pub fn snapshot(&self) -> TextEditorSnapshot {
+        let undo_depth = u64::try_from(self.undo_stack.len()).unwrap_or(u64::MAX);
+        let redo_depth = u64::try_from(self.redo_stack.len()).unwrap_or(u64::MAX);
         TextEditorSnapshot {
             relative_path: self.relative_path.clone(),
             content: self.content.clone(),
@@ -247,9 +286,124 @@ impl TextEditorBuffer {
             has_utf8_bom: self.has_utf8_bom,
             revision: self.revision.clone(),
             is_dirty: self.is_dirty(),
-            undo_depth: self.undo_stack.len(),
-            redo_depth: self.redo_stack.len(),
+            can_undo: undo_depth > 0,
+            can_redo: redo_depth > 0,
+            undo_depth,
+            redo_depth,
         }
+    }
+
+    pub(crate) fn export_persisted(&self) -> PersistedTextEditorBuffer {
+        PersistedTextEditorBuffer {
+            relative_path: self.relative_path.clone(),
+            content: self.content.clone(),
+            line_ending: self.line_ending,
+            has_utf8_bom: self.has_utf8_bom,
+            revision: self.revision.clone(),
+            version_id: self.version_id,
+            next_version_id: self.next_version_id,
+            saved_version_id: self.saved_version_id,
+            limits: self.limits,
+            undo_stack: self
+                .undo_stack
+                .iter()
+                .map(|entry| PersistedBufferHistoryEntry {
+                    version_id: entry.version_id,
+                    content: entry.content.clone(),
+                })
+                .collect(),
+            redo_stack: self
+                .redo_stack
+                .iter()
+                .map(|entry| PersistedBufferHistoryEntry {
+                    version_id: entry.version_id,
+                    content: entry.content.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        root: &StorageRoot,
+        persisted: PersistedTextEditorBuffer,
+    ) -> Result<Self, ZeexError> {
+        let validated_path = root.resolve_non_root(&persisted.relative_path)?;
+        let normalized_path = validated_path.relative_path().to_owned();
+        let file_name = validated_path
+            .file_name()
+            .ok_or_else(|| ZeexError::InvalidPath {
+                path: normalized_path.clone(),
+                reason: String::from("path has no file name"),
+            })?;
+        if !is_txt_file_name(file_name) {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "persisted text document {normalized_path} does not have a .txt extension"
+                ),
+            });
+        }
+        if persisted.revision.content_hash.trim().is_empty() {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "persisted text document {normalized_path} has an empty revision hash"
+                ),
+            });
+        }
+
+        validate_persisted_text_content(&normalized_path, &persisted.content)?;
+        let normalized_content = normalize_line_endings_to_lf(&persisted.content);
+
+        let mut max_version_id = persisted.version_id.max(persisted.saved_version_id);
+        let mut history_bytes: usize = 0;
+
+        let mut undo_stack = VecDeque::with_capacity(persisted.undo_stack.len());
+        for entry in persisted.undo_stack {
+            validate_persisted_text_content(&normalized_path, &entry.content)?;
+            let normalized = normalize_line_endings_to_lf(&entry.content);
+            max_version_id = max_version_id.max(entry.version_id);
+            history_bytes = history_bytes.saturating_add(normalized.len());
+            undo_stack.push_back(BufferHistoryEntry {
+                version_id: entry.version_id,
+                content: normalized,
+            });
+        }
+
+        let mut redo_stack = VecDeque::with_capacity(persisted.redo_stack.len());
+        for entry in persisted.redo_stack {
+            validate_persisted_text_content(&normalized_path, &entry.content)?;
+            let normalized = normalize_line_endings_to_lf(&entry.content);
+            max_version_id = max_version_id.max(entry.version_id);
+            history_bytes = history_bytes.saturating_add(normalized.len());
+            redo_stack.push_back(BufferHistoryEntry {
+                version_id: entry.version_id,
+                content: normalized,
+            });
+        }
+
+        if persisted.next_version_id <= max_version_id {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "persisted text document {normalized_path} has invalid version sequence"
+                ),
+            });
+        }
+
+        let mut buffer = Self {
+            relative_path: normalized_path,
+            content: normalized_content,
+            line_ending: persisted.line_ending,
+            has_utf8_bom: persisted.has_utf8_bom,
+            revision: persisted.revision,
+            version_id: persisted.version_id,
+            next_version_id: persisted.next_version_id,
+            saved_version_id: persisted.saved_version_id,
+            limits: persisted.limits,
+            undo_stack,
+            redo_stack,
+            history_bytes,
+        };
+        buffer.enforce_history_bounds(true);
+        Ok(buffer)
     }
 
     #[must_use]
@@ -311,4 +465,17 @@ impl TextEditorBuffer {
             }
         }
     }
+}
+
+fn validate_persisted_text_content(path: &str, content: &str) -> Result<(), ZeexError> {
+    check_no_nul_bytes(path, content.as_bytes())
+        .and_then(|()| check_control_byte_ratio(path, content.as_bytes()))
+        .map_err(|error| match error {
+            TextError::BinaryContent { path, reason } => ZeexError::Internal {
+                detail: format!("persisted text document {path} contains binary content: {reason}"),
+            },
+            other => ZeexError::Internal {
+                detail: format!("persisted text document {path} is invalid: {other}"),
+            },
+        })
 }

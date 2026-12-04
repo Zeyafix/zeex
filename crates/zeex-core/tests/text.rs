@@ -385,7 +385,7 @@ fn refuses_full_edit_above_memory_limit_and_reads_utf8_safe_windows() -> TestRes
     };
     assert_eq!(summary.relative_path, "large-log.txt");
     assert_eq!(summary.size_bytes, total_len);
-    assert_eq!(summary.max_editable_bytes, tight_limit);
+    assert_eq!(summary.max_editable_bytes, u64::try_from(tight_limit)?);
     assert_eq!(summary.line_ending, LineEndingStyle::Crlf);
     assert!(!summary.has_utf8_bom);
 
@@ -667,7 +667,7 @@ fn text_editor_buffer_supports_bounded_undo_redo_and_dirty_tracking() -> TestRes
     assert!(snapshot.is_dirty);
     assert!(snapshot.can_undo());
     assert!(!snapshot.can_redo());
-    assert_eq!(snapshot.undo_depth, MAX_UNDO_HISTORY);
+    assert_eq!(snapshot.undo_depth, u64::try_from(MAX_UNDO_HISTORY)?);
     Ok(())
 }
 

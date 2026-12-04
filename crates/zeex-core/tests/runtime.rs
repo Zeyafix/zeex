@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::{
-    ClientKind, ClipboardMode, ConflictOperation, ConflictPolicy, ConflictResolution, CoreCommand,
-    CoreEvent, CoreRuntime, FsChangeKind, INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME,
-    PcAccessTransportSettings, RestoreEntryOutcome, SessionEvent, SessionId, StorageEntryKind,
-    TransferEntryOutcome, TransportSecurityMode, TrashReason, ZeexError,
+    ClientKind, ClipboardMode, ConflictActualState, ConflictOperation, ConflictPolicy,
+    ConflictResolution, CoreCommand, CoreEvent, CoreRuntime, FsChangeKind, INTERNAL_TEMP_DIR_NAME,
+    LOCAL_RUNTIME_STATE_FILE_NAME, LineEndingStyle, OpenedTextDocument, PcAccessTransportSettings,
+    RestoreEntryOutcome, SessionEvent, SessionId, StorageEntryKind, TextDocumentSaveMode,
+    TransferEntryOutcome, TransportSecurityMode, TrashReason, UTF8_BOM, ZeexError,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -842,5 +843,505 @@ fn persisted_runtime_state_rejects_corrupt_files_without_mutating_runtime() -> T
         Err(ZeexError::Internal { .. })
     ));
     assert!(runtime.sessions().clipboard(&owner)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn text_commands_preserve_lf_crlf_bom_support_undo_redo_and_emit_fs_modified() -> TestResult {
+    let temp = TempTestDir::create("text-lifecycle")?;
+    let mut runtime = CoreRuntime::open(temp.path())?;
+    let actor = SessionId::new("editor-session")?;
+    let observer = SessionId::new("android-observer")?;
+    let _ = runtime
+        .sessions_mut()
+        .create_session(observer.clone(), ClientKind::Android)?;
+
+    let mut bom_crlf = Vec::from(UTF8_BOM);
+    bom_crlf.extend_from_slice("Строка 1\r\nСтрока 2\r\n".as_bytes());
+    write_file(&runtime, "notes.txt", &bom_crlf)?;
+    write_file(&runtime, "unix.txt", b"alpha\nbeta\n")?;
+
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::Editable {
+                document_id: crlf_doc_id,
+                snapshot: crlf_open,
+            },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: actor.clone(),
+        path: String::from("notes.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected Editable TextDocumentOpened for notes.txt".into());
+    };
+    assert_eq!(crlf_open.line_ending, LineEndingStyle::Crlf);
+    assert!(crlf_open.has_utf8_bom);
+    assert_eq!(crlf_open.content, "Строка 1\nСтрока 2\n");
+    assert!(!crlf_open.is_dirty);
+    assert!(!crlf_open.can_undo);
+    assert!(!crlf_open.can_redo);
+
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: after_edit_1,
+        ..
+    } = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: actor.clone(),
+        document_id: crlf_doc_id.clone(),
+        content: String::from("Строка 1\nПравка\nСтрока 2\n"),
+    })?
+    else {
+        return Err("expected TextDocumentUpdated".into());
+    };
+    assert!(after_edit_1.is_dirty);
+    assert!(after_edit_1.can_undo);
+    assert!(!after_edit_1.can_redo);
+    assert_eq!(after_edit_1.undo_depth, 1);
+
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: actor.clone(),
+        document_id: crlf_doc_id.clone(),
+        content: String::from("Строка 1\nФинал\n"),
+    })?;
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: after_undo,
+        ..
+    } = runtime.execute(CoreCommand::UndoTextDocument {
+        session_id: actor.clone(),
+        document_id: crlf_doc_id.clone(),
+    })?
+    else {
+        return Err("expected TextDocumentUpdated after undo".into());
+    };
+    assert_eq!(after_undo.content, "Строка 1\nПравка\nСтрока 2\n");
+    assert!(after_undo.can_undo);
+    assert!(after_undo.can_redo);
+
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: after_redo,
+        ..
+    } = runtime.execute(CoreCommand::RedoTextDocument {
+        session_id: actor.clone(),
+        document_id: crlf_doc_id.clone(),
+    })?
+    else {
+        return Err("expected TextDocumentUpdated after redo".into());
+    };
+    assert_eq!(after_redo.content, "Строка 1\nФинал\n");
+    assert!(!after_redo.can_redo);
+
+    let CoreEvent::TextDocumentSaved {
+        report,
+        snapshot: after_save,
+        ..
+    } = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: actor.clone(),
+        document_id: crlf_doc_id.clone(),
+        mode: TextDocumentSaveMode::StrictRevision,
+    })?
+    else {
+        return Err("expected TextDocumentSaved".into());
+    };
+    assert_eq!(report.line_ending, LineEndingStyle::Crlf);
+    assert!(report.has_utf8_bom);
+    assert!(!after_save.is_dirty);
+    assert_eq!(after_save.revision, report.revision);
+
+    let mut expected_bytes = Vec::from(UTF8_BOM);
+    expected_bytes.extend_from_slice("Строка 1\r\nФинал\r\n".as_bytes());
+    assert_eq!(read_file(&runtime, "notes.txt")?, expected_bytes);
+
+    verify_lf_text_save_and_session_cleanup(&mut runtime, &actor, &observer, crlf_doc_id)
+}
+
+fn verify_lf_text_save_and_session_cleanup(
+    runtime: &mut CoreRuntime,
+    actor: &SessionId,
+    observer: &SessionId,
+    crlf_doc_id: String,
+) -> TestResult {
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::Editable {
+                document_id: lf_doc_id,
+                ..
+            },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: actor.clone(),
+        path: String::from("unix.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected Editable TextDocumentOpened for unix.txt".into());
+    };
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: actor.clone(),
+        document_id: lf_doc_id.clone(),
+        content: String::from("alpha\r\ngamma\n"),
+    })?;
+    let CoreEvent::TextDocumentSaved {
+        report: lf_report, ..
+    } = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: actor.clone(),
+        document_id: lf_doc_id,
+        mode: TextDocumentSaveMode::StrictRevision,
+    })?
+    else {
+        return Err("expected TextDocumentSaved for unix.txt".into());
+    };
+    assert_eq!(lf_report.line_ending, LineEndingStyle::Lf);
+    assert!(!lf_report.has_utf8_bom);
+    assert_eq!(read_file(runtime, "unix.txt")?, b"alpha\ngamma\n");
+
+    let observer_events = runtime.sessions_mut().drain_events(observer)?;
+    assert!(observer_events.iter().any(|event| matches!(
+        event,
+        SessionEvent::FsChanged(change)
+            if change.kind == FsChangeKind::Modified
+                && change.affected_paths == vec![String::from("notes.txt")]
+    )));
+
+    assert_eq!(runtime.open_text_document_count(), 2);
+    let closed = runtime.execute(CoreCommand::CloseTextDocument {
+        session_id: actor.clone(),
+        document_id: crlf_doc_id,
+    })?;
+    assert!(matches!(closed, CoreEvent::TextDocumentClosed { .. }));
+    assert_eq!(runtime.open_text_document_count(), 1);
+
+    runtime.close_session(actor)?;
+    assert_eq!(runtime.open_text_document_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn text_commands_detect_external_conflicts_and_enforce_session_isolation() -> TestResult {
+    let temp = TempTestDir::create("text-conflicts")?;
+    let mut runtime = CoreRuntime::open(temp.path())?;
+    let session_a = SessionId::new("session-a")?;
+    let session_b = SessionId::new("session-b")?;
+
+    write_file(&runtime, "shared.txt", b"v0\r\n")?;
+
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::Editable {
+                document_id: doc_a,
+                snapshot: open_a,
+            },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session_a.clone(),
+        path: String::from("shared.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected editable doc_a".into());
+    };
+
+    let CoreEvent::TextDocumentOpened {
+        outcome: OpenedTextDocument::Editable {
+            document_id: doc_b, ..
+        },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session_b.clone(),
+        path: String::from("shared.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected editable doc_b".into());
+    };
+
+    let wrong_owner = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session_b.clone(),
+        document_id: doc_a.clone(),
+        content: String::from("hijack\n"),
+    });
+    assert!(matches!(
+        wrong_owner,
+        Err(ZeexError::PermissionDenied { .. })
+    ));
+
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session_b.clone(),
+        document_id: doc_b.clone(),
+        content: String::from("from-b\n"),
+    })?;
+    let CoreEvent::TextDocumentSaved {
+        report: b_report, ..
+    } = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: session_b,
+        document_id: doc_b,
+        mode: TextDocumentSaveMode::StrictRevision,
+    })?
+    else {
+        return Err("expected doc_b save".into());
+    };
+
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session_a.clone(),
+        document_id: doc_a.clone(),
+        content: String::from("from-a\n"),
+    })?;
+    let CoreEvent::TextDocumentExternalConflict {
+        relative_path,
+        expected_revision,
+        actual_state,
+        ..
+    } = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: session_a.clone(),
+        document_id: doc_a.clone(),
+        mode: TextDocumentSaveMode::StrictRevision,
+    })?
+    else {
+        return Err("expected TextDocumentExternalConflict".into());
+    };
+    assert_eq!(relative_path, "shared.txt");
+    assert_eq!(expected_revision, open_a.revision);
+    assert!(matches!(
+        actual_state,
+        ConflictActualState::Modified { revision }
+            if revision.content_hash == b_report.revision.content_hash
+    ));
+    assert_eq!(read_file(&runtime, "shared.txt")?, b"from-b\r\n");
+
+    let CoreEvent::TextDocumentSaved { snapshot, .. } =
+        runtime.execute(CoreCommand::SaveTextDocument {
+            session_id: session_a.clone(),
+            document_id: doc_a.clone(),
+            mode: TextDocumentSaveMode::ForceOverwrite,
+        })?
+    else {
+        return Err("expected ForceOverwrite save".into());
+    };
+    assert!(!snapshot.is_dirty);
+    assert_eq!(read_file(&runtime, "shared.txt")?, b"from-a\r\n");
+
+    verify_deleted_text_conflict_and_recreate(&mut runtime, session_a, doc_a)
+}
+
+fn verify_deleted_text_conflict_and_recreate(
+    runtime: &mut CoreRuntime,
+    session_a: SessionId,
+    doc_a: String,
+) -> TestResult {
+    let _ = runtime
+        .root()
+        .move_to_trash("shared.txt", TrashReason::Deleted)?;
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session_a.clone(),
+        document_id: doc_a.clone(),
+        content: String::from("recreated\n"),
+    })?;
+    let CoreEvent::TextDocumentExternalConflict { actual_state, .. } =
+        runtime.execute(CoreCommand::SaveTextDocument {
+            session_id: session_a.clone(),
+            document_id: doc_a.clone(),
+            mode: TextDocumentSaveMode::StrictRevision,
+        })?
+    else {
+        return Err("expected Deleted conflict".into());
+    };
+    assert_eq!(actual_state, ConflictActualState::Deleted);
+
+    let _ = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: session_a,
+        document_id: doc_a,
+        mode: TextDocumentSaveMode::ForceOverwrite,
+    })?;
+    assert_eq!(read_file(runtime, "shared.txt")?, b"recreated\r\n");
+    Ok(())
+}
+
+#[test]
+fn text_commands_handle_oversized_windowing_and_reject_invalid_or_binary_files() -> TestResult {
+    let temp = TempTestDir::create("text-window-and-guards")?;
+    let mut runtime = CoreRuntime::open(temp.path())?;
+    let session = SessionId::new("reader")?;
+
+    let payload = "Привет 🚀 строка\r\n".repeat(30);
+    write_file(&runtime, "large.txt", payload.as_bytes())?;
+    write_file(
+        &runtime,
+        "binary.txt",
+        &[0x89, b'P', b'N', b'G', 0x00, 0x01],
+    )?;
+    write_file(&runtime, "bad-utf8.txt", b"ok \xFF\xFE bad")?;
+    write_file(&runtime, "note.md", b"# markdown")?;
+
+    assert!(matches!(
+        runtime.execute(CoreCommand::OpenTextDocument {
+            session_id: session.clone(),
+            path: String::from("binary.txt"),
+            max_editable_bytes: None,
+            window_bytes: None,
+        }),
+        Err(ZeexError::BinaryTextFile { .. })
+    ));
+    assert!(matches!(
+        runtime.execute(CoreCommand::OpenTextDocument {
+            session_id: session.clone(),
+            path: String::from("bad-utf8.txt"),
+            max_editable_bytes: None,
+            window_bytes: None,
+        }),
+        Err(ZeexError::InvalidTextEncoding { valid_up_to: 3, .. })
+    ));
+    assert!(matches!(
+        runtime.execute(CoreCommand::OpenTextDocument {
+            session_id: session.clone(),
+            path: String::from("note.md"),
+            max_editable_bytes: None,
+            window_bytes: None,
+        }),
+        Err(ZeexError::UnsupportedTextExtension { .. })
+    ));
+    assert!(matches!(
+        runtime.execute(CoreCommand::ReadTextWindow {
+            session_id: session.clone(),
+            path: String::from("large.txt"),
+            offset_bytes: 0,
+            max_bytes: Some(0),
+        }),
+        Err(ZeexError::InvalidTextWindow { .. })
+    ));
+
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::ReadOnlyTooLarge {
+                document,
+                initial_window,
+            },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session.clone(),
+        path: String::from("large.txt"),
+        max_editable_bytes: Some(64),
+        window_bytes: Some(29),
+    })?
+    else {
+        return Err("expected ReadOnlyTooLarge outcome".into());
+    };
+    assert_eq!(runtime.open_text_document_count(), 0);
+    assert_eq!(document.max_editable_bytes, 64);
+    assert_eq!(document.line_ending, LineEndingStyle::Crlf);
+    assert!(initial_window.has_more);
+
+    let mut reconstructed = initial_window.content;
+    let mut next_offset = initial_window.next_byte_offset;
+    while next_offset < document.size_bytes {
+        let CoreEvent::TextWindowRead { window, .. } =
+            runtime.execute(CoreCommand::ReadTextWindow {
+                session_id: session.clone(),
+                path: String::from("large.txt"),
+                offset_bytes: next_offset,
+                max_bytes: Some(29),
+            })?
+        else {
+            return Err("expected TextWindowRead".into());
+        };
+        reconstructed.push_str(&window.content);
+        next_offset = window.next_byte_offset;
+        if !window.has_more {
+            break;
+        }
+    }
+    assert_eq!(reconstructed, payload.replace("\r\n", "\n"));
+    Ok(())
+}
+
+#[test]
+fn persisted_runtime_state_preserves_open_text_documents_and_undo_redo_across_reopens() -> TestResult
+{
+    let temp = TempTestDir::create("text-persisted")?;
+    let owner = SessionId::new("cli-text-owner")?;
+
+    let mut first = CoreRuntime::open_persisted(temp.path())?;
+    write_file(&first, "draft.txt", b"line-0\r\n")?;
+    let CoreEvent::TextDocumentOpened {
+        outcome: OpenedTextDocument::Editable { document_id, .. },
+        ..
+    } = first.execute(CoreCommand::OpenTextDocument {
+        session_id: owner.clone(),
+        path: String::from("draft.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected editable draft.txt".into());
+    };
+    let _ = first.execute(CoreCommand::UpdateTextDocument {
+        session_id: owner.clone(),
+        document_id: document_id.clone(),
+        content: String::from("line-1\n"),
+    })?;
+    let _ = first.execute(CoreCommand::UpdateTextDocument {
+        session_id: owner.clone(),
+        document_id: document_id.clone(),
+        content: String::from("line-2\n"),
+    })?;
+    first.save_persisted_state()?;
+    drop(first);
+
+    let mut second = CoreRuntime::open_persisted(temp.path())?;
+    assert_eq!(second.open_text_document_count(), 1);
+    let CoreEvent::TextDocumentUpdated { snapshot, .. } =
+        second.execute(CoreCommand::UndoTextDocument {
+            session_id: owner.clone(),
+            document_id: document_id.clone(),
+        })?
+    else {
+        return Err("expected TextDocumentUpdated after persisted undo".into());
+    };
+    assert_eq!(snapshot.content, "line-1\n");
+    assert!(snapshot.can_undo);
+    assert!(snapshot.can_redo);
+    second.save_persisted_state()?;
+    drop(second);
+
+    let mut third = CoreRuntime::open_persisted(temp.path())?;
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: redone, ..
+    } = third.execute(CoreCommand::RedoTextDocument {
+        session_id: owner.clone(),
+        document_id: document_id.clone(),
+    })?
+    else {
+        return Err("expected TextDocumentUpdated after persisted redo".into());
+    };
+    assert_eq!(redone.content, "line-2\n");
+    let CoreEvent::TextDocumentSaved { .. } = third.execute(CoreCommand::SaveTextDocument {
+        session_id: owner.clone(),
+        document_id: document_id.clone(),
+        mode: TextDocumentSaveMode::StrictRevision,
+    })?
+    else {
+        return Err("expected TextDocumentSaved after reload".into());
+    };
+    assert_eq!(read_file(&third, "draft.txt")?, b"line-2\r\n");
+
+    let _ = third.execute(CoreCommand::CloseTextDocument {
+        session_id: owner.clone(),
+        document_id: document_id.clone(),
+    })?;
+    third.save_persisted_state()?;
+    drop(third);
+
+    let mut fourth = CoreRuntime::open_persisted(temp.path())?;
+    assert_eq!(fourth.open_text_document_count(), 0);
+    assert!(matches!(
+        fourth.execute(CoreCommand::UndoTextDocument {
+            session_id: owner,
+            document_id,
+        }),
+        Err(ZeexError::NotFound { .. })
+    ));
     Ok(())
 }
