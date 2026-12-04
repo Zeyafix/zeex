@@ -1,7 +1,7 @@
-use std::fs;
 use std::io::{self, Read};
 use std::time::UNIX_EPOCH;
 
+use cap_std::fs::Metadata as CapMetadata;
 use serde::{Deserialize, Serialize};
 
 use crate::fs::STREAM_COPY_BUFFER_BYTES;
@@ -24,7 +24,7 @@ impl TextRevision {
         format!("{}:{}", self.content_hash, self.size_bytes)
     }
 
-    pub(crate) fn from_bytes_and_metadata(bytes: &[u8], metadata: &fs::Metadata) -> Self {
+    pub(crate) fn from_bytes_and_metadata(bytes: &[u8], metadata: &CapMetadata) -> Self {
         let content_hash = hash_bytes_hex(bytes);
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(metadata.len());
         Self::from_hash_and_metadata(content_hash, size_bytes, metadata)
@@ -33,7 +33,7 @@ impl TextRevision {
     pub(crate) fn from_hash_and_metadata(
         content_hash: String,
         size_bytes: u64,
-        metadata: &fs::Metadata,
+        metadata: &CapMetadata,
     ) -> Self {
         let (modified_unix_secs, modified_subsec_nanos) = extract_modified_timestamp(metadata);
         Self {
@@ -100,11 +100,11 @@ pub(crate) fn hash_reader_streaming<R: Read>(reader: &mut R) -> io::Result<(Stri
     }
 }
 
-pub(crate) fn extract_modified_timestamp(metadata: &fs::Metadata) -> (Option<u64>, Option<u32>) {
+pub(crate) fn extract_modified_timestamp(metadata: &CapMetadata) -> (Option<u64>, Option<u32>) {
     metadata
         .modified()
         .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|time| time.into_std().duration_since(UNIX_EPOCH).ok())
         .map_or((None, None), |duration| {
             (Some(duration.as_secs()), Some(duration.subsec_nanos()))
         })

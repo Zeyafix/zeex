@@ -1,16 +1,23 @@
 use std::collections::HashSet;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cap_std::fs::{Dir, Metadata as CapMetadata};
+
 use crate::contracts::{ConflictPolicy, ConflictResolution, ZeexError};
 use crate::fs::atomic::PublishMode;
+use crate::fs::confined::{
+    clone_dir, ensure_regular_subdir, inspect_regular_subdir, is_segment_path_same_or_descendant,
+    is_symlink_or_reparse_point, open_confined_dir, open_confined_dir_owned,
+    open_parent_for_segments, open_regular_file_read, open_regular_subdir,
+    remove_regular_entry_in_dir,
+};
 use crate::fs::error::map_io_error;
-use crate::fs::metadata::kind_from_metadata;
-use crate::fs::path::{StorageRoot, ValidatedPath};
+use crate::fs::metadata::kind_from_cap_metadata;
+use crate::fs::operations::ConfinedEntryTarget;
+use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
 use crate::fs::{INTERNAL_TRASH_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
 use crate::trash::types::{
     ConflictOperation, ConflictPrompt, RestoreOutcome, TrashItemId, TrashItemMetadata, TrashReason,
@@ -19,58 +26,110 @@ use crate::trash::types::{
 const TRASH_ITEMS_SUBDIR: &str = "items";
 const TRASH_META_SUBDIR: &str = "meta";
 const MAX_TRASH_ID_ATTEMPTS: usize = 64;
+const MAX_TRASH_METADATA_BYTES: u64 = 1024 * 1024;
 
 static TRASH_ITEM_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub(crate) struct TrashDirectories {
-    items_dir: PathBuf,
-    meta_dir: PathBuf,
+    items_dir: Dir,
+    meta_dir: Dir,
+}
+
+struct CreatedParentDir {
+    parent_dir: Dir,
+    name: String,
 }
 
 struct RestoreConflictContext<'a> {
-    meta_path: &'a Path,
-    payload_path: &'a Path,
-    payload_meta: &'a fs::Metadata,
+    dirs: &'a TrashDirectories,
+    meta_file_name: &'a str,
+    payload_meta: &'a CapMetadata,
     target: &'a ValidatedPath,
-    target_name: &'a str,
-    existing_meta: &'a fs::Metadata,
+    target_leaf: &'a str,
+    existing_meta: &'a CapMetadata,
 }
 
 impl TrashDirectories {
-    fn item_path(&self, id: &TrashItemId) -> PathBuf {
-        self.items_dir.join(id.as_str())
+    fn meta_file_name(id: &TrashItemId) -> String {
+        format!("{}.json", id.as_str())
     }
 
-    fn meta_path(&self, id: &TrashItemId) -> PathBuf {
-        self.meta_dir.join(format!("{}.json", id.as_str()))
+    fn item_segments(id: &TrashItemId) -> Vec<String> {
+        vec![
+            INTERNAL_TRASH_DIR_NAME.to_owned(),
+            TRASH_ITEMS_SUBDIR.to_owned(),
+            id.as_str().to_owned(),
+        ]
     }
 }
 
-fn compute_entry_size_bytes(
-    root_path: &Path,
-    metadata: &fs::Metadata,
+fn owned_segments(segments: &[&str]) -> Vec<String> {
+    segments
+        .iter()
+        .map(|segment| (*segment).to_owned())
+        .collect()
+}
+
+fn compute_entry_size_bytes_confined(
+    parent_dir: &Dir,
+    leaf: &str,
+    metadata: &CapMetadata,
     reported_path: &str,
 ) -> Result<u64, ZeexError> {
-    if !metadata.file_type().is_dir() {
+    if is_symlink_or_reparse_point(metadata) {
+        return Err(ZeexError::InvalidPath {
+            path: reported_path.to_owned(),
+            reason: String::from("path escapes storage root through symlink or mount"),
+        });
+    }
+    if !metadata.is_dir() {
         return Ok(metadata.len());
     }
 
+    let root_dir = open_regular_subdir(
+        parent_dir,
+        leaf,
+        reported_path,
+        "target path is not a directory",
+    )?;
     let mut total_bytes: u64 = 0;
-    let mut stack = vec![root_path.to_path_buf()];
+    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
 
-    while let Some(current_dir) = stack.pop() {
-        let entries =
-            fs::read_dir(&current_dir).map_err(|error| map_io_error(reported_path, &error))?;
+    while let Some(sub_segments) = stack.pop() {
+        let current_dir = open_confined_dir_owned(
+            &root_dir,
+            &sub_segments,
+            reported_path,
+            "target path is not a directory",
+        )?;
+        let entries = current_dir
+            .entries()
+            .map_err(|error| map_io_error(reported_path, &error))?;
         for entry_result in entries {
             let entry = entry_result.map_err(|error| map_io_error(reported_path, &error))?;
-            let entry_path = entry.path();
-            let entry_meta = fs::symlink_metadata(&entry_path)
+            let entry_name =
+                entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("directory contains an entry with a non-UTF-8 name"),
+                    })?;
+            let entry_meta = current_dir
+                .symlink_metadata(&entry_name)
                 .map_err(|error| map_io_error(reported_path, &error))?;
-            let file_type = entry_meta.file_type();
-            if file_type.is_dir() {
-                stack.push(entry_path);
-            } else if file_type.is_file() {
+            if is_symlink_or_reparse_point(&entry_meta) {
+                return Err(ZeexError::InvalidPath {
+                    path: reported_path.to_owned(),
+                    reason: String::from("path escapes storage root through symlink or mount"),
+                });
+            }
+            if entry_meta.is_dir() {
+                let mut child_segments = sub_segments.clone();
+                child_segments.push(entry_name);
+                stack.push(child_segments);
+            } else if entry_meta.is_file() {
                 total_bytes = total_bytes.saturating_add(entry_meta.len());
             }
         }
@@ -79,33 +138,21 @@ fn compute_entry_size_bytes(
     Ok(total_bytes)
 }
 
-fn remove_filesystem_entry(path: &Path, reported_path: &str) -> Result<(), ZeexError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(map_io_error(reported_path, &error)),
-    };
-
-    let file_type = meta.file_type();
-    if file_type.is_symlink() {
-        if let Err(file_error) = fs::remove_file(path)
-            && fs::remove_dir(path).is_err()
-        {
-            return Err(map_io_error(reported_path, &file_error));
-        }
-        return Ok(());
-    }
-    if file_type.is_dir() {
-        return fs::remove_dir_all(path).map_err(|error| map_io_error(reported_path, &error));
-    }
-    fs::remove_file(path).map_err(|error| map_io_error(reported_path, &error))
-}
-
 fn read_trash_metadata_file(
-    meta_path: &Path,
+    meta_dir: &Dir,
+    file_name: &str,
     expected_id: &str,
 ) -> Result<TrashItemMetadata, ZeexError> {
-    let raw_bytes = fs::read(meta_path).map_err(|error| map_io_error(expected_id, &error))?;
+    let file = open_regular_file_read(meta_dir, file_name, expected_id)?;
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_TRASH_METADATA_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|error| map_io_error(expected_id, &error))?;
+    if u64::try_from(raw_bytes.len()).is_ok_and(|len| len > MAX_TRASH_METADATA_BYTES) {
+        return Err(ZeexError::Internal {
+            detail: format!("trash metadata file exceeds size limit for {expected_id}"),
+        });
+    }
     let metadata: TrashItemMetadata =
         serde_json::from_slice(&raw_bytes).map_err(|error| ZeexError::Internal {
             detail: format!("failed to parse trash metadata for {expected_id}: {error}"),
@@ -122,9 +169,9 @@ fn read_trash_metadata_file(
     Ok(metadata)
 }
 
-fn cleanup_created_parents(created_parents: &[PathBuf]) {
-    for parent in created_parents.iter().rev() {
-        let _ = fs::remove_dir(parent);
+fn cleanup_created_parents(created_parents: &[CreatedParentDir]) {
+    for created in created_parents.iter().rev() {
+        let _ = created.parent_dir.remove_dir(&created.name);
     }
 }
 
@@ -141,11 +188,12 @@ fn allocate_trash_item_id(dirs: &TrashDirectories) -> Result<(TrashItemId, u64),
         let raw_id = format!("trash-{secs:016x}-{nanos:08x}-{sequence:016x}-{pid:08x}");
         let id = TrashItemId::new(raw_id)?;
         let item_missing = matches!(
-            fs::symlink_metadata(dirs.item_path(&id)),
+            dirs.items_dir.symlink_metadata(id.as_str()),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         );
+        let meta_file_name = TrashDirectories::meta_file_name(&id);
         let meta_missing = matches!(
-            fs::symlink_metadata(dirs.meta_path(&id)),
+            dirs.meta_dir.symlink_metadata(&meta_file_name),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         );
         if item_missing && meta_missing {
@@ -159,74 +207,27 @@ fn allocate_trash_item_id(dirs: &TrashDirectories) -> Result<(TrashItemId, u64),
 }
 
 impl StorageRoot {
-    fn ensure_regular_internal_dir(
-        &self,
-        dir_path: &Path,
-        reported_path: &str,
-    ) -> Result<PathBuf, ZeexError> {
-        match fs::symlink_metadata(dir_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(ZeexError::InvalidPath {
-                        path: reported_path.to_owned(),
-                        reason: String::from("internal trash path is not a regular directory"),
-                    });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                match fs::create_dir(dir_path) {
-                    Ok(()) => {}
-                    Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(dir_path)
-                            .map_err(|meta_error| map_io_error(reported_path, &meta_error))?;
-                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                            return Err(ZeexError::InvalidPath {
-                                path: reported_path.to_owned(),
-                                reason: String::from(
-                                    "internal trash path is not a regular directory",
-                                ),
-                            });
-                        }
-                    }
-                    Err(create_error) => return Err(map_io_error(reported_path, &create_error)),
-                }
-            }
-            Err(error) => return Err(map_io_error(reported_path, &error)),
-        }
-
-        self.canonicalize_within_root(dir_path, reported_path)
-    }
-
-    fn inspect_regular_internal_dir(
-        &self,
-        dir_path: &Path,
-        reported_path: &str,
-    ) -> Result<Option<PathBuf>, ZeexError> {
-        match fs::symlink_metadata(dir_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(ZeexError::InvalidPath {
-                        path: reported_path.to_owned(),
-                        reason: String::from("internal trash path is not a regular directory"),
-                    });
-                }
-                let canonical = self.canonicalize_within_root(dir_path, reported_path)?;
-                Ok(Some(canonical))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(map_io_error(reported_path, &error)),
-        }
-    }
-
     fn ensure_trash_directories(&self) -> Result<TrashDirectories, ZeexError> {
-        let trash_root =
-            self.ensure_regular_internal_dir(&self.internal_trash_dir(), INTERNAL_TRASH_DIR_NAME)?;
+        let trash_root = ensure_regular_subdir(
+            self.root_dir(),
+            INTERNAL_TRASH_DIR_NAME,
+            INTERNAL_TRASH_DIR_NAME,
+            "internal trash path is not a regular directory",
+        )?;
         let items_reported = format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_ITEMS_SUBDIR}");
         let meta_reported = format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_META_SUBDIR}");
-        let items_dir = self
-            .ensure_regular_internal_dir(&trash_root.join(TRASH_ITEMS_SUBDIR), &items_reported)?;
-        let meta_dir =
-            self.ensure_regular_internal_dir(&trash_root.join(TRASH_META_SUBDIR), &meta_reported)?;
+        let items_dir = ensure_regular_subdir(
+            &trash_root,
+            TRASH_ITEMS_SUBDIR,
+            &items_reported,
+            "internal trash path is not a regular directory",
+        )?;
+        let meta_dir = ensure_regular_subdir(
+            &trash_root,
+            TRASH_META_SUBDIR,
+            &meta_reported,
+            "internal trash path is not a regular directory",
+        )?;
         Ok(TrashDirectories {
             items_dir,
             meta_dir,
@@ -234,20 +235,32 @@ impl StorageRoot {
     }
 
     fn existing_trash_directories(&self) -> Result<Option<TrashDirectories>, ZeexError> {
-        let Some(trash_root) =
-            self.inspect_regular_internal_dir(&self.internal_trash_dir(), INTERNAL_TRASH_DIR_NAME)?
+        let Some(trash_root) = inspect_regular_subdir(
+            self.root_dir(),
+            INTERNAL_TRASH_DIR_NAME,
+            INTERNAL_TRASH_DIR_NAME,
+            "internal trash path is not a regular directory",
+        )?
         else {
             return Ok(None);
         };
         let items_reported = format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_ITEMS_SUBDIR}");
         let meta_reported = format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_META_SUBDIR}");
-        let Some(items_dir) = self
-            .inspect_regular_internal_dir(&trash_root.join(TRASH_ITEMS_SUBDIR), &items_reported)?
+        let Some(items_dir) = inspect_regular_subdir(
+            &trash_root,
+            TRASH_ITEMS_SUBDIR,
+            &items_reported,
+            "internal trash path is not a regular directory",
+        )?
         else {
             return Ok(None);
         };
-        let Some(meta_dir) =
-            self.inspect_regular_internal_dir(&trash_root.join(TRASH_META_SUBDIR), &meta_reported)?
+        let Some(meta_dir) = inspect_regular_subdir(
+            &trash_root,
+            TRASH_META_SUBDIR,
+            &meta_reported,
+            "internal trash path is not a regular directory",
+        )?
         else {
             return Ok(None);
         };
@@ -259,7 +272,8 @@ impl StorageRoot {
 
     fn write_trash_metadata_atomically(
         &self,
-        meta_path: &Path,
+        meta_dir: &Dir,
+        meta_file_name: &str,
         metadata: &TrashItemMetadata,
     ) -> Result<(), ZeexError> {
         let encoded = serde_json::to_vec_pretty(metadata).map_err(|error| ZeexError::Internal {
@@ -267,8 +281,9 @@ impl StorageRoot {
         })?;
         let mut cursor = encoded.as_slice();
         let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
-        let _ = self.atomic_write_to_resolved_path(
-            meta_path,
+        let _ = self.atomic_write_into_dir(
+            meta_dir,
+            meta_file_name,
             metadata.id.as_str(),
             &mut cursor,
             &mut buffer,
@@ -282,32 +297,37 @@ impl StorageRoot {
         validated: &ValidatedPath,
         reason: TrashReason,
     ) -> Result<TrashItemMetadata, ZeexError> {
-        let source_meta = fs::symlink_metadata(validated.resolved_path())
-            .map_err(|error| map_io_error(validated.relative_path(), &error))?;
-        let _ =
-            self.canonicalize_within_root(validated.resolved_path(), validated.relative_path())?;
-        let original_name = validated
-            .file_name()
-            .ok_or_else(|| ZeexError::InvalidPath {
-                path: validated.relative_path().to_owned(),
-                reason: String::from("path does not have an entry name"),
-            })?
-            .to_owned();
-        let kind = kind_from_metadata(&source_meta);
-        let size_bytes = compute_entry_size_bytes(
-            validated.resolved_path(),
+        let fresh = self.ensure_owned_non_root(validated)?;
+        let from_segments = parse_non_root_segments(fresh.relative_path())?;
+        let (from_parent, from_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, fresh.relative_path())?;
+        let source_meta = from_parent
+            .symlink_metadata(&from_leaf)
+            .map_err(|error| map_io_error(fresh.relative_path(), &error))?;
+        if is_symlink_or_reparse_point(&source_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: fresh.relative_path().to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+        let original_name = from_leaf.clone();
+        let kind = kind_from_cap_metadata(&source_meta);
+        let size_bytes = compute_entry_size_bytes_confined(
+            &from_parent,
+            &from_leaf,
             &source_meta,
-            validated.relative_path(),
+            fresh.relative_path(),
         )?;
 
         let dirs = self.ensure_trash_directories()?;
         let (id, deleted_unix_secs) = allocate_trash_item_id(&dirs)?;
-        let item_path = dirs.item_path(&id);
-        let meta_path = dirs.meta_path(&id);
+        let meta_file_name = TrashDirectories::meta_file_name(&id);
+        let from_owned = owned_segments(&from_segments);
+        let to_owned = TrashDirectories::item_segments(&id);
 
         let metadata = TrashItemMetadata {
             id: id.clone(),
-            original_relative_path: validated.relative_path().to_owned(),
+            original_relative_path: fresh.relative_path().to_owned(),
             original_name,
             kind,
             size_bytes,
@@ -315,20 +335,25 @@ impl StorageRoot {
             reason,
         };
 
-        self.move_existing_path_within_root(
-            validated.resolved_path(),
-            validated.relative_path(),
-            &item_path,
-            id.as_str(),
-        )?;
+        let from_target = ConfinedEntryTarget {
+            parent_dir: &from_parent,
+            leaf: &from_leaf,
+            segments: &from_owned,
+            reported_path: fresh.relative_path(),
+        };
+        let to_target = ConfinedEntryTarget {
+            parent_dir: &dirs.items_dir,
+            leaf: id.as_str(),
+            segments: &to_owned,
+            reported_path: id.as_str(),
+        };
 
-        if let Err(meta_error) = self.write_trash_metadata_atomically(&meta_path, &metadata) {
-            let _ = self.move_existing_path_within_root(
-                &item_path,
-                id.as_str(),
-                validated.resolved_path(),
-                validated.relative_path(),
-            );
+        self.move_entry_between_dirs(&from_target, &to_target)?;
+
+        if let Err(meta_error) =
+            self.write_trash_metadata_atomically(&dirs.meta_dir, &meta_file_name, &metadata)
+        {
+            let _ = self.move_entry_between_dirs(&to_target, &from_target);
             return Err(meta_error);
         }
 
@@ -344,90 +369,128 @@ impl StorageRoot {
                 path: trashed.id.as_str().to_owned(),
             });
         };
-        let item_path = dirs.item_path(&trashed.id);
-        let meta_path = dirs.meta_path(&trashed.id);
         let target = self.resolve_non_root(&trashed.original_relative_path)?;
-        if fs::symlink_metadata(target.resolved_path()).is_ok() {
-            return Err(ZeexError::AlreadyExists {
-                path: target.relative_path().to_owned(),
-            });
+        let to_segments = parse_non_root_segments(target.relative_path())?;
+        let (to_parent, to_leaf) =
+            open_parent_for_segments(self.root_dir(), &to_segments, target.relative_path())?;
+        match to_parent.symlink_metadata(&to_leaf) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: target.relative_path().to_owned(),
+                        reason: String::from("path escapes storage root through symlink or mount"),
+                    });
+                }
+                return Err(ZeexError::AlreadyExists {
+                    path: target.relative_path().to_owned(),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(map_io_error(target.relative_path(), &error)),
         }
-        self.move_existing_path_within_root(
-            &item_path,
-            trashed.id.as_str(),
-            target.resolved_path(),
-            target.relative_path(),
-        )?;
-        let _ = fs::remove_file(&meta_path);
+
+        let from_owned = TrashDirectories::item_segments(&trashed.id);
+        let to_owned = owned_segments(&to_segments);
+        let from_target = ConfinedEntryTarget {
+            parent_dir: &dirs.items_dir,
+            leaf: trashed.id.as_str(),
+            segments: &from_owned,
+            reported_path: trashed.id.as_str(),
+        };
+        let to_target = ConfinedEntryTarget {
+            parent_dir: &to_parent,
+            leaf: &to_leaf,
+            segments: &to_owned,
+            reported_path: target.relative_path(),
+        };
+
+        self.move_entry_between_dirs(&from_target, &to_target)?;
+        let _ = dirs
+            .meta_dir
+            .remove_file(TrashDirectories::meta_file_name(&trashed.id));
         Ok(())
     }
 
     fn ensure_missing_parents_for_restore(
         &self,
-        target: &ValidatedPath,
-    ) -> Result<Vec<PathBuf>, ZeexError> {
-        let Some(parent_relative) = target.parent_relative_path() else {
-            return Ok(Vec::new());
-        };
-        if parent_relative.is_empty() {
-            return Ok(Vec::new());
-        }
-
+        parent_segments: &[&str],
+        reported_target: &str,
+    ) -> Result<(Dir, Vec<CreatedParentDir>), ZeexError> {
+        let mut current_dir = clone_dir(self.root_dir(), reported_target)?;
         let mut created_parents = Vec::new();
-        let mut progressive_path = String::new();
 
-        for segment in parent_relative.split('/') {
-            if !progressive_path.is_empty() {
-                progressive_path.push('/');
-            }
-            progressive_path.push_str(segment);
-
-            let resolved_parent = match self.resolve_non_root(&progressive_path) {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    cleanup_created_parents(&created_parents);
-                    return Err(error);
-                }
-            };
-
-            match fs::symlink_metadata(resolved_parent.resolved_path()) {
-                Ok(_) => match fs::metadata(resolved_parent.resolved_path()) {
-                    Ok(meta) if meta.is_dir() => {}
-                    Ok(_) => {
+        for segment in parent_segments {
+            match current_dir.symlink_metadata(segment) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
                         cleanup_created_parents(&created_parents);
                         return Err(ZeexError::InvalidPath {
-                            path: target.relative_path().to_owned(),
+                            path: reported_target.to_owned(),
+                            reason: String::from(
+                                "path escapes storage root through symlink or mount",
+                            ),
+                        });
+                    }
+                    if !meta.is_dir() {
+                        cleanup_created_parents(&created_parents);
+                        return Err(ZeexError::InvalidPath {
+                            path: reported_target.to_owned(),
                             reason: String::from("parent path component is not a directory"),
                         });
                     }
-                    Err(error) => {
-                        cleanup_created_parents(&created_parents);
-                        return Err(map_io_error(resolved_parent.relative_path(), &error));
-                    }
-                },
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if let Err(create_error) = fs::create_dir(resolved_parent.resolved_path()) {
-                        cleanup_created_parents(&created_parents);
-                        return Err(map_io_error(resolved_parent.relative_path(), &create_error));
-                    }
-                    if let Err(verify_error) = self.canonicalize_within_root(
-                        resolved_parent.resolved_path(),
-                        resolved_parent.relative_path(),
+                    current_dir = match open_regular_subdir(
+                        &current_dir,
+                        segment,
+                        reported_target,
+                        "parent path component is not a directory",
                     ) {
-                        let _ = fs::remove_dir(resolved_parent.resolved_path());
+                        Ok(dir) => dir,
+                        Err(error) => {
+                            cleanup_created_parents(&created_parents);
+                            return Err(error);
+                        }
+                    };
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Err(create_error) = current_dir.create_dir(segment) {
                         cleanup_created_parents(&created_parents);
-                        return Err(verify_error);
+                        return Err(map_io_error(reported_target, &create_error));
                     }
-                    created_parents.push(resolved_parent.resolved_path().to_path_buf());
+                    let cleanup_parent = match clone_dir(&current_dir, reported_target) {
+                        Ok(dir) => dir,
+                        Err(clone_error) => {
+                            let _ = current_dir.remove_dir(segment);
+                            cleanup_created_parents(&created_parents);
+                            return Err(clone_error);
+                        }
+                    };
+                    let next_dir = match open_regular_subdir(
+                        &current_dir,
+                        segment,
+                        reported_target,
+                        "parent path component is not a directory",
+                    ) {
+                        Ok(dir) => dir,
+                        Err(open_error) => {
+                            let _ = current_dir.remove_dir(segment);
+                            cleanup_created_parents(&created_parents);
+                            return Err(open_error);
+                        }
+                    };
+                    created_parents.push(CreatedParentDir {
+                        parent_dir: cleanup_parent,
+                        name: (*segment).to_owned(),
+                    });
+                    current_dir = next_dir;
                 }
                 Err(error) => {
                     cleanup_created_parents(&created_parents);
-                    return Err(map_io_error(resolved_parent.relative_path(), &error));
+                    return Err(map_io_error(reported_target, &error));
                 }
             }
         }
 
-        Ok(created_parents)
+        Ok((current_dir, created_parents))
     }
 
     pub fn move_to_trash(
@@ -448,48 +511,68 @@ impl StorageRoot {
             return Ok(Vec::new());
         }
 
-        let mut validated_items: Vec<ValidatedPath> = Vec::with_capacity(relative_paths.len());
+        let mut validated_items: Vec<(ValidatedPath, Vec<String>)> =
+            Vec::with_capacity(relative_paths.len());
         let mut seen_relative: HashSet<String> = HashSet::with_capacity(relative_paths.len());
-        let mut seen_identity: HashSet<PathBuf> = HashSet::with_capacity(relative_paths.len());
 
         for raw_path in relative_paths {
             let validated = self.resolve_non_root(raw_path)?;
-            let meta = fs::symlink_metadata(validated.resolved_path())
+            let segments = parse_non_root_segments(validated.relative_path())?;
+            let (parent_dir, leaf) =
+                open_parent_for_segments(self.root_dir(), &segments, validated.relative_path())?;
+            let meta = parent_dir
+                .symlink_metadata(&leaf)
                 .map_err(|error| map_io_error(validated.relative_path(), &error))?;
-            let canonical = self
-                .canonicalize_within_root(validated.resolved_path(), validated.relative_path())?;
-            let identity = if meta.file_type().is_symlink() {
-                validated.resolved_path().to_path_buf()
-            } else {
-                canonical
-            };
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(ZeexError::InvalidPath {
+                    path: validated.relative_path().to_owned(),
+                    reason: String::from("path escapes storage root through symlink or mount"),
+                });
+            }
 
-            if !seen_relative.insert(validated.relative_path().to_owned())
-                || !seen_identity.insert(identity)
-            {
+            if !seen_relative.insert(validated.relative_path().to_owned()) {
                 return Err(ZeexError::InvalidPath {
                     path: validated.relative_path().to_owned(),
                     reason: String::from("duplicate path in batch trash operation"),
                 });
             }
 
-            if validated_items.iter().any(|existing| {
-                validated.is_same_or_descendant_of(existing)
-                    || existing.is_same_or_descendant_of(&validated)
-            }) {
-                return Err(ZeexError::InvalidPath {
-                    path: validated.relative_path().to_owned(),
-                    reason: String::from(
-                        "overlapping ancestor and descendant paths in batch trash operation",
-                    ),
-                });
+            for (existing, existing_owned) in &validated_items {
+                let existing_refs: Vec<&str> = existing_owned.iter().map(String::as_str).collect();
+                let existing_is_ancestor = is_segment_path_same_or_descendant(
+                    self.root_dir(),
+                    &existing_refs,
+                    &segments,
+                    validated.relative_path(),
+                )?;
+                let candidate_is_ancestor = is_segment_path_same_or_descendant(
+                    self.root_dir(),
+                    &segments,
+                    &existing_refs,
+                    existing.relative_path(),
+                )?;
+                if existing_is_ancestor && candidate_is_ancestor {
+                    return Err(ZeexError::InvalidPath {
+                        path: validated.relative_path().to_owned(),
+                        reason: String::from("duplicate path in batch trash operation"),
+                    });
+                }
+                if existing_is_ancestor || candidate_is_ancestor {
+                    return Err(ZeexError::InvalidPath {
+                        path: validated.relative_path().to_owned(),
+                        reason: String::from(
+                            "overlapping ancestor and descendant paths in batch trash operation",
+                        ),
+                    });
+                }
             }
 
-            validated_items.push(validated);
+            let candidate_owned = owned_segments(&segments);
+            validated_items.push((validated, candidate_owned));
         }
 
         let mut trashed_items = Vec::with_capacity(validated_items.len());
-        for validated in &validated_items {
+        for (validated, _) in &validated_items {
             match self.move_validated_to_trash(validated, reason) {
                 Ok(metadata) => trashed_items.push(metadata),
                 Err(error) => {
@@ -511,7 +594,8 @@ impl StorageRoot {
                 path: item_id.as_str().to_owned(),
             });
         };
-        read_trash_metadata_file(&dirs.meta_path(item_id), item_id.as_str())
+        let meta_file_name = TrashDirectories::meta_file_name(item_id);
+        read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())
     }
 
     pub fn list_trash(&self) -> Result<Vec<TrashItemMetadata>, ZeexError> {
@@ -519,19 +603,15 @@ impl StorageRoot {
             return Ok(Vec::new());
         };
 
-        let meta_entries = fs::read_dir(&dirs.meta_dir)
+        let meta_entries = dirs
+            .meta_dir
+            .entries()
             .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
         let mut items = Vec::new();
 
         for entry_result in meta_entries {
             let entry =
                 entry_result.map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
-            let entry_path = entry.path();
-            let entry_meta = fs::symlink_metadata(&entry_path)
-                .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
-            if !entry_meta.file_type().is_file() {
-                continue;
-            }
             let file_name =
                 entry
                     .file_name()
@@ -542,11 +622,26 @@ impl StorageRoot {
                             "trash metadata directory contains a non-UTF-8 file name",
                         ),
                     })?;
+            let entry_meta = dirs
+                .meta_dir
+                .symlink_metadata(&file_name)
+                .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
+            if is_symlink_or_reparse_point(&entry_meta) {
+                return Err(ZeexError::InvalidPath {
+                    path: format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_META_SUBDIR}/{file_name}"),
+                    reason: String::from(
+                        "internal trash path escapes storage root through symlink or mount",
+                    ),
+                });
+            }
+            if !entry_meta.is_file() {
+                continue;
+            }
             let Some(expected_id) = file_name.strip_suffix(".json") else {
                 continue;
             };
             TrashItemId::validate_str(expected_id)?;
-            let metadata = read_trash_metadata_file(&entry_path, expected_id)?;
+            let metadata = read_trash_metadata_file(&dirs.meta_dir, &file_name, expected_id)?;
             items.push(metadata);
         }
 
@@ -558,6 +653,59 @@ impl StorageRoot {
         });
 
         Ok(items)
+    }
+
+    fn move_trash_payload_and_delete_meta(
+        &self,
+        dirs: &TrashDirectories,
+        item_id: &TrashItemId,
+        meta_file_name: &str,
+        to_target: &ConfinedEntryTarget<'_>,
+    ) -> Result<(), ZeexError> {
+        let from_owned = TrashDirectories::item_segments(item_id);
+        let from_target = ConfinedEntryTarget {
+            parent_dir: &dirs.items_dir,
+            leaf: item_id.as_str(),
+            segments: &from_owned,
+            reported_path: item_id.as_str(),
+        };
+        self.move_entry_between_dirs(&from_target, to_target)?;
+        dirs.meta_dir
+            .remove_file(meta_file_name)
+            .map_err(|meta_error| map_io_error(item_id.as_str(), &meta_error))
+    }
+
+    fn restore_item_into_parent(
+        &self,
+        dirs: &TrashDirectories,
+        item: TrashItemMetadata,
+        meta_file_name: &str,
+        target_parent: &Dir,
+        target_segments: &[&str],
+        reported_target: &str,
+    ) -> Result<RestoreOutcome, ZeexError> {
+        let target_leaf =
+            target_segments
+                .last()
+                .copied()
+                .ok_or_else(|| ZeexError::InvalidPath {
+                    path: reported_target.to_owned(),
+                    reason: String::from("restore target path does not have an entry name"),
+                })?;
+        let to_owned = owned_segments(target_segments);
+        let to_target = ConfinedEntryTarget {
+            parent_dir: target_parent,
+            leaf: target_leaf,
+            segments: &to_owned,
+            reported_path: reported_target,
+        };
+        self.move_trash_payload_and_delete_meta(dirs, &item.id, meta_file_name, &to_target)?;
+        Ok(RestoreOutcome::Restored {
+            restored_relative_path: reported_target.to_owned(),
+            item,
+            applied_policy: None,
+            overwritten_trash_item_id: None,
+        })
     }
 
     pub fn restore_from_trash(
@@ -572,61 +720,85 @@ impl StorageRoot {
             });
         };
 
-        let meta_path = dirs.meta_path(item_id);
-        let payload_path = dirs.item_path(item_id);
-        let item = read_trash_metadata_file(&meta_path, item_id.as_str())?;
-        let payload_meta = fs::symlink_metadata(&payload_path)
+        let meta_file_name = TrashDirectories::meta_file_name(item_id);
+        let item = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
+        let payload_meta = dirs
+            .items_dir
+            .symlink_metadata(item_id.as_str())
             .map_err(|error| map_io_error(item_id.as_str(), &error))?;
+        if is_symlink_or_reparse_point(&payload_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: item_id.as_str().to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
 
         let target = self.resolve_non_root(&item.original_relative_path)?;
-        let target_name = target
-            .file_name()
-            .ok_or_else(|| ZeexError::InvalidPath {
-                path: target.relative_path().to_owned(),
-                reason: String::from("restore target path does not have an entry name"),
-            })?
-            .to_owned();
+        let target_segments = parse_non_root_segments(target.relative_path())?;
+        let (target_leaf, parent_segments) =
+            target_segments
+                .split_last()
+                .ok_or_else(|| ZeexError::InvalidPath {
+                    path: target.relative_path().to_owned(),
+                    reason: String::from("restore target path does not have an entry name"),
+                })?;
 
-        match fs::symlink_metadata(target.resolved_path()) {
-            Ok(existing_meta) => {
-                let context = RestoreConflictContext {
-                    meta_path: &meta_path,
-                    payload_path: &payload_path,
-                    payload_meta: &payload_meta,
-                    target: &target,
-                    target_name: &target_name,
-                    existing_meta: &existing_meta,
-                };
-                self.restore_conflicting_trash_item(item, &context, resolution)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let created_parents = self.ensure_missing_parents_for_restore(&target)?;
-                let fresh_target = match self.resolve_non_root(target.relative_path()) {
-                    Ok(resolved) => resolved,
-                    Err(resolve_error) => {
-                        cleanup_created_parents(&created_parents);
-                        return Err(resolve_error);
+        match open_confined_dir(
+            self.root_dir(),
+            parent_segments,
+            target.relative_path(),
+            "parent path component is not a directory",
+        ) {
+            Ok(target_parent) => match target_parent.symlink_metadata(target_leaf) {
+                Ok(existing_meta) => {
+                    if is_symlink_or_reparse_point(&existing_meta) {
+                        return Err(ZeexError::InvalidPath {
+                            path: target.relative_path().to_owned(),
+                            reason: String::from(
+                                "path escapes storage root through symlink or mount",
+                            ),
+                        });
                     }
-                };
-                if let Err(move_error) = self.move_existing_path_within_root(
-                    &payload_path,
-                    item.id.as_str(),
-                    fresh_target.resolved_path(),
-                    fresh_target.relative_path(),
-                ) {
-                    cleanup_created_parents(&created_parents);
-                    return Err(move_error);
+                    let context = RestoreConflictContext {
+                        dirs: &dirs,
+                        meta_file_name: &meta_file_name,
+                        payload_meta: &payload_meta,
+                        target: &target,
+                        target_leaf,
+                        existing_meta: &existing_meta,
+                    };
+                    self.restore_conflicting_trash_item(item, &context, resolution)
                 }
-                fs::remove_file(&meta_path)
-                    .map_err(|meta_error| map_io_error(item.id.as_str(), &meta_error))?;
-                Ok(RestoreOutcome::Restored {
-                    restored_relative_path: fresh_target.relative_path().to_owned(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => self
+                    .restore_item_into_parent(
+                        &dirs,
+                        item,
+                        &meta_file_name,
+                        &target_parent,
+                        &target_segments,
+                        target.relative_path(),
+                    ),
+                Err(error) => Err(map_io_error(target.relative_path(), &error)),
+            },
+            Err(ZeexError::NotFound { .. }) => {
+                let (target_parent, created_parents) = self
+                    .ensure_missing_parents_for_restore(parent_segments, target.relative_path())?;
+                match self.restore_item_into_parent(
+                    &dirs,
                     item,
-                    applied_policy: None,
-                    overwritten_trash_item_id: None,
-                })
+                    &meta_file_name,
+                    &target_parent,
+                    &target_segments,
+                    target.relative_path(),
+                ) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(move_error) => {
+                        cleanup_created_parents(&created_parents);
+                        Err(move_error)
+                    }
+                }
             }
-            Err(error) => Err(map_io_error(target.relative_path(), &error)),
+            Err(other_error) => Err(other_error),
         }
     }
 
@@ -636,14 +808,14 @@ impl StorageRoot {
         context: &RestoreConflictContext<'_>,
         resolution: Option<ConflictResolution>,
     ) -> Result<RestoreOutcome, ZeexError> {
-        let source_kind = kind_from_metadata(context.payload_meta);
-        let existing_kind = kind_from_metadata(context.existing_meta);
+        let source_kind = kind_from_cap_metadata(context.payload_meta);
+        let existing_kind = kind_from_cap_metadata(context.existing_meta);
         let parent_relative = context.target.parent_relative_path().unwrap_or_default();
 
         let Some(chosen) = resolution else {
             let suggested_rename_relative_path = self.generate_non_conflicting_relative_path(
                 parent_relative,
-                context.target_name,
+                context.target_leaf,
                 source_kind,
             )?;
             return Ok(RestoreOutcome::Conflict {
@@ -669,20 +841,36 @@ impl StorageRoot {
                     context.target.relative_path(),
                     TrashReason::OverwrittenByRestore,
                 )?;
-                let fresh_target = self.resolve_non_root(context.target.relative_path())?;
-                if let Err(move_error) = self.move_existing_path_within_root(
-                    context.payload_path,
-                    item.id.as_str(),
-                    fresh_target.resolved_path(),
-                    fresh_target.relative_path(),
+                let fresh_segments = parse_non_root_segments(context.target.relative_path())?;
+                let (fresh_parent, fresh_leaf) = match open_parent_for_segments(
+                    self.root_dir(),
+                    &fresh_segments,
+                    context.target.relative_path(),
+                ) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        let _ = self.rollback_trashed_entry(&replaced);
+                        return Err(error);
+                    }
+                };
+                let to_owned = owned_segments(&fresh_segments);
+                let to_target = ConfinedEntryTarget {
+                    parent_dir: &fresh_parent,
+                    leaf: &fresh_leaf,
+                    segments: &to_owned,
+                    reported_path: context.target.relative_path(),
+                };
+                if let Err(move_error) = self.move_trash_payload_and_delete_meta(
+                    context.dirs,
+                    &item.id,
+                    context.meta_file_name,
+                    &to_target,
                 ) {
                     let _ = self.rollback_trashed_entry(&replaced);
                     return Err(move_error);
                 }
-                fs::remove_file(context.meta_path)
-                    .map_err(|meta_error| map_io_error(item.id.as_str(), &meta_error))?;
                 Ok(RestoreOutcome::Restored {
-                    restored_relative_path: fresh_target.relative_path().to_owned(),
+                    restored_relative_path: context.target.relative_path().to_owned(),
                     item,
                     applied_policy: Some(ConflictPolicy::Overwrite),
                     overwritten_trash_item_id: Some(replaced.id),
@@ -691,20 +879,30 @@ impl StorageRoot {
             ConflictPolicy::Rename => {
                 let renamed_relative = self.generate_non_conflicting_relative_path(
                     parent_relative,
-                    context.target_name,
+                    context.target_leaf,
                     source_kind,
                 )?;
-                let renamed_target = self.resolve_non_root(&renamed_relative)?;
-                self.move_existing_path_within_root(
-                    context.payload_path,
-                    item.id.as_str(),
-                    renamed_target.resolved_path(),
-                    renamed_target.relative_path(),
+                let renamed_segments = parse_non_root_segments(&renamed_relative)?;
+                let (renamed_parent, renamed_leaf) = open_parent_for_segments(
+                    self.root_dir(),
+                    &renamed_segments,
+                    &renamed_relative,
                 )?;
-                fs::remove_file(context.meta_path)
-                    .map_err(|meta_error| map_io_error(item.id.as_str(), &meta_error))?;
+                let to_owned = owned_segments(&renamed_segments);
+                let to_target = ConfinedEntryTarget {
+                    parent_dir: &renamed_parent,
+                    leaf: &renamed_leaf,
+                    segments: &to_owned,
+                    reported_path: &renamed_relative,
+                };
+                self.move_trash_payload_and_delete_meta(
+                    context.dirs,
+                    &item.id,
+                    context.meta_file_name,
+                    &to_target,
+                )?;
                 Ok(RestoreOutcome::Restored {
-                    restored_relative_path: renamed_target.relative_path().to_owned(),
+                    restored_relative_path: renamed_relative,
                     item,
                     applied_policy: Some(ConflictPolicy::Rename),
                     overwritten_trash_item_id: None,
@@ -721,12 +919,11 @@ impl StorageRoot {
             });
         };
 
-        let meta_path = dirs.meta_path(item_id);
-        let payload_path = dirs.item_path(item_id);
-        let _ = read_trash_metadata_file(&meta_path, item_id.as_str())?;
+        let meta_file_name = TrashDirectories::meta_file_name(item_id);
+        let _ = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
 
-        remove_filesystem_entry(&payload_path, item_id.as_str())?;
-        remove_filesystem_entry(&meta_path, item_id.as_str())?;
+        remove_regular_entry_in_dir(&dirs.items_dir, item_id.as_str(), item_id.as_str())?;
+        remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
         Ok(())
     }
 
@@ -739,19 +936,30 @@ impl StorageRoot {
         let mut removed_count: u64 = 0;
 
         for item in items {
-            let payload_path = dirs.item_path(&item.id);
-            let meta_path = dirs.meta_path(&item.id);
-            remove_filesystem_entry(&payload_path, item.id.as_str())?;
-            remove_filesystem_entry(&meta_path, item.id.as_str())?;
+            let meta_file_name = TrashDirectories::meta_file_name(&item.id);
+            remove_regular_entry_in_dir(&dirs.items_dir, item.id.as_str(), item.id.as_str())?;
+            remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, item.id.as_str())?;
             removed_count = removed_count.saturating_add(1);
         }
 
-        let remaining_payloads = fs::read_dir(&dirs.items_dir)
+        let remaining_payloads = dirs
+            .items_dir
+            .entries()
             .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
         for entry_result in remaining_payloads {
             let entry =
                 entry_result.map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
-            remove_filesystem_entry(&entry.path(), INTERNAL_TRASH_DIR_NAME)?;
+            let entry_name =
+                entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| ZeexError::InvalidPath {
+                        path: INTERNAL_TRASH_DIR_NAME.to_owned(),
+                        reason: String::from(
+                            "trash items directory contains a non-UTF-8 entry name",
+                        ),
+                    })?;
+            remove_regular_entry_in_dir(&dirs.items_dir, &entry_name, INTERNAL_TRASH_DIR_NAME)?;
         }
 
         Ok(removed_count)

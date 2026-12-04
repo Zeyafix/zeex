@@ -1,6 +1,4 @@
-use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
 
@@ -58,12 +56,11 @@ fn map_io_open_error(reported_path: &str, error: &std::io::Error) -> ZeexError {
     }
 }
 
-pub(crate) fn inspect_jpeg_header(
-    path: &Path,
+pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
+    source: R,
     reported_path: &str,
 ) -> Result<JpegHeaderInfo, ZeexError> {
-    let file = File::open(path).map_err(|error| map_io_open_error(reported_path, &error))?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(source);
 
     let mut soi = [0_u8; 2];
     reader
@@ -266,8 +263,8 @@ fn parse_sof_header_info(
     ))
 }
 
-pub(crate) fn decode_jpeg_preview(
-    path: &Path,
+pub(crate) fn decode_jpeg_preview<R: Read>(
+    source: R,
     reported_path: &str,
     header: &JpegHeaderInfo,
     request: PreviewRequest,
@@ -296,8 +293,7 @@ pub(crate) fn decode_jpeg_preview(
         ));
     }
 
-    let file = File::open(path).map_err(|error| map_io_open_error(reported_path, &error))?;
-    let mut decoder = JpegDecoder::new(BufReader::new(file));
+    let mut decoder = JpegDecoder::new(BufReader::new(source));
     decoder.set_max_decoding_buffer_size(max_decode_bytes);
 
     let scale_width = u16::try_from(pre_w).unwrap_or(u16::MAX);
@@ -427,25 +423,37 @@ fn convert_jpeg_pixels_to_rgba(
     Ok(rgba)
 }
 
-pub(crate) fn rotate_jpeg_bytes(
-    path: &Path,
+pub(crate) fn rotate_jpeg_bytes<R: Read>(
+    source: R,
+    file_size_bytes: u64,
     reported_path: &str,
     header: &JpegHeaderInfo,
     direction: RotationDirection,
     max_dct_memory_bytes: usize,
 ) -> Result<JpegRotationBytes, ZeexError> {
-    let metadata = fs::metadata(path).map_err(|error| map_io_open_error(reported_path, &error))?;
-    if metadata.len() > MAX_JPEG_ROTATION_FILE_BYTES {
+    if file_size_bytes > MAX_JPEG_ROTATION_FILE_BYTES {
         return Err(jpeg_error(
             reported_path,
             format!(
-                "JPEG file exceeds rotation file size budget ({} bytes > {MAX_JPEG_ROTATION_FILE_BYTES} bytes)",
-                metadata.len()
+                "JPEG file exceeds rotation file size budget ({file_size_bytes} bytes > {MAX_JPEG_ROTATION_FILE_BYTES} bytes)"
             ),
         ));
     }
 
-    let raw_bytes = fs::read(path).map_err(|error| map_io_open_error(reported_path, &error))?;
+    let mut raw_bytes = Vec::new();
+    source
+        .take(MAX_JPEG_ROTATION_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|error| map_io_open_error(reported_path, &error))?;
+    if u64::try_from(raw_bytes.len()).is_ok_and(|len| len > MAX_JPEG_ROTATION_FILE_BYTES) {
+        return Err(jpeg_error(
+            reported_path,
+            format!(
+                "JPEG file exceeds rotation file size budget ({} bytes > {MAX_JPEG_ROTATION_FILE_BYTES} bytes)",
+                raw_bytes.len()
+            ),
+        ));
+    }
     let total_transform = header.orientation.compose_rotation(direction);
 
     match try_lossless_dct_transform(

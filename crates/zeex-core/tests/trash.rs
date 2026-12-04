@@ -1003,3 +1003,176 @@ fn permanent_delete_and_empty_trash_remove_items_and_metadata_cleanly() -> TestR
     assert_eq!(root.empty_trash()?, 0);
     Ok(())
 }
+
+fn create_escape_dir_link(link_path: &Path, target_dir: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        let output = process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link_path)
+            .arg(target_dir)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("failed to create NTFS junction: {stderr}").into());
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(target_dir, link_path)?;
+        Ok(())
+    }
+}
+
+struct RemoveEscapeLinkOnDrop(PathBuf);
+
+impl Drop for RemoveEscapeLinkOnDrop {
+    fn drop(&mut self) {
+        if fs::remove_dir(&self.0).is_err() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[test]
+fn trash_operations_reject_tampered_trash_directory_links_without_touching_outside() -> TestResult {
+    let tampered_trash_temp = TempTestDir::create("trash-dir-link-escape")?;
+    let tampered_storage = tampered_trash_temp.path().join("storage");
+    let tampered_outside = tampered_trash_temp.path().join("outside");
+    fs::create_dir_all(&tampered_storage)?;
+    fs::create_dir_all(&tampered_outside)?;
+    fs::write(tampered_outside.join("secret.txt"), b"outside-secret")?;
+
+    let trash_link = tampered_storage.join(INTERNAL_TRASH_DIR_NAME);
+    create_escape_dir_link(&trash_link, &tampered_outside)?;
+    let _trash_link_guard = RemoveEscapeLinkOnDrop(trash_link);
+
+    let tampered_root = StorageRoot::new(&tampered_storage)?;
+    write_storage_file(&tampered_root, "victim.txt", b"stay-put")?;
+    let probe_id = TrashItemId::new("trash-0000000000000001-00000001-0000000000000001-00000001")?;
+
+    assert!(matches!(
+        tampered_root.move_to_trash("victim.txt", TrashReason::Deleted),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        tampered_root.list_trash(),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        tampered_root.get_trash_item(&probe_id),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        tampered_root.restore_from_trash(&probe_id, None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        tampered_root.delete_trash_item_permanently(&probe_id),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        tampered_root.empty_trash(),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(
+        read_storage_file(&tampered_root, "victim.txt")?,
+        b"stay-put"
+    );
+    assert_eq!(
+        fs::read(tampered_outside.join("secret.txt"))?,
+        b"outside-secret"
+    );
+    Ok(())
+}
+
+#[test]
+fn trash_operations_reject_symlink_and_junction_targets_parents_and_payloads() -> TestResult {
+    let temp = TempTestDir::create("trash-entry-and-parent-escape")?;
+    let storage_dir = temp.path().join("storage");
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir_all(&storage_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.txt"), b"outside-secret")?;
+
+    let root = StorageRoot::new(&storage_dir)?;
+    write_storage_file(&root, "inside.txt", b"inside")?;
+    root.create_directory("bag")?;
+    root.create_directory("safe")?;
+    write_storage_file(&root, "safe/note.txt", b"restore-me")?;
+    write_storage_file(&root, "tamper.txt", b"tamper-me")?;
+
+    let escape_dir_path = storage_dir.join("escape_dir");
+    create_escape_dir_link(&escape_dir_path, &outside_dir)?;
+    let _escape_guard = RemoveEscapeLinkOnDrop(escape_dir_path);
+
+    let nested_link_path = storage_dir.join("bag").join("nested_link");
+    create_escape_dir_link(&nested_link_path, &outside_dir)?;
+    let _nested_guard = RemoveEscapeLinkOnDrop(nested_link_path);
+
+    assert!(matches!(
+        root.move_to_trash("escape_dir", TrashReason::Deleted),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_to_trash("escape_dir/secret.txt", TrashReason::Deleted),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_to_trash("bag", TrashReason::Deleted),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.copy_entry_with_conflict("inside.txt", "escape_dir/copied.txt", None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.move_entry_with_conflict("inside.txt", "escape_dir/moved.txt", None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("copied.txt").exists());
+    assert!(!outside_dir.join("moved.txt").exists());
+
+    let trashed_note = root.move_to_trash("safe/note.txt", TrashReason::Deleted)?;
+    let safe_path = storage_dir.join("safe");
+    let saved_safe_path = storage_dir.join("saved_safe");
+    fs::rename(&safe_path, &saved_safe_path)?;
+    create_escape_dir_link(&safe_path, &outside_dir)?;
+    let _safe_guard = RemoveEscapeLinkOnDrop(safe_path);
+
+    assert!(matches!(
+        root.restore_from_trash(&trashed_note.id, None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(!outside_dir.join("note.txt").exists());
+    assert_eq!(root.get_trash_item(&trashed_note.id)?, trashed_note);
+
+    let trashed_tamper = root.move_to_trash("tamper.txt", TrashReason::Deleted)?;
+    let tampered_payload = root
+        .internal_trash_dir()
+        .join("items")
+        .join(trashed_tamper.id.as_str());
+    fs::remove_file(&tampered_payload)?;
+    create_escape_dir_link(&tampered_payload, &outside_dir)?;
+    let _payload_guard = RemoveEscapeLinkOnDrop(tampered_payload);
+
+    assert!(matches!(
+        root.restore_from_trash(&trashed_tamper.id, None),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.delete_trash_item_permanently(&trashed_tamper.id),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        root.empty_trash(),
+        Err(ZeexError::InvalidPath { .. })
+    ));
+    assert_eq!(fs::read(outside_dir.join("secret.txt"))?, b"outside-secret");
+
+    Ok(())
+}

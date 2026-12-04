@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::mem;
 
 use crate::contracts::{ConflictResolution, ContextAction, SessionId, TabId, ZeexError};
-use crate::fs::error::map_io_error;
 use crate::fs::{StorageEntryMetadata, StorageRoot, validate_entry_name};
 use crate::session::actions::compute_context_actions;
 use crate::session::state::{
@@ -34,23 +32,11 @@ fn validate_existing_directory(
     root: &StorageRoot,
     relative_dir: &str,
 ) -> Result<String, ZeexError> {
-    let validated = root.resolve(relative_dir)?;
-    let metadata = fs::metadata(validated.resolved_path())
-        .map_err(|error| map_io_error(validated.relative_path(), &error))?;
-    if !metadata.is_dir() {
-        return Err(ZeexError::InvalidPath {
-            path: validated.relative_path().to_owned(),
-            reason: String::from("target path is not a directory"),
-        });
-    }
-    Ok(validated.relative_path().to_owned())
+    root.validate_existing_directory(relative_dir)
 }
 
 fn is_existing_directory(root: &StorageRoot, relative_dir: &str) -> bool {
-    root.resolve(relative_dir)
-        .ok()
-        .and_then(|validated| fs::metadata(validated.resolved_path()).ok())
-        .is_some_and(|metadata| metadata.is_dir())
+    root.validate_existing_directory(relative_dir).is_ok()
 }
 
 fn heal_directory_path(root: &StorageRoot, relative_dir: &str) -> String {
@@ -81,8 +67,7 @@ fn validate_existing_child_entry(
             reason: String::from("selected entry is not in the active tab directory"),
         });
     }
-    let _ = fs::symlink_metadata(validated.resolved_path())
-        .map_err(|error| map_io_error(validated.relative_path(), &error))?;
+    let _ = root.entry_metadata(validated.relative_path())?;
     Ok(validated.relative_path().to_owned())
 }
 
@@ -584,8 +569,7 @@ impl SessionManager {
         let mut seen = BTreeSet::new();
         for raw_path in paths {
             let validated = self.root.resolve_non_root(raw_path)?;
-            let _ = fs::symlink_metadata(validated.resolved_path())
-                .map_err(|error| map_io_error(validated.relative_path(), &error))?;
+            let _ = self.root.entry_metadata(validated.relative_path())?;
             let normalized = validated.relative_path().to_owned();
             if seen.insert(normalized.clone()) {
                 validated_entries.push(normalized);

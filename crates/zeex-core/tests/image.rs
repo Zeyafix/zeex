@@ -1036,3 +1036,82 @@ fn rejects_unsupported_formats_corrupt_files_and_oversized_png_rotation() -> Tes
     assert_internal_temp_is_empty(&root)?;
     Ok(())
 }
+
+fn create_escape_dir_link(link_path: &Path, target_dir: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        let output = process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link_path)
+            .arg(target_dir)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("failed to create NTFS junction: {stderr}").into());
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(target_dir, link_path)?;
+        Ok(())
+    }
+}
+
+struct RemoveEscapeLinkOnDrop(PathBuf);
+
+impl Drop for RemoveEscapeLinkOnDrop {
+    fn drop(&mut self) {
+        if fs::remove_dir(&self.0).is_err() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[test]
+fn image_inspect_preview_and_rotate_reject_symlink_and_junction_escapes() -> TestResult {
+    let temp_dir = TempTestDir::create("image-handle-confinement")?;
+    let storage_dir = temp_dir.path().join("storage");
+    let outside_dir = temp_dir.path().join("outside");
+    fs::create_dir_all(&storage_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+
+    let png_pixels = make_pattern_rgba(32, 16)?;
+    let outside_png = encode_png_bytes(32, 16, PngColorType::Rgba, &png_pixels)?;
+    fs::write(outside_dir.join("photo.png"), &outside_png)?;
+
+    let jpeg_pixels = make_pattern_rgb(32, 16)?;
+    let outside_jpeg =
+        encode_jpeg_with_options(32, 16, &jpeg_pixels, &JpegEncodeOptions::default())?;
+    fs::write(outside_dir.join("photo.jpg"), &outside_jpeg)?;
+
+    let album_link = storage_dir.join("album");
+    create_escape_dir_link(&album_link, &outside_dir)?;
+    let _link_guard = RemoveEscapeLinkOnDrop(album_link);
+
+    let root = StorageRoot::new(&storage_dir)?;
+    let engine = ImageEngine::new();
+
+    for candidate in ["album/photo.png", "album/photo.jpg"] {
+        assert!(matches!(
+            engine.inspect_image(&root, candidate),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            engine.decode_preview(&root, candidate, PreviewRequest::new(16, 16)),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            engine.rotate_image(&root, candidate, RotationDirection::Right90),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+    }
+
+    assert_eq!(fs::read(outside_dir.join("photo.png"))?, outside_png);
+    assert_eq!(fs::read(outside_dir.join("photo.jpg"))?, outside_jpeg);
+    assert_internal_temp_is_empty(&root)?;
+    Ok(())
+}

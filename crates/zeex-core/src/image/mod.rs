@@ -6,12 +6,12 @@ mod png_codec;
 mod transform;
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
+use cap_std::fs::Metadata as CapMetadata;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
@@ -341,14 +341,17 @@ impl ImageEngine {
     ) -> Result<ImageMetadata, ZeexError> {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
-        let file_meta = read_regular_file_metadata(validated.resolved_path(), canonical_relative)?;
-        let format = detect_supported_format(validated.resolved_path(), canonical_relative)?;
+        let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
+        let format = detect_supported_format(&mut file, canonical_relative)?;
         let generation = self.path_generation(canonical_relative)?;
         let revision = compute_file_revision(&file_meta, generation);
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| map_fs_error(canonical_relative, &error))?;
 
         match format {
             ImageFormat::Png => {
-                let header = inspect_png_header(validated.resolved_path(), canonical_relative)?;
+                let header = inspect_png_header(&mut file, canonical_relative)?;
                 let (display_width, display_height) = header
                     .orientation
                     .oriented_dimensions(header.width, header.height);
@@ -365,7 +368,7 @@ impl ImageEngine {
                 })
             }
             ImageFormat::Jpeg => {
-                let header = inspect_jpeg_header(validated.resolved_path(), canonical_relative)?;
+                let header = inspect_jpeg_header(&mut file, canonical_relative)?;
                 let (display_width, display_height) = header
                     .orientation
                     .oriented_dimensions(header.width, header.height);
@@ -392,8 +395,8 @@ impl ImageEngine {
     ) -> Result<ImagePreview, ZeexError> {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
-        let file_meta = read_regular_file_metadata(validated.resolved_path(), canonical_relative)?;
-        let format = detect_supported_format(validated.resolved_path(), canonical_relative)?;
+        let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
+        let format = detect_supported_format(&mut file, canonical_relative)?;
         let clamped_request = request.clamped();
         let generation = self.path_generation(canonical_relative)?;
         let revision = compute_file_revision(&file_meta, generation);
@@ -412,14 +415,21 @@ impl ImageEngine {
             }
         }
 
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| map_fs_error(canonical_relative, &error))?;
+
         let preview = match format {
             ImageFormat::Png => {
-                let header = inspect_png_header(validated.resolved_path(), canonical_relative)?;
+                let header = inspect_png_header(&mut file, canonical_relative)?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
                 let (source_width, source_height) = header
                     .orientation
                     .oriented_dimensions(header.width, header.height);
                 let (width, height, rgba_bytes) = decode_png_preview(
-                    validated.resolved_path(),
+                    &mut file,
                     canonical_relative,
                     &header,
                     clamped_request,
@@ -436,12 +446,15 @@ impl ImageEngine {
                 }
             }
             ImageFormat::Jpeg => {
-                let header = inspect_jpeg_header(validated.resolved_path(), canonical_relative)?;
+                let header = inspect_jpeg_header(&mut file, canonical_relative)?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
                 let (source_width, source_height) = header
                     .orientation
                     .oriented_dimensions(header.width, header.height);
                 let (width, height, rgba_bytes) = decode_jpeg_preview(
-                    validated.resolved_path(),
+                    &mut file,
                     canonical_relative,
                     &header,
                     clamped_request,
@@ -476,29 +489,20 @@ impl ImageEngine {
     ) -> Result<ImageRotationReport, ZeexError> {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
-
-        let sym_meta = fs::symlink_metadata(validated.resolved_path())
+        let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
+        let format = detect_supported_format(&mut file, canonical_relative)?;
+        let _ = file
+            .seek(SeekFrom::Start(0))
             .map_err(|error| map_fs_error(canonical_relative, &error))?;
-        if sym_meta.file_type().is_symlink() {
-            return Err(ZeexError::InvalidPath {
-                path: canonical_relative.to_owned(),
-                reason: String::from("cannot rotate a symlink directly"),
-            });
-        }
-        if !sym_meta.file_type().is_file() {
-            return Err(ZeexError::InvalidPath {
-                path: canonical_relative.to_owned(),
-                reason: String::from("target path is not a regular file"),
-            });
-        }
-
-        let format = detect_supported_format(validated.resolved_path(), canonical_relative)?;
 
         let (jpeg_rotation_mode, width, height, orientation, output_bytes) = match format {
             ImageFormat::Png => {
-                let header = inspect_png_header(validated.resolved_path(), canonical_relative)?;
+                let header = inspect_png_header(&mut file, canonical_relative)?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
                 let (out_w, out_h, bytes) = rotate_png_bytes(
-                    validated.resolved_path(),
+                    &mut file,
                     canonical_relative,
                     &header,
                     direction,
@@ -507,9 +511,13 @@ impl ImageEngine {
                 (None, out_w, out_h, ExifOrientation::Normal, bytes)
             }
             ImageFormat::Jpeg => {
-                let header = inspect_jpeg_header(validated.resolved_path(), canonical_relative)?;
+                let header = inspect_jpeg_header(&mut file, canonical_relative)?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
                 let rotated = rotate_jpeg_bytes(
-                    validated.resolved_path(),
+                    &mut file,
+                    file_meta.len(),
                     canonical_relative,
                     &header,
                     direction,
@@ -525,10 +533,9 @@ impl ImageEngine {
             }
         };
 
-        root.atomic_write_bytes(&validated, &output_bytes)?;
+        drop(file);
+        let updated_meta = root.atomic_write_bytes_and_metadata(&validated, &output_bytes)?;
 
-        let updated_meta =
-            read_regular_file_metadata(validated.resolved_path(), canonical_relative)?;
         let (invalidated_cache_entries, new_generation) = {
             let mut guard = self.lock_state()?;
             let invalidated = guard.cache.invalidate_path(canonical_relative);
@@ -568,26 +575,20 @@ impl ImageEngine {
     }
 }
 
-fn read_regular_file_metadata(path: &Path, reported_path: &str) -> Result<fs::Metadata, ZeexError> {
-    let metadata = fs::metadata(path).map_err(|error| map_fs_error(reported_path, &error))?;
-    if !metadata.is_file() {
-        return Err(ZeexError::InvalidPath {
+fn detect_supported_format<R: Read>(
+    reader: &mut R,
+    reported_path: &str,
+) -> Result<ImageFormat, ZeexError> {
+    let expected_format =
+        format_from_extension(Path::new(reported_path)).ok_or_else(|| ZeexError::InvalidPath {
             path: reported_path.to_owned(),
-            reason: String::from("target path is not a regular file"),
-        });
-    }
-    Ok(metadata)
-}
+            reason: String::from(
+                "unsupported image format: only .png, .jpeg, and .jpg are supported",
+            ),
+        })?;
 
-fn detect_supported_format(path: &Path, reported_path: &str) -> Result<ImageFormat, ZeexError> {
-    let expected_format = format_from_extension(path).ok_or_else(|| ZeexError::InvalidPath {
-        path: reported_path.to_owned(),
-        reason: String::from("unsupported image format: only .png, .jpeg, and .jpg are supported"),
-    })?;
-
-    let mut file = File::open(path).map_err(|error| map_fs_error(reported_path, &error))?;
     let mut header_bytes = [0_u8; 8];
-    let bytes_read = read_up_to(&mut file, &mut header_bytes)
+    let bytes_read = read_up_to(reader, &mut header_bytes)
         .map_err(|error| map_fs_error(reported_path, &error))?;
     let magic = header_bytes
         .get(..bytes_read)
@@ -644,11 +645,11 @@ fn read_up_to<R: Read>(reader: &mut R, buffer: &mut [u8]) -> std::io::Result<usi
     Ok(total)
 }
 
-fn compute_file_revision(metadata: &fs::Metadata, generation: u64) -> u64 {
+fn compute_file_revision(metadata: &CapMetadata, generation: u64) -> u64 {
     let modified = metadata
         .modified()
         .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        .and_then(|time| time.into_std().duration_since(UNIX_EPOCH).ok());
     let secs = modified.map_or(0, |duration| duration.as_secs());
     let subsec_nanos = modified.map_or(0, |duration| u64::from(duration.subsec_nanos()));
 

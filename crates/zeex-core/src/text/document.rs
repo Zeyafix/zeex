@@ -1,6 +1,6 @@
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 
+use cap_std::fs::{File as CapFile, Metadata as CapMetadata};
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
@@ -126,41 +126,10 @@ fn resolve_txt_path(root: &StorageRoot, relative_path: &str) -> Result<Validated
     Ok(validated)
 }
 
-fn validate_existing_regular_file(validated: &ValidatedPath) -> Result<fs::Metadata, TextError> {
-    let metadata = fs::symlink_metadata(validated.resolved_path())
-        .map_err(|error| map_io_error(validated.relative_path(), &error))?;
-    let file_type = metadata.file_type();
-    if file_type.is_dir() {
-        return Err(TextError::Storage {
-            source: ZeexError::InvalidPath {
-                path: validated.relative_path().to_owned(),
-                reason: String::from("target path is a directory, not a text file"),
-            },
-        });
-    }
-    if file_type.is_symlink() {
-        return Err(TextError::Storage {
-            source: ZeexError::InvalidPath {
-                path: validated.relative_path().to_owned(),
-                reason: String::from("text engine does not operate on symlinks"),
-            },
-        });
-    }
-    if !file_type.is_file() {
-        return Err(TextError::Storage {
-            source: ZeexError::InvalidPath {
-                path: validated.relative_path().to_owned(),
-                reason: String::from("target path is not a regular file"),
-            },
-        });
-    }
-    Ok(metadata)
-}
-
 fn open_read_only_summary(
     validated: &ValidatedPath,
-    file: &mut File,
-    metadata: &fs::Metadata,
+    file: &mut CapFile,
+    metadata: &CapMetadata,
     size_bytes: u64,
     max_editable_bytes: usize,
 ) -> Result<ReadOnlyTextDocument, TextError> {
@@ -201,13 +170,7 @@ pub fn open_text_document_with_options(
     options: TextOpenOptions,
 ) -> Result<TextOpenOutcome, TextError> {
     let validated = resolve_txt_path(root, relative_path)?;
-    let _ = validate_existing_regular_file(&validated)?;
-
-    let mut file = File::open(validated.resolved_path())
-        .map_err(|error| map_io_error(validated.relative_path(), &error))?;
-    let file_meta = file
-        .metadata()
-        .map_err(|error| map_io_error(validated.relative_path(), &error))?;
+    let (mut file, file_meta) = root.open_regular_file_with_metadata(validated.relative_path())?;
     let reported_size = file_meta.len();
     let max_bytes_u64 = u64::try_from(options.max_editable_bytes).unwrap_or(u64::MAX);
 
@@ -227,7 +190,8 @@ pub fn open_text_document_with_options(
         .unwrap_or(options.max_editable_bytes)
         .min(options.max_editable_bytes);
     let mut raw_bytes = Vec::with_capacity(initial_capacity);
-    file.take(read_cap)
+    (&mut file)
+        .take(read_cap)
         .read_to_end(&mut raw_bytes)
         .map_err(|error| map_io_error(validated.relative_path(), &error))?;
 
@@ -237,7 +201,7 @@ pub fn open_text_document_with_options(
         let probe_text = validate_prefix_probe(validated.relative_path(), probe_slice, false)?;
         let (without_bom, has_utf8_bom) = strip_utf8_bom(probe_text);
         let line_ending = detect_line_ending(without_bom);
-        let fresh_meta = fs::symlink_metadata(validated.resolved_path()).unwrap_or(file_meta);
+        let fresh_meta = file.metadata().unwrap_or(file_meta);
         let actual_size = fresh_meta
             .len()
             .max(u64::try_from(raw_bytes.len()).unwrap_or(reported_size));
@@ -407,14 +371,9 @@ pub fn read_text_window(
             reason: String::from("max_bytes must be greater than zero"),
         });
     }
-    let _ = validate_existing_regular_file(&validated)?;
 
-    let mut file = File::open(validated.resolved_path())
-        .map_err(|error| map_io_error(reported_path, &error))?;
-    let total_bytes = file
-        .metadata()
-        .map_err(|error| map_io_error(reported_path, &error))?
-        .len();
+    let (mut file, file_meta) = root.open_regular_file_with_metadata(reported_path)?;
+    let total_bytes = file_meta.len();
 
     if byte_offset >= total_bytes {
         return Ok(empty_eof_window(reported_path, total_bytes));
@@ -521,13 +480,14 @@ fn build_text_window(
 }
 
 fn verify_expected_revision(
+    root: &StorageRoot,
     validated: &ValidatedPath,
     expected: &TextRevision,
 ) -> Result<(), TextError> {
     let reported_path = validated.relative_path();
-    let metadata = match fs::symlink_metadata(validated.resolved_path()) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let (mut file, file_meta) = match root.open_regular_file_with_metadata(reported_path) {
+        Ok(opened) => opened,
+        Err(ZeexError::NotFound { .. }) => {
             return Err(TextError::RevisionConflict {
                 path: reported_path.to_owned(),
                 expected: Box::new(expected.clone()),
@@ -535,40 +495,24 @@ fn verify_expected_revision(
             });
         }
         Err(error) => {
-            return Err(TextError::Storage {
-                source: map_io_error(reported_path, &error),
-            });
+            return Err(TextError::Storage { source: error });
         }
     };
 
-    if metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return Err(TextError::Storage {
-            source: ZeexError::InvalidPath {
-                path: reported_path.to_owned(),
-                reason: String::from("target path is not a regular file"),
-            },
-        });
-    }
-
     let hash_limit = MAX_CONFLICT_HASH_BYTES.max(expected.size_bytes);
-    if metadata.len() > hash_limit {
-        let (modified_unix_secs, modified_subsec_nanos) = extract_modified_timestamp(&metadata);
+    if file_meta.len() > hash_limit {
+        let (modified_unix_secs, modified_subsec_nanos) = extract_modified_timestamp(&file_meta);
         return Err(TextError::RevisionConflict {
             path: reported_path.to_owned(),
             expected: Box::new(expected.clone()),
             actual: Box::new(ConflictActualState::ModifiedTooLarge {
-                size_bytes: metadata.len(),
+                size_bytes: file_meta.len(),
                 modified_unix_secs,
                 modified_subsec_nanos,
             }),
         });
     }
 
-    let mut file = File::open(validated.resolved_path())
-        .map_err(|error| map_io_error(reported_path, &error))?;
-    let file_meta = file
-        .metadata()
-        .map_err(|error| map_io_error(reported_path, &error))?;
     let (content_hash, size_bytes) =
         hash_reader_streaming(&mut file).map_err(|error| map_io_error(reported_path, &error))?;
     let actual_revision =
@@ -599,42 +543,17 @@ pub fn save_text_document(
 
     match &request.mode {
         TextSaveMode::IfUnmodified { expected_revision } => {
-            verify_expected_revision(&validated, expected_revision)?;
+            verify_expected_revision(root, &validated, expected_revision)?;
         }
-        TextSaveMode::ForceOverwrite => match fs::symlink_metadata(validated.resolved_path()) {
-            Ok(meta) => {
-                if meta.file_type().is_dir() {
-                    return Err(TextError::Storage {
-                        source: ZeexError::InvalidPath {
-                            path: reported_path.to_owned(),
-                            reason: String::from("cannot save text document over a directory"),
-                        },
-                    });
-                }
-                if meta.file_type().is_symlink() {
-                    return Err(TextError::Storage {
-                        source: ZeexError::InvalidPath {
-                            path: reported_path.to_owned(),
-                            reason: String::from("cannot save text document over a symlink"),
-                        },
-                    });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(TextError::Storage {
-                    source: map_io_error(reported_path, &error),
-                });
-            }
-        },
+        TextSaveMode::ForceOverwrite => {
+            root.check_replaceable_regular_file_or_missing(reported_path)?;
+        }
     }
 
     let (encoded_bytes, effective_line_ending) =
         encode_text_for_save(&request.content, request.line_ending, request.has_utf8_bom);
-    root.atomic_write_bytes(&validated, &encoded_bytes)?;
+    let saved_meta = root.atomic_write_bytes_and_metadata(&validated, &encoded_bytes)?;
 
-    let saved_meta = fs::symlink_metadata(validated.resolved_path())
-        .map_err(|error| map_io_error(reported_path, &error))?;
     let bytes_written = u64::try_from(encoded_bytes.len()).unwrap_or(saved_meta.len());
     let revision = TextRevision::from_hash_and_metadata(
         hash_bytes_hex(&encoded_bytes),

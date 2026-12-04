@@ -1,5 +1,4 @@
 use std::io;
-use std::path::Path;
 
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use schemars::JsonSchema;
@@ -119,46 +118,14 @@ fn ensure_target_slot_available(
     }
 }
 
+pub(crate) struct ConfinedEntryTarget<'a> {
+    pub(crate) parent_dir: &'a Dir,
+    pub(crate) leaf: &'a str,
+    pub(crate) segments: &'a [String],
+    pub(crate) reported_path: &'a str,
+}
+
 impl StorageRoot {
-    pub(crate) fn is_case_only_same_entry_rename(
-        &self,
-        from: &ValidatedPath,
-        to: &ValidatedPath,
-    ) -> bool {
-        let Ok(from_segments) = parse_non_root_segments(from.relative_path()) else {
-            return false;
-        };
-        let Ok(to_segments) = parse_non_root_segments(to.relative_path()) else {
-            return false;
-        };
-        let Ok((parent_dir, _)) =
-            open_parent_for_segments(self.root_dir(), &from_segments, from.relative_path())
-        else {
-            return false;
-        };
-        is_case_only_same_entry(&from_segments, &to_segments, &parent_dir)
-    }
-
-    pub(crate) fn is_directory_target_inside_source(
-        &self,
-        from: &ValidatedPath,
-        to: &ValidatedPath,
-    ) -> bool {
-        let Ok(from_segments) = parse_non_root_segments(from.relative_path()) else {
-            return false;
-        };
-        let Ok(to_segments) = parse_non_root_segments(to.relative_path()) else {
-            return false;
-        };
-        is_segment_path_same_or_descendant(
-            self.root_dir(),
-            &from_segments,
-            &to_segments,
-            to.relative_path(),
-        )
-        .unwrap_or(false)
-    }
-
     pub fn create_file(&self, relative_path: &str) -> Result<StorageEntryMetadata, ZeexError> {
         let segments = parse_non_root_segments(relative_path)?;
         let canonical_relative = segments.join("/");
@@ -622,86 +589,82 @@ impl StorageRoot {
         })
     }
 
-    pub(crate) fn move_existing_path_within_root(
+    pub(crate) fn move_entry_between_dirs(
         &self,
-        from_path: &Path,
-        from_reported: &str,
-        to_path: &Path,
-        to_reported: &str,
+        from: &ConfinedEntryTarget<'_>,
+        to: &ConfinedEntryTarget<'_>,
     ) -> Result<(), ZeexError> {
-        let from_segments = self.internal_segments_for_resolved_path(from_path, from_reported)?;
-        let to_segments = self.internal_segments_for_resolved_path(to_path, to_reported)?;
-        let (from_parent, from_leaf) =
-            self.open_internal_parent_for_resolved_path(from_path, from_reported)?;
-        let (to_parent, to_leaf) =
-            self.open_internal_parent_for_resolved_path(to_path, to_reported)?;
-
-        let from_meta = from_parent
-            .symlink_metadata(&from_leaf)
-            .map_err(|error| map_io_error(from_reported, &error))?;
+        let from_meta = from
+            .parent_dir
+            .symlink_metadata(from.leaf)
+            .map_err(|error| map_io_error(from.reported_path, &error))?;
         if is_symlink_or_reparse_point(&from_meta) {
             return Err(ZeexError::InvalidPath {
-                path: from_reported.to_owned(),
+                path: from.reported_path.to_owned(),
                 reason: String::from("path escapes storage root through symlink or mount"),
             });
         }
 
-        match from_parent.rename(&from_leaf, &to_parent, &to_leaf) {
+        ensure_target_slot_available(to.parent_dir, to.leaf, to.reported_path, false)?;
+
+        match from.parent_dir.rename(from.leaf, to.parent_dir, to.leaf) {
             Ok(()) => Ok(()),
             Err(error) if is_cross_device_error(&error) => {
                 let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
                 if from_meta.is_file() {
                     let mut source_file =
-                        open_regular_file_read(&from_parent, &from_leaf, from_reported)?;
+                        open_regular_file_read(from.parent_dir, from.leaf, from.reported_path)?;
                     let bytes_copied = self.atomic_write_into_dir(
-                        &to_parent,
-                        &to_leaf,
-                        to_reported,
+                        to.parent_dir,
+                        to.leaf,
+                        to.reported_path,
                         &mut source_file,
                         &mut buffer,
                         PublishMode::CreateNewOnly,
                     )?;
                     drop(source_file);
-                    let dest_meta = to_parent
-                        .symlink_metadata(&to_leaf)
-                        .map_err(|meta_error| map_io_error(to_reported, &meta_error))?;
+                    let dest_meta = to
+                        .parent_dir
+                        .symlink_metadata(to.leaf)
+                        .map_err(|meta_error| map_io_error(to.reported_path, &meta_error))?;
                     if dest_meta.len() != bytes_copied {
                         return Err(ZeexError::Internal {
                             detail: format!(
-                                "destination size verification failed after cross-device move to {to_reported}"
+                                "destination size verification failed after cross-device move to {}",
+                                to.reported_path
                             ),
                         });
                     }
-                    remove_entry_in_dir(&from_parent, &from_leaf, from_reported)?;
+                    remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)?;
                     Ok(())
                 } else if from_meta.is_dir() {
                     let _ = open_regular_subdir(
-                        &from_parent,
-                        &from_leaf,
-                        from_reported,
+                        from.parent_dir,
+                        from.leaf,
+                        from.reported_path,
                         "source path is not a directory",
                     )?;
                     let _ = self.copy_directory_iterative(
-                        from_segments,
-                        from_reported,
-                        &to_parent,
-                        &to_leaf,
-                        to_segments,
-                        to_reported,
+                        from.segments.to_vec(),
+                        from.reported_path,
+                        to.parent_dir,
+                        to.leaf,
+                        to.segments.to_vec(),
+                        to.reported_path,
                         &mut buffer,
                     )?;
-                    remove_entry_in_dir(&from_parent, &from_leaf, from_reported)?;
+                    remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)?;
                     Ok(())
                 } else {
                     Err(ZeexError::InvalidPath {
-                        path: from_reported.to_owned(),
+                        path: from.reported_path.to_owned(),
                         reason: String::from(
                             "unsupported filesystem entry type for cross-device move",
                         ),
                     })
                 }
             }
-            Err(error) => Err(map_io_error(to_reported, &error)),
+            Err(error) => Err(map_io_error(to.reported_path, &error)),
         }
     }
 }

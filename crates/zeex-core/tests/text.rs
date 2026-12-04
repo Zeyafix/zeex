@@ -924,3 +924,111 @@ fn serializes_text_models_and_errors_cleanly_to_json() -> TestResult {
     assert_eq!(decoded_storage, storage_err);
     Ok(())
 }
+
+fn create_escape_dir_link(link_path: &Path, target_dir: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        create_windows_junction(link_path, target_dir)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(target_dir, link_path)?;
+        Ok(())
+    }
+}
+
+struct RemoveEscapeLinkOnDrop(PathBuf);
+
+impl Drop for RemoveEscapeLinkOnDrop {
+    fn drop(&mut self) {
+        if fs::remove_dir(&self.0).is_err() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[test]
+fn text_open_window_and_save_reject_symlink_and_junction_escapes() -> TestResult {
+    let temp = TempTestDir::create("text-handle-confinement")?;
+    let storage_dir = temp.path().join("storage");
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir_all(storage_dir.join("safe"))?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("note.txt"), b"outside-secret\n")?;
+
+    let root = StorageRoot::new(&storage_dir)?;
+    let inside_target = root.resolve_non_root("safe/note.txt")?;
+    root.atomic_write_bytes(&inside_target, b"inside-initial\n")?;
+    let opened = expect_editable(open_text_document(&root, "safe/note.txt")?)?;
+
+    let safe_path = storage_dir.join("safe");
+    let saved_path = storage_dir.join("saved");
+    fs::rename(&safe_path, &saved_path)?;
+    create_escape_dir_link(&safe_path, &outside_dir)?;
+    let _link_guard = RemoveEscapeLinkOnDrop(safe_path);
+
+    assert!(matches!(
+        open_text_document(&root, "safe/note.txt"),
+        Err(TextError::Storage {
+            source: ZeexError::InvalidPath { .. }
+        })
+    ));
+    assert!(matches!(
+        read_text_window(&root, "safe/note.txt", 0, 64),
+        Err(TextError::Storage {
+            source: ZeexError::InvalidPath { .. }
+        })
+    ));
+    assert!(matches!(
+        save_text_document(
+            &root,
+            &TextSaveRequest {
+                relative_path: String::from("safe/note.txt"),
+                content: String::from("overwritten\n"),
+                line_ending: LineEndingStyle::Lf,
+                has_utf8_bom: false,
+                mode: TextSaveMode::IfUnmodified {
+                    expected_revision: opened.revision,
+                },
+            },
+        ),
+        Err(TextError::Storage {
+            source: ZeexError::InvalidPath { .. }
+        })
+    ));
+    assert!(matches!(
+        save_text_document(
+            &root,
+            &TextSaveRequest {
+                relative_path: String::from("safe/note.txt"),
+                content: String::from("forced\n"),
+                line_ending: LineEndingStyle::Lf,
+                has_utf8_bom: false,
+                mode: TextSaveMode::ForceOverwrite,
+            },
+        ),
+        Err(TextError::Storage {
+            source: ZeexError::InvalidPath { .. }
+        })
+    ));
+    assert!(matches!(
+        save_text_document(
+            &root,
+            &TextSaveRequest {
+                relative_path: String::from("safe/injected.txt"),
+                content: String::from("injected\n"),
+                line_ending: LineEndingStyle::Lf,
+                has_utf8_bom: false,
+                mode: TextSaveMode::ForceOverwrite,
+            },
+        ),
+        Err(TextError::Storage {
+            source: ZeexError::InvalidPath { .. }
+        })
+    ));
+
+    assert_eq!(fs::read(outside_dir.join("note.txt"))?, b"outside-secret\n");
+    assert!(!outside_dir.join("injected.txt").exists());
+    Ok(())
+}
