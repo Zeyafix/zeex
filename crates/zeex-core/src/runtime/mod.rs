@@ -1,7 +1,6 @@
 mod pending;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use crate::contracts::{
@@ -9,7 +8,6 @@ use crate::contracts::{
     SessionId, TabId, ZeexError,
 };
 use crate::fs::StorageRoot;
-use crate::fs::error::map_io_error;
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
@@ -808,16 +806,7 @@ fn validate_existing_directory(
     root: &StorageRoot,
     relative_dir: &str,
 ) -> Result<String, ZeexError> {
-    let validated = root.resolve(relative_dir)?;
-    let metadata = fs::metadata(validated.resolved_path())
-        .map_err(|error| map_io_error(validated.relative_path(), &error))?;
-    if !metadata.is_dir() {
-        return Err(ZeexError::InvalidPath {
-            path: validated.relative_path().to_owned(),
-            reason: String::from("target path is not a directory"),
-        });
-    }
-    Ok(validated.relative_path().to_owned())
+    root.validate_existing_directory(relative_dir)
 }
 
 fn join_relative_path(parent: &str, name: &str) -> String {
@@ -867,10 +856,7 @@ fn collect_transfer_mutation_paths(entries: &[TransferEntryOutcome]) -> (Vec<Str
 }
 
 fn is_existing_directory(root: &StorageRoot, relative_dir: &str) -> bool {
-    root.resolve(relative_dir)
-        .ok()
-        .and_then(|validated| fs::metadata(validated.resolved_path()).ok())
-        .is_some_and(|metadata| metadata.is_dir())
+    root.validate_existing_directory(relative_dir).is_ok()
 }
 
 fn missing_ancestor_parents_for_restore(

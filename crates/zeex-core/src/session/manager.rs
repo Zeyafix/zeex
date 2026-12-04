@@ -569,8 +569,7 @@ impl SessionManager {
         let mut seen = BTreeSet::new();
         for raw_path in paths {
             let validated = self.root.resolve_non_root(raw_path)?;
-            let _ = fs::symlink_metadata(validated.resolved_path())
-                .map_err(|error| map_io_error(validated.relative_path(), &error))?;
+            let _ = self.root.entry_metadata(validated.relative_path())?;
             let normalized = validated.relative_path().to_owned();
             if seen.insert(normalized.clone()) {
                 validated_entries.push(normalized);
