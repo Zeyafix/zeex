@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
 
 use crate::contracts::{ConflictResolution, ContextAction, SessionId, TabId, ZeexError};
 use crate::fs::{StorageEntryMetadata, StorageRoot, validate_entry_name};
 use crate::session::actions::compute_context_actions;
 use crate::session::state::{
-    ClientSession, TabState, build_breadcrumbs, collect_parent_directories, join_relative_path,
+    ClientSession, PersistedClientSession, PersistedSessionManagerState, PersistedTabState,
+    TabState, build_breadcrumbs, collect_parent_directories, join_relative_path,
     parent_of_relative_path,
 };
 use crate::session::types::{
@@ -13,6 +14,7 @@ use crate::session::types::{
     NavigateUpOutcome, SelectionState, SessionClipboard, SessionContextActions, SessionEvent,
     SessionSnapshot, TabSnapshot,
 };
+use crate::session::{MAX_CLOSED_TABS, MAX_QUEUED_EVENTS};
 use crate::trash::{
     BatchTransferOutcome, ConflictActionInput, RestoreOutcome, TransferEntryOutcome, TransferItem,
     TrashItemId, TrashItemMetadata, TrashReason,
@@ -120,6 +122,175 @@ fn missing_ancestor_parents_for_restore(
         }
     }
     extra_parents
+}
+
+#[derive(Debug)]
+pub(crate) struct ValidatedSessionManagerState {
+    sessions: BTreeMap<String, ClientSession>,
+    next_tab_sequence: u64,
+    next_event_sequence: u64,
+}
+
+impl ValidatedSessionManagerState {
+    pub(crate) fn contains_session(&self, session_id: &SessionId) -> bool {
+        self.sessions.contains_key(session_id.as_str())
+    }
+}
+
+fn parse_tab_sequence(tab_id: &TabId) -> Option<u64> {
+    tab_id.as_str().strip_prefix("tab-")?.parse::<u64>().ok()
+}
+
+fn validate_persisted_tabs(
+    root: &StorageRoot,
+    session_id: &SessionId,
+    active_tab_id: &TabId,
+    persisted_tabs: Vec<PersistedTabState>,
+    max_tab_sequence: &mut u64,
+) -> Result<Vec<TabState>, ZeexError> {
+    if persisted_tabs.is_empty() {
+        return Err(ZeexError::Internal {
+            detail: format!("persisted session {session_id} has no open tabs"),
+        });
+    }
+
+    let mut seen_tab_ids = BTreeSet::new();
+    let mut tabs = Vec::with_capacity(persisted_tabs.len());
+    for tab in persisted_tabs {
+        validate_tab_id(&tab.tab_id)?;
+        if !seen_tab_ids.insert(tab.tab_id.as_str().to_owned()) {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "persisted session {session_id} contains duplicate tab {}",
+                    tab.tab_id
+                ),
+            });
+        }
+        if let Some(seq) = parse_tab_sequence(&tab.tab_id) {
+            *max_tab_sequence = (*max_tab_sequence).max(seq);
+        }
+        let validated_dir = root.resolve(&tab.current_path)?;
+        let mut selected_paths = BTreeSet::new();
+        for selected in tab.selected_paths {
+            let validated_selected = root.resolve_non_root(&selected)?;
+            selected_paths.insert(validated_selected.relative_path().to_owned());
+        }
+        tabs.push(TabState {
+            tab_id: tab.tab_id,
+            current_path: validated_dir.relative_path().to_owned(),
+            selected_paths,
+        });
+    }
+
+    if !seen_tab_ids.contains(active_tab_id.as_str()) {
+        return Err(ZeexError::Internal {
+            detail: format!(
+                "persisted session {session_id} active tab {active_tab_id} is not present"
+            ),
+        });
+    }
+
+    Ok(tabs)
+}
+
+fn validate_persisted_clipboard(
+    root: &StorageRoot,
+    session_id: &SessionId,
+    clipboard: Option<SessionClipboard>,
+) -> Result<Option<SessionClipboard>, ZeexError> {
+    let Some(clip) = clipboard else {
+        return Ok(None);
+    };
+    if clip.entries.is_empty() {
+        return Err(ZeexError::Internal {
+            detail: format!("persisted session {session_id} has an empty clipboard"),
+        });
+    }
+    let mut validated_entries = Vec::with_capacity(clip.entries.len());
+    let mut seen = BTreeSet::new();
+    for entry in clip.entries {
+        let validated = root.resolve_non_root(&entry)?;
+        let normalized = validated.relative_path().to_owned();
+        if seen.insert(normalized.clone()) {
+            validated_entries.push(normalized);
+        }
+    }
+    Ok(Some(SessionClipboard {
+        mode: clip.mode,
+        entries: validated_entries,
+    }))
+}
+
+fn validate_persisted_session(
+    root: &StorageRoot,
+    key: &str,
+    persisted: PersistedClientSession,
+    max_tab_sequence: &mut u64,
+    max_event_sequence: &mut u64,
+) -> Result<ClientSession, ZeexError> {
+    validate_session_id(&persisted.session_id)?;
+    if key != persisted.session_id.as_str() {
+        return Err(ZeexError::Internal {
+            detail: format!(
+                "persisted session key {key} does not match session id {}",
+                persisted.session_id
+            ),
+        });
+    }
+    validate_tab_id(&persisted.active_tab_id)?;
+
+    let tabs = validate_persisted_tabs(
+        root,
+        &persisted.session_id,
+        &persisted.active_tab_id,
+        persisted.tabs,
+        max_tab_sequence,
+    )?;
+
+    let mut closed_tabs = VecDeque::new();
+    for record in persisted.closed_tabs {
+        validate_tab_id(&record.previous_tab_id)?;
+        if let Some(seq) = parse_tab_sequence(&record.previous_tab_id) {
+            *max_tab_sequence = (*max_tab_sequence).max(seq);
+        }
+        let validated_path = root.resolve(&record.relative_path)?;
+        while closed_tabs.len() >= MAX_CLOSED_TABS {
+            let _ = closed_tabs.pop_front();
+        }
+        closed_tabs.push_back(ClosedTabRecord {
+            previous_tab_id: record.previous_tab_id,
+            relative_path: validated_path.relative_path().to_owned(),
+        });
+    }
+
+    let clipboard = validate_persisted_clipboard(root, &persisted.session_id, persisted.clipboard)?;
+
+    let mut events = VecDeque::new();
+    for event in persisted.events {
+        match &event {
+            SessionEvent::FsChanged(change) => {
+                validate_session_id(&change.origin_session_id)?;
+                *max_event_sequence = (*max_event_sequence).max(change.sequence);
+            }
+            SessionEvent::TabPathHealed { tab_id, .. } => {
+                validate_tab_id(tab_id)?;
+            }
+        }
+        while events.len() >= MAX_QUEUED_EVENTS {
+            let _ = events.pop_front();
+        }
+        events.push_back(event);
+    }
+
+    Ok(ClientSession {
+        session_id: persisted.session_id,
+        client_kind: persisted.client_kind,
+        active_tab_id: persisted.active_tab_id,
+        tabs,
+        closed_tabs,
+        clipboard,
+        events,
+    })
 }
 
 #[derive(Debug)]
@@ -624,6 +795,71 @@ impl SessionManager {
             return;
         }
         self.broadcast_fs_change(origin_session_id, kind, affected_paths, parent_directories);
+        self.reconcile_all_sessions();
+    }
+
+    pub(crate) fn export_persisted_state(&self) -> PersistedSessionManagerState {
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|(key, session)| {
+                let persisted = PersistedClientSession {
+                    session_id: session.session_id.clone(),
+                    client_kind: session.client_kind,
+                    active_tab_id: session.active_tab_id.clone(),
+                    tabs: session
+                        .tabs
+                        .iter()
+                        .map(|tab| PersistedTabState {
+                            tab_id: tab.tab_id.clone(),
+                            current_path: tab.current_path.clone(),
+                            selected_paths: tab.selected_paths.iter().cloned().collect(),
+                        })
+                        .collect(),
+                    closed_tabs: session.closed_tabs.iter().cloned().collect(),
+                    clipboard: session.clipboard.clone(),
+                    events: session.events.iter().cloned().collect(),
+                };
+                (key.clone(), persisted)
+            })
+            .collect();
+        PersistedSessionManagerState {
+            sessions,
+            next_tab_sequence: self.next_tab_sequence,
+            next_event_sequence: self.next_event_sequence,
+        }
+    }
+
+    pub(crate) fn validate_persisted_state(
+        &self,
+        state: PersistedSessionManagerState,
+    ) -> Result<ValidatedSessionManagerState, ZeexError> {
+        let mut max_tab_sequence = state.next_tab_sequence;
+        let mut max_event_sequence = state.next_event_sequence;
+        let mut restored_sessions = BTreeMap::new();
+
+        for (key, persisted_session) in state.sessions {
+            let validated_session = validate_persisted_session(
+                &self.root,
+                &key,
+                persisted_session,
+                &mut max_tab_sequence,
+                &mut max_event_sequence,
+            )?;
+            restored_sessions.insert(key, validated_session);
+        }
+
+        Ok(ValidatedSessionManagerState {
+            sessions: restored_sessions,
+            next_tab_sequence: max_tab_sequence,
+            next_event_sequence: max_event_sequence,
+        })
+    }
+
+    pub(crate) fn apply_validated_state(&mut self, state: ValidatedSessionManagerState) {
+        self.sessions = state.sessions;
+        self.next_tab_sequence = state.next_tab_sequence;
+        self.next_event_sequence = state.next_event_sequence;
         self.reconcile_all_sessions();
     }
 

@@ -1,9 +1,12 @@
+use serde::{Deserialize, Serialize};
+
 use crate::contracts::SessionId;
 use crate::trash::{
     ConflictOperation, RestoreEntryOutcome, TransferEntryOutcome, TransferItem, TrashItemId,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PendingTransferBatch {
     pub(crate) operation: ConflictOperation,
     pub(crate) clear_clipboard_on_complete: bool,
@@ -11,19 +14,22 @@ pub(crate) struct PendingTransferBatch {
     pub(crate) remaining: Vec<TransferItem>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PendingRestoreBatch {
     pub(crate) completed: Vec<RestoreEntryOutcome>,
     pub(crate) remaining_item_ids: Vec<TrashItemId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "batch", rename_all = "snake_case")]
 pub(crate) enum PendingConflictKind {
     Transfer(PendingTransferBatch),
     Restore(PendingRestoreBatch),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PendingConflict {
     pub(crate) session_id: SessionId,
     pub(crate) kind: PendingConflictKind,

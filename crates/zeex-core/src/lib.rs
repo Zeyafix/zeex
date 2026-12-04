@@ -30,7 +30,7 @@ pub use image::{
     MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
     PreviewRequest, RotationDirection,
 };
-pub use runtime::CoreRuntime;
+pub use runtime::{CoreRuntime, LOCAL_RUNTIME_STATE_FILE_NAME};
 pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
     FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,

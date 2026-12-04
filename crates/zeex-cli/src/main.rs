@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
-    ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent, CoreRuntime,
-    SessionId, TrashItemId, ZeexError,
+    ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
+    CoreRuntime, SessionId, TrashItemId, ZeexError,
 };
 use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
 use zeex_server::transport::TransportConfig;
@@ -27,6 +27,21 @@ impl From<CliConflictPolicy> for ConflictPolicy {
             CliConflictPolicy::Overwrite => Self::Overwrite,
             CliConflictPolicy::Skip => Self::Skip,
             CliConflictPolicy::Rename => Self::Rename,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliClipboardMode {
+    Copy,
+    Cut,
+}
+
+impl From<CliClipboardMode> for ClipboardMode {
+    fn from(value: CliClipboardMode) -> Self {
+        match value {
+            CliClipboardMode::Copy => Self::Copy,
+            CliClipboardMode::Cut => Self::Cut,
         }
     }
 }
@@ -124,6 +139,54 @@ enum CliCommand {
         #[arg(long, default_value = "cli-session")]
         session_id: String,
     },
+    SetClipboard {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long, value_enum)]
+        mode: CliClipboardMode,
+        #[arg(long = "path", required = true)]
+        paths: Vec<String>,
+    },
+    ClearClipboard {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+    },
+    Paste {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long, default_value = "")]
+        destination_dir: String,
+        #[arg(long = "on-conflict", value_enum)]
+        on_conflict: Option<CliConflictPolicy>,
+        #[arg(long, requires = "on_conflict")]
+        apply_to_all: bool,
+    },
+    ResolveConflict {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        conflict_id: String,
+        #[arg(long, alias = "on-conflict", value_enum)]
+        policy: CliConflictPolicy,
+        #[arg(long)]
+        apply_to_all: bool,
+    },
+    CancelConflict {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        conflict_id: String,
+    },
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -155,8 +218,11 @@ fn emit_core_result(result: Result<CoreEvent, ZeexError>, json_mode: bool) -> Re
 }
 
 fn execute_local_command(root: &Path, command: CoreCommand, json_mode: bool) -> Result<(), String> {
-    let result = CoreRuntime::open(root)
-        .and_then(|mut runtime| dispatch_runtime_command(&mut runtime, command));
+    let result = CoreRuntime::open_persisted(root).and_then(|mut runtime| {
+        let event = dispatch_runtime_command(&mut runtime, command)?;
+        runtime.save_persisted_state()?;
+        Ok(event)
+    });
     emit_core_result(result, json_mode)
 }
 
@@ -367,13 +433,105 @@ fn run_trash_command(command: CliCommand, json_mode: bool) -> Result<(), String>
                 json_mode,
             )
         }
+        other => run_clipboard_and_conflict_command(other, json_mode),
+    }
+}
+
+fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::SetClipboard {
+            root,
+            session_id,
+            mode,
+            paths,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::SetClipboard {
+                    session_id: session,
+                    mode: mode.into(),
+                    paths,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ClearClipboard { root, session_id } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::ClearClipboard {
+                    session_id: session,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::Paste {
+            root,
+            session_id,
+            destination_dir,
+            on_conflict,
+            apply_to_all,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::PasteClipboard {
+                    session_id: session,
+                    destination_dir,
+                    conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ResolveConflict {
+            root,
+            session_id,
+            conflict_id,
+            policy,
+            apply_to_all,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::ResolveConflict {
+                    session_id: session,
+                    conflict_id,
+                    resolution: ConflictResolution {
+                        policy: policy.into(),
+                        apply_to_all,
+                    },
+                },
+                json_mode,
+            )
+        }
+        CliCommand::CancelConflict {
+            root,
+            session_id,
+            conflict_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::CancelConflict {
+                    session_id: session,
+                    conflict_id,
+                },
+                json_mode,
+            )
+        }
         CliCommand::ContractVersion
         | CliCommand::Schema { .. }
         | CliCommand::TransportDefaults
         | CliCommand::Health
         | CliCommand::Dispatch { .. }
         | CliCommand::Copy { .. }
-        | CliCommand::Move { .. } => Ok(()),
+        | CliCommand::Move { .. }
+        | CliCommand::Trash { .. }
+        | CliCommand::ListTrash { .. }
+        | CliCommand::RestoreTrash { .. }
+        | CliCommand::DeleteTrashPermanent { .. }
+        | CliCommand::EmptyTrash { .. } => Ok(()),
     }
 }
 
