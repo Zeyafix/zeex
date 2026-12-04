@@ -1,4 +1,7 @@
 mod pending;
+mod persistence;
+
+pub use persistence::LOCAL_RUNTIME_STATE_FILE_NAME;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -166,8 +169,13 @@ impl CoreRuntime {
     }
 
     fn allocate_conflict_id(&mut self) -> String {
-        self.next_conflict_sequence = self.next_conflict_sequence.saturating_add(1);
-        format!("conflict-{}", self.next_conflict_sequence)
+        loop {
+            self.next_conflict_sequence = self.next_conflict_sequence.saturating_add(1);
+            let candidate = format!("conflict-{}", self.next_conflict_sequence);
+            if !self.pending_conflicts.contains_key(&candidate) {
+                return candidate;
+            }
+        }
     }
 
     fn handle_open_tab(

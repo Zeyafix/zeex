@@ -1,0 +1,368 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::contracts::{PcAccessTransportSettings, SessionId, ZeexError};
+use crate::fs::atomic::PublishMode;
+use crate::fs::confined::{
+    is_symlink_or_reparse_point, open_regular_file_read, open_regular_subdir, sync_dir_handle,
+};
+use crate::fs::error::map_io_error;
+use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot};
+use crate::runtime::CoreRuntime;
+use crate::runtime::pending::{
+    PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
+};
+use crate::session::{PersistedSessionManagerState, ValidatedSessionManagerState};
+use crate::trash::{
+    ConflictOperation, RestoreEntryOutcome, TransferEntryOutcome, TransferItem, TrashItemId,
+};
+
+pub const LOCAL_RUNTIME_STATE_FILE_NAME: &str = "local-runtime-state.json";
+const RUNTIME_STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_RUNTIME_STATE_BYTES: u64 = 16 * 1024 * 1024;
+const LOCAL_RUNTIME_STATE_REPORTED_PATH: &str = ".zeex-temp/local-runtime-state.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedRuntimeState {
+    schema_version: u32,
+    sessions: PersistedSessionManagerState,
+    transport_settings: PcAccessTransportSettings,
+    pending_conflicts: BTreeMap<String, PendingConflict>,
+    next_conflict_sequence: u64,
+}
+
+fn parse_conflict_sequence(conflict_id: &str) -> Option<u64> {
+    conflict_id.strip_prefix("conflict-")?.parse::<u64>().ok()
+}
+
+fn validate_optional_trash_id(item_id: Option<&TrashItemId>) -> Result<(), ZeexError> {
+    if let Some(id) = item_id {
+        let _ = TrashItemId::new(id.as_str())?;
+    }
+    Ok(())
+}
+
+fn validate_transfer_outcome(
+    root: &StorageRoot,
+    outcome: &TransferEntryOutcome,
+) -> Result<(), ZeexError> {
+    match outcome {
+        TransferEntryOutcome::Copied {
+            report,
+            overwritten_trash_item_id,
+            ..
+        } => {
+            let _ = root.resolve_non_root(&report.source_relative_path)?;
+            let _ = root.resolve_non_root(&report.destination_relative_path)?;
+            validate_optional_trash_id(overwritten_trash_item_id.as_ref())?;
+        }
+        TransferEntryOutcome::Moved {
+            report,
+            overwritten_trash_item_id,
+            ..
+        } => {
+            let _ = root.resolve_non_root(&report.source_relative_path)?;
+            let _ = root.resolve_non_root(&report.destination_relative_path)?;
+            validate_optional_trash_id(overwritten_trash_item_id.as_ref())?;
+        }
+        TransferEntryOutcome::Skipped {
+            source_relative_path,
+            destination_relative_path,
+        } => {
+            let _ = root.resolve_non_root(source_relative_path)?;
+            let _ = root.resolve_non_root(destination_relative_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_restore_outcome(
+    root: &StorageRoot,
+    outcome: &RestoreEntryOutcome,
+) -> Result<(), ZeexError> {
+    match outcome {
+        RestoreEntryOutcome::Restored {
+            item,
+            restored_relative_path,
+            overwritten_trash_item_id,
+            ..
+        } => {
+            let _ = TrashItemId::new(item.id.as_str())?;
+            let _ = root.resolve_non_root(&item.original_relative_path)?;
+            let _ = root.resolve_non_root(restored_relative_path)?;
+            validate_optional_trash_id(overwritten_trash_item_id.as_ref())?;
+        }
+        RestoreEntryOutcome::Skipped {
+            item,
+            existing_relative_path,
+        } => {
+            let _ = TrashItemId::new(item.id.as_str())?;
+            let _ = root.resolve_non_root(&item.original_relative_path)?;
+            let _ = root.resolve_non_root(existing_relative_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_pending_transfer_batch(
+    root: &StorageRoot,
+    conflict_id: &str,
+    batch: PendingTransferBatch,
+) -> Result<PendingTransferBatch, ZeexError> {
+    if batch.operation == ConflictOperation::Restore {
+        return Err(ZeexError::Internal {
+            detail: format!("persisted transfer conflict {conflict_id} has restore operation"),
+        });
+    }
+    if batch.remaining.is_empty() {
+        return Err(ZeexError::Internal {
+            detail: format!("persisted transfer conflict {conflict_id} has no remaining items"),
+        });
+    }
+    for outcome in &batch.completed {
+        validate_transfer_outcome(root, outcome)?;
+    }
+    let mut normalized_remaining = Vec::with_capacity(batch.remaining.len());
+    for item in batch.remaining {
+        let source = root.resolve_non_root(&item.source_relative_path)?;
+        let destination = root.resolve_non_root(&item.destination_relative_path)?;
+        normalized_remaining.push(TransferItem::new(
+            source.relative_path().to_owned(),
+            destination.relative_path().to_owned(),
+        ));
+    }
+    Ok(PendingTransferBatch {
+        operation: batch.operation,
+        clear_clipboard_on_complete: batch.clear_clipboard_on_complete,
+        completed: batch.completed,
+        remaining: normalized_remaining,
+    })
+}
+
+fn validate_pending_restore_batch(
+    root: &StorageRoot,
+    conflict_id: &str,
+    batch: PendingRestoreBatch,
+) -> Result<PendingRestoreBatch, ZeexError> {
+    if batch.remaining_item_ids.is_empty() {
+        return Err(ZeexError::Internal {
+            detail: format!("persisted restore conflict {conflict_id} has no remaining items"),
+        });
+    }
+    for outcome in &batch.completed {
+        validate_restore_outcome(root, outcome)?;
+    }
+    let mut seen = BTreeSet::new();
+    for item_id in &batch.remaining_item_ids {
+        let _ = TrashItemId::new(item_id.as_str())?;
+        if !seen.insert(item_id.as_str().to_owned()) {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "persisted restore conflict {conflict_id} contains duplicate trash item {}",
+                    item_id.as_str()
+                ),
+            });
+        }
+    }
+    Ok(batch)
+}
+
+fn validate_pending_conflicts(
+    root: &StorageRoot,
+    validated_sessions: &ValidatedSessionManagerState,
+    raw_conflicts: BTreeMap<String, PendingConflict>,
+    initial_sequence: u64,
+) -> Result<(BTreeMap<String, PendingConflict>, u64), ZeexError> {
+    let mut max_sequence = initial_sequence;
+    let mut validated = BTreeMap::new();
+
+    for (conflict_id, pending) in raw_conflicts {
+        if conflict_id.trim().is_empty() {
+            return Err(ZeexError::Internal {
+                detail: String::from("persisted conflict identifier must not be empty"),
+            });
+        }
+        let _ = SessionId::new(pending.session_id.as_str())?;
+        if !validated_sessions.contains_session(&pending.session_id) {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "persisted conflict {conflict_id} references unknown session {}",
+                    pending.session_id
+                ),
+            });
+        }
+        if let Some(seq) = parse_conflict_sequence(&conflict_id) {
+            max_sequence = max_sequence.max(seq);
+        }
+
+        let validated_kind = match pending.kind {
+            PendingConflictKind::Transfer(batch) => PendingConflictKind::Transfer(
+                validate_pending_transfer_batch(root, &conflict_id, batch)?,
+            ),
+            PendingConflictKind::Restore(batch) => PendingConflictKind::Restore(
+                validate_pending_restore_batch(root, &conflict_id, batch)?,
+            ),
+        };
+        validated.insert(
+            conflict_id,
+            PendingConflict {
+                session_id: pending.session_id,
+                kind: validated_kind,
+            },
+        );
+    }
+
+    Ok((validated, max_sequence))
+}
+
+fn open_existing_internal_temp_dir(
+    root: &StorageRoot,
+) -> Result<Option<cap_std::fs::Dir>, ZeexError> {
+    match root.root_dir().symlink_metadata(INTERNAL_TEMP_DIR_NAME) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                return Err(ZeexError::InvalidPath {
+                    path: INTERNAL_TEMP_DIR_NAME.to_owned(),
+                    reason: String::from("internal temp path is not a regular directory"),
+                });
+            }
+            let dir = open_regular_subdir(
+                root.root_dir(),
+                INTERNAL_TEMP_DIR_NAME,
+                INTERNAL_TEMP_DIR_NAME,
+                "internal temp path is not a regular directory",
+            )?;
+            Ok(Some(dir))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(map_io_error(INTERNAL_TEMP_DIR_NAME, &error)),
+    }
+}
+
+fn read_persisted_state_bytes(root: &StorageRoot) -> Result<Option<Vec<u8>>, ZeexError> {
+    let Some(temp_dir) = open_existing_internal_temp_dir(root)? else {
+        return Ok(None);
+    };
+    match temp_dir.symlink_metadata(LOCAL_RUNTIME_STATE_FILE_NAME) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(map_io_error(LOCAL_RUNTIME_STATE_REPORTED_PATH, &error)),
+    }
+
+    let file = open_regular_file_read(
+        &temp_dir,
+        LOCAL_RUNTIME_STATE_FILE_NAME,
+        LOCAL_RUNTIME_STATE_REPORTED_PATH,
+    )?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_RUNTIME_STATE_BYTES.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| map_io_error(LOCAL_RUNTIME_STATE_REPORTED_PATH, &error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_RUNTIME_STATE_BYTES {
+        return Err(ZeexError::Internal {
+            detail: String::from("persisted runtime state exceeds maximum allowed size"),
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn write_persisted_state_bytes(root: &StorageRoot, bytes: &[u8]) -> Result<(), ZeexError> {
+    let temp_dir = root.ensure_internal_temp_dir_handle()?;
+    let mut cursor = bytes;
+    let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+    let _ = root.atomic_write_into_dir(
+        &temp_dir,
+        LOCAL_RUNTIME_STATE_FILE_NAME,
+        LOCAL_RUNTIME_STATE_REPORTED_PATH,
+        &mut cursor,
+        &mut buffer,
+        PublishMode::ReplaceExisting,
+    )?;
+    Ok(())
+}
+
+fn remove_persisted_state_file(root: &StorageRoot) -> Result<(), ZeexError> {
+    let Some(temp_dir) = open_existing_internal_temp_dir(root)? else {
+        return Ok(());
+    };
+    match temp_dir.symlink_metadata(LOCAL_RUNTIME_STATE_FILE_NAME) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) || meta.is_dir() {
+                return Err(ZeexError::InvalidPath {
+                    path: LOCAL_RUNTIME_STATE_REPORTED_PATH.to_owned(),
+                    reason: String::from("persisted runtime state path is not a regular file"),
+                });
+            }
+            temp_dir
+                .remove_file(LOCAL_RUNTIME_STATE_FILE_NAME)
+                .map_err(|error| map_io_error(LOCAL_RUNTIME_STATE_REPORTED_PATH, &error))?;
+            sync_dir_handle(&temp_dir);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(map_io_error(LOCAL_RUNTIME_STATE_REPORTED_PATH, &error)),
+    }
+}
+
+impl CoreRuntime {
+    pub fn open_persisted(storage_root: impl AsRef<Path>) -> Result<Self, ZeexError> {
+        let mut runtime = Self::open(storage_root)?;
+        let _ = runtime.load_persisted_state()?;
+        Ok(runtime)
+    }
+
+    pub fn load_persisted_state(&mut self) -> Result<bool, ZeexError> {
+        let Some(bytes) = read_persisted_state_bytes(self.root())? else {
+            return Ok(false);
+        };
+        let parsed: PersistedRuntimeState =
+            serde_json::from_slice(&bytes).map_err(|error| ZeexError::Internal {
+                detail: format!("failed to parse persisted runtime state: {error}"),
+            })?;
+        if parsed.schema_version != RUNTIME_STATE_SCHEMA_VERSION {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "unsupported persisted runtime state schema version: {}",
+                    parsed.schema_version
+                ),
+            });
+        }
+        parsed.transport_settings.validate()?;
+        let validated_sessions = self.sessions.validate_persisted_state(parsed.sessions)?;
+        let (validated_conflicts, next_conflict_sequence) = validate_pending_conflicts(
+            self.root(),
+            &validated_sessions,
+            parsed.pending_conflicts,
+            parsed.next_conflict_sequence,
+        )?;
+
+        self.sessions.apply_validated_state(validated_sessions);
+        self.transport_settings = parsed.transport_settings;
+        self.pending_conflicts = validated_conflicts;
+        self.next_conflict_sequence = next_conflict_sequence;
+        Ok(true)
+    }
+
+    pub fn save_persisted_state(&self) -> Result<(), ZeexError> {
+        let state = PersistedRuntimeState {
+            schema_version: RUNTIME_STATE_SCHEMA_VERSION,
+            sessions: self.sessions.export_persisted_state(),
+            transport_settings: self.transport_settings.clone(),
+            pending_conflicts: self.pending_conflicts.clone(),
+            next_conflict_sequence: self.next_conflict_sequence,
+        };
+        let encoded = serde_json::to_vec_pretty(&state).map_err(|error| ZeexError::Internal {
+            detail: format!("failed to serialize persisted runtime state: {error}"),
+        })?;
+        write_persisted_state_bytes(self.root(), &encoded)
+    }
+
+    pub fn clear_persisted_state(&self) -> Result<(), ZeexError> {
+        remove_persisted_state_file(self.root())
+    }
+}

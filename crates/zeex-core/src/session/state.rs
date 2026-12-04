@@ -1,4 +1,6 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
 
 use crate::contracts::{SessionId, TabId, ZeexError};
 use crate::session::types::{
@@ -6,6 +8,34 @@ use crate::session::types::{
     TabSnapshot,
 };
 use crate::session::{MAX_CLOSED_TABS, MAX_QUEUED_EVENTS};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedTabState {
+    pub(crate) tab_id: TabId,
+    pub(crate) current_path: String,
+    pub(crate) selected_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedClientSession {
+    pub(crate) session_id: SessionId,
+    pub(crate) client_kind: ClientKind,
+    pub(crate) active_tab_id: TabId,
+    pub(crate) tabs: Vec<PersistedTabState>,
+    pub(crate) closed_tabs: Vec<ClosedTabRecord>,
+    pub(crate) clipboard: Option<SessionClipboard>,
+    pub(crate) events: Vec<SessionEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedSessionManagerState {
+    pub(crate) sessions: BTreeMap<String, PersistedClientSession>,
+    pub(crate) next_tab_sequence: u64,
+    pub(crate) next_event_sequence: u64,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct TabState {
