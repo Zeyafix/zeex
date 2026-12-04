@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io::{self, Read};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::{Dir, Metadata as CapMetadata};
@@ -12,7 +13,7 @@ use crate::fs::confined::{
     clone_dir, ensure_regular_subdir, inspect_regular_subdir, is_segment_path_same_or_descendant,
     is_symlink_or_reparse_point, open_confined_dir, open_confined_dir_owned,
     open_parent_for_segments, open_regular_file_read, open_regular_subdir,
-    remove_regular_entry_in_dir,
+    remove_regular_entry_in_dir, sync_dir_handle,
 };
 use crate::fs::error::map_io_error;
 use crate::fs::metadata::kind_from_cap_metadata;
@@ -29,6 +30,83 @@ const MAX_TRASH_ID_ATTEMPTS: usize = 64;
 const MAX_TRASH_METADATA_BYTES: u64 = 1024 * 1024;
 
 static TRASH_ITEM_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TRASH_TRANSACTIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn active_trash_transactions() -> &'static Mutex<HashSet<String>> {
+    ACTIVE_TRASH_TRANSACTIONS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_active_trash_transaction(item_id: &str) -> bool {
+    let guard = match active_trash_transactions().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.contains(item_id)
+}
+
+#[derive(Debug)]
+struct ActiveTrashTransaction {
+    item_id: String,
+}
+
+impl ActiveTrashTransaction {
+    fn enter(item_id: &str) -> Self {
+        let mut guard = match active_trash_transactions().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(item_id.to_owned());
+        Self {
+            item_id: item_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for ActiveTrashTransaction {
+    fn drop(&mut self) {
+        let mut guard = match active_trash_transactions().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&self.item_id);
+    }
+}
+
+struct PreparedTrashMove {
+    _tx_guard: ActiveTrashTransaction,
+    dirs: TrashDirectories,
+    from_parent: Dir,
+    from_leaf: String,
+    from_owned: Vec<String>,
+    from_relative: String,
+    meta_file_name: String,
+    metadata: TrashItemMetadata,
+}
+
+fn cleanup_failed_trash_move(
+    dirs: &TrashDirectories,
+    from_parent: &Dir,
+    from_leaf: &str,
+    id: &TrashItemId,
+    meta_file_name: &str,
+) {
+    match dirs.items_dir.symlink_metadata(id.as_str()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let _ = remove_regular_entry_in_dir(&dirs.meta_dir, meta_file_name, id.as_str());
+            sync_dir_handle(&dirs.meta_dir);
+        }
+        Ok(_) => {
+            if from_parent.symlink_metadata(from_leaf).is_ok()
+                && remove_regular_entry_in_dir(&dirs.items_dir, id.as_str(), id.as_str()).is_ok()
+            {
+                sync_dir_handle(&dirs.items_dir);
+                let _ = remove_regular_entry_in_dir(&dirs.meta_dir, meta_file_name, id.as_str());
+                sync_dir_handle(&dirs.meta_dir);
+            }
+        }
+        Err(_) => {}
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct TrashDirectories {
@@ -292,11 +370,11 @@ impl StorageRoot {
         Ok(())
     }
 
-    fn move_validated_to_trash(
+    fn prepare_trash_metadata(
         &self,
         validated: &ValidatedPath,
         reason: TrashReason,
-    ) -> Result<TrashItemMetadata, ZeexError> {
+    ) -> Result<PreparedTrashMove, ZeexError> {
         let fresh = self.ensure_owned_non_root(validated)?;
         let from_segments = parse_non_root_segments(fresh.relative_path())?;
         let (from_parent, from_leaf) =
@@ -323,7 +401,6 @@ impl StorageRoot {
         let (id, deleted_unix_secs) = allocate_trash_item_id(&dirs)?;
         let meta_file_name = TrashDirectories::meta_file_name(&id);
         let from_owned = owned_segments(&from_segments);
-        let to_owned = TrashDirectories::item_segments(&id);
 
         let metadata = TrashItemMetadata {
             id: id.clone(),
@@ -335,29 +412,60 @@ impl StorageRoot {
             reason,
         };
 
+        let tx_guard = ActiveTrashTransaction::enter(id.as_str());
+        self.write_trash_metadata_atomically(&dirs.meta_dir, &meta_file_name, &metadata)?;
+
+        Ok(PreparedTrashMove {
+            _tx_guard: tx_guard,
+            dirs,
+            from_parent,
+            from_leaf,
+            from_owned,
+            from_relative: fresh.relative_path().to_owned(),
+            meta_file_name,
+            metadata,
+        })
+    }
+
+    fn commit_trash_move(
+        &self,
+        prepared: PreparedTrashMove,
+    ) -> Result<TrashItemMetadata, ZeexError> {
+        let to_owned = TrashDirectories::item_segments(&prepared.metadata.id);
         let from_target = ConfinedEntryTarget {
-            parent_dir: &from_parent,
-            leaf: &from_leaf,
-            segments: &from_owned,
-            reported_path: fresh.relative_path(),
+            parent_dir: &prepared.from_parent,
+            leaf: &prepared.from_leaf,
+            segments: &prepared.from_owned,
+            reported_path: &prepared.from_relative,
         };
         let to_target = ConfinedEntryTarget {
-            parent_dir: &dirs.items_dir,
-            leaf: id.as_str(),
+            parent_dir: &prepared.dirs.items_dir,
+            leaf: prepared.metadata.id.as_str(),
             segments: &to_owned,
-            reported_path: id.as_str(),
+            reported_path: prepared.metadata.id.as_str(),
         };
 
-        self.move_entry_between_dirs(&from_target, &to_target)?;
-
-        if let Err(meta_error) =
-            self.write_trash_metadata_atomically(&dirs.meta_dir, &meta_file_name, &metadata)
-        {
-            let _ = self.move_entry_between_dirs(&to_target, &from_target);
-            return Err(meta_error);
+        if let Err(move_error) = self.move_entry_between_dirs(&from_target, &to_target) {
+            cleanup_failed_trash_move(
+                &prepared.dirs,
+                &prepared.from_parent,
+                &prepared.from_leaf,
+                &prepared.metadata.id,
+                &prepared.meta_file_name,
+            );
+            return Err(move_error);
         }
 
-        Ok(metadata)
+        Ok(prepared.metadata)
+    }
+
+    fn move_validated_to_trash(
+        &self,
+        validated: &ValidatedPath,
+        reason: TrashReason,
+    ) -> Result<TrashItemMetadata, ZeexError> {
+        let prepared = self.prepare_trash_metadata(validated, reason)?;
+        self.commit_trash_move(prepared)
     }
 
     pub(crate) fn rollback_trashed_entry(
@@ -408,6 +516,7 @@ impl StorageRoot {
         let _ = dirs
             .meta_dir
             .remove_file(TrashDirectories::meta_file_name(&trashed.id));
+        sync_dir_handle(&dirs.meta_dir);
         Ok(())
     }
 
@@ -595,7 +704,32 @@ impl StorageRoot {
             });
         };
         let meta_file_name = TrashDirectories::meta_file_name(item_id);
-        read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())
+        let metadata = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
+        match dirs.items_dir.symlink_metadata(item_id.as_str()) {
+            Ok(payload_meta) => {
+                if is_symlink_or_reparse_point(&payload_meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: item_id.as_str().to_owned(),
+                        reason: String::from("path escapes storage root through symlink or mount"),
+                    });
+                }
+                Ok(metadata)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !is_active_trash_transaction(item_id.as_str()) {
+                    let _ = remove_regular_entry_in_dir(
+                        &dirs.meta_dir,
+                        &meta_file_name,
+                        item_id.as_str(),
+                    );
+                    sync_dir_handle(&dirs.meta_dir);
+                }
+                Err(ZeexError::NotFound {
+                    path: item_id.as_str().to_owned(),
+                })
+            }
+            Err(error) => Err(map_io_error(item_id.as_str(), &error)),
+        }
     }
 
     pub fn list_trash(&self) -> Result<Vec<TrashItemMetadata>, ZeexError> {
@@ -603,46 +737,78 @@ impl StorageRoot {
             return Ok(Vec::new());
         };
 
-        let meta_entries = dirs
-            .meta_dir
-            .entries()
-            .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
         let mut items = Vec::new();
+        let mut orphan_meta_files: Vec<(String, String)> = Vec::new();
 
-        for entry_result in meta_entries {
-            let entry =
-                entry_result.map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
-            let file_name =
-                entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| ZeexError::InvalidPath {
-                        path: INTERNAL_TRASH_DIR_NAME.to_owned(),
-                        reason: String::from(
-                            "trash metadata directory contains a non-UTF-8 file name",
-                        ),
-                    })?;
-            let entry_meta = dirs
+        {
+            let meta_entries = dirs
                 .meta_dir
-                .symlink_metadata(&file_name)
+                .entries()
                 .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
-            if is_symlink_or_reparse_point(&entry_meta) {
-                return Err(ZeexError::InvalidPath {
-                    path: format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_META_SUBDIR}/{file_name}"),
-                    reason: String::from(
-                        "internal trash path escapes storage root through symlink or mount",
-                    ),
-                });
+
+            for entry_result in meta_entries {
+                let entry =
+                    entry_result.map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
+                let file_name =
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| ZeexError::InvalidPath {
+                            path: INTERNAL_TRASH_DIR_NAME.to_owned(),
+                            reason: String::from(
+                                "trash metadata directory contains a non-UTF-8 file name",
+                            ),
+                        })?;
+                let entry_meta = dirs
+                    .meta_dir
+                    .symlink_metadata(&file_name)
+                    .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
+                if is_symlink_or_reparse_point(&entry_meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_META_SUBDIR}/{file_name}"),
+                        reason: String::from(
+                            "internal trash path escapes storage root through symlink or mount",
+                        ),
+                    });
+                }
+                if !entry_meta.is_file() {
+                    continue;
+                }
+                let Some(expected_id) = file_name.strip_suffix(".json") else {
+                    continue;
+                };
+                TrashItemId::validate_str(expected_id)?;
+                let metadata = read_trash_metadata_file(&dirs.meta_dir, &file_name, expected_id)?;
+                match dirs.items_dir.symlink_metadata(expected_id) {
+                    Ok(payload_meta) => {
+                        if is_symlink_or_reparse_point(&payload_meta) {
+                            return Err(ZeexError::InvalidPath {
+                                path: format!(
+                                    "{INTERNAL_TRASH_DIR_NAME}/{TRASH_ITEMS_SUBDIR}/{expected_id}"
+                                ),
+                                reason: String::from(
+                                    "internal trash path escapes storage root through symlink or mount",
+                                ),
+                            });
+                        }
+                        items.push(metadata);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if !is_active_trash_transaction(expected_id) {
+                            let orphan_id = expected_id.to_owned();
+                            orphan_meta_files.push((file_name, orphan_id));
+                        }
+                    }
+                    Err(error) => return Err(map_io_error(expected_id, &error)),
+                }
             }
-            if !entry_meta.is_file() {
-                continue;
+        }
+
+        if !orphan_meta_files.is_empty() {
+            for (file_name, item_id) in orphan_meta_files {
+                let _ = remove_regular_entry_in_dir(&dirs.meta_dir, &file_name, &item_id);
             }
-            let Some(expected_id) = file_name.strip_suffix(".json") else {
-                continue;
-            };
-            TrashItemId::validate_str(expected_id)?;
-            let metadata = read_trash_metadata_file(&dirs.meta_dir, &file_name, expected_id)?;
-            items.push(metadata);
+            sync_dir_handle(&dirs.meta_dir);
         }
 
         items.sort_by(|left, right| {
@@ -670,9 +836,13 @@ impl StorageRoot {
             reported_path: item_id.as_str(),
         };
         self.move_entry_between_dirs(&from_target, to_target)?;
-        dirs.meta_dir
-            .remove_file(meta_file_name)
-            .map_err(|meta_error| map_io_error(item_id.as_str(), &meta_error))
+        match dirs.meta_dir.remove_file(meta_file_name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(meta_error) => return Err(map_io_error(item_id.as_str(), &meta_error)),
+        }
+        sync_dir_handle(&dirs.meta_dir);
+        Ok(())
     }
 
     fn restore_item_into_parent(
@@ -722,10 +892,23 @@ impl StorageRoot {
 
         let meta_file_name = TrashDirectories::meta_file_name(item_id);
         let item = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
-        let payload_meta = dirs
-            .items_dir
-            .symlink_metadata(item_id.as_str())
-            .map_err(|error| map_io_error(item_id.as_str(), &error))?;
+        let payload_meta = match dirs.items_dir.symlink_metadata(item_id.as_str()) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !is_active_trash_transaction(item_id.as_str()) {
+                    let _ = remove_regular_entry_in_dir(
+                        &dirs.meta_dir,
+                        &meta_file_name,
+                        item_id.as_str(),
+                    );
+                    sync_dir_handle(&dirs.meta_dir);
+                }
+                return Err(ZeexError::NotFound {
+                    path: item_id.as_str().to_owned(),
+                });
+            }
+            Err(error) => return Err(map_io_error(item_id.as_str(), &error)),
+        };
         if is_symlink_or_reparse_point(&payload_meta) {
             return Err(ZeexError::InvalidPath {
                 path: item_id.as_str().to_owned(),
@@ -922,9 +1105,26 @@ impl StorageRoot {
         let meta_file_name = TrashDirectories::meta_file_name(item_id);
         let _ = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
 
-        remove_regular_entry_in_dir(&dirs.items_dir, item_id.as_str(), item_id.as_str())?;
-        remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
-        Ok(())
+        match dirs.items_dir.symlink_metadata(item_id.as_str()) {
+            Ok(_) => {
+                remove_regular_entry_in_dir(&dirs.items_dir, item_id.as_str(), item_id.as_str())?;
+                sync_dir_handle(&dirs.items_dir);
+                remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
+                sync_dir_handle(&dirs.meta_dir);
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if is_active_trash_transaction(item_id.as_str()) {
+                    return Err(ZeexError::NotFound {
+                        path: item_id.as_str().to_owned(),
+                    });
+                }
+                remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
+                sync_dir_handle(&dirs.meta_dir);
+                Ok(())
+            }
+            Err(error) => Err(map_io_error(item_id.as_str(), &error)),
+        }
     }
 
     pub fn empty_trash(&self) -> Result<u64, ZeexError> {
@@ -938,30 +1138,157 @@ impl StorageRoot {
         for item in items {
             let meta_file_name = TrashDirectories::meta_file_name(&item.id);
             remove_regular_entry_in_dir(&dirs.items_dir, item.id.as_str(), item.id.as_str())?;
+            sync_dir_handle(&dirs.items_dir);
             remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, item.id.as_str())?;
+            sync_dir_handle(&dirs.meta_dir);
             removed_count = removed_count.saturating_add(1);
         }
 
-        let remaining_payloads = dirs
-            .items_dir
-            .entries()
-            .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
-        for entry_result in remaining_payloads {
-            let entry =
-                entry_result.map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
-            let entry_name =
-                entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| ZeexError::InvalidPath {
-                        path: INTERNAL_TRASH_DIR_NAME.to_owned(),
-                        reason: String::from(
-                            "trash items directory contains a non-UTF-8 entry name",
-                        ),
-                    })?;
+        let mut remaining_payload_names = Vec::new();
+        {
+            let remaining_payloads = dirs
+                .items_dir
+                .entries()
+                .map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
+            for entry_result in remaining_payloads {
+                let entry =
+                    entry_result.map_err(|error| map_io_error(INTERNAL_TRASH_DIR_NAME, &error))?;
+                let entry_name =
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| ZeexError::InvalidPath {
+                            path: INTERNAL_TRASH_DIR_NAME.to_owned(),
+                            reason: String::from(
+                                "trash items directory contains a non-UTF-8 entry name",
+                            ),
+                        })?;
+                remaining_payload_names.push(entry_name);
+            }
+        }
+
+        let removed_extra_payloads = !remaining_payload_names.is_empty();
+        for entry_name in remaining_payload_names {
             remove_regular_entry_in_dir(&dirs.items_dir, &entry_name, INTERNAL_TRASH_DIR_NAME)?;
+        }
+        if removed_extra_payloads {
+            sync_dir_handle(&dirs.items_dir);
         }
 
         Ok(removed_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+    static TRASH_UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TrashUnitTempDir {
+        path: PathBuf,
+    }
+
+    impl TrashUnitTempDir {
+        fn create(label: &str) -> Result<Self, Box<dyn Error>> {
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let repo_root = manifest_dir
+                .parent()
+                .and_then(Path::parent)
+                .ok_or("failed to resolve workspace root")?;
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let seq = TRASH_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = repo_root.join("temp").join(format!(
+                "zeex-trash-unit-{label}-{}-{nanos}-{seq}",
+                process::id()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TrashUnitTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn write_ahead_trash_transaction_persists_metadata_before_payload_move_and_cleans_up_on_failure()
+    -> TestResult {
+        let temp = TrashUnitTempDir::create("write-ahead-tx")?;
+        let root = StorageRoot::new(temp.path())?;
+
+        let alpha = root.resolve_non_root("alpha.txt")?;
+        root.atomic_write_bytes(&alpha, b"write-ahead-payload")?;
+
+        let prepared = root.prepare_trash_metadata(&alpha, TrashReason::Deleted)?;
+        let item_id = prepared.metadata.id.clone();
+        let meta_path = root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item_id));
+        let payload_path = root
+            .internal_trash_dir()
+            .join(TRASH_ITEMS_SUBDIR)
+            .join(item_id.as_str());
+
+        assert!(meta_path.is_file());
+        assert!(!payload_path.exists());
+        assert_eq!(fs::read(alpha.resolved_path())?, b"write-ahead-payload");
+        let parsed_meta: TrashItemMetadata = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        assert_eq!(parsed_meta, prepared.metadata);
+
+        assert_eq!(root.list_trash()?, Vec::new());
+        assert!(meta_path.is_file());
+        assert!(matches!(
+            root.get_trash_item(&item_id),
+            Err(ZeexError::NotFound { .. })
+        ));
+        assert!(meta_path.is_file());
+
+        let committed = root.commit_trash_move(prepared)?;
+        assert_eq!(committed.id, item_id);
+        assert!(meta_path.is_file());
+        assert!(payload_path.is_file());
+        assert!(!alpha.resolved_path().exists());
+        assert_eq!(root.list_trash()?, vec![committed]);
+
+        let vanish = root.resolve_non_root("vanish.txt")?;
+        root.atomic_write_bytes(&vanish, b"gone-before-move")?;
+        let prepared_vanish = root.prepare_trash_metadata(&vanish, TrashReason::Deleted)?;
+        let vanish_id = prepared_vanish.metadata.id.clone();
+        let vanish_meta_path = root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&vanish_id));
+        assert!(vanish_meta_path.is_file());
+
+        fs::remove_file(vanish.resolved_path())?;
+        let commit_result = root.commit_trash_move(prepared_vanish);
+        assert!(matches!(commit_result, Err(ZeexError::NotFound { .. })));
+        assert!(!vanish_meta_path.exists());
+        assert!(
+            !root
+                .internal_trash_dir()
+                .join(TRASH_ITEMS_SUBDIR)
+                .join(vanish_id.as_str())
+                .exists()
+        );
+        Ok(())
     }
 }
