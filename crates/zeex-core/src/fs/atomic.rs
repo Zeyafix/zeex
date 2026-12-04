@@ -1,21 +1,104 @@
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::{Dir, File as CapFile, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
 
 use crate::contracts::ZeexError;
 use crate::fs::confined::{
-    clone_dir, ensure_regular_subdir, is_symlink_or_reparse_point, open_parent_for_segments,
-    sync_dir_handle,
+    clone_dir, ensure_regular_subdir, inspect_regular_subdir, is_symlink_or_reparse_point,
+    open_parent_for_segments, open_regular_subdir, remove_confined_dir_tree,
+    remove_regular_entry_in_dir, sync_dir_handle,
 };
 use crate::fs::error::map_io_error;
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static STAGE_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_STAGING_DIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
+pub(crate) const STAGING_DIR_PREFIX: &str = "stage-";
+
+fn active_staging_dirs() -> &'static Mutex<HashSet<String>> {
+    ACTIVE_STAGING_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_active_staging_dir(dir_name: &str) {
+    let mut guard = match active_staging_dirs().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.insert(dir_name.to_owned());
+}
+
+fn unregister_active_staging_dir(dir_name: &str) {
+    let mut guard = match active_staging_dirs().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.remove(dir_name);
+}
+
+fn is_active_staging_dir(dir_name: &str) -> bool {
+    let guard = match active_staging_dirs().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.contains(dir_name)
+}
+
+#[derive(Debug)]
+pub(crate) struct StageDirGuard {
+    temp_dir: Dir,
+    dir_name: String,
+    armed: bool,
+}
+
+impl StageDirGuard {
+    fn new(temp_dir: Dir, dir_name: String) -> Self {
+        Self {
+            temp_dir,
+            dir_name,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn temp_dir(&self) -> &Dir {
+        &self.temp_dir
+    }
+
+    pub(crate) fn dir_name(&self) -> &str {
+        &self.dir_name
+    }
+
+    pub(crate) fn open_dir(&self) -> Result<Dir, ZeexError> {
+        open_regular_subdir(
+            &self.temp_dir,
+            &self.dir_name,
+            INTERNAL_TEMP_DIR_NAME,
+            "internal temp staging path is not a regular directory",
+        )
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ =
+                remove_confined_dir_tree(&self.temp_dir, &self.dir_name, INTERNAL_TEMP_DIR_NAME);
+            sync_dir_handle(&self.temp_dir);
+        }
+        unregister_active_staging_dir(&self.dir_name);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublishMode {
@@ -200,6 +283,7 @@ fn publish_temp_file_into_dir(
     }
 
     sync_dir_handle(target_parent);
+    sync_dir_handle(guard.temp_dir());
     Ok(())
 }
 
@@ -301,6 +385,9 @@ impl StorageRoot {
             let written = stream_copy_with_buffer(reader, &mut temp_file, buffer)
                 .map_err(|error| map_io_error(reported_path, &error))?;
             temp_file
+                .flush()
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            temp_file
                 .sync_all()
                 .map_err(|error| map_io_error(reported_path, &error))?;
             written
@@ -353,6 +440,9 @@ impl StorageRoot {
             let written = stream_copy_with_buffer(reader, &mut temp_file, buffer)
                 .map_err(|error| map_io_error(reported_path, &error))?;
             temp_file
+                .flush()
+                .map_err(|error| map_io_error(reported_path, &error))?;
+            temp_file
                 .sync_all()
                 .map_err(|error| map_io_error(reported_path, &error))?;
             written
@@ -360,6 +450,106 @@ impl StorageRoot {
 
         publish_temp_file_into_dir(&mut guard, target_parent, target_leaf, reported_path, mode)?;
         Ok(bytes_written)
+    }
+
+    pub(crate) fn create_unique_staging_dir(&self) -> Result<StageDirGuard, ZeexError> {
+        let temp_dir = self.ensure_internal_temp_dir_handle()?;
+        let pid = process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+
+        for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+            let sequence = STAGE_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let dir_name = format!("{STAGING_DIR_PREFIX}{pid}-{nanos}-{sequence}");
+            register_active_staging_dir(&dir_name);
+            match temp_dir.create_dir(&dir_name) {
+                Ok(()) => match clone_dir(&temp_dir, INTERNAL_TEMP_DIR_NAME) {
+                    Ok(guard_dir) => {
+                        return Ok(StageDirGuard::new(guard_dir, dir_name));
+                    }
+                    Err(error) => {
+                        let _ = temp_dir.remove_dir(&dir_name);
+                        unregister_active_staging_dir(&dir_name);
+                        return Err(error);
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    unregister_active_staging_dir(&dir_name);
+                }
+                Err(error) => {
+                    unregister_active_staging_dir(&dir_name);
+                    return Err(map_io_error(INTERNAL_TEMP_DIR_NAME, &error));
+                }
+            }
+        }
+
+        Err(ZeexError::Internal {
+            detail: String::from("exhausted attempts to create unique temporary staging directory"),
+        })
+    }
+
+    pub fn cleanup_stale_staging(&self) -> Result<u64, ZeexError> {
+        let Some(temp_dir) = inspect_regular_subdir(
+            self.root_dir(),
+            INTERNAL_TEMP_DIR_NAME,
+            INTERNAL_TEMP_DIR_NAME,
+            "internal temp path is not a regular directory",
+        )?
+        else {
+            return Ok(0);
+        };
+
+        let mut stale_dirs = Vec::new();
+        {
+            let entries = temp_dir
+                .entries()
+                .map_err(|error| map_io_error(INTERNAL_TEMP_DIR_NAME, &error))?;
+            for entry_result in entries {
+                let entry =
+                    entry_result.map_err(|error| map_io_error(INTERNAL_TEMP_DIR_NAME, &error))?;
+                let Ok(entry_name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !entry_name.starts_with(STAGING_DIR_PREFIX) || is_active_staging_dir(&entry_name)
+                {
+                    continue;
+                }
+                let reported_path = format!("{INTERNAL_TEMP_DIR_NAME}/{entry_name}");
+                let meta = match temp_dir.symlink_metadata(&entry_name) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(map_io_error(&reported_path, &error)),
+                };
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_path,
+                        reason: String::from(
+                            "internal temp staging path escapes storage root through symlink or mount",
+                        ),
+                    });
+                }
+                if meta.is_dir() {
+                    stale_dirs.push(entry_name);
+                }
+            }
+        }
+
+        let mut removed_count: u64 = 0;
+        for dir_name in stale_dirs {
+            if is_active_staging_dir(&dir_name) {
+                continue;
+            }
+            let reported_path = format!("{INTERNAL_TEMP_DIR_NAME}/{dir_name}");
+            remove_regular_entry_in_dir(&temp_dir, &dir_name, &reported_path)?;
+            removed_count = removed_count.saturating_add(1);
+        }
+
+        if removed_count > 0 {
+            sync_dir_handle(&temp_dir);
+        }
+
+        Ok(removed_count)
     }
 
     pub(crate) fn ensure_internal_temp_dir_handle(&self) -> Result<Dir, ZeexError> {

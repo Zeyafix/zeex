@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use schemars::JsonSchema;
@@ -7,11 +7,11 @@ use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::STREAM_COPY_BUFFER_BYTES;
-use crate::fs::atomic::PublishMode;
+use crate::fs::atomic::{PublishMode, StageDirGuard, stream_copy_with_buffer};
 use crate::fs::confined::{
-    clone_dir, is_case_only_same_entry, is_segment_path_same_or_descendant,
-    is_symlink_or_reparse_point, open_confined_dir_owned, open_parent_for_segments,
-    open_regular_file_read, open_regular_subdir, remove_confined_dir_tree, remove_entry_in_dir,
+    is_case_only_same_entry, is_segment_path_same_or_descendant, is_symlink_or_reparse_point,
+    open_confined_dir_owned, open_parent_for_segments, open_regular_file_read, open_regular_subdir,
+    remove_entry_in_dir, sync_dir_handle,
 };
 use crate::fs::error::{is_cross_device_error, map_io_error};
 use crate::fs::metadata::{StorageEntryMetadata, metadata_for_entry_in_dir};
@@ -46,37 +46,6 @@ pub struct MoveReport {
     pub bytes_moved: u64,
 }
 
-#[derive(Debug)]
-struct DirRollbackGuard {
-    parent_dir: Dir,
-    dir_name: String,
-    reported_path: String,
-    armed: bool,
-}
-
-impl DirRollbackGuard {
-    fn new(parent_dir: Dir, dir_name: String, reported_path: String) -> Self {
-        Self {
-            parent_dir,
-            dir_name,
-            reported_path,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for DirRollbackGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = remove_confined_dir_tree(&self.parent_dir, &self.dir_name, &self.reported_path);
-        }
-    }
-}
-
 struct CopyDirectoryProgress<'a> {
     files_copied: u64,
     directories_created: u64,
@@ -88,6 +57,7 @@ struct CopyDirectoryProgress<'a> {
 struct CopyWorkItem {
     source_segments: Vec<String>,
     source_relative: String,
+    stage_segments: Vec<String>,
     dest_segments: Vec<String>,
     dest_relative: String,
 }
@@ -206,6 +176,8 @@ impl StorageRoot {
         from_parent
             .rename(&from_leaf, &to_parent, &to_leaf)
             .map_err(|error| map_io_error(&to_canonical_rel, &error))?;
+        sync_dir_handle(&to_parent);
+        sync_dir_handle(&from_parent);
 
         metadata_for_entry_in_dir(&to_parent, &to_leaf, &to_canonical_rel)
     }
@@ -266,6 +238,8 @@ impl StorageRoot {
 
         match from_parent.rename(&from_leaf, &to_parent, &to_leaf) {
             Ok(()) => {
+                sync_dir_handle(&to_parent);
+                sync_dir_handle(&from_parent);
                 let (files_moved, bytes_moved) = if from_meta.is_file() {
                     (1, from_meta.len())
                 } else {
@@ -360,6 +334,7 @@ impl StorageRoot {
                 "source path is not a directory",
             )?;
             drop(from_parent);
+            drop(to_parent);
             let source_owned: Vec<String> = from_segments
                 .iter()
                 .map(|segment| (*segment).to_owned())
@@ -368,12 +343,10 @@ impl StorageRoot {
                 .iter()
                 .map(|segment| (*segment).to_owned())
                 .collect();
-            return self.copy_directory_iterative(
-                source_owned,
+            return self.copy_directory_staged(
+                &source_owned,
                 fresh_from.relative_path(),
-                &to_parent,
-                &to_leaf,
-                dest_owned,
+                &dest_owned,
                 fresh_to.relative_path(),
                 &mut buffer,
             );
@@ -385,24 +358,15 @@ impl StorageRoot {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn copy_directory_iterative(
+    fn stage_directory_tree(
         &self,
         source_segments: Vec<String>,
         source_relative: &str,
-        dest_parent: &Dir,
-        dest_leaf: &str,
         dest_segments: Vec<String>,
         dest_relative: &str,
         buffer: &mut [u8],
-    ) -> Result<CopyReport, ZeexError> {
-        dest_parent
-            .create_dir(dest_leaf)
-            .map_err(|error| map_io_error(dest_relative, &error))?;
-        let guard_parent = clone_dir(dest_parent, dest_relative)?;
-        let mut rollback_guard =
-            DirRollbackGuard::new(guard_parent, dest_leaf.to_owned(), dest_relative.to_owned());
-
+    ) -> Result<(StageDirGuard, CopyReport), ZeexError> {
+        let stage_guard = self.create_unique_staging_dir()?;
         let mut progress = CopyDirectoryProgress {
             files_copied: 0,
             directories_created: 1,
@@ -410,29 +374,124 @@ impl StorageRoot {
             work_stack: vec![CopyWorkItem {
                 source_segments,
                 source_relative: source_relative.to_owned(),
+                stage_segments: Vec::new(),
                 dest_segments,
                 dest_relative: dest_relative.to_owned(),
             }],
             buffer,
         };
 
-        while let Some(item) = progress.work_stack.pop() {
-            self.copy_directory_children(&item, &mut progress)?;
+        {
+            let stage_root = stage_guard.open_dir()?;
+            while let Some(item) = progress.work_stack.pop() {
+                self.copy_directory_children_into_stage(&stage_root, &item, &mut progress)?;
+            }
+            sync_dir_handle(&stage_root);
         }
+        sync_dir_handle(stage_guard.temp_dir());
 
-        rollback_guard.disarm();
-
-        Ok(CopyReport {
-            source_relative_path: source_relative.to_owned(),
-            destination_relative_path: dest_relative.to_owned(),
-            files_copied: progress.files_copied,
-            directories_created: progress.directories_created,
-            bytes_copied: progress.bytes_copied,
-        })
+        Ok((
+            stage_guard,
+            CopyReport {
+                source_relative_path: source_relative.to_owned(),
+                destination_relative_path: dest_relative.to_owned(),
+                files_copied: progress.files_copied,
+                directories_created: progress.directories_created,
+                bytes_copied: progress.bytes_copied,
+            },
+        ))
     }
 
-    fn copy_directory_children(
+    fn publish_staged_directory(
         &self,
+        stage_guard: &mut StageDirGuard,
+        source_segments: &[String],
+        dest_segments: &[String],
+        dest_relative: &str,
+    ) -> Result<(), ZeexError> {
+        let source_refs: Vec<&str> = source_segments.iter().map(String::as_str).collect();
+        let dest_refs: Vec<&str> = dest_segments.iter().map(String::as_str).collect();
+        if is_segment_path_same_or_descendant(
+            self.root_dir(),
+            &source_refs,
+            &dest_refs,
+            dest_relative,
+        )? {
+            return Err(ZeexError::InvalidPath {
+                path: dest_relative.to_owned(),
+                reason: String::from("cannot copy a directory into itself or its descendant"),
+            });
+        }
+
+        let (publish_parent, publish_leaf) =
+            open_parent_for_segments(self.root_dir(), &dest_refs, dest_relative)?;
+        ensure_target_slot_available(&publish_parent, &publish_leaf, dest_relative, false)?;
+
+        stage_guard
+            .temp_dir()
+            .rename(stage_guard.dir_name(), &publish_parent, &publish_leaf)
+            .map_err(|error| map_io_error(dest_relative, &error))?;
+        stage_guard.disarm();
+        sync_dir_handle(&publish_parent);
+        sync_dir_handle(stage_guard.temp_dir());
+        Ok(())
+    }
+
+    fn copy_directory_staged(
+        &self,
+        source_segments: &[String],
+        source_relative: &str,
+        dest_segments: &[String],
+        dest_relative: &str,
+        buffer: &mut [u8],
+    ) -> Result<CopyReport, ZeexError> {
+        let (mut stage_guard, report) = self.stage_directory_tree(
+            source_segments.to_vec(),
+            source_relative,
+            dest_segments.to_vec(),
+            dest_relative,
+            buffer,
+        )?;
+        self.publish_staged_directory(
+            &mut stage_guard,
+            source_segments,
+            dest_segments,
+            dest_relative,
+        )?;
+        Ok(report)
+    }
+
+    fn copy_regular_file_into_stage(
+        source_dir: &Dir,
+        stage_dir: &Dir,
+        entry_name: &str,
+        child_source_relative: &str,
+        child_dest_relative: &str,
+        buffer: &mut [u8],
+    ) -> Result<u64, ZeexError> {
+        let mut source_file =
+            open_regular_file_read(source_dir, entry_name, child_source_relative)?;
+        let mut options = CapOpenOptions::new();
+        options.write(true).create_new(true);
+        let mut staged_file = stage_dir
+            .open_with(entry_name, &options)
+            .map_err(|error| map_io_error(child_dest_relative, &error))?;
+        let written = stream_copy_with_buffer(&mut source_file, &mut staged_file, buffer)
+            .map_err(|error| map_io_error(child_dest_relative, &error))?;
+        staged_file
+            .flush()
+            .map_err(|error| map_io_error(child_dest_relative, &error))?;
+        staged_file
+            .sync_all()
+            .map_err(|error| map_io_error(child_dest_relative, &error))?;
+        drop(staged_file);
+        drop(source_file);
+        Ok(written)
+    }
+
+    fn copy_directory_children_into_stage(
+        &self,
+        stage_root: &Dir,
         item: &CopyWorkItem,
         progress: &mut CopyDirectoryProgress<'_>,
     ) -> Result<(), ZeexError> {
@@ -442,9 +501,9 @@ impl StorageRoot {
             &item.source_relative,
             "source path is not a directory",
         )?;
-        let dest_dir = open_confined_dir_owned(
-            self.root_dir(),
-            &item.dest_segments,
+        let stage_dir = open_confined_dir_owned(
+            stage_root,
+            &item.stage_segments,
             &item.dest_relative,
             "destination path is not a directory",
         )?;
@@ -479,21 +538,21 @@ impl StorageRoot {
             }
 
             if child_meta.is_file() {
-                let mut source_file =
-                    open_regular_file_read(&source_dir, &entry_name, &child_source_relative)?;
-                let written = self.atomic_write_into_dir(
-                    &dest_dir,
+                let written = Self::copy_regular_file_into_stage(
+                    &source_dir,
+                    &stage_dir,
                     &entry_name,
+                    &child_source_relative,
                     &child_dest_relative,
-                    &mut source_file,
                     progress.buffer,
-                    PublishMode::CreateNewOnly,
                 )?;
                 progress.files_copied = progress.files_copied.saturating_add(1);
                 progress.bytes_copied = progress.bytes_copied.saturating_add(written);
             } else if child_meta.is_dir() {
                 let mut child_source_segments = item.source_segments.clone();
                 child_source_segments.push(entry_name.clone());
+                let mut child_stage_segments = item.stage_segments.clone();
+                child_stage_segments.push(entry_name.clone());
                 let mut child_dest_segments = item.dest_segments.clone();
                 child_dest_segments.push(entry_name.clone());
 
@@ -514,13 +573,14 @@ impl StorageRoot {
                     });
                 }
 
-                dest_dir
+                stage_dir
                     .create_dir(&entry_name)
                     .map_err(|error| map_io_error(&child_dest_relative, &error))?;
                 progress.directories_created = progress.directories_created.saturating_add(1);
                 progress.work_stack.push(CopyWorkItem {
                     source_segments: child_source_segments,
                     source_relative: child_source_relative,
+                    stage_segments: child_stage_segments,
                     dest_segments: child_dest_segments,
                     dest_relative: child_dest_relative,
                 });
@@ -531,6 +591,7 @@ impl StorageRoot {
                 });
             }
         }
+        sync_dir_handle(&stage_dir);
         Ok(())
     }
 
@@ -578,6 +639,7 @@ impl StorageRoot {
         let (remove_parent, remove_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, fresh_from.relative_path())?;
         remove_entry_in_dir(&remove_parent, &remove_leaf, fresh_from.relative_path())?;
+        sync_dir_handle(&remove_parent);
 
         Ok(MoveReport {
             source_relative_path: report.source_relative_path,
@@ -608,7 +670,11 @@ impl StorageRoot {
         ensure_target_slot_available(to.parent_dir, to.leaf, to.reported_path, false)?;
 
         match from.parent_dir.rename(from.leaf, to.parent_dir, to.leaf) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                sync_dir_handle(to.parent_dir);
+                sync_dir_handle(from.parent_dir);
+                Ok(())
+            }
             Err(error) if is_cross_device_error(&error) => {
                 let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
                 if from_meta.is_file() {
@@ -636,6 +702,7 @@ impl StorageRoot {
                         });
                     }
                     remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)?;
+                    sync_dir_handle(from.parent_dir);
                     Ok(())
                 } else if from_meta.is_dir() {
                     let _ = open_regular_subdir(
@@ -644,16 +711,15 @@ impl StorageRoot {
                         from.reported_path,
                         "source path is not a directory",
                     )?;
-                    let _ = self.copy_directory_iterative(
-                        from.segments.to_vec(),
+                    let _ = self.copy_directory_staged(
+                        from.segments,
                         from.reported_path,
-                        to.parent_dir,
-                        to.leaf,
-                        to.segments.to_vec(),
+                        to.segments,
                         to.reported_path,
                         &mut buffer,
                     )?;
                     remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)?;
+                    sync_dir_handle(from.parent_dir);
                     Ok(())
                 } else {
                     Err(ZeexError::InvalidPath {
@@ -764,5 +830,195 @@ mod tests {
         assert!(is_cross_device_error(&err));
         let other = io::Error::from(io::ErrorKind::NotFound);
         assert!(!is_cross_device_error(&other));
+    }
+
+    fn create_unit_escape_dir_link(
+        link_path: &Path,
+        target_dir: &Path,
+    ) -> Result<(), Box<dyn Error>> {
+        #[cfg(windows)]
+        {
+            let output = process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link_path)
+                .arg(target_dir)
+                .output()?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("failed to create NTFS junction: {stderr}").into());
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(target_dir, link_path)?;
+            Ok(())
+        }
+    }
+
+    struct RemoveUnitLinkOnDrop(PathBuf);
+
+    impl Drop for RemoveUnitLinkOnDrop {
+        fn drop(&mut self) {
+            if fs::remove_dir(&self.0).is_err() {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+    }
+
+    fn count_entries(dir: &Path) -> Result<usize, Box<dyn Error>> {
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(dir)? {
+            let _ = entry?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    #[test]
+    fn staged_directory_copy_keeps_destination_absent_until_publish_and_protects_active_stage()
+    -> TestResult {
+        let temp_dir = UnitTempDir::create("staged-dir-publish")?;
+        let root = StorageRoot::new(temp_dir.path())?;
+
+        root.create_directory("src_dir")?;
+        root.create_directory("src_dir/sub")?;
+        let large_payload = vec![0x3C_u8; STREAM_COPY_BUFFER_BYTES * 2 + 73];
+        let payload_path = root.resolve_non_root("src_dir/sub/payload.bin")?;
+        root.atomic_write_bytes(&payload_path, &large_payload)?;
+        let readme_path = root.resolve_non_root("src_dir/readme.txt")?;
+        root.atomic_write_bytes(&readme_path, b"staged-copy-readme")?;
+
+        let source_segments = vec![String::from("src_dir")];
+        let dest_segments = vec![String::from("dst_dir")];
+        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+
+        let (mut stage_guard, report) = root.stage_directory_tree(
+            source_segments.clone(),
+            "src_dir",
+            dest_segments.clone(),
+            "dst_dir",
+            &mut buffer,
+        )?;
+
+        assert_eq!(report.files_copied, 2);
+        assert_eq!(report.directories_created, 2);
+        assert_eq!(
+            report.bytes_copied,
+            u64::try_from(large_payload.len() + b"staged-copy-readme".len())?
+        );
+
+        let dst_abs = temp_dir.path().join("dst_dir");
+        assert!(!dst_abs.exists());
+        let staged_abs = root.internal_temp_dir().join(stage_guard.dir_name());
+        assert!(staged_abs.is_dir());
+        assert_eq!(
+            fs::read(staged_abs.join("sub").join("payload.bin"))?,
+            large_payload
+        );
+        assert_eq!(root.cleanup_stale_staging()?, 0);
+        assert!(staged_abs.is_dir());
+
+        root.publish_staged_directory(
+            &mut stage_guard,
+            &source_segments,
+            &dest_segments,
+            "dst_dir",
+        )?;
+        drop(stage_guard);
+
+        assert!(dst_abs.is_dir());
+        assert_eq!(
+            fs::read(dst_abs.join("sub").join("payload.bin"))?,
+            large_payload
+        );
+        assert_eq!(fs::read(dst_abs.join("readme.txt"))?, b"staged-copy-readme");
+        assert_eq!(count_entries(&root.internal_temp_dir())?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_directory_publish_rejects_parent_swap_and_cleans_up_stage_dir() -> TestResult {
+        let temp_dir = UnitTempDir::create("staged-parent-swap")?;
+        let storage_dir = temp_dir.path().join("storage");
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&storage_dir)?;
+        fs::create_dir_all(&outside_dir)?;
+
+        let root = StorageRoot::new(&storage_dir)?;
+        root.create_directory("src_tree")?;
+        let leaf = root.resolve_non_root("src_tree/item.txt")?;
+        root.atomic_write_bytes(&leaf, b"confined-content")?;
+        root.create_directory("safe")?;
+
+        let source_segments = vec![String::from("src_tree")];
+        let dest_segments = vec![String::from("safe"), String::from("published")];
+        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+
+        let (mut stage_guard, _) = root.stage_directory_tree(
+            source_segments.clone(),
+            "src_tree",
+            dest_segments.clone(),
+            "safe/published",
+            &mut buffer,
+        )?;
+
+        let safe_path = storage_dir.join("safe");
+        let saved_path = storage_dir.join("saved");
+        fs::rename(&safe_path, &saved_path)?;
+        create_unit_escape_dir_link(&safe_path, &outside_dir)?;
+        let _link_guard = RemoveUnitLinkOnDrop(safe_path);
+
+        let publish_result = root.publish_staged_directory(
+            &mut stage_guard,
+            &source_segments,
+            &dest_segments,
+            "safe/published",
+        );
+        drop(stage_guard);
+
+        assert!(matches!(publish_result, Err(ZeexError::InvalidPath { .. })));
+        assert!(!outside_dir.join("published").exists());
+        assert!(!saved_path.join("published").exists());
+        assert_eq!(count_entries(&root.internal_temp_dir())?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_move_fallback_leaves_destination_absent_and_source_intact_on_mid_tree_failure()
+    -> TestResult {
+        let temp_dir = UnitTempDir::create("streaming-move-mid-failure")?;
+        let storage_dir = temp_dir.path().join("storage");
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&storage_dir)?;
+        fs::create_dir_all(&outside_dir)?;
+
+        let root = StorageRoot::new(&storage_dir)?;
+        root.create_directory("src_move")?;
+        root.create_directory("src_move/good")?;
+        root.create_directory("src_move/bad")?;
+        let payload = vec![0x6D_u8; STREAM_COPY_BUFFER_BYTES + 19];
+        let good_file = root.resolve_non_root("src_move/good/keep.bin")?;
+        root.atomic_write_bytes(&good_file, &payload)?;
+
+        let link_path = storage_dir.join("src_move").join("bad").join("escape");
+        create_unit_escape_dir_link(&link_path, &outside_dir)?;
+        let _link_guard = RemoveUnitLinkOnDrop(link_path);
+
+        let src = root.resolve_non_root("src_move")?;
+        let dst = root.resolve_non_root("dst_move")?;
+        let move_result = root.move_via_streaming_fallback(&src, &dst);
+
+        assert!(matches!(move_result, Err(ZeexError::InvalidPath { .. })));
+        assert!(!storage_dir.join("dst_move").exists());
+        assert_eq!(fs::read(good_file.resolved_path())?, payload);
+        assert_eq!(count_entries(&root.internal_temp_dir())?, 0);
+        Ok(())
     }
 }
