@@ -438,6 +438,144 @@
         "type",
         "error"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "pairingCode": {
+          "$ref": "#/$defs/PcPairingCodeSnapshot"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_pairing_code_issued"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "pairingCode"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "clientLabel": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transportMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_qr_pairing_approved"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "challengeId",
+        "clientLabel",
+        "transportMode"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_qr_pairing_rejected"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "challengeId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PcSessionInfo"
+          }
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_sessions_listed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "sessions"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "revoked": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "targetSessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_session_revoked"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "targetSessionId",
+        "revoked"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "revokedSessionIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "all_pc_sessions_revoked"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "revokedSessionIds"
+      ]
     }
   ],
   "$defs": {
@@ -649,6 +787,64 @@
         "allowHttpOverrideAcknowledged",
         "autoResetHttpToTlsOnDisable",
         "autoResetHttpToTlsOnNetworkChange"
+      ]
+    },
+    "PcPairingCodeSnapshot": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "createdAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "expiresAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "code",
+        "createdAtUnixSecs",
+        "expiresAtUnixSecs"
+      ]
+    },
+    "PcSessionInfo": {
+      "type": "object",
+      "properties": {
+        "clientLabel": {
+          "type": "string"
+        },
+        "createdAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "lastHeartbeatUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transportMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        },
+        "wsConnected": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessionId",
+        "clientLabel",
+        "transportMode",
+        "createdAtUnixSecs",
+        "lastHeartbeatUnixSecs",
+        "wsConnected"
       ]
     },
     "RestoreEntryOutcome": {

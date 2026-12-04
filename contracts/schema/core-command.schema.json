@@ -476,6 +476,124 @@
         "type",
         "sessionId"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "issue_pc_pairing_code"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "clientLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "approve_pc_qr_pairing"
+        },
+        "verificationNonce": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "challengeId",
+        "verificationNonce"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "reject_pc_qr_pairing"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "challengeId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "list_pc_sessions"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "targetSessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "revoke_pc_session"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "targetSessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "revoke_all_pc_sessions"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
     }
   ],
   "$defs": {

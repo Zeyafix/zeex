@@ -2,15 +2,18 @@
 
 #[cfg(not(target_os = "android"))]
 pub mod bindgen;
+mod pc_access;
 mod runtime;
 
+pub use pc_access::ZeexPcAccessServer;
 pub use runtime::ZeexCoreRuntime;
 pub use zeex_core::{
     ClipboardMode, ConflictOperation, ConflictPolicy, ConflictPrompt, ConflictResolution,
     ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent, MoveReport,
-    PcAccessTransportSettings, RestoreEntryOutcome, RestoreOutcome, SessionClipboard, SessionId,
-    StorageEntryKind, StorageEntryMetadata, TabId, TransferEntryOutcome, TransportSecurityMode,
-    TrashItemId, TrashItemMetadata, TrashReason, ZeexError,
+    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, RestoreEntryOutcome,
+    RestoreOutcome, SessionClipboard, SessionId, StorageEntryKind, StorageEntryMetadata, TabId,
+    TransferEntryOutcome, TransportSecurityMode, TrashItemId, TrashItemMetadata, TrashReason,
+    ZeexError,
 };
 
 uniffi::setup_scaffolding!();

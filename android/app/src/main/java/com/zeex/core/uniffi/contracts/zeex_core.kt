@@ -1152,6 +1152,89 @@ public object FfiConverterTypePcAccessTransportSettings: FfiConverterRustBuffer<
     }
 }
 
+data class PcPairingCodeSnapshot (
+    var `code`: kotlin.String
+    ,
+    var `createdAtUnixSecs`: kotlin.ULong
+    ,
+    var `expiresAtUnixSecs`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypePcPairingCodeSnapshot: FfiConverterRustBuffer<PcPairingCodeSnapshot> {
+    override fun read(buf: ByteBuffer): PcPairingCodeSnapshot {
+        return PcPairingCodeSnapshot(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PcPairingCodeSnapshot) = (
+            FfiConverterString.allocationSize(value.`code`) +
+            FfiConverterULong.allocationSize(value.`createdAtUnixSecs`) +
+            FfiConverterULong.allocationSize(value.`expiresAtUnixSecs`)
+    )
+
+    override fun write(value: PcPairingCodeSnapshot, buf: ByteBuffer) {
+            FfiConverterString.write(value.`code`, buf)
+            FfiConverterULong.write(value.`createdAtUnixSecs`, buf)
+            FfiConverterULong.write(value.`expiresAtUnixSecs`, buf)
+    }
+}
+
+data class PcSessionInfo (
+    var `sessionId`: SessionId
+    ,
+    var `clientLabel`: kotlin.String
+    ,
+    var `transportMode`: TransportSecurityMode
+    ,
+    var `createdAtUnixSecs`: kotlin.ULong
+    ,
+    var `lastHeartbeatUnixSecs`: kotlin.ULong
+    ,
+    var `wsConnected`: kotlin.Boolean
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypePcSessionInfo: FfiConverterRustBuffer<PcSessionInfo> {
+    override fun read(buf: ByteBuffer): PcSessionInfo {
+        return PcSessionInfo(
+            FfiConverterTypeSessionId.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeTransportSecurityMode.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PcSessionInfo) = (
+            FfiConverterTypeSessionId.allocationSize(value.`sessionId`) +
+            FfiConverterString.allocationSize(value.`clientLabel`) +
+            FfiConverterTypeTransportSecurityMode.allocationSize(value.`transportMode`) +
+            FfiConverterULong.allocationSize(value.`createdAtUnixSecs`) +
+            FfiConverterULong.allocationSize(value.`lastHeartbeatUnixSecs`) +
+            FfiConverterBoolean.allocationSize(value.`wsConnected`)
+    )
+
+    override fun write(value: PcSessionInfo, buf: ByteBuffer) {
+            FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+            FfiConverterString.write(value.`clientLabel`, buf)
+            FfiConverterTypeTransportSecurityMode.write(value.`transportMode`, buf)
+            FfiConverterULong.write(value.`createdAtUnixSecs`, buf)
+            FfiConverterULong.write(value.`lastHeartbeatUnixSecs`, buf)
+            FfiConverterBoolean.write(value.`wsConnected`, buf)
+    }
+}
+
 data class SessionClipboard (
     var `mode`: ClipboardMode
     ,
@@ -1574,6 +1657,59 @@ sealed class CoreCommand {
         companion object
     }
 
+    data class IssuePcPairingCode(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class ApprovePcQrPairing(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String,
+        val `verificationNonce`: kotlin.String,
+        val `clientLabel`: kotlin.String?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RejectPcQrPairing(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class ListPcSessions(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RevokePcSession(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `targetSessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RevokeAllPcSessions(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
     companion object
 }
 
@@ -1665,6 +1801,29 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterTypePcAccessTransportSettings.read(buf),
                 )
             21 -> CoreCommand.ResetPcAccessTransport(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            22 -> CoreCommand.IssuePcPairingCode(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            23 -> CoreCommand.ApprovePcQrPairing(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                )
+            24 -> CoreCommand.RejectPcQrPairing(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            25 -> CoreCommand.ListPcSessions(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            26 -> CoreCommand.RevokePcSession(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeSessionId.read(buf),
+                )
+            27 -> CoreCommand.RevokeAllPcSessions(
                 FfiConverterTypeSessionId.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -1844,6 +2003,53 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
             )
         }
+        is CoreCommand.IssuePcPairingCode -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
+        is CoreCommand.ApprovePcQrPairing -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+                + FfiConverterString.allocationSize(value.`verificationNonce`)
+                + FfiConverterOptionalString.allocationSize(value.`clientLabel`)
+            )
+        }
+        is CoreCommand.RejectPcQrPairing -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+            )
+        }
+        is CoreCommand.ListPcSessions -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
+        is CoreCommand.RevokePcSession -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeSessionId.allocationSize(value.`targetSessionId`)
+            )
+        }
+        is CoreCommand.RevokeAllPcSessions -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
     }
 
     override fun write(value: CoreCommand, buf: ByteBuffer) {
@@ -1975,6 +2181,41 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
             }
             is CoreCommand.ResetPcAccessTransport -> {
                 buf.putInt(21)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.IssuePcPairingCode -> {
+                buf.putInt(22)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.ApprovePcQrPairing -> {
+                buf.putInt(23)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                FfiConverterString.write(value.`verificationNonce`, buf)
+                FfiConverterOptionalString.write(value.`clientLabel`, buf)
+                Unit
+            }
+            is CoreCommand.RejectPcQrPairing -> {
+                buf.putInt(24)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                Unit
+            }
+            is CoreCommand.ListPcSessions -> {
+                buf.putInt(25)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.RevokePcSession -> {
+                buf.putInt(26)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeSessionId.write(value.`targetSessionId`, buf)
+                Unit
+            }
+            is CoreCommand.RevokeAllPcSessions -> {
+                buf.putInt(27)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 Unit
             }
@@ -2149,6 +2390,63 @@ sealed class CoreEvent {
         companion object
     }
 
+    data class PcPairingCodeIssued(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `pairingCode`: com.zeex.core.uniffi.contracts.PcPairingCodeSnapshot) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcQrPairingApproved(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String,
+        val `clientLabel`: kotlin.String,
+        val `transportMode`: com.zeex.core.uniffi.contracts.TransportSecurityMode) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcQrPairingRejected(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcSessionsListed(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `sessions`: List<com.zeex.core.uniffi.contracts.PcSessionInfo>) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcSessionRevoked(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `targetSessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `revoked`: kotlin.Boolean) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class AllPcSessionsRevoked(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `revokedSessionIds`: List<com.zeex.core.uniffi.contracts.SessionId>) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
     companion object
 }
 
@@ -2234,6 +2532,33 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
             17 -> CoreEvent.CommandFailed(
                 FfiConverterOptionalTypeSessionId.read(buf),
                 FfiConverterTypeZeexError.read(buf),
+                )
+            18 -> CoreEvent.PcPairingCodeIssued(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypePcPairingCodeSnapshot.read(buf),
+                )
+            19 -> CoreEvent.PcQrPairingApproved(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeTransportSecurityMode.read(buf),
+                )
+            20 -> CoreEvent.PcQrPairingRejected(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            21 -> CoreEvent.PcSessionsListed(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypePcSessionInfo.read(buf),
+                )
+            22 -> CoreEvent.PcSessionRevoked(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            23 -> CoreEvent.AllPcSessionsRevoked(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypeSessionId.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -2388,6 +2713,57 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterTypeZeexError.allocationSize(value.`error`)
             )
         }
+        is CoreEvent.PcPairingCodeIssued -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypePcPairingCodeSnapshot.allocationSize(value.`pairingCode`)
+            )
+        }
+        is CoreEvent.PcQrPairingApproved -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+                + FfiConverterString.allocationSize(value.`clientLabel`)
+                + FfiConverterTypeTransportSecurityMode.allocationSize(value.`transportMode`)
+            )
+        }
+        is CoreEvent.PcQrPairingRejected -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+            )
+        }
+        is CoreEvent.PcSessionsListed -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypePcSessionInfo.allocationSize(value.`sessions`)
+            )
+        }
+        is CoreEvent.PcSessionRevoked -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeSessionId.allocationSize(value.`targetSessionId`)
+                + FfiConverterBoolean.allocationSize(value.`revoked`)
+            )
+        }
+        is CoreEvent.AllPcSessionsRevoked -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypeSessionId.allocationSize(value.`revokedSessionIds`)
+            )
+        }
     }
 
     override fun write(value: CoreEvent, buf: ByteBuffer) {
@@ -2504,6 +2880,45 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 buf.putInt(17)
                 FfiConverterOptionalTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypeZeexError.write(value.`error`, buf)
+                Unit
+            }
+            is CoreEvent.PcPairingCodeIssued -> {
+                buf.putInt(18)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypePcPairingCodeSnapshot.write(value.`pairingCode`, buf)
+                Unit
+            }
+            is CoreEvent.PcQrPairingApproved -> {
+                buf.putInt(19)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                FfiConverterString.write(value.`clientLabel`, buf)
+                FfiConverterTypeTransportSecurityMode.write(value.`transportMode`, buf)
+                Unit
+            }
+            is CoreEvent.PcQrPairingRejected -> {
+                buf.putInt(20)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                Unit
+            }
+            is CoreEvent.PcSessionsListed -> {
+                buf.putInt(21)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypePcSessionInfo.write(value.`sessions`, buf)
+                Unit
+            }
+            is CoreEvent.PcSessionRevoked -> {
+                buf.putInt(22)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeSessionId.write(value.`targetSessionId`, buf)
+                FfiConverterBoolean.write(value.`revoked`, buf)
+                Unit
+            }
+            is CoreEvent.AllPcSessionsRevoked -> {
+                buf.putInt(23)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypeSessionId.write(value.`revokedSessionIds`, buf)
                 Unit
             }
         }.let {  }
@@ -3141,6 +3556,32 @@ public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
     }
 }
 
+public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
+    override fun read(buf: ByteBuffer): kotlin.String? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterString.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.String?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.String?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterString.write(value, buf)
+        }
+    }
+}
+
 public object FfiConverterOptionalTypeConflictResolution: FfiConverterRustBuffer<ConflictResolution?> {
     override fun read(buf: ByteBuffer): ConflictResolution? {
         if (buf.get().toInt() == 0) {
@@ -3293,6 +3734,28 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     }
 }
 
+public object FfiConverterSequenceTypePcSessionInfo: FfiConverterRustBuffer<List<PcSessionInfo>> {
+    override fun read(buf: ByteBuffer): List<PcSessionInfo> {
+        val len = buf.getInt()
+        return List<PcSessionInfo>(len) {
+            FfiConverterTypePcSessionInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PcSessionInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePcSessionInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PcSessionInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePcSessionInfo.write(it, buf)
+        }
+    }
+}
+
 public object FfiConverterSequenceTypeStorageEntryMetadata: FfiConverterRustBuffer<List<StorageEntryMetadata>> {
     override fun read(buf: ByteBuffer): List<StorageEntryMetadata> {
         val len = buf.getInt()
@@ -3377,6 +3840,28 @@ public object FfiConverterSequenceTypeTransferEntryOutcome: FfiConverterRustBuff
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeTransferEntryOutcome.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeSessionId: FfiConverterRustBuffer<List<SessionId>> {
+    override fun read(buf: ByteBuffer): List<SessionId> {
+        val len = buf.getInt()
+        return List<SessionId>(len) {
+            FfiConverterTypeSessionId.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<SessionId>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeSessionId.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<SessionId>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeSessionId.write(it, buf)
         }
     }
 }

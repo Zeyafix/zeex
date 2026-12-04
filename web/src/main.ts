@@ -128,6 +128,12 @@ function applyLocalSeedCommand(state: WorkspaceSeedState, command: CoreCommand):
     case "cancel_conflict":
     case "update_pc_access_transport":
     case "reset_pc_access_transport":
+    case "issue_pc_pairing_code":
+    case "approve_pc_qr_pairing":
+    case "reject_pc_qr_pairing":
+    case "list_pc_sessions":
+    case "revoke_pc_session":
+    case "revoke_all_pc_sessions":
       return {
         ...state,
         lastEvent: {

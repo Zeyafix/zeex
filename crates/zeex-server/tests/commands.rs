@@ -143,6 +143,7 @@ struct LiveCommandClient {
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
     bearer_token: String,
+    session_id: SessionId,
 }
 
 impl LiveCommandClient {
@@ -179,12 +180,44 @@ async fn setup_live_server(
     let issued = server
         .with_auth_mut(|auth| pair_via_qr(auth, "PC Agent", TransportSecurityMode::Tls, now))
         .await?;
+    let _ = server
+        .with_runtime_mut(|runtime| runtime.register_pc_session(issued.summary.session_id.clone()))
+        .await?;
     let client = LiveCommandClient {
         addr,
         client_config,
         bearer_token: issued.bearer_token,
+        session_id: issued.summary.session_id,
     };
     Ok((server, client))
+}
+
+async fn assert_command_auth_and_session_binding(
+    client: &LiveCommandClient,
+    session_id: &SessionId,
+) -> TestResult {
+    let (unauth_status, _) = post_command_https(
+        client.addr,
+        Arc::clone(&client.client_config),
+        None,
+        &CoreCommand::ListTrash {
+            session_id: session_id.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(unauth_status, 401);
+
+    let (spoofed_status, _) = post_command_https(
+        client.addr,
+        Arc::clone(&client.client_config),
+        Some(&client.bearer_token),
+        &CoreCommand::ListTrash {
+            session_id: SessionId::new("pc-spoofed-other-tab")?,
+        },
+    )
+    .await?;
+    assert_eq!(spoofed_status, 403);
+    Ok(())
 }
 
 #[tokio::test]
@@ -198,18 +231,8 @@ async fn live_https_commands_endpoint_executes_conflict_aware_copy_paste_trash_a
     fs::write(storage_dir.path().join("dst").join("notes.txt"), b"v1-disk")?;
 
     let (server, client) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
-    let session_id = SessionId::new("pc-http-agent")?;
-
-    let (unauth_status, _) = post_command_https(
-        client.addr,
-        Arc::clone(&client.client_config),
-        None,
-        &CoreCommand::ListTrash {
-            session_id: session_id.clone(),
-        },
-    )
-    .await?;
-    assert_eq!(unauth_status, 401);
+    let session_id = client.session_id.clone();
+    assert_command_auth_and_session_binding(&client, &session_id).await?;
 
     let CoreEvent::TransferCompleted { entries, .. } = client
         .execute(&CoreCommand::CopyEntries {

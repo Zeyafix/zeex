@@ -10,6 +10,8 @@ export type { CoreCommand } from "./CoreCommand";
 export type { CoreEvent } from "./CoreEvent";
 export type { MoveReport } from "./MoveReport";
 export type { PcAccessTransportSettings } from "./PcAccessTransportSettings";
+export type { PcPairingCodeSnapshot } from "./PcPairingCodeSnapshot";
+export type { PcSessionInfo } from "./PcSessionInfo";
 export type { RestoreEntryOutcome } from "./RestoreEntryOutcome";
 export type { RestoreOutcome } from "./RestoreOutcome";
 export type { SessionClipboard } from "./SessionClipboard";

@@ -3,10 +3,24 @@
 use std::any::TypeId;
 use std::error::Error;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use rustls::version::TLS13;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls_pki_types::{CertificateDer, ServerName};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use zeex_server::api::ApiEnvelope;
+use zeex_server::auth::{IssuedPcSession, QrChallengeCreated, QrClaimOutcome, QrPairingPayload};
+use zeex_server::server::{
+    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
+};
+use zeex_server::transport::default_crypto_provider;
 use zeex_uniffi::bindgen::{
     BindgenError, KOTLIN_BINDINGS_FILE_NAME, KOTLIN_CORE_CONTRACTS_REL_PATH,
     KOTLIN_PACKAGE_REL_DIR, check_kotlin_bindings, default_repo_root, discover_library_path,
@@ -14,8 +28,9 @@ use zeex_uniffi::bindgen::{
 };
 use zeex_uniffi::{
     ConflictOperation, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
-    CoreCommand, CoreEvent, PcAccessTransportSettings, SessionId, StorageEntryKind, TabId,
-    TransferEntryOutcome, TransportSecurityMode, ZeexCoreRuntime, ZeexError, contract_version,
+    CoreCommand, CoreEvent, PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo,
+    SessionId, StorageEntryKind, TabId, TransferEntryOutcome, TransportSecurityMode,
+    ZeexCoreRuntime, ZeexError, ZeexPcAccessServer, contract_version,
     default_pc_access_transport_settings, dispatch_core_command,
     validate_pc_access_transport_settings,
 };
@@ -79,6 +94,14 @@ fn uniffi_reexports_authoritative_core_types_without_duplication() -> TestResult
     assert_eq!(
         TypeId::of::<PcAccessTransportSettings>(),
         TypeId::of::<zeex_core::PcAccessTransportSettings>()
+    );
+    assert_eq!(
+        TypeId::of::<PcPairingCodeSnapshot>(),
+        TypeId::of::<zeex_core::PcPairingCodeSnapshot>()
+    );
+    assert_eq!(
+        TypeId::of::<PcSessionInfo>(),
+        TypeId::of::<zeex_core::PcSessionInfo>()
     );
     assert_eq!(
         TypeId::of::<ContextAction>(),
@@ -262,8 +285,16 @@ fn generated_kotlin_bindings_reflect_authoritative_core_contracts() -> TestResul
     assert!(core_kt.contains("package com.zeex.core.uniffi.contracts"));
     assert!(core_kt.contains("data class ContractVersion"));
     assert!(core_kt.contains("data class PcAccessTransportSettings"));
+    assert!(core_kt.contains("data class PcPairingCodeSnapshot"));
+    assert!(core_kt.contains("data class PcSessionInfo"));
     assert!(core_kt.contains("sealed class CoreCommand"));
     assert!(core_kt.contains("sealed class CoreEvent"));
+    assert!(core_kt.contains("IssuePcPairingCode"));
+    assert!(core_kt.contains("ApprovePcQrPairing"));
+    assert!(core_kt.contains("RejectPcQrPairing"));
+    assert!(core_kt.contains("ListPcSessions"));
+    assert!(core_kt.contains("RevokePcSession"));
+    assert!(core_kt.contains("RevokeAllPcSessions"));
     assert!(core_kt.contains("sealed class ZeexException"));
     assert!(core_kt.contains("public typealias SessionId = kotlin.String"));
     assert!(core_kt.contains("public typealias TabId = kotlin.String"));
@@ -276,8 +307,219 @@ fn generated_kotlin_bindings_reflect_authoritative_core_contracts() -> TestResul
     assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.CoreCommand"));
     assert!(uniffi_kt.contains("import com.zeex.core.uniffi.contracts.CoreEvent"));
     assert!(uniffi_kt.contains("open class ZeexCoreRuntime"));
+    assert!(uniffi_kt.contains("open class ZeexPcAccessServer"));
     assert!(!uniffi_kt.contains("data class ContractVersion"));
     assert!(!uniffi_kt.contains("sealed class CoreCommand"));
+    Ok(())
+}
+
+type HttpsPostResult<Resp> = Result<(u16, Option<ApiEnvelope<Resp>>), Box<dyn Error>>;
+
+fn post_https_sync<Req: Serialize, Resp: DeserializeOwned>(
+    addr: SocketAddr,
+    ca_cert_der: Vec<u8>,
+    path: &str,
+    payload: &Req,
+) -> HttpsPostResult<Resp> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_cert_der))?;
+    let client_config = Arc::new(
+        ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_protocol_versions(&[&TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let body = serde_json::to_string(payload)?;
+    let host = format!("127.0.0.1:{}", addr.port());
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+
+    let tcp = TcpStream::connect(addr)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let conn = ClientConnection::new(client_config, server_name)?;
+    let mut tls = StreamOwned::new(conn, tcp);
+    tls.write_all(request.as_bytes())?;
+    tls.flush()?;
+
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw);
+    let text = String::from_utf8(raw)?;
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTPS response from ZeexPcAccessServer")?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or("missing HTTP status code")?
+        .parse()?;
+    let parsed = if status == 200 {
+        Some(serde_json::from_str(resp_body)?)
+    } else {
+        None
+    };
+    Ok((status, parsed))
+}
+
+fn pair_uniffi_qr_session(
+    server: &ZeexPcAccessServer,
+    addr: SocketAddr,
+    ca_der: &[u8],
+    phone_session: &SessionId,
+) -> Result<IssuedPcSession, Box<dyn Error>> {
+    let (challenge_status, challenge_env): (_, Option<ApiEnvelope<QrChallengeCreated>>) =
+        post_https_sync(
+            addr,
+            ca_der.to_vec(),
+            "/api/auth/qr/challenge",
+            &CreateQrChallengeRequest {
+                client_label: Some(String::from("UniFFI QR Tab")),
+            },
+        )?;
+    assert_eq!(challenge_status, 200);
+    let challenge = challenge_env.ok_or("missing QR challenge")?.data;
+    let parsed = QrPairingPayload::parse(&challenge.qr_payload)?;
+
+    let approved = server.execute_command(CoreCommand::ApprovePcQrPairing {
+        session_id: phone_session.clone(),
+        challenge_id: parsed.challenge_id,
+        verification_nonce: parsed.verification_nonce,
+        client_label: Some(String::from("Phone Confirmed Tab")),
+    })?;
+    assert!(matches!(
+        approved,
+        CoreEvent::PcQrPairingApproved {
+            ref client_label,
+            transport_mode: TransportSecurityMode::Tls,
+            ..
+        } if client_label == "Phone Confirmed Tab"
+    ));
+
+    let (claim_status, claim_env): (_, Option<ApiEnvelope<QrClaimOutcome>>) = post_https_sync(
+        addr,
+        ca_der.to_vec(),
+        "/api/auth/qr/claim",
+        &ClaimQrChallengeRequest {
+            challenge_id: challenge.challenge_id,
+            claim_secret: challenge.claim_secret,
+        },
+    )?;
+    assert_eq!(claim_status, 200);
+    match claim_env.ok_or("missing claim outcome")?.data {
+        QrClaimOutcome::Approved(qr_session) => Ok(qr_session),
+        other => Err(format!("expected approved QR claim via UniFFI, got {other:?}").into()),
+    }
+}
+
+#[test]
+fn uniffi_pc_access_server_executes_pairing_listing_and_revocation_commands() -> TestResult {
+    let root = default_repo_root();
+    let temp = TempTestDir::create(&root, "zeex-uniffi-pc-access")?;
+    let state_dir = temp.path().join("state");
+    let storage_dir = temp.path().join("storage");
+    fs::create_dir_all(&state_dir)?;
+    fs::create_dir_all(&storage_dir)?;
+
+    let server = ZeexPcAccessServer::open(
+        state_dir.to_string_lossy().into_owned(),
+        storage_dir.to_string_lossy().into_owned(),
+    )?;
+    let settings = server.enable_ephemeral(
+        String::from("wifi:home"),
+        vec![String::from("192.168.1.40")],
+    )?;
+    assert_eq!(settings.security_mode, TransportSecurityMode::Tls);
+    assert_ne!(server.ca_sha256_fingerprint(), "");
+    assert!(server.leaf_sha256_fingerprint().is_some());
+
+    let addr: SocketAddr = server
+        .local_addr()
+        .ok_or("expected active local_addr")?
+        .parse()?;
+    let ca_der = server.ca_cert_der();
+    let phone_session = SessionId::new("android-main")?;
+    let qr_session = pair_uniffi_qr_session(&server, addr, &ca_der, &phone_session)?;
+
+    let (reject_challenge_status, reject_challenge_env): (
+        _,
+        Option<ApiEnvelope<QrChallengeCreated>>,
+    ) = post_https_sync(
+        addr,
+        ca_der.clone(),
+        "/api/auth/qr/challenge",
+        &CreateQrChallengeRequest {
+            client_label: Some(String::from("Rejected Tab")),
+        },
+    )?;
+    assert_eq!(reject_challenge_status, 200);
+    let reject_challenge = reject_challenge_env
+        .ok_or("missing rejectable challenge")?
+        .data;
+    let rejected_event = server.execute_command(CoreCommand::RejectPcQrPairing {
+        session_id: phone_session.clone(),
+        challenge_id: reject_challenge.challenge_id,
+    })?;
+    assert!(matches!(
+        rejected_event,
+        CoreEvent::PcQrPairingRejected { .. }
+    ));
+
+    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } =
+        server.execute_command(CoreCommand::IssuePcPairingCode {
+            session_id: phone_session.clone(),
+        })?
+    else {
+        return Err("expected PcPairingCodeIssued via UniFFI".into());
+    };
+    assert_eq!(pairing_code.code.len(), 8);
+
+    let (code_status, code_env): (_, Option<ApiEnvelope<IssuedPcSession>>) = post_https_sync(
+        addr,
+        ca_der,
+        "/api/auth/code/exchange",
+        &ExchangePairingCodeRequest {
+            code: pairing_code.code,
+            client_label: Some(String::from("One-Time Code Tab")),
+        },
+    )?;
+    assert_eq!(code_status, 200);
+    let code_session = code_env.ok_or("missing code session")?.data;
+
+    let CoreEvent::PcSessionsListed { sessions, .. } =
+        server.execute_command(CoreCommand::ListPcSessions {
+            session_id: phone_session.clone(),
+        })?
+    else {
+        return Err("expected PcSessionsListed via UniFFI".into());
+    };
+    assert_eq!(sessions.len(), 2);
+
+    let CoreEvent::PcSessionRevoked { revoked, .. } =
+        server.execute_command(CoreCommand::RevokePcSession {
+            session_id: phone_session.clone(),
+            target_session_id: qr_session.summary.session_id,
+        })?
+    else {
+        return Err("expected PcSessionRevoked via UniFFI".into());
+    };
+    assert!(revoked);
+
+    let CoreEvent::AllPcSessionsRevoked {
+        revoked_session_ids,
+        ..
+    } = server.execute_command(CoreCommand::RevokeAllPcSessions {
+        session_id: phone_session,
+    })?
+    else {
+        return Err("expected AllPcSessionsRevoked via UniFFI".into());
+    };
+    assert_eq!(revoked_session_ids, vec![code_session.summary.session_id]);
+
+    let _ = server.disable();
     Ok(())
 }
 

@@ -14,7 +14,9 @@ use crate::fs::StorageRoot;
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
-use crate::session::{ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager};
+use crate::session::{
+    ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager, SessionSnapshot,
+};
 use crate::trash::{
     BatchTransferOutcome, ConflictActionInput, ConflictOperation, RestoreEntryOutcome,
     RestoreOutcome, TransferEntryOutcome, TransferItem, TrashItemId, TrashReason,
@@ -67,6 +69,29 @@ impl CoreRuntime {
     #[must_use]
     pub fn pending_conflict_count(&self) -> usize {
         self.pending_conflicts.len()
+    }
+
+    pub fn register_pc_session(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<SessionSnapshot, ZeexError> {
+        self.sessions.create_session(session_id, ClientKind::PcWeb)
+    }
+
+    pub fn destroy_session(&mut self, session_id: &SessionId) -> bool {
+        self.pending_conflicts
+            .retain(|_, conflict| conflict.session_id != *session_id);
+        self.sessions.destroy_session(session_id).is_ok()
+    }
+
+    pub fn destroy_sessions(&mut self, session_ids: &[SessionId]) -> usize {
+        let mut destroyed = 0;
+        for session_id in session_ids {
+            if self.destroy_session(session_id) {
+                destroyed += 1;
+            }
+        }
+        destroyed
     }
 
     pub fn execute(&mut self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
@@ -161,6 +186,14 @@ impl CoreRuntime {
             CoreCommand::ResetPcAccessTransport { session_id } => {
                 self.handle_reset_transport(session_id)
             }
+            CoreCommand::IssuePcPairingCode { .. }
+            | CoreCommand::ApprovePcQrPairing { .. }
+            | CoreCommand::RejectPcQrPairing { .. }
+            | CoreCommand::ListPcSessions { .. }
+            | CoreCommand::RevokePcSession { .. }
+            | CoreCommand::RevokeAllPcSessions { .. } => Err(ZeexError::Internal {
+                detail: String::from("PC access session command requires PcAccessServer"),
+            }),
         }
     }
 

@@ -252,6 +252,26 @@ impl QrChallengeStore {
         verification_nonce: &str,
         now_unix_secs: u64,
     ) -> Result<(), AuthError> {
+        let _ = self.approve_challenge_with_label(
+            challenge_id,
+            verification_nonce,
+            None,
+            now_unix_secs,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn approve_challenge_with_label(
+        &mut self,
+        challenge_id: &str,
+        verification_nonce: &str,
+        client_label_override: Option<&str>,
+        now_unix_secs: u64,
+    ) -> Result<QrChallengeDetails, AuthError> {
+        let normalized_override = match client_label_override {
+            Some(label) => Some(validate_label("clientLabel", label)?),
+            None => None,
+        };
         let Some(record) = self.challenges.get_mut(challenge_id) else {
             return Err(AuthError::ChallengeNotFound);
         };
@@ -265,8 +285,17 @@ impl QrChallengeStore {
         if record.status != QrChallengeStatus::Pending {
             return Err(AuthError::ChallengeAlreadyFinalized);
         }
+        if let Some(override_label) = normalized_override {
+            record.client_label = override_label;
+        }
         record.status = QrChallengeStatus::Approved;
-        Ok(())
+        Ok(QrChallengeDetails {
+            challenge_id: record.challenge_id.clone(),
+            client_label: record.client_label.clone(),
+            transport_mode: record.transport_mode,
+            expires_at_unix_secs: record.expires_at_unix_secs,
+            status: record.status,
+        })
     }
 
     pub(crate) fn reject_challenge(&mut self, challenge_id: &str) -> Result<(), AuthError> {

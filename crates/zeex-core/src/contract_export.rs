@@ -9,8 +9,8 @@ use ts_rs::{Config, TS};
 
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
-    PcAccessTransportSettings, SessionId, StorageEntryKind, TabId, TransportSecurityMode,
-    ZeexError,
+    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionId, StorageEntryKind,
+    TabId, TransportSecurityMode, ZeexError,
 };
 use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
 use crate::session::{ClipboardMode, SessionClipboard};
@@ -131,6 +131,8 @@ pub fn render_typescript_files() -> Result<BTreeMap<String, String>, ContractExp
         "PcAccessTransportSettings.ts",
         &mut files,
     )?;
+    export_ts_type::<PcPairingCodeSnapshot>(&config, "PcPairingCodeSnapshot.ts", &mut files)?;
+    export_ts_type::<PcSessionInfo>(&config, "PcSessionInfo.ts", &mut files)?;
     export_ts_type::<ContextAction>(&config, "ContextAction.ts", &mut files)?;
     export_ts_type::<ZeexError>(&config, "ZeexError.ts", &mut files)?;
     export_ts_type::<CoreCommand>(&config, "CoreCommand.ts", &mut files)?;
@@ -177,6 +179,11 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
         "pc-access-transport-settings.schema.json",
         &mut files,
     )?;
+    export_json_schema::<PcPairingCodeSnapshot>(
+        "pc-pairing-code-snapshot.schema.json",
+        &mut files,
+    )?;
+    export_json_schema::<PcSessionInfo>("pc-session-info.schema.json", &mut files)?;
     export_json_schema::<ContextAction>("context-action.schema.json", &mut files)?;
     export_json_schema::<ZeexError>("zeex-error.schema.json", &mut files)?;
     export_json_schema::<CoreCommand>("core-command.schema.json", &mut files)?;
