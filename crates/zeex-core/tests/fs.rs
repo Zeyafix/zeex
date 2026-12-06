@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::fs::{
-    INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot, TEXT_SAVE_LOCK_FILE_NAME,
-    validate_entry_name,
+    INTERNAL_TEMP_DIR_NAME, STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot,
+    TEXT_SAVE_LOCK_FILE_NAME, validate_entry_name,
 };
 use zeex_core::{LOCAL_RUNTIME_STATE_FILE_NAME, StorageEntryKind, ZeexError};
 
@@ -143,6 +143,25 @@ fn count_entries_in_dir(dir: &Path) -> Result<usize, Box<dyn Error>> {
     let mut count = 0;
     for entry in fs::read_dir(dir)? {
         let _ = entry?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn count_non_lock_temp_entries(dir: &Path) -> Result<usize, Box<dyn Error>> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == STAGING_COORD_LOCK_FILE_NAME
+            || name == TEXT_SAVE_LOCK_FILE_NAME
+            || name == zeex_core::TRASH_LOCK_FILE_NAME
+        {
+            continue;
+        }
         count += 1;
     }
     Ok(count)
@@ -790,7 +809,7 @@ fn creates_renames_copies_and_moves_files_and_nested_directories_streaming() -> 
         leaf_bytes
     );
 
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
     Ok(())
 }
 
@@ -802,14 +821,14 @@ fn atomic_write_replaces_target_cleanly_and_cleans_up_temp_on_failure() -> TestR
     let doc = root.resolve_non_root("document.txt")?;
     root.atomic_write_bytes(&doc, b"version-1-initial-content")?;
     assert_eq!(fs::read(doc.resolved_path())?, b"version-1-initial-content");
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
 
     root.atomic_write_bytes(&doc, b"version-2-atomic-replacement")?;
     assert_eq!(
         fs::read(doc.resolved_path())?,
         b"version-2-atomic-replacement"
     );
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
 
     let mut failing_reader = FailingStreamReader::new(STREAM_COPY_BUFFER_BYTES * 2 + 512);
     let failed_result = root.atomic_write_stream(&doc, &mut failing_reader);
@@ -818,7 +837,7 @@ fn atomic_write_replaces_target_cleanly_and_cleans_up_temp_on_failure() -> TestR
         fs::read(doc.resolved_path())?,
         b"version-2-atomic-replacement"
     );
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
 
     root.create_directory("folder")?;
     let folder_path = root.resolve_non_root("folder")?;
@@ -1067,7 +1086,7 @@ fn atomic_write_stream_rejects_parent_directory_swap_during_read() -> TestResult
     assert!(matches!(write_result, Err(ZeexError::InvalidPath { .. })));
     assert!(!outside_dir.join("probe.txt").exists());
     assert!(!saved_dir.join("probe.txt").exists());
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
     Ok(())
 }
 
@@ -1091,7 +1110,7 @@ fn atomic_write_stream_rejects_target_replaced_with_link_during_read() -> TestRe
 
     assert!(matches!(write_result, Err(ZeexError::InvalidPath { .. })));
     assert!(!outside_dir.join("probe.txt").exists());
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
     Ok(())
 }
 
@@ -1246,7 +1265,12 @@ fn staged_directory_copy_leaves_destination_absent_and_cleans_staging_on_mid_tre
         Err(ZeexError::InvalidPath { .. })
     ));
     assert!(!storage_dir.join("bundle_copy").exists());
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
+    assert!(
+        root.internal_temp_dir()
+            .join(STAGING_COORD_LOCK_FILE_NAME)
+            .is_file()
+    );
     assert_eq!(fs::read(file_a.resolved_path())?, chunked_bytes);
     assert_eq!(fs::read(file_b.resolved_path())?, b"staged-note");
     assert_eq!(fs::read(outside_dir.join("secret.txt"))?, b"outside-secret");
@@ -1264,7 +1288,7 @@ fn staged_directory_copy_leaves_destination_absent_and_cleans_staging_on_mid_tre
     ));
     assert_eq!(fs::read(existing_file.resolved_path())?, b"untouched");
     assert!(!storage_dir.join("existing_dst").join("ok.txt").exists());
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    assert_eq!(count_non_lock_temp_entries(&root.internal_temp_dir())?, 0);
 
     Ok(())
 }
@@ -1305,11 +1329,15 @@ fn cleanup_stale_staging_removes_leftover_stage_dirs_preserving_runtime_state_an
     let text_save_lock_path = temp_dir.join(TEXT_SAVE_LOCK_FILE_NAME);
     fs::write(&text_save_lock_path, b"")?;
 
+    let staging_coord_lock_path = temp_dir.join(STAGING_COORD_LOCK_FILE_NAME);
+    fs::write(&staging_coord_lock_path, b"")?;
+
     let root = StorageRoot::new(&storage_dir)?;
     assert!(!temp_dir.join("stage-999999-111-0").exists());
     assert!(!temp_dir.join("stage-999999-222-1").exists());
     assert!(!orphan_stage_lock.exists());
     assert!(trash_lock_file.is_file());
+    assert!(staging_coord_lock_path.is_file());
     assert_eq!(fs::read(&runtime_state_path)?, runtime_state_bytes);
     assert_eq!(fs::read(&active_temp_file)?, b"in-flight-file");
     assert!(text_save_lock_path.exists());
@@ -1325,6 +1353,7 @@ fn cleanup_stale_staging_removes_leftover_stage_dirs_preserving_runtime_state_an
     let removed = root.cleanup_stale_staging()?;
     assert_eq!(removed, 1);
     assert!(!temp_dir.join("stage-888888-444-2").exists());
+    assert!(staging_coord_lock_path.is_file());
     assert_eq!(fs::read(&runtime_state_path)?, runtime_state_bytes);
     assert!(text_save_lock_path.exists());
     assert_eq!(fs::read(&active_temp_file)?, b"in-flight-file");

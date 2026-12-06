@@ -959,7 +959,10 @@ mod tests {
         }
         let mut count = 0;
         for entry in fs::read_dir(dir)? {
-            let _ = entry?;
+            let entry = entry?;
+            if entry.file_name() == crate::fs::STAGING_COORD_LOCK_FILE_NAME {
+                continue;
+            }
             count += 1;
         }
         Ok(count)

@@ -10,7 +10,9 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::ZeexError;
-use zeex_core::fs::{INTERNAL_TEMP_DIR_NAME, StorageRoot, TEXT_SAVE_LOCK_FILE_NAME};
+use zeex_core::fs::{
+    INTERNAL_TEMP_DIR_NAME, STAGING_COORD_LOCK_FILE_NAME, StorageRoot, TEXT_SAVE_LOCK_FILE_NAME,
+};
 use zeex_core::text::{
     ConflictActualState, LineEndingStyle, MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_TEXT_WINDOW_BYTES,
     MAX_UNDO_HISTORY, TextBufferLimits, TextDocument, TextEditorBuffer, TextError, TextOpenOptions,
@@ -78,7 +80,8 @@ fn count_non_lock_entries_in_dir(dir: &Path) -> Result<usize, Box<dyn Error>> {
     let mut count = 0;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name() == TEXT_SAVE_LOCK_FILE_NAME {
+        let name = entry.file_name();
+        if name == TEXT_SAVE_LOCK_FILE_NAME || name == STAGING_COORD_LOCK_FILE_NAME {
             continue;
         }
         count += 1;
