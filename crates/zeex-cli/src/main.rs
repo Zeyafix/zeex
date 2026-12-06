@@ -9,7 +9,7 @@ use serde_json::Value;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
-    CoreRuntime, SessionId, TrashItemId, ZeexError,
+    CoreRuntime, SessionId, TextDocumentSaveMode, TrashItemId, ZeexError,
 };
 use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
 use zeex_server::transport::TransportConfig;
@@ -186,6 +186,74 @@ enum CliCommand {
         session_id: String,
         #[arg(long)]
         conflict_id: String,
+    },
+    TextOpen {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        max_editable_bytes: Option<u64>,
+        #[arg(long)]
+        window_bytes: Option<u64>,
+    },
+    TextWindow {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 0)]
+        offset_bytes: u64,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+    TextEdit {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+        #[arg(long)]
+        content: String,
+    },
+    TextUndo {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+    },
+    TextRedo {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+    },
+    TextSave {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    TextClose {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
     },
 }
 
@@ -520,6 +588,140 @@ fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> R
                 json_mode,
             )
         }
+        other => run_text_command(other, json_mode),
+    }
+}
+
+fn run_text_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::TextOpen {
+            root,
+            session_id,
+            path,
+            max_editable_bytes,
+            window_bytes,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::OpenTextDocument {
+                    session_id: session,
+                    path,
+                    max_editable_bytes,
+                    window_bytes,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextWindow {
+            root,
+            session_id,
+            path,
+            offset_bytes,
+            max_bytes,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::ReadTextWindow {
+                    session_id: session,
+                    path,
+                    offset_bytes,
+                    max_bytes,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextEdit {
+            root,
+            session_id,
+            document_id,
+            content,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::UpdateTextDocument {
+                    session_id: session,
+                    document_id,
+                    content,
+                },
+                json_mode,
+            )
+        }
+        other => run_text_history_and_save_command(other, json_mode),
+    }
+}
+
+fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::TextUndo {
+            root,
+            session_id,
+            document_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::UndoTextDocument {
+                    session_id: session,
+                    document_id,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextRedo {
+            root,
+            session_id,
+            document_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::RedoTextDocument {
+                    session_id: session,
+                    document_id,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextSave {
+            root,
+            session_id,
+            document_id,
+            force,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            let mode = if force {
+                TextDocumentSaveMode::ForceOverwrite
+            } else {
+                TextDocumentSaveMode::StrictRevision
+            };
+            execute_local_command(
+                &root,
+                CoreCommand::SaveTextDocument {
+                    session_id: session,
+                    document_id,
+                    mode,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextClose {
+            root,
+            session_id,
+            document_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::CloseTextDocument {
+                    session_id: session,
+                    document_id,
+                },
+                json_mode,
+            )
+        }
         CliCommand::ContractVersion
         | CliCommand::Schema { .. }
         | CliCommand::TransportDefaults
@@ -531,7 +733,15 @@ fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> R
         | CliCommand::ListTrash { .. }
         | CliCommand::RestoreTrash { .. }
         | CliCommand::DeleteTrashPermanent { .. }
-        | CliCommand::EmptyTrash { .. } => Ok(()),
+        | CliCommand::EmptyTrash { .. }
+        | CliCommand::SetClipboard { .. }
+        | CliCommand::ClearClipboard { .. }
+        | CliCommand::Paste { .. }
+        | CliCommand::ResolveConflict { .. }
+        | CliCommand::CancelConflict { .. }
+        | CliCommand::TextOpen { .. }
+        | CliCommand::TextWindow { .. }
+        | CliCommand::TextEdit { .. } => Ok(()),
     }
 }
 

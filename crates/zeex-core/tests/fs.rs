@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::fs::{
-    INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot, validate_entry_name,
+    INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot, TEXT_SAVE_LOCK_FILE_NAME,
+    validate_entry_name,
 };
 use zeex_core::{LOCAL_RUNTIME_STATE_FILE_NAME, StorageEntryKind, ZeexError};
 
@@ -1295,11 +1296,15 @@ fn cleanup_stale_staging_removes_leftover_stage_dirs_preserving_runtime_state_an
     let active_temp_file = temp_dir.join("atomic-999999-333-0.tmp");
     fs::write(&active_temp_file, b"in-flight-file")?;
 
+    let text_save_lock_path = temp_dir.join(TEXT_SAVE_LOCK_FILE_NAME);
+    fs::write(&text_save_lock_path, b"")?;
+
     let root = StorageRoot::new(&storage_dir)?;
     assert!(!temp_dir.join("stage-999999-111-0").exists());
     assert!(!temp_dir.join("stage-999999-222-1").exists());
     assert_eq!(fs::read(&runtime_state_path)?, runtime_state_bytes);
     assert_eq!(fs::read(&active_temp_file)?, b"in-flight-file");
+    assert!(text_save_lock_path.exists());
     assert_eq!(
         fs::read(storage_dir.join("docs").join("keep.txt"))?,
         b"user-data"
@@ -1313,6 +1318,7 @@ fn cleanup_stale_staging_removes_leftover_stage_dirs_preserving_runtime_state_an
     assert_eq!(removed, 1);
     assert!(!temp_dir.join("stage-888888-444-2").exists());
     assert_eq!(fs::read(&runtime_state_path)?, runtime_state_bytes);
+    assert!(text_save_lock_path.exists());
     assert_eq!(fs::read(&active_temp_file)?, b"in-flight-file");
 
     let tampered_stage = temp_dir.join("stage-tampered");

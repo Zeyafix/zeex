@@ -14,7 +14,9 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 use tokio_rustls::TlsAcceptor;
-use zeex_core::{CoreRuntime, PcAccessTransportSettings, TransportSecurityMode, ZeexError};
+use zeex_core::{
+    CoreRuntime, PcAccessTransportSettings, SessionId, TransportSecurityMode, ZeexError,
+};
 
 use crate::auth::{AuthError, PcAuthManager, PcSessionSummary};
 use crate::server::guard::current_unix_secs;
@@ -26,6 +28,7 @@ use crate::transport::{
 };
 
 pub use guard::ApiErrorResponse;
+pub use router::MAX_COMMANDS_BODY_BYTES;
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -260,7 +263,36 @@ impl PcAccessServer {
 
     pub async fn with_auth_mut<R>(&self, f: impl FnOnce(&mut PcAuthManager) -> R) -> R {
         let mut coordinator = self.coordinator.write().await;
-        f(coordinator.auth_mut())
+        let before = coordinator.auth().session_ids();
+        let result = f(coordinator.auth_mut());
+        let after = coordinator.auth().session_ids();
+        let removed: Vec<SessionId> = before
+            .into_iter()
+            .filter(|id| !after.contains(id))
+            .collect();
+        close_runtime_sessions(&self.runtime, &removed).await;
+        result
+    }
+
+    pub async fn revoke_session(&self, session_id: &SessionId) -> bool {
+        let mut coordinator = self.coordinator.write().await;
+        let revoked = coordinator.auth_mut().revoke_session(session_id);
+        close_runtime_sessions(&self.runtime, std::slice::from_ref(session_id)).await;
+        revoked
+    }
+
+    pub async fn revoke_all_sessions(&self) -> Vec<SessionId> {
+        let mut coordinator = self.coordinator.write().await;
+        let revoked = coordinator.auth_mut().revoke_all_sessions();
+        close_runtime_sessions(&self.runtime, &revoked).await;
+        revoked
+    }
+
+    pub async fn sweep_expired_sessions(&self, now_unix_secs: u64) -> Vec<SessionId> {
+        let mut coordinator = self.coordinator.write().await;
+        let expired = coordinator.auth_mut().sweep_expired(now_unix_secs);
+        close_runtime_sessions(&self.runtime, &expired).await;
+        expired
     }
 
     pub async fn with_runtime<R>(&self, f: impl FnOnce(&CoreRuntime) -> R) -> R {
@@ -304,6 +336,7 @@ impl PcAccessServer {
         let (transition, tls_acceptor, perimeter) = {
             let mut coordinator = self.coordinator.write().await;
             let transition = coordinator.enable(network)?;
+            close_runtime_sessions(&self.runtime, &transition.revoked_http_session_ids).await;
             let tls_acceptor = extract_tls_acceptor(coordinator.controller())?;
             let perimeter = coordinator.controller().perimeter_policy()?;
             (transition, tls_acceptor, perimeter)
@@ -379,6 +412,7 @@ impl PcAccessServer {
                     return Err(ServerError::from(error));
                 }
             };
+            close_runtime_sessions(&self.runtime, &transition.revoked_http_session_ids).await;
             let tls_acceptor = extract_tls_acceptor(coordinator.controller())?;
             let perimeter = coordinator.controller().perimeter_policy()?;
             (transition, tls_acceptor, perimeter)
@@ -399,7 +433,11 @@ impl PcAccessServer {
         let mut listener_slot = self.listener.lock().await;
         let transition = {
             let mut coordinator = self.coordinator.write().await;
-            coordinator.disable()
+            let transition = coordinator.disable();
+            let remaining_revoked = coordinator.auth_mut().revoke_all_sessions();
+            close_runtime_sessions(&self.runtime, &transition.revoked_http_session_ids).await;
+            close_runtime_sessions(&self.runtime, &remaining_revoked).await;
+            transition
         };
         if let Some(running) = listener_slot.take() {
             running.stop().await;
@@ -444,6 +482,7 @@ impl PcAccessServer {
         let (transition, tls_acceptor, perimeter) = {
             let mut coordinator = self.coordinator.write().await;
             let transition = coordinator.update_settings(new_settings)?;
+            close_runtime_sessions(&self.runtime, &transition.revoked_http_session_ids).await;
             let tls_acceptor = if transition.enabled {
                 extract_tls_acceptor(coordinator.controller())?
             } else {
@@ -508,6 +547,7 @@ impl PcAccessServer {
         let (transition, tls_acceptor, perimeter) = {
             let mut coordinator = self.coordinator.write().await;
             let transition = coordinator.on_network_changed(new_network)?;
+            close_runtime_sessions(&self.runtime, &transition.revoked_http_session_ids).await;
             let tls_acceptor = if transition.enabled {
                 extract_tls_acceptor(coordinator.controller())?
             } else {
@@ -560,6 +600,16 @@ impl PcAccessServer {
         };
         RunningListener::spawn(tcp_listener, config, router)
             .map_err(|source| ServerError::Bind { addr, source })
+    }
+}
+
+async fn close_runtime_sessions(runtime: &RwLock<CoreRuntime>, session_ids: &[SessionId]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let mut guard = runtime.write().await;
+    for session_id in session_ids {
+        let _ = guard.close_session(session_id);
     }
 }
 

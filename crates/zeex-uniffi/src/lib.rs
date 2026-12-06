@@ -6,10 +6,12 @@ mod runtime;
 
 pub use runtime::ZeexCoreRuntime;
 pub use zeex_core::{
-    ClipboardMode, ConflictOperation, ConflictPolicy, ConflictPrompt, ConflictResolution,
-    ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent, MoveReport,
-    PcAccessTransportSettings, RestoreEntryOutcome, RestoreOutcome, SessionClipboard, SessionId,
-    StorageEntryKind, StorageEntryMetadata, TabId, TransferEntryOutcome, TransportSecurityMode,
+    ClipboardMode, ConflictActualState, ConflictOperation, ConflictPolicy, ConflictPrompt,
+    ConflictResolution, ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent,
+    LineEndingStyle, MoveReport, OpenedTextDocument, PcAccessTransportSettings,
+    ReadOnlyTextDocument, RestoreEntryOutcome, RestoreOutcome, SessionClipboard, SessionId,
+    StorageEntryKind, StorageEntryMetadata, TabId, TextDocumentSaveMode, TextEditorSnapshot,
+    TextRevision, TextSaveReport, TextWindow, TransferEntryOutcome, TransportSecurityMode,
     TrashItemId, TrashItemMetadata, TrashReason, ZeexError,
 };
 

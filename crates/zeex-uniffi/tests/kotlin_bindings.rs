@@ -13,8 +13,10 @@ use zeex_uniffi::bindgen::{
     render_kotlin_bindings, sanitize_kotlin_source, write_kotlin_bindings,
 };
 use zeex_uniffi::{
-    ConflictOperation, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
-    CoreCommand, CoreEvent, PcAccessTransportSettings, SessionId, StorageEntryKind, TabId,
+    ConflictActualState, ConflictOperation, ConflictPolicy, ConflictResolution, ContextAction,
+    ContractVersion, CoreCommand, CoreEvent, LineEndingStyle, OpenedTextDocument,
+    PcAccessTransportSettings, ReadOnlyTextDocument, SessionId, StorageEntryKind, TabId,
+    TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow,
     TransferEntryOutcome, TransportSecurityMode, ZeexCoreRuntime, ZeexError, contract_version,
     default_pc_access_transport_settings, dispatch_core_command,
     validate_pc_access_transport_settings,
@@ -95,6 +97,42 @@ fn uniffi_reexports_authoritative_core_types_without_duplication() -> TestResult
     assert_eq!(
         TypeId::of::<CoreEvent>(),
         TypeId::of::<zeex_core::CoreEvent>()
+    );
+    assert_eq!(
+        TypeId::of::<LineEndingStyle>(),
+        TypeId::of::<zeex_core::LineEndingStyle>()
+    );
+    assert_eq!(
+        TypeId::of::<TextRevision>(),
+        TypeId::of::<zeex_core::TextRevision>()
+    );
+    assert_eq!(
+        TypeId::of::<ConflictActualState>(),
+        TypeId::of::<zeex_core::ConflictActualState>()
+    );
+    assert_eq!(
+        TypeId::of::<TextDocumentSaveMode>(),
+        TypeId::of::<zeex_core::TextDocumentSaveMode>()
+    );
+    assert_eq!(
+        TypeId::of::<TextEditorSnapshot>(),
+        TypeId::of::<zeex_core::TextEditorSnapshot>()
+    );
+    assert_eq!(
+        TypeId::of::<ReadOnlyTextDocument>(),
+        TypeId::of::<zeex_core::ReadOnlyTextDocument>()
+    );
+    assert_eq!(
+        TypeId::of::<TextWindow>(),
+        TypeId::of::<zeex_core::TextWindow>()
+    );
+    assert_eq!(
+        TypeId::of::<OpenedTextDocument>(),
+        TypeId::of::<zeex_core::OpenedTextDocument>()
+    );
+    assert_eq!(
+        TypeId::of::<TextSaveReport>(),
+        TypeId::of::<zeex_core::TextSaveReport>()
     );
 
     let uniffi_lib_rs = fs::read_to_string(
@@ -223,6 +261,150 @@ fn uniffi_core_runtime_executes_conflict_aware_copy_trash_and_restore() -> TestR
     Ok(())
 }
 
+fn verify_uniffi_text_conflict_and_close(
+    runtime: &ZeexCoreRuntime,
+    session_id: SessionId,
+    document_id: String,
+    note_path: &Path,
+) -> TestResult {
+    fs::write(note_path, b"external-pc-edit\r\n")?;
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+        content: String::from("android-override\n"),
+    })?;
+    let conflict = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+        mode: TextDocumentSaveMode::StrictRevision,
+    })?;
+    assert!(matches!(
+        conflict,
+        CoreEvent::TextDocumentExternalConflict {
+            actual_state: ConflictActualState::Modified { .. },
+            ..
+        }
+    ));
+    assert_eq!(fs::read(note_path)?, b"external-pc-edit\r\n");
+
+    let forced = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+        mode: TextDocumentSaveMode::ForceOverwrite,
+    })?;
+    assert!(matches!(forced, CoreEvent::TextDocumentSaved { .. }));
+
+    let mut expected_forced = Vec::from(zeex_core::UTF8_BOM);
+    expected_forced.extend_from_slice(b"android-override\r\n");
+    assert_eq!(fs::read(note_path)?, expected_forced);
+
+    let closed = runtime.execute(CoreCommand::CloseTextDocument {
+        session_id,
+        document_id,
+    })?;
+    assert!(matches!(closed, CoreEvent::TextDocumentClosed { .. }));
+    Ok(())
+}
+
+#[test]
+fn uniffi_core_runtime_executes_text_edit_undo_redo_crlf_save_and_conflict_detection() -> TestResult
+{
+    let root = default_repo_root();
+    let temp = TempTestDir::create(&root, "zeex-uniffi-text")?;
+    let mut initial_bytes = Vec::from(zeex_core::UTF8_BOM);
+    initial_bytes.extend_from_slice("Первая\r\nВторая\r\n".as_bytes());
+    let note_path = temp.path().join("android-note.txt");
+    fs::write(&note_path, &initial_bytes)?;
+    fs::write(temp.path().join("binary.txt"), [0x00, 0x01, 0x02, 0x03])?;
+
+    let runtime = ZeexCoreRuntime::open(temp.path().to_string_lossy().into_owned())?;
+    let session_id = SessionId::new("android-text-session")?;
+
+    assert!(matches!(
+        runtime.execute(CoreCommand::OpenTextDocument {
+            session_id: session_id.clone(),
+            path: String::from("binary.txt"),
+            max_editable_bytes: None,
+            window_bytes: None,
+        }),
+        Err(ZeexError::BinaryTextFile { .. })
+    ));
+
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::Editable {
+                document_id,
+                snapshot: opened,
+            },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session_id.clone(),
+        path: String::from("android-note.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected Editable TextDocumentOpened via UniFFI".into());
+    };
+    assert_eq!(opened.line_ending, LineEndingStyle::Crlf);
+    assert!(opened.has_utf8_bom);
+    assert_eq!(opened.content, "Первая\nВторая\n");
+
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+        content: String::from("Первая\nИзменено\n"),
+    })?;
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+        content: String::from("Первая\nФинал\n"),
+    })?;
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: undone, ..
+    } = runtime.execute(CoreCommand::UndoTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+    })?
+    else {
+        return Err("expected TextDocumentUpdated after undo".into());
+    };
+    assert_eq!(undone.content, "Первая\nИзменено\n");
+
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: redone, ..
+    } = runtime.execute(CoreCommand::RedoTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+    })?
+    else {
+        return Err("expected TextDocumentUpdated after redo".into());
+    };
+    assert_eq!(redone.content, "Первая\nФинал\n");
+
+    let CoreEvent::TextDocumentSaved {
+        report,
+        snapshot: saved,
+        ..
+    } = runtime.execute(CoreCommand::SaveTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.clone(),
+        mode: TextDocumentSaveMode::StrictRevision,
+    })?
+    else {
+        return Err("expected TextDocumentSaved via UniFFI".into());
+    };
+    assert_eq!(report.line_ending, LineEndingStyle::Crlf);
+    assert!(report.has_utf8_bom);
+    assert!(!saved.is_dirty);
+
+    let mut expected_saved = Vec::from(zeex_core::UTF8_BOM);
+    expected_saved.extend_from_slice("Первая\r\nФинал\r\n".as_bytes());
+    assert_eq!(fs::read(&note_path)?, expected_saved);
+
+    verify_uniffi_text_conflict_and_close(&runtime, session_id, document_id, &note_path)
+}
+
 #[test]
 fn kotlin_sanitizer_strips_comments_and_keeps_string_literals() -> TestResult {
     let sample = concat!(
@@ -265,6 +447,14 @@ fn generated_kotlin_bindings_reflect_authoritative_core_contracts() -> TestResul
     assert!(core_kt.contains("sealed class CoreCommand"));
     assert!(core_kt.contains("sealed class CoreEvent"));
     assert!(core_kt.contains("sealed class ZeexException"));
+    assert!(core_kt.contains("enum class LineEndingStyle"));
+    assert!(core_kt.contains("enum class TextDocumentSaveMode"));
+    assert!(core_kt.contains("data class TextRevision"));
+    assert!(core_kt.contains("data class TextEditorSnapshot"));
+    assert!(core_kt.contains("data class TextWindow"));
+    assert!(core_kt.contains("data class TextSaveReport"));
+    assert!(core_kt.contains("sealed class OpenedTextDocument"));
+    assert!(core_kt.contains("sealed class ConflictActualState"));
     assert!(core_kt.contains("public typealias SessionId = kotlin.String"));
     assert!(core_kt.contains("public typealias TabId = kotlin.String"));
 
