@@ -1410,6 +1410,18 @@ async fn assert_live_pc_commands_and_guards(
     .await?;
     assert_eq!(pc_phone_cmd_status, 403);
 
+    let (pc_transport_cmd_status, _, _): (_, _, Option<ApiEnvelope<CoreEvent>>) = post_json(
+        addr,
+        Arc::clone(&client_config),
+        "/api/commands",
+        Some(&issued.bearer_token),
+        &CoreCommand::ResetPcAccessTransport {
+            session_id: issued.summary.session_id.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(pc_transport_cmd_status, 403);
+
     let (dl_status, _, dl_env): (_, _, Option<ApiEnvelope<IssuedDownloadToken>>) = post_json(
         addr,
         client_config,
@@ -2118,6 +2130,100 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
     )
     .await?;
     assert_eq!(silent_status.status, 401);
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_https_concurrent_ws_upgrades_bind_exclusively_to_single_tab() -> TestResult {
+    let state_dir = TempTestDir::create("live-race-state")?;
+    let storage_dir = TempTestDir::create("live-race-storage")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state_dir.path(), storage_dir.path())?;
+    let network = NetworkIdentity::new(
+        "wifi:home",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 54))],
+    )?;
+    let _ = server.enable_with_ephemeral_port(network).await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("missing bound listener addr")?;
+    let tls_client = build_tls_client(server.ca_cert_der().await)?;
+    let phone_session = SessionId::new("android-phone")?;
+
+    let issued = pair_live_qr_over_https(
+        &server,
+        addr,
+        Arc::clone(&tls_client),
+        &phone_session,
+        "Concurrent Tab",
+        None,
+    )
+    .await?;
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        connect_wss(
+            addr,
+            Arc::clone(&tls_client),
+            "/api/ws",
+            Some(&issued.bearer_token),
+        ),
+        connect_wss(
+            addr,
+            Arc::clone(&tls_client),
+            "/api/ws",
+            Some(&issued.bearer_token),
+        ),
+        connect_wss(
+            addr,
+            Arc::clone(&tls_client),
+            "/api/ws",
+            Some(&issued.bearer_token),
+        ),
+        connect_wss(
+            addr,
+            Arc::clone(&tls_client),
+            "/api/ws",
+            Some(&issued.bearer_token),
+        ),
+    );
+
+    let mut winner: Option<Box<LiveWsClient>> = None;
+    let mut conflict_count = 0_usize;
+    for outcome in [r1?, r2?, r3?, r4?] {
+        match outcome {
+            WsConnectOutcome::Connected(client) => {
+                assert!(
+                    winner.is_none(),
+                    "at most one concurrent WebSocket upgrade may bind a PC session"
+                );
+                winner = Some(client);
+            }
+            WsConnectOutcome::Rejected { status, body } => {
+                assert_eq!(status, 409);
+                let err: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&body)?;
+                assert_eq!(err.data.code, "session_already_bound");
+                conflict_count += 1;
+            }
+        }
+    }
+    assert_eq!(conflict_count, 3);
+    let mut winning_ws = winner.ok_or("expected one concurrent WebSocket upgrade to succeed")?;
+
+    winning_ws.send_text("{\"type\":\"ping\"}").await?;
+    let pong = winning_ws.read_frame(Duration::from_secs(2)).await?;
+    assert!(matches!(pong, Some(WsFrame::Text(text)) if text.contains("\"type\":\"pong\"")));
+
+    winning_ws.send_close().await?;
+    drop(winning_ws);
+    wait_until_session_removed(&server, &issued.summary.session_id).await?;
+
+    let post_close = connect_wss(addr, tls_client, "/api/ws", Some(&issued.bearer_token)).await?;
+    assert!(matches!(
+        post_close,
+        WsConnectOutcome::Rejected { status: 401, .. }
+    ));
 
     let _ = server.disable().await;
     Ok(())

@@ -6,6 +6,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Extension, Query, State, WebSocketUpgrade};
 use axum::response::Response;
+use http::header::AUTHORIZATION;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, watch};
@@ -210,6 +211,9 @@ async fn cleanup_ws_session(
 
 fn resolve_ws_bearer_token<'a>(headers: &'a HeaderMap, query: &'a WsAuthQuery) -> Option<&'a str> {
     let header_token = extract_bearer_token(headers);
+    if headers.contains_key(AUTHORIZATION) && header_token.is_none() {
+        return None;
+    }
     let query_token = query
         .token
         .as_deref()
@@ -277,6 +281,21 @@ pub(crate) async fn handle_ws_upgrade(
         .ws_hub
         .register(session_id.clone(), connection_id.clone())
         .await;
+
+    let still_alive = {
+        let coordinator = state.coordinator.read().await;
+        coordinator
+            .auth()
+            .is_ws_connection_alive(&session_id, &connection_id, now)
+    };
+    if !still_alive {
+        state.ws_hub.unregister(&session_id, &connection_id).await;
+        return json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized_session",
+            AuthError::UnauthorizedSession.to_string(),
+        );
+    }
 
     let ping_interval = Duration::from_secs((heartbeat_timeout_secs / 3).clamp(1, 15));
     let tick_interval = Duration::from_millis(250);

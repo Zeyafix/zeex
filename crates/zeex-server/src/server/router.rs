@@ -145,6 +145,37 @@ async fn handle_qr_challenge(
     }
 }
 
+async fn register_pc_runtime_session(
+    state: &AppState,
+    session_id: &SessionId,
+) -> Result<(), Box<Response>> {
+    let registered = {
+        let mut runtime = state.runtime.write().await;
+        runtime.register_pc_session(session_id.clone())
+    };
+    if let Err(error) = registered {
+        let mut coordinator = state.coordinator.write().await;
+        let _ = coordinator.auth_mut().revoke_session(session_id);
+        return Err(Box::new(json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session_registration_failed",
+            error.to_string(),
+        )));
+    }
+    let still_active = {
+        let coordinator = state.coordinator.read().await;
+        coordinator.auth().has_session_id(session_id)
+    };
+    if !still_active {
+        let mut runtime = state.runtime.write().await;
+        let _ = runtime.destroy_session(session_id);
+        return Err(Box::new(auth_error_response(
+            &AuthError::UnauthorizedSession,
+        )));
+    }
+    Ok(())
+}
+
 async fn handle_qr_claim(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
@@ -183,20 +214,10 @@ async fn handle_qr_claim(
                     String::from("QR challenge transport mode does not match current transport"),
                 );
             }
-            let registered = {
-                let mut runtime = state.runtime.write().await;
-                runtime.register_pc_session(issued.summary.session_id.clone())
-            };
-            if let Err(error) = registered {
-                let mut coordinator = state.coordinator.write().await;
-                let _ = coordinator
-                    .auth_mut()
-                    .revoke_session(&issued.summary.session_id);
-                return json_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "session_registration_failed",
-                    error.to_string(),
-                );
+            if let Err(response) =
+                register_pc_runtime_session(&state, &issued.summary.session_id).await
+            {
+                return *response;
             }
             json_envelope_response(StatusCode::OK, QrClaimOutcome::Approved(issued))
         }
@@ -241,20 +262,10 @@ async fn handle_code_exchange(
 
     match exchange_result {
         Ok(issued) => {
-            let registered = {
-                let mut runtime = state.runtime.write().await;
-                runtime.register_pc_session(issued.summary.session_id.clone())
-            };
-            if let Err(error) = registered {
-                let mut coordinator = state.coordinator.write().await;
-                let _ = coordinator
-                    .auth_mut()
-                    .revoke_session(&issued.summary.session_id);
-                return json_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "session_registration_failed",
-                    error.to_string(),
-                );
+            if let Err(response) =
+                register_pc_runtime_session(&state, &issued.summary.session_id).await
+            {
+                return *response;
             }
             json_envelope_response(StatusCode::OK, issued)
         }
@@ -298,12 +309,15 @@ async fn handle_issue_download_token(
 
     let issued = {
         let mut coordinator = state.coordinator.write().await;
-        coordinator.auth_mut().issue_download_token(
-            token,
-            &request.relative_path,
-            request.is_directory,
-            now,
-        )
+        match coordinator.authenticate_for_transport(token, context.transport_mode, now) {
+            Ok(_) => coordinator.auth_mut().issue_download_token(
+                token,
+                &request.relative_path,
+                request.is_directory,
+                now,
+            ),
+            Err(error) => Err(error),
+        }
     };
 
     match issued {
@@ -375,7 +389,13 @@ async fn handle_commands(
         }
     };
 
-    if command.is_phone_pc_management() {
+    if command.is_phone_pc_management()
+        || matches!(
+            command,
+            CoreCommand::UpdatePcAccessTransport { .. }
+                | CoreCommand::ResetPcAccessTransport { .. }
+        )
+    {
         return json_envelope_response(
             StatusCode::FORBIDDEN,
             ZeexError::PermissionDenied {
@@ -397,6 +417,18 @@ async fn handle_commands(
 
     let result = {
         let mut runtime = state.runtime.write().await;
+        if command.session_id().is_some()
+            && runtime
+                .sessions()
+                .session_snapshot(&summary.session_id)
+                .is_err()
+        {
+            return json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized_session",
+                AuthError::UnauthorizedSession.to_string(),
+            );
+        }
         dispatch_runtime_command(&mut runtime, command)
     };
 
