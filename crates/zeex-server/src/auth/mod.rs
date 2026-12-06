@@ -22,8 +22,8 @@ pub use qr::{
     QrChallengeDetails, QrChallengeStatus, QrClaimOutcome, QrPairingPayload,
 };
 pub use session::{
-    DEFAULT_DISCONNECT_GRACE_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_SESSIONS,
-    IssuedPcSession, PcSessionSummary,
+    BoundWsSession, DEFAULT_HEARTBEAT_TIMEOUT_SECS, DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS,
+    DEFAULT_MAX_ACTIVE_SESSIONS, IssuedPcSession, PcSessionSummary, WsConnectionId,
 };
 
 use download_token::DownloadTokenStore;
@@ -65,7 +65,7 @@ pub struct AuthConfig {
     pub rate_limit_max_failures: usize,
     pub rate_limit_global_max_failures: usize,
     pub rate_limit_window_secs: u64,
-    pub disconnect_grace_secs: u64,
+    pub initial_ws_connect_timeout_secs: u64,
     pub heartbeat_timeout_secs: u64,
     pub download_token_ttl_secs: u64,
     pub max_pending_qr_challenges: usize,
@@ -83,7 +83,7 @@ impl AuthConfig {
             rate_limit_max_failures: DEFAULT_RATE_LIMIT_MAX_FAILURES,
             rate_limit_global_max_failures: DEFAULT_RATE_LIMIT_MAX_FAILURES,
             rate_limit_window_secs: DEFAULT_RATE_LIMIT_WINDOW_SECS,
-            disconnect_grace_secs: DEFAULT_DISCONNECT_GRACE_SECS,
+            initial_ws_connect_timeout_secs: DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS,
             heartbeat_timeout_secs: DEFAULT_HEARTBEAT_TIMEOUT_SECS,
             download_token_ttl_secs: DEFAULT_DOWNLOAD_TOKEN_TTL_SECS,
             max_pending_qr_challenges: DEFAULT_MAX_PENDING_QR_CHALLENGES,
@@ -102,7 +102,10 @@ impl AuthConfig {
             self.rate_limit_global_max_failures,
         )?;
         require_positive_u64("rateLimitWindowSecs", self.rate_limit_window_secs)?;
-        require_positive_u64("disconnectGraceSecs", self.disconnect_grace_secs)?;
+        require_positive_u64(
+            "initialWsConnectTimeoutSecs",
+            self.initial_ws_connect_timeout_secs,
+        )?;
         require_positive_u64("heartbeatTimeoutSecs", self.heartbeat_timeout_secs)?;
         require_positive_u64("downloadTokenTtlSecs", self.download_token_ttl_secs)?;
         require_positive_usize("maxPendingQrChallenges", self.max_pending_qr_challenges)?;
@@ -170,6 +173,18 @@ pub enum AuthError {
 
     #[error("session token is invalid, expired, or revoked")]
     UnauthorizedSession,
+
+    #[error("PC session is already bound to an active browser tab connection")]
+    SessionAlreadyBound,
+
+    #[error("PC session is not yet bound to an active WebSocket connection")]
+    SessionWsNotBound,
+
+    #[error("WebSocket session binding header is missing or invalid")]
+    InvalidWsBinding,
+
+    #[error("WebSocket connection does not own this PC session")]
+    WsConnectionMismatch,
 
     #[error("download token is invalid, expired, or already used")]
     InvalidDownloadToken,
@@ -255,6 +270,21 @@ impl PcAuthManager {
             .approve_challenge(challenge_id, verification_nonce, now_unix_secs)
     }
 
+    pub fn approve_qr_challenge_with_label(
+        &mut self,
+        challenge_id: &str,
+        verification_nonce: &str,
+        client_label_override: Option<&str>,
+        now_unix_secs: u64,
+    ) -> Result<QrChallengeDetails, AuthError> {
+        self.qr_challenges.approve_challenge_with_label(
+            challenge_id,
+            verification_nonce,
+            client_label_override,
+            now_unix_secs,
+        )
+    }
+
     pub fn reject_qr_challenge(&mut self, challenge_id: &str) -> Result<(), AuthError> {
         self.qr_challenges.reject_challenge(challenge_id)
     }
@@ -332,31 +362,98 @@ impl PcAuthManager {
             .authenticate_bearer(bearer_token, now_unix_secs, &self.config)
     }
 
-    pub fn mark_ws_connected(
-        &mut self,
+    pub fn authenticate_bound_session(
+        &self,
         bearer_token: &str,
+        ws_binding_token: &str,
         now_unix_secs: u64,
     ) -> Result<PcSessionSummary, AuthError> {
-        self.sessions
-            .mark_ws_connected(bearer_token, now_unix_secs, &self.config)
+        self.sessions.authenticate_bound_session(
+            bearer_token,
+            Some(ws_binding_token),
+            None,
+            now_unix_secs,
+            &self.config,
+        )
     }
 
-    pub fn record_heartbeat(
-        &mut self,
+    pub fn authenticate_bound_session_for_transport(
+        &self,
         bearer_token: &str,
+        ws_binding_token: Option<&str>,
+        transport_mode: TransportSecurityMode,
         now_unix_secs: u64,
     ) -> Result<PcSessionSummary, AuthError> {
-        self.sessions
-            .record_heartbeat(bearer_token, now_unix_secs, &self.config)
+        self.sessions.authenticate_bound_session(
+            bearer_token,
+            ws_binding_token,
+            Some(transport_mode),
+            now_unix_secs,
+            &self.config,
+        )
     }
 
-    pub fn mark_ws_disconnected(
+    #[must_use]
+    pub fn has_session_id(&self, session_id: &SessionId) -> bool {
+        self.sessions.contains_session_id(session_id)
+    }
+
+    pub fn bind_ws_connection(
         &mut self,
         bearer_token: &str,
         now_unix_secs: u64,
+    ) -> Result<BoundWsSession, AuthError> {
+        self.sessions
+            .bind_ws_connection(bearer_token, None, now_unix_secs, &self.config)
+    }
+
+    pub fn bind_ws_connection_for_transport(
+        &mut self,
+        bearer_token: &str,
+        transport_mode: TransportSecurityMode,
+        now_unix_secs: u64,
+    ) -> Result<BoundWsSession, AuthError> {
+        self.sessions.bind_ws_connection(
+            bearer_token,
+            Some(transport_mode),
+            now_unix_secs,
+            &self.config,
+        )
+    }
+
+    pub fn record_ws_heartbeat(
+        &mut self,
+        session_id: &SessionId,
+        connection_id: &WsConnectionId,
+        now_unix_secs: u64,
     ) -> Result<PcSessionSummary, AuthError> {
         self.sessions
-            .mark_ws_disconnected(bearer_token, now_unix_secs, &self.config)
+            .record_ws_heartbeat(session_id, connection_id, now_unix_secs, &self.config)
+    }
+
+    #[must_use]
+    pub fn is_ws_connection_alive(
+        &self,
+        session_id: &SessionId,
+        connection_id: &WsConnectionId,
+        now_unix_secs: u64,
+    ) -> bool {
+        self.sessions
+            .is_ws_connection_alive(session_id, connection_id, now_unix_secs, &self.config)
+    }
+
+    pub fn disconnect_ws(
+        &mut self,
+        session_id: &SessionId,
+        connection_id: &WsConnectionId,
+    ) -> Result<bool, AuthError> {
+        let removed = self
+            .sessions
+            .terminate_on_ws_disconnect(session_id, connection_id)?;
+        if removed {
+            self.download_tokens.revoke_for_session(session_id);
+        }
+        Ok(removed)
     }
 
     pub fn sweep_expired(&mut self, now_unix_secs: u64) -> Vec<SessionId> {
@@ -376,8 +473,8 @@ impl PcAuthManager {
     }
 
     #[must_use]
-    pub fn tracked_session_ids(&self) -> Vec<SessionId> {
-        self.sessions.tracked_session_ids()
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        self.sessions.session_ids()
     }
 
     pub fn revoke_session(&mut self, session_id: &SessionId) -> bool {
@@ -404,13 +501,18 @@ impl PcAuthManager {
     pub fn issue_download_token(
         &mut self,
         bearer_token: &str,
+        ws_binding_token: &str,
         relative_path: &str,
         is_directory: bool,
         now_unix_secs: u64,
     ) -> Result<IssuedDownloadToken, AuthError> {
-        let summary =
-            self.sessions
-                .authenticate_bearer(bearer_token, now_unix_secs, &self.config)?;
+        let summary = self.sessions.authenticate_bound_session(
+            bearer_token,
+            Some(ws_binding_token),
+            None,
+            now_unix_secs,
+            &self.config,
+        )?;
         self.download_tokens.issue_token(
             summary.session_id,
             relative_path,

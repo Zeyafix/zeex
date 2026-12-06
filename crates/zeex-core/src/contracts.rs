@@ -10,6 +10,10 @@ use crate::image::{
     ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
 };
 use crate::session::{ClipboardMode, SessionClipboard};
+use crate::text::{
+    ConflictActualState, OpenedTextDocument, TextDocumentSaveMode, TextEditorSnapshot,
+    TextRevision, TextSaveReport, TextWindow,
+};
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, TransferEntryOutcome, TrashItemId,
     TrashItemMetadata,
@@ -272,6 +276,35 @@ pub enum ZeexError {
         limit_bytes: u64,
     },
 
+    #[error("unsupported text file extension at {path}: only .txt files are supported")]
+    #[serde(rename_all = "camelCase")]
+    UnsupportedTextExtension { path: String },
+
+    #[error("binary content detected in {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    BinaryTextFile { path: String, reason: String },
+
+    #[error("invalid UTF-8 encoding in {path} at byte offset {valid_up_to}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidTextEncoding {
+        path: String,
+        #[ts(type = "number")]
+        valid_up_to: u64,
+    },
+
+    #[error("invalid text window request for {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidTextWindow { path: String, reason: String },
+
+    #[error("resource limit exceeded for {resource}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    ResourceLimitExceeded {
+        resource: String,
+        #[ts(type = "number")]
+        limit_bytes: u64,
+        reason: String,
+    },
+
     #[error("transport security violation for {mode:?}: {reason}")]
     #[serde(rename_all = "camelCase")]
     TransportSecurityViolation {
@@ -426,6 +459,58 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    OpenTextDocument {
+        session_id: SessionId,
+        path: String,
+        #[ts(type = "number | null")]
+        max_editable_bytes: Option<u64>,
+        #[ts(type = "number | null")]
+        window_bytes: Option<u64>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ReadTextWindow {
+        session_id: SessionId,
+        path: String,
+        #[ts(type = "number")]
+        offset_bytes: u64,
+        #[ts(type = "number | null")]
+        max_bytes: Option<u64>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    UpdateTextDocument {
+        session_id: SessionId,
+        document_id: String,
+        content: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    UndoTextDocument {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RedoTextDocument {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    SaveTextDocument {
+        session_id: SessionId,
+        document_id: String,
+        mode: TextDocumentSaveMode,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CloseTextDocument {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
     UpdatePcAccessTransport {
         session_id: SessionId,
         settings: PcAccessTransportSettings,
@@ -433,6 +518,41 @@ pub enum CoreCommand {
 
     #[serde(rename_all = "camelCase")]
     ResetPcAccessTransport {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    IssuePcPairingCode {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ApprovePcQrPairing {
+        session_id: SessionId,
+        challenge_id: String,
+        verification_nonce: String,
+        client_label: Option<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RejectPcQrPairing {
+        session_id: SessionId,
+        challenge_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ListPcSessions {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RevokePcSession {
+        session_id: SessionId,
+        target_session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RevokeAllPcSessions {
         session_id: SessionId,
     },
 }
@@ -463,10 +583,72 @@ impl CoreCommand {
             | Self::InspectImage { session_id, .. }
             | Self::LoadImagePreview { session_id, .. }
             | Self::RotateImage { session_id, .. }
+            | Self::OpenTextDocument { session_id, .. }
+            | Self::ReadTextWindow { session_id, .. }
+            | Self::UpdateTextDocument { session_id, .. }
+            | Self::UndoTextDocument { session_id, .. }
+            | Self::RedoTextDocument { session_id, .. }
+            | Self::SaveTextDocument { session_id, .. }
+            | Self::CloseTextDocument { session_id, .. }
             | Self::UpdatePcAccessTransport { session_id, .. }
-            | Self::ResetPcAccessTransport { session_id } => Some(session_id),
+            | Self::ResetPcAccessTransport { session_id }
+            | Self::IssuePcPairingCode { session_id }
+            | Self::ApprovePcQrPairing { session_id, .. }
+            | Self::RejectPcQrPairing { session_id, .. }
+            | Self::ListPcSessions { session_id }
+            | Self::RevokePcSession { session_id, .. }
+            | Self::RevokeAllPcSessions { session_id } => Some(session_id),
         }
     }
+
+    #[must_use]
+    pub const fn is_phone_pc_management(&self) -> bool {
+        matches!(
+            self,
+            Self::IssuePcPairingCode { .. }
+                | Self::ApprovePcQrPairing { .. }
+                | Self::RejectPcQrPairing { .. }
+                | Self::ListPcSessions { .. }
+                | Self::RevokePcSession { .. }
+                | Self::RevokeAllPcSessions { .. }
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct PcPairingCodeSnapshot {
+    pub code: String,
+    #[ts(type = "number")]
+    pub created_at_unix_secs: u64,
+    #[ts(type = "number")]
+    pub expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for PcPairingCodeSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PcPairingCodeSnapshot")
+            .field("code", &"[REDACTED]")
+            .field("created_at_unix_secs", &self.created_at_unix_secs)
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct PcSessionInfo {
+    pub session_id: SessionId,
+    pub client_label: String,
+    pub transport_mode: TransportSecurityMode,
+    #[ts(type = "number")]
+    pub created_at_unix_secs: u64,
+    #[ts(type = "number")]
+    pub last_heartbeat_unix_secs: u64,
+    pub ws_connected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -599,6 +781,48 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
+    TextDocumentOpened {
+        session_id: SessionId,
+        outcome: OpenedTextDocument,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextWindowRead {
+        session_id: SessionId,
+        window: TextWindow,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentUpdated {
+        session_id: SessionId,
+        document_id: String,
+        snapshot: TextEditorSnapshot,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentSaved {
+        session_id: SessionId,
+        document_id: String,
+        report: TextSaveReport,
+        snapshot: TextEditorSnapshot,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentExternalConflict {
+        session_id: SessionId,
+        document_id: String,
+        relative_path: String,
+        expected_revision: TextRevision,
+        actual_state: ConflictActualState,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextDocumentClosed {
+        session_id: SessionId,
+        document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
     PcAccessTransportUpdated {
         session_id: SessionId,
         settings: PcAccessTransportSettings,
@@ -608,6 +832,45 @@ pub enum CoreEvent {
     CommandFailed {
         session_id: Option<SessionId>,
         error: ZeexError,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcPairingCodeIssued {
+        session_id: SessionId,
+        pairing_code: PcPairingCodeSnapshot,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcQrPairingApproved {
+        session_id: SessionId,
+        challenge_id: String,
+        client_label: String,
+        transport_mode: TransportSecurityMode,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcQrPairingRejected {
+        session_id: SessionId,
+        challenge_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcSessionsListed {
+        session_id: SessionId,
+        sessions: Vec<PcSessionInfo>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcSessionRevoked {
+        session_id: SessionId,
+        target_session_id: SessionId,
+        revoked: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    AllPcSessionsRevoked {
+        session_id: SessionId,
+        revoked_session_ids: Vec<SessionId>,
     },
 }
 
@@ -691,8 +954,23 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::CancelConflict { .. }
         | CoreCommand::InspectImage { .. }
         | CoreCommand::LoadImagePreview { .. }
-        | CoreCommand::RotateImage { .. } => Err(ZeexError::Internal {
+        | CoreCommand::RotateImage { .. }
+        | CoreCommand::OpenTextDocument { .. }
+        | CoreCommand::ReadTextWindow { .. }
+        | CoreCommand::UpdateTextDocument { .. }
+        | CoreCommand::UndoTextDocument { .. }
+        | CoreCommand::RedoTextDocument { .. }
+        | CoreCommand::SaveTextDocument { .. }
+        | CoreCommand::CloseTextDocument { .. } => Err(ZeexError::Internal {
             detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
+        }),
+        CoreCommand::IssuePcPairingCode { .. }
+        | CoreCommand::ApprovePcQrPairing { .. }
+        | CoreCommand::RejectPcQrPairing { .. }
+        | CoreCommand::ListPcSessions { .. }
+        | CoreCommand::RevokePcSession { .. }
+        | CoreCommand::RevokeAllPcSessions { .. } => Err(ZeexError::Internal {
+            detail: String::from("PC access session command requires PcAccessServer"),
         }),
     }
 }

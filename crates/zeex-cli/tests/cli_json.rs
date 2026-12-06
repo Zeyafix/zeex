@@ -2,24 +2,40 @@
 
 use std::error::Error;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt;
+use http::header::{
+    AUTHORIZATION, CONNECTION, HOST, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+};
+use http::{HeaderValue, Method, Request};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
 use png::{BitDepth, ColorType as PngColorType, Compression, Encoder as PngEncoder};
+use rustls::version::TLS13;
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::{CertificateDer, ServerName};
 use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use zeex_core::{
     ClientKind, ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand,
-    CoreEvent, CoreRuntime, FsChangeKind, INTERNAL_TEMP_DIR_NAME, ImageFormat, JpegRotationMode,
-    LOCAL_RUNTIME_STATE_FILE_NAME, PreviewRequest, RotationDirection, SessionEvent, SessionId,
-    TabId, TransportSecurityMode,
+    CoreEvent, CoreRuntime, DEFAULT_MAX_EDITABLE_TEXT_BYTES, FsChangeKind, INTERNAL_TEMP_DIR_NAME,
+    ImageFormat, JpegRotationMode, LOCAL_RUNTIME_STATE_FILE_NAME, MAX_EDITABLE_TEXT_BYTES_LIMIT,
+    MAX_RUNTIME_STATE_BYTES, MAX_TEXT_WINDOW_BYTES, PreviewRequest, RotationDirection,
+    SessionEvent, SessionId, TabId, TransportSecurityMode, UTF8_BOM,
 };
 use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
-use zeex_server::server::PcAccessServer;
-use zeex_server::transport::NetworkIdentity;
+use zeex_server::server::{PcAccessServer, WsServerMessage};
+use zeex_server::transport::{NetworkIdentity, default_crypto_provider};
 
 type TestResult = Result<(), Box<dyn Error>>;
 static CLI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1127,6 +1143,57 @@ fn pair_remote_cli_session(
     }
 }
 
+async fn bind_test_wss_session(
+    addr: SocketAddr,
+    ca_cert_der: CertificateDer<'static>,
+    bearer_token: &str,
+) -> Result<(WebSocketStream<TlsStream<TcpStream>>, String), Box<dyn Error>> {
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert_der)?;
+    let tls_config = Arc::new(
+        ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_protocol_versions(&[&TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let tcp = TcpStream::connect(addr).await?;
+    let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let tls = TlsConnector::from(tls_config)
+        .connect(server_name, tcp)
+        .await?;
+    let host_header = format!("127.0.0.1:{}", addr.port());
+    let ws_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("wss://{host_header}/api/ws"))
+        .header(HOST, HeaderValue::from_str(&host_header)?)
+        .header(
+            ORIGIN,
+            HeaderValue::from_str(&format!("https://{host_header}"))?,
+        )
+        .header(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {bearer_token}"))?,
+        )
+        .header(CONNECTION, HeaderValue::from_static("Upgrade"))
+        .header(UPGRADE, HeaderValue::from_static("websocket"))
+        .header(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"))
+        .header(SEC_WEBSOCKET_KEY, HeaderValue::from_str(&generate_key())?)
+        .body(())?;
+    let (mut ws_stream, _) = tokio_tungstenite::client_async(ws_request, tls).await?;
+    let Some(Ok(WsMessage::Text(text))) =
+        tokio::time::timeout(Duration::from_secs(5), ws_stream.next()).await?
+    else {
+        return Err("expected initial session_bound text frame".into());
+    };
+    let WsServerMessage::SessionBound {
+        ws_binding_token, ..
+    } = serde_json::from_str::<WsServerMessage>(&text)?
+    else {
+        return Err(format!("unexpected WS frame: {text}").into());
+    };
+    Ok((ws_stream, ws_binding_token))
+}
+
 async fn run_cli_json_ok_async(args: Vec<String>) -> Result<Value, Box<dyn Error>> {
     let output =
         tokio::task::spawn_blocking(move || Command::new(cli_binary()).args(&args).output())
@@ -1151,27 +1218,58 @@ async fn run_cli_json_err_async(args: Vec<String>) -> Result<Value, Box<dyn Erro
     Ok(serde_json::from_slice(&output.stderr)?)
 }
 
+struct RemoteSessionParams<'a> {
+    server_url: &'a str,
+    token: &'a str,
+    fingerprint: &'a str,
+    ws_binding: Option<&'a str>,
+}
+
+fn remote_cli_args(
+    subcommand: &str,
+    params: &RemoteSessionParams<'_>,
+    session_id: Option<&str>,
+    extra: &[&str],
+) -> Vec<String> {
+    let mut args = vec![
+        String::from("--json"),
+        subcommand.to_owned(),
+        String::from("--server-url"),
+        params.server_url.to_owned(),
+        String::from("--token"),
+        params.token.to_owned(),
+        String::from("--tls-fingerprint"),
+        params.fingerprint.to_owned(),
+    ];
+    if let Some(binding) = params.ws_binding {
+        args.push(String::from("--ws-binding-token"));
+        args.push(binding.to_owned());
+    }
+    if let Some(sid) = session_id {
+        args.push(String::from("--session-id"));
+        args.push(sid.to_owned());
+    }
+    for item in extra {
+        args.push((*item).to_owned());
+    }
+    args
+}
+
 async fn verify_remote_cli_negative_cases(
-    server_url: &str,
-    token: &str,
-    fingerprint: &str,
+    params: &RemoteSessionParams<'_>,
     session_id: &str,
 ) -> TestResult {
     let wrong_fp = "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
-    let bad_fp_err = run_cli_json_err_async(vec![
-        String::from("--json"),
-        String::from("image-inspect"),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--session-id"),
-        session_id.to_owned(),
-        String::from("--tls-fingerprint"),
-        String::from(wrong_fp),
-        String::from("--path"),
-        String::from("photos/camera.jpg"),
-    ])
+    let bad_fp_params = RemoteSessionParams {
+        fingerprint: wrong_fp,
+        ..*params
+    };
+    let bad_fp_err = run_cli_json_err_async(remote_cli_args(
+        "image-inspect",
+        &bad_fp_params,
+        Some(session_id),
+        &["--path", "photos/camera.jpg"],
+    ))
     .await?;
     assert_eq!(
         data_str(&bad_fp_err, "code"),
@@ -1182,9 +1280,9 @@ async fn verify_remote_cli_negative_cases(
         String::from("--json"),
         String::from("image-inspect"),
         String::from("--server-url"),
-        server_url.to_owned(),
+        params.server_url.to_owned(),
         String::from("--token"),
-        token.to_owned(),
+        params.token.to_owned(),
         String::from("--session-id"),
         session_id.to_owned(),
         String::from("--path"),
@@ -1196,84 +1294,64 @@ async fn verify_remote_cli_negative_cases(
         Some("missing_tls_fingerprint")
     );
 
-    let mismatch_err = run_cli_json_err_async(vec![
-        String::from("--json"),
-        String::from("image-rotate"),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--session-id"),
-        String::from("android-observer"),
-        String::from("--tls-fingerprint"),
-        fingerprint.to_owned(),
-        String::from("--path"),
-        String::from("photos/camera.jpg"),
-        String::from("--direction"),
-        String::from("right"),
-    ])
+    let forged_binding_params = RemoteSessionParams {
+        ws_binding: Some("zx_wsb_forged_cli_token"),
+        ..*params
+    };
+    let forged_binding_err = run_cli_json_err_async(remote_cli_args(
+        "image-inspect",
+        &forged_binding_params,
+        Some(session_id),
+        &["--path", "photos/camera.jpg"],
+    ))
     .await?;
-    assert_eq!(data_str(&mismatch_err, "code"), Some("session_mismatch"));
+    assert_eq!(
+        data_str(&forged_binding_err, "code"),
+        Some("invalid_ws_binding")
+    );
 
-    let unsupported_err = run_cli_json_err_async(vec![
-        String::from("--json"),
-        String::from("image-inspect"),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--session-id"),
-        session_id.to_owned(),
-        String::from("--tls-fingerprint"),
-        fingerprint.to_owned(),
-        String::from("--path"),
-        String::from("photos/notes.txt"),
-    ])
+    let mismatch_err = run_cli_json_err_async(remote_cli_args(
+        "image-rotate",
+        params,
+        Some("android-observer"),
+        &["--path", "photos/camera.jpg", "--direction", "right"],
+    ))
+    .await?;
+    assert_eq!(data_str(&mismatch_err, "code"), Some("permission_denied"));
+
+    let unsupported_err = run_cli_json_err_async(remote_cli_args(
+        "image-inspect",
+        params,
+        Some(session_id),
+        &["--path", "photos/notes.txt"],
+    ))
     .await?;
     assert_eq!(
         data_str(&unsupported_err, "code"),
         Some("unsupported_image_format")
     );
 
-    let corrupt_err = run_cli_json_err_async(vec![
-        String::from("--json"),
-        String::from("image-preview"),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--session-id"),
-        session_id.to_owned(),
-        String::from("--tls-fingerprint"),
-        fingerprint.to_owned(),
-        String::from("--path"),
-        String::from("photos/corrupt.png"),
-    ])
+    let corrupt_err = run_cli_json_err_async(remote_cli_args(
+        "image-preview",
+        params,
+        Some(session_id),
+        &["--path", "photos/corrupt.png"],
+    ))
     .await?;
     assert_eq!(data_str(&corrupt_err, "code"), Some("invalid_image_data"));
     Ok(())
 }
 
 async fn verify_remote_cli_inspect_and_cached_preview(
-    server_url: &str,
-    token: &str,
-    fingerprint: &str,
+    params: &RemoteSessionParams<'_>,
     session_id: &str,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let inspected = run_cli_json_ok_async(vec![
-        String::from("--json"),
-        String::from("image-inspect"),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--session-id"),
-        session_id.to_owned(),
-        String::from("--tls-fingerprint"),
-        fingerprint.to_owned(),
-        String::from("--path"),
-        String::from("photos/camera.jpg"),
-    ])
+    let inspected = run_cli_json_ok_async(remote_cli_args(
+        "image-inspect",
+        params,
+        Some(session_id),
+        &["--path", "photos/camera.jpg"],
+    ))
     .await?;
     assert_eq!(data_str(&inspected, "type"), Some("image_inspected"));
     let CoreEvent::ImageInspected { metadata, .. } = serde_json::from_value(
@@ -1288,22 +1366,19 @@ async fn verify_remote_cli_inspect_and_cached_preview(
     assert_eq!(metadata.format, ImageFormat::Jpeg);
     assert_eq!((metadata.display_width, metadata.display_height), (64, 32));
 
-    let preview_first = run_cli_json_ok_async(vec![
-        String::from("--json"),
-        String::from("image-preview"),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--tls-fingerprint"),
-        fingerprint.to_owned(),
-        String::from("--path"),
-        String::from("photos/camera.jpg"),
-        String::from("--max-width"),
-        String::from("32"),
-        String::from("--max-height"),
-        String::from("32"),
-    ])
+    let preview_first = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        params,
+        None,
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
     .await?;
     let CoreEvent::ImagePreviewLoaded {
         preview: first_preview,
@@ -1321,24 +1396,19 @@ async fn verify_remote_cli_inspect_and_cached_preview(
     assert!(!first_hit);
     assert_eq!((first_preview.width, first_preview.height), (32, 16));
 
-    let preview_cached = run_cli_json_ok_async(vec![
-        String::from("--json"),
-        String::from("image-preview"),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--session-id"),
-        session_id.to_owned(),
-        String::from("--tls-fingerprint"),
-        fingerprint.to_owned(),
-        String::from("--path"),
-        String::from("photos/camera.jpg"),
-        String::from("--max-width"),
-        String::from("32"),
-        String::from("--max-height"),
-        String::from("32"),
-    ])
+    let preview_cached = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        params,
+        Some(session_id),
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
     .await?;
     let CoreEvent::ImagePreviewLoaded {
         preview: cached_preview,
@@ -1358,39 +1428,9 @@ async fn verify_remote_cli_inspect_and_cached_preview(
     Ok(first_preview.rgba_bytes)
 }
 
-fn remote_cli_args(
-    subcommand: &str,
-    server_url: &str,
-    token: &str,
-    fingerprint: &str,
-    session_id: Option<&str>,
-    extra: &[&str],
-) -> Vec<String> {
-    let mut args = vec![
-        String::from("--json"),
-        subcommand.to_owned(),
-        String::from("--server-url"),
-        server_url.to_owned(),
-        String::from("--token"),
-        token.to_owned(),
-        String::from("--tls-fingerprint"),
-        fingerprint.to_owned(),
-    ];
-    if let Some(sid) = session_id {
-        args.push(String::from("--session-id"));
-        args.push(sid.to_owned());
-    }
-    for item in extra {
-        args.push((*item).to_owned());
-    }
-    args
-}
-
 async fn verify_remote_cli_rotations_and_dispatch(
     server: &PcAccessServer,
-    server_url: &str,
-    token: &str,
-    fingerprint: &str,
+    params: &RemoteSessionParams<'_>,
     pc_session: &SessionId,
     android_observer: &SessionId,
     initial_rgba: &[u8],
@@ -1398,9 +1438,7 @@ async fn verify_remote_cli_rotations_and_dispatch(
     let sid = pc_session.as_str();
     let rotated_right = run_cli_json_ok_async(remote_cli_args(
         "image-rotate",
-        server_url,
-        token,
-        fingerprint,
+        params,
         Some(sid),
         &["--path", "photos/camera.jpg", "--direction", "right"],
     ))
@@ -1434,9 +1472,7 @@ async fn verify_remote_cli_rotations_and_dispatch(
 
     let _ = run_cli_json_ok_async(remote_cli_args(
         "image-rotate",
-        server_url,
-        token,
-        fingerprint,
+        params,
         Some(sid),
         &["--path", "photos/camera.jpg", "--direction", "left"],
     ))
@@ -1444,9 +1480,7 @@ async fn verify_remote_cli_rotations_and_dispatch(
 
     let restored_preview = run_cli_json_ok_async(remote_cli_args(
         "image-preview",
-        server_url,
-        token,
-        fingerprint,
+        params,
         Some(sid),
         &[
             "--path",
@@ -1476,9 +1510,7 @@ async fn verify_remote_cli_rotations_and_dispatch(
     })?;
     let png_dispatched = run_cli_json_ok_async(remote_cli_args(
         "dispatch",
-        server_url,
-        token,
-        fingerprint,
+        params,
         None,
         &["--command-json", &png_dispatch_json],
     ))
@@ -1496,6 +1528,88 @@ async fn verify_remote_cli_rotations_and_dispatch(
     };
     assert_eq!(png_report.format, ImageFormat::Png);
     assert_eq!((png_report.width, png_report.height), (16, 32));
+    Ok(())
+}
+
+async fn verify_remote_cli_auto_ws_binding_and_teardown(
+    server: &PcAccessServer,
+    server_url: &str,
+    fingerprint: &str,
+) -> TestResult {
+    let now = PcAccessServer::now_unix_secs();
+    let auto_session = server
+        .with_auth_mut(|auth| pair_remote_cli_session(auth, "Auto-Bind CLI", now))
+        .await?;
+    let auto_params = RemoteSessionParams {
+        server_url,
+        token: &auto_session.bearer_token,
+        fingerprint,
+        ws_binding: None,
+    };
+    let auto_preview = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        &auto_params,
+        None,
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
+    .await?;
+    let CoreEvent::ImagePreviewLoaded {
+        session_id: bound_session_id,
+        preview,
+        ..
+    } = serde_json::from_value(
+        auto_preview
+            .get("data")
+            .cloned()
+            .ok_or("missing data in auto-bound image-preview response")?,
+    )?
+    else {
+        return Err("expected ImagePreviewLoaded from auto-bound CLI".into());
+    };
+    assert_eq!(bound_session_id, auto_session.summary.session_id);
+    assert_eq!((preview.width, preview.height), (32, 16));
+
+    let mut cleaned_up = false;
+    for _ in 0..40 {
+        let alive = server
+            .with_auth(|auth| auth.has_session_id(&auto_session.summary.session_id))
+            .await;
+        if !alive {
+            cleaned_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(cleaned_up);
+
+    let dispatch_session = server
+        .with_auth_mut(|auth| pair_remote_cli_session(auth, "Auto-Bind Dispatch CLI", now))
+        .await?;
+    let dispatch_params = RemoteSessionParams {
+        server_url,
+        token: &dispatch_session.bearer_token,
+        fingerprint,
+        ws_binding: None,
+    };
+    let inspect_json = serde_json::to_string(&CoreCommand::InspectImage {
+        session_id: dispatch_session.summary.session_id.clone(),
+        path: String::from("photos/camera.jpg"),
+    })?;
+    let dispatched = run_cli_json_ok_async(remote_cli_args(
+        "dispatch",
+        &dispatch_params,
+        None,
+        &["--command-json", &inspect_json],
+    ))
+    .await?;
+    assert_eq!(data_str(&dispatched, "type"), Some("image_inspected"));
     Ok(())
 }
 
@@ -1549,30 +1663,425 @@ async fn cli_remote_https_image_inspect_preview_rotate_and_dispatch_match_local_
         })
         .await?;
 
+    let (_ws_stream, ws_binding_token) =
+        bind_test_wss_session(addr, server.ca_cert_der().await, &issued.bearer_token).await?;
     let server_url = format!("https://127.0.0.1:{}", addr.port());
-    let token = issued.bearer_token;
     let session_str = pc_session.as_str().to_owned();
+    let params = RemoteSessionParams {
+        server_url: &server_url,
+        token: &issued.bearer_token,
+        fingerprint: &fingerprint,
+        ws_binding: Some(&ws_binding_token),
+    };
 
-    let initial_rgba = verify_remote_cli_inspect_and_cached_preview(
-        &server_url,
-        &token,
-        &fingerprint,
-        &session_str,
-    )
-    .await?;
+    let initial_rgba = verify_remote_cli_inspect_and_cached_preview(&params, &session_str).await?;
 
     verify_remote_cli_rotations_and_dispatch(
         &server,
-        &server_url,
-        &token,
-        &fingerprint,
+        &params,
         &pc_session,
         &android_observer,
         &initial_rgba,
     )
     .await?;
 
-    verify_remote_cli_negative_cases(&server_url, &token, &fingerprint, &session_str).await?;
+    verify_remote_cli_negative_cases(&params, &session_str).await?;
+    verify_remote_cli_auto_ws_binding_and_teardown(&server, &server_url, &fingerprint).await?;
     let _ = server.disable().await;
+    Ok(())
+}
+
+fn snapshot_content(payload: &Value) -> Option<&str> {
+    payload
+        .get("data")
+        .and_then(|value| value.get("snapshot"))
+        .and_then(|snap| snap.get("content"))
+        .and_then(Value::as_str)
+}
+
+#[test]
+fn cli_text_open_edit_undo_redo_save_conflict_force_and_close_across_processes() -> TestResult {
+    let temp = TempTestDir::create("text-edit-save-conflict")?;
+    let note_path = temp.path().join("note.txt");
+    let mut initial_bytes = Vec::from(UTF8_BOM);
+    initial_bytes.extend_from_slice("Первая\r\nВторая\r\n".as_bytes());
+    fs::write(&note_path, &initial_bytes)?;
+    let root_arg = temp.path().to_string_lossy().into_owned();
+
+    let opened = run_cli_json_ok(&[
+        "--json",
+        "text-open",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-editor",
+        "--path",
+        "note.txt",
+    ])?;
+    assert_eq!(data_str(&opened, "type"), Some("text_document_opened"));
+    let outcome = opened
+        .get("data")
+        .and_then(|value| value.get("outcome"))
+        .ok_or("missing outcome in text_document_opened")?;
+    assert_eq!(
+        outcome.get("mode").and_then(Value::as_str),
+        Some("editable")
+    );
+    let document_id = outcome
+        .get("documentId")
+        .and_then(Value::as_str)
+        .ok_or("missing documentId in text_document_opened")?
+        .to_owned();
+
+    for content in ["Первая\nШаг 1\n", "Первая\nШаг 2\n"] {
+        let _ = run_cli_json_ok(&[
+            "--json",
+            "text-edit",
+            "--root",
+            &root_arg,
+            "--session-id",
+            "cli-editor",
+            "--document-id",
+            &document_id,
+            "--content",
+            content,
+        ])?;
+    }
+
+    let undone = run_cli_json_ok(&[
+        "--json",
+        "text-undo",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        &document_id,
+    ])?;
+    assert_eq!(snapshot_content(&undone), Some("Первая\nШаг 1\n"));
+
+    let redone = run_cli_json_ok(&[
+        "--json",
+        "text-redo",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        &document_id,
+    ])?;
+    assert_eq!(snapshot_content(&redone), Some("Первая\nШаг 2\n"));
+
+    let saved = run_cli_json_ok(&[
+        "--json",
+        "text-save",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        &document_id,
+    ])?;
+    assert_eq!(data_str(&saved, "type"), Some("text_document_saved"));
+    let mut expected_saved = Vec::from(UTF8_BOM);
+    expected_saved.extend_from_slice("Первая\r\nШаг 2\r\n".as_bytes());
+    assert_eq!(fs::read(&note_path)?, expected_saved);
+
+    verify_cli_text_conflict_force_and_close(&root_arg, &document_id, &note_path)
+}
+
+fn verify_cli_text_conflict_force_and_close(
+    root_arg: &str,
+    document_id: &str,
+    note_path: &Path,
+) -> TestResult {
+    fs::write(note_path, b"concurrent-change\r\n")?;
+    let _ = run_cli_json_ok(&[
+        "--json",
+        "text-edit",
+        "--root",
+        root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        document_id,
+        "--content",
+        "cli-final\n",
+    ])?;
+    let conflict = run_cli_json_ok(&[
+        "--json",
+        "text-save",
+        "--root",
+        root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        document_id,
+    ])?;
+    assert_eq!(
+        data_str(&conflict, "type"),
+        Some("text_document_external_conflict")
+    );
+    assert_eq!(fs::read(note_path)?, b"concurrent-change\r\n");
+
+    let forced = run_cli_json_ok(&[
+        "--json",
+        "text-save",
+        "--root",
+        root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        document_id,
+        "--force",
+    ])?;
+    assert_eq!(data_str(&forced, "type"), Some("text_document_saved"));
+    let mut expected_forced = Vec::from(UTF8_BOM);
+    expected_forced.extend_from_slice(b"cli-final\r\n");
+    assert_eq!(fs::read(note_path)?, expected_forced);
+
+    let closed = run_cli_json_ok(&[
+        "--json",
+        "text-close",
+        "--root",
+        root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        document_id,
+    ])?;
+    assert_eq!(data_str(&closed, "type"), Some("text_document_closed"));
+
+    let after_close = run_cli_json_err(&[
+        "--json",
+        "text-edit",
+        "--root",
+        root_arg,
+        "--session-id",
+        "cli-editor",
+        "--document-id",
+        document_id,
+        "--content",
+        "stale\n",
+    ])?;
+    assert_eq!(data_str(&after_close, "code"), Some("not_found"));
+    Ok(())
+}
+
+#[test]
+fn cli_text_rejects_binary_files_and_paginates_oversized_windows() -> TestResult {
+    let temp = TempTestDir::create("text-binary-and-windows")?;
+    let binary_bytes = [0x89, b'P', b'N', b'G', 0x00, 0x01, 0x02];
+    let binary_path = temp.path().join("fake.txt");
+    fs::write(&binary_path, binary_bytes)?;
+
+    let large_text = "Строка 🚀 данных\r\n".repeat(12);
+    fs::write(temp.path().join("huge.txt"), large_text.as_bytes())?;
+    let root_arg = temp.path().to_string_lossy().into_owned();
+
+    let binary_err = run_cli_json_err(&[
+        "--json",
+        "text-open",
+        "--root",
+        &root_arg,
+        "--path",
+        "fake.txt",
+    ])?;
+    assert_eq!(data_str(&binary_err, "code"), Some("binary_text_file"));
+    assert_eq!(fs::read(&binary_path)?, binary_bytes);
+
+    let opened_large = run_cli_json_ok(&[
+        "--json",
+        "text-open",
+        "--root",
+        &root_arg,
+        "--path",
+        "huge.txt",
+        "--max-editable-bytes",
+        "32",
+        "--window-bytes",
+        "25",
+    ])?;
+    let outcome = opened_large
+        .get("data")
+        .and_then(|value| value.get("outcome"))
+        .ok_or("missing outcome for oversized open")?;
+    assert_eq!(
+        outcome.get("mode").and_then(Value::as_str),
+        Some("read_only_too_large")
+    );
+    let initial_window = outcome
+        .get("initialWindow")
+        .ok_or("missing initialWindow in oversized open")?;
+    let mut reconstructed = initial_window
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or("missing initialWindow content")?
+        .to_owned();
+    let mut has_more = initial_window
+        .get("hasMore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut next_offset = initial_window
+        .get("nextByteOffset")
+        .and_then(Value::as_u64)
+        .ok_or("missing initialWindow nextByteOffset")?;
+
+    while has_more {
+        let offset_arg = next_offset.to_string();
+        let page = run_cli_json_ok(&[
+            "--json",
+            "text-window",
+            "--root",
+            &root_arg,
+            "--path",
+            "huge.txt",
+            "--offset-bytes",
+            &offset_arg,
+            "--max-bytes",
+            "25",
+        ])?;
+        assert_eq!(data_str(&page, "type"), Some("text_window_read"));
+        let window = page
+            .get("data")
+            .and_then(|value| value.get("window"))
+            .ok_or("missing window in text_window_read")?;
+        reconstructed.push_str(
+            window
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or("missing window content")?,
+        );
+        has_more = window
+            .get("hasMore")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        next_offset = window
+            .get("nextByteOffset")
+            .and_then(Value::as_u64)
+            .ok_or("missing window nextByteOffset")?;
+    }
+
+    assert_eq!(reconstructed, large_text.replace("\r\n", "\n"));
+    Ok(())
+}
+
+fn assert_cli_rejects_excessive_text_limits(root_arg: &str) -> TestResult {
+    let huge_editable_arg = MAX_EDITABLE_TEXT_BYTES_LIMIT.saturating_add(1).to_string();
+    let huge_editable_err = run_cli_json_err(&[
+        "--json",
+        "text-open",
+        "--root",
+        root_arg,
+        "--path",
+        "big-0.txt",
+        "--max-editable-bytes",
+        &huge_editable_arg,
+    ])?;
+    assert_eq!(
+        data_str(&huge_editable_err, "code"),
+        Some("resource_limit_exceeded")
+    );
+
+    let huge_window_arg = MAX_TEXT_WINDOW_BYTES.saturating_add(1).to_string();
+    let huge_window_err = run_cli_json_err(&[
+        "--json",
+        "text-window",
+        "--root",
+        root_arg,
+        "--path",
+        "big-0.txt",
+        "--max-bytes",
+        &huge_window_arg,
+    ])?;
+    assert_eq!(
+        data_str(&huge_window_err, "code"),
+        Some("invalid_text_window")
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_text_memory_budget_prevents_persisted_state_lockout_and_allows_reversible_close()
+-> TestResult {
+    let temp = TempTestDir::create("text-budget-recovery")?;
+    let two_mib = "x".repeat(DEFAULT_MAX_EDITABLE_TEXT_BYTES);
+    for index in 0_usize..4 {
+        fs::write(temp.path().join(format!("big-{index}.txt")), &two_mib)?;
+    }
+    let root_arg = temp.path().to_string_lossy().into_owned();
+
+    assert_cli_rejects_excessive_text_limits(&root_arg)?;
+
+    let mut opened_ids = Vec::new();
+    for index in 0_usize..3 {
+        let path_arg = format!("big-{index}.txt");
+        let opened = run_cli_json_ok(&[
+            "--json",
+            "text-open",
+            "--root",
+            &root_arg,
+            "--session-id",
+            "cli-budget",
+            "--path",
+            &path_arg,
+        ])?;
+        let doc_id = opened
+            .get("data")
+            .and_then(|value| value.get("outcome"))
+            .and_then(|value| value.get("documentId"))
+            .and_then(Value::as_str)
+            .ok_or("missing documentId from text-open")?
+            .to_owned();
+        opened_ids.push(doc_id);
+    }
+
+    let fourth_err = run_cli_json_err(&[
+        "--json",
+        "text-open",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-budget",
+        "--path",
+        "big-3.txt",
+    ])?;
+    assert_eq!(
+        data_str(&fourth_err, "code"),
+        Some("resource_limit_exceeded")
+    );
+
+    let state_file = temp
+        .path()
+        .join(INTERNAL_TEMP_DIR_NAME)
+        .join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    assert!(fs::metadata(&state_file)?.len() <= MAX_RUNTIME_STATE_BYTES);
+
+    let first_id = opened_ids
+        .first()
+        .ok_or("missing first opened document id")?;
+    let closed = run_cli_json_ok(&[
+        "--json",
+        "text-close",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-budget",
+        "--document-id",
+        first_id,
+    ])?;
+    assert_eq!(data_str(&closed, "type"), Some("text_document_closed"));
+
+    let fourth_ok = run_cli_json_ok(&[
+        "--json",
+        "text-open",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-budget",
+        "--path",
+        "big-3.txt",
+    ])?;
+    assert_eq!(data_str(&fourth_ok, "type"), Some("text_document_opened"));
     Ok(())
 }

@@ -2,36 +2,47 @@ mod budget;
 mod guard;
 mod listener;
 mod router;
+mod ws;
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls_pki_types::CertificateDer;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use zeex_core::{
-    ClientKind, CoreRuntime, PcAccessTransportSettings, SessionId, TransportSecurityMode, ZeexError,
+    ClientKind, CoreCommand, CoreEvent, CoreRuntime, PcAccessTransportSettings,
+    PcPairingCodeSnapshot, SessionId, TransportSecurityMode, ZeexError,
 };
 
-use crate::auth::{AuthError, PcAuthManager, PcSessionSummary};
+use crate::auth::{AuthConfig, AuthError, BoundWsSession, PcAuthManager, PcSessionSummary};
 use crate::server::budget::ResponseMemoryBudget;
 use crate::server::guard::current_unix_secs;
 use crate::server::listener::{ConnectionGroup, LiveTransportConfig, RunningListener};
-use crate::server::router::{AppState, build_router};
+use crate::server::router::{AppState, build_router, sweep_and_cleanup_expired};
+use crate::server::ws::{WsCloseReason, WsSessionHub};
 use crate::transport::{
     LocalBindHost, NetworkIdentity, PerimeterPolicy, TransportController, TransportError,
     TransportTransition, validate_bind_host,
 };
 
 pub use budget::{MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
-pub use guard::ApiErrorResponse;
+pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
+pub use router::{
+    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
+    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+};
+pub use ws::WsServerMessage;
+
+const EXPIRED_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -77,6 +88,15 @@ impl PcAccessCoordinator {
     pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Result<Self, TransportError> {
         let controller = TransportController::with_state_dir(state_dir)?;
         Ok(Self::new(controller, PcAuthManager::new()))
+    }
+
+    pub fn with_state_dir_and_auth_config(
+        state_dir: impl Into<PathBuf>,
+        auth_config: AuthConfig,
+    ) -> Result<Self, ServerError> {
+        let controller = TransportController::with_state_dir(state_dir)?;
+        let auth = PcAuthManager::with_config(auth_config)?;
+        Ok(Self::new(controller, auth))
     }
 
     #[must_use]
@@ -133,17 +153,185 @@ impl PcAccessCoordinator {
         self.auth.authenticate_bearer(bearer_token, now_unix_secs)
     }
 
-    pub fn authenticate_for_transport(
+    pub fn authenticate_bound_session_for_transport(
         &self,
         bearer_token: &str,
+        ws_binding_token: Option<&str>,
         transport_mode: TransportSecurityMode,
         now_unix_secs: u64,
     ) -> Result<PcSessionSummary, AuthError> {
-        let summary = self.auth.authenticate_bearer(bearer_token, now_unix_secs)?;
-        if summary.transport_mode != transport_mode {
-            return Err(AuthError::UnauthorizedSession);
+        self.auth.authenticate_bound_session_for_transport(
+            bearer_token,
+            ws_binding_token,
+            transport_mode,
+            now_unix_secs,
+        )
+    }
+
+    pub fn bind_ws_connection_for_transport(
+        &mut self,
+        bearer_token: &str,
+        transport_mode: TransportSecurityMode,
+        now_unix_secs: u64,
+    ) -> Result<BoundWsSession, AuthError> {
+        self.auth
+            .bind_ws_connection_for_transport(bearer_token, transport_mode, now_unix_secs)
+    }
+
+    pub fn execute_phone_auth_command(
+        &mut self,
+        command: CoreCommand,
+        now_unix_secs: u64,
+    ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
+        if let Some(caller_session_id) = command.session_id() {
+            let _ = SessionId::new(caller_session_id.as_str())?;
+            if self.auth.has_session_id(caller_session_id) {
+                return Err(ZeexError::PermissionDenied {
+                    path: caller_session_id.as_str().to_owned(),
+                });
+            }
         }
-        Ok(summary)
+
+        match command {
+            CoreCommand::IssuePcPairingCode { session_id } => {
+                self.handle_issue_pairing_code(session_id, now_unix_secs)
+            }
+            CoreCommand::ApprovePcQrPairing {
+                session_id,
+                challenge_id,
+                verification_nonce,
+                client_label,
+            } => self.handle_approve_qr_pairing(
+                session_id,
+                &challenge_id,
+                &verification_nonce,
+                client_label.as_deref(),
+                now_unix_secs,
+            ),
+            CoreCommand::RejectPcQrPairing {
+                session_id,
+                challenge_id,
+            } => self.handle_reject_qr_pairing(session_id, challenge_id),
+            CoreCommand::ListPcSessions { session_id } => {
+                let expired = self.auth.sweep_expired(now_unix_secs);
+                let sessions = self.auth.list_active_sessions(now_unix_secs);
+                Ok((
+                    CoreEvent::PcSessionsListed {
+                        session_id,
+                        sessions,
+                    },
+                    expired,
+                ))
+            }
+            CoreCommand::RevokePcSession {
+                session_id,
+                target_session_id,
+            } => self.handle_revoke_pc_session(session_id, target_session_id, now_unix_secs),
+            CoreCommand::RevokeAllPcSessions { session_id } => {
+                let mut terminated = self.auth.sweep_expired(now_unix_secs);
+                let revoked_session_ids = self.auth.revoke_all_sessions();
+                terminated.extend(revoked_session_ids.iter().cloned());
+                Ok((
+                    CoreEvent::AllPcSessionsRevoked {
+                        session_id,
+                        revoked_session_ids,
+                    },
+                    terminated,
+                ))
+            }
+            _ => Err(ZeexError::Internal {
+                detail: String::from("command is not a phone PC pairing or session command"),
+            }),
+        }
+    }
+
+    fn handle_issue_pairing_code(
+        &mut self,
+        session_id: SessionId,
+        now_unix_secs: u64,
+    ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
+        let issued = self
+            .auth
+            .generate_pairing_code(now_unix_secs)
+            .map_err(|error| auth_error_to_zeex_error(&error, "pairingCode"))?;
+        Ok((
+            CoreEvent::PcPairingCodeIssued {
+                session_id,
+                pairing_code: PcPairingCodeSnapshot {
+                    code: issued.code,
+                    created_at_unix_secs: issued.created_at_unix_secs,
+                    expires_at_unix_secs: issued.expires_at_unix_secs,
+                },
+            },
+            Vec::new(),
+        ))
+    }
+
+    fn handle_approve_qr_pairing(
+        &mut self,
+        session_id: SessionId,
+        challenge_id: &str,
+        verification_nonce: &str,
+        client_label: Option<&str>,
+        now_unix_secs: u64,
+    ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
+        let details = self
+            .auth
+            .approve_qr_challenge_with_label(
+                challenge_id,
+                verification_nonce,
+                client_label,
+                now_unix_secs,
+            )
+            .map_err(|error| auth_error_to_zeex_error(&error, challenge_id))?;
+        Ok((
+            CoreEvent::PcQrPairingApproved {
+                session_id,
+                challenge_id: details.challenge_id,
+                client_label: details.client_label,
+                transport_mode: details.transport_mode,
+            },
+            Vec::new(),
+        ))
+    }
+
+    fn handle_reject_qr_pairing(
+        &mut self,
+        session_id: SessionId,
+        challenge_id: String,
+    ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
+        self.auth
+            .reject_qr_challenge(&challenge_id)
+            .map_err(|error| auth_error_to_zeex_error(&error, &challenge_id))?;
+        Ok((
+            CoreEvent::PcQrPairingRejected {
+                session_id,
+                challenge_id,
+            },
+            Vec::new(),
+        ))
+    }
+
+    fn handle_revoke_pc_session(
+        &mut self,
+        session_id: SessionId,
+        target_session_id: SessionId,
+        now_unix_secs: u64,
+    ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
+        let _ = SessionId::new(target_session_id.as_str())?;
+        let mut terminated = self.auth.sweep_expired(now_unix_secs);
+        let revoked = self.auth.revoke_session(&target_session_id);
+        if revoked {
+            terminated.push(target_session_id.clone());
+        }
+        Ok((
+            CoreEvent::PcSessionRevoked {
+                session_id,
+                target_session_id,
+                revoked,
+            },
+            terminated,
+        ))
     }
 
     pub(crate) fn set_ephemeral_port(&mut self, port: u16) -> Result<(), TransportError> {
@@ -154,6 +342,7 @@ impl PcAccessCoordinator {
 pub struct PcAccessServer {
     coordinator: Arc<RwLock<PcAccessCoordinator>>,
     runtime: Arc<RwLock<CoreRuntime>>,
+    ws_hub: Arc<WsSessionHub>,
     listener: Mutex<Option<RunningListener>>,
     response_budget: ResponseMemoryBudget,
     connection_slots: Arc<Semaphore>,
@@ -170,7 +359,7 @@ impl fmt::Debug for PcAccessServer {
 impl PcAccessServer {
     #[must_use]
     pub fn new(coordinator: PcAccessCoordinator, mut runtime: CoreRuntime) -> Self {
-        for session_id in coordinator.auth().tracked_session_ids() {
+        for session_id in coordinator.auth().session_ids() {
             let _ = runtime
                 .sessions_mut()
                 .ensure_session(&session_id, ClientKind::PcWeb);
@@ -178,6 +367,7 @@ impl PcAccessServer {
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
             runtime: Arc::new(RwLock::new(runtime)),
+            ws_hub: Arc::new(WsSessionHub::default()),
             listener: Mutex::new(None),
             response_budget: ResponseMemoryBudget::default_budget(),
             connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
@@ -209,6 +399,17 @@ impl PcAccessServer {
         storage_root: impl AsRef<Path>,
     ) -> Result<Self, ServerError> {
         let coordinator = PcAccessCoordinator::with_state_dir(state_dir)?;
+        let runtime = CoreRuntime::open(storage_root)?;
+        Ok(Self::new(coordinator, runtime))
+    }
+
+    pub fn with_state_storage_and_auth_config(
+        state_dir: impl Into<PathBuf>,
+        storage_root: impl AsRef<Path>,
+        auth_config: AuthConfig,
+    ) -> Result<Self, ServerError> {
+        let coordinator =
+            PcAccessCoordinator::with_state_dir_and_auth_config(state_dir, auth_config)?;
         let runtime = CoreRuntime::open(storage_root)?;
         Ok(Self::new(coordinator, runtime))
     }
@@ -284,73 +485,55 @@ impl PcAccessServer {
     }
 
     pub async fn with_auth_mut<R>(&self, f: impl FnOnce(&mut PcAuthManager) -> R) -> R {
-        let mut coordinator = self.coordinator.write().await;
-        let before_ids: BTreeSet<String> = coordinator
-            .auth()
-            .tracked_session_ids()
-            .into_iter()
-            .map(SessionId::into_inner)
-            .collect();
-        let result = f(coordinator.auth_mut());
-        let after_sessions = coordinator.auth().tracked_session_ids();
-        let after_ids: BTreeSet<String> = after_sessions
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-
-        let added: Vec<SessionId> = after_sessions
-            .into_iter()
-            .filter(|id| !before_ids.contains(id.as_str()))
-            .collect();
-        let removed: Vec<SessionId> = before_ids
-            .into_iter()
-            .filter(|id| !after_ids.contains(id))
-            .filter_map(|id| SessionId::new(id).ok())
-            .collect();
-
-        if !added.is_empty() || !removed.is_empty() {
-            let mut runtime = self.runtime.write().await;
-            for session_id in &added {
-                let _ = runtime
-                    .sessions_mut()
-                    .ensure_session(session_id, ClientKind::PcWeb);
+        let (result, removed) = {
+            let mut coordinator = self.coordinator.write().await;
+            let before = coordinator.auth().session_ids();
+            let result = f(coordinator.auth_mut());
+            let after = coordinator.auth().session_ids();
+            let added: Vec<SessionId> = after
+                .iter()
+                .filter(|id| !before.contains(id))
+                .cloned()
+                .collect();
+            let removed: Vec<SessionId> = before
+                .into_iter()
+                .filter(|id| !after.contains(id))
+                .collect();
+            if !added.is_empty() {
+                let mut runtime = self.runtime.write().await;
+                for session_id in &added {
+                    let _ = runtime
+                        .sessions_mut()
+                        .ensure_session(session_id, ClientKind::PcWeb);
+                }
             }
-            for session_id in &removed {
-                let _ = runtime.close_session(session_id);
-            }
-        }
+            (result, removed)
+        };
+        self.cleanup_terminated_sessions(&removed, WsCloseReason::Revoked)
+            .await;
         result
     }
 
     pub async fn revoke_session(&self, session_id: &SessionId) -> bool {
-        let mut coordinator = self.coordinator.write().await;
-        let revoked = coordinator.auth_mut().revoke_session(session_id);
-        let mut runtime = self.runtime.write().await;
-        let _ = runtime.close_session(session_id);
+        let revoked = {
+            let mut coordinator = self.coordinator.write().await;
+            coordinator.auth_mut().revoke_session(session_id)
+        };
+        self.cleanup_terminated_sessions(std::slice::from_ref(session_id), WsCloseReason::Revoked)
+            .await;
         revoked
     }
 
     pub async fn revoke_all_sessions(&self) -> Vec<SessionId> {
-        let mut coordinator = self.coordinator.write().await;
-        let revoked = coordinator.auth_mut().revoke_all_sessions();
+        let revoked = {
+            let mut coordinator = self.coordinator.write().await;
+            coordinator.auth_mut().revoke_all_sessions()
+        };
+        self.cleanup_terminated_sessions(&revoked, WsCloseReason::Revoked)
+            .await;
         let mut runtime = self.runtime.write().await;
-        for session_id in &revoked {
-            let _ = runtime.close_session(session_id);
-        }
         let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
         revoked
-    }
-
-    pub async fn sweep_expired_sessions(&self, now_unix_secs: u64) -> Vec<SessionId> {
-        let mut coordinator = self.coordinator.write().await;
-        let expired = coordinator.auth_mut().sweep_expired(now_unix_secs);
-        if !expired.is_empty() {
-            let mut runtime = self.runtime.write().await;
-            for session_id in &expired {
-                let _ = runtime.close_session(session_id);
-            }
-        }
-        expired
     }
 
     pub async fn with_runtime<R>(&self, f: impl FnOnce(&CoreRuntime) -> R) -> R {
@@ -361,6 +544,78 @@ impl PcAccessServer {
     pub async fn with_runtime_mut<R>(&self, f: impl FnOnce(&mut CoreRuntime) -> R) -> R {
         let mut runtime = self.runtime.write().await;
         f(&mut runtime)
+    }
+
+    pub async fn sweep_expired_sessions(&self) -> Vec<SessionId> {
+        let state = self.app_state();
+        sweep_and_cleanup_expired(&state, current_unix_secs()).await
+    }
+
+    pub async fn execute_phone_command(
+        &self,
+        command: CoreCommand,
+    ) -> Result<CoreEvent, ZeexError> {
+        if command.is_phone_pc_management() {
+            if let Some(caller_session_id) = command.session_id() {
+                let _ = SessionId::new(caller_session_id.as_str())?;
+                let is_pc_browser = {
+                    let runtime = self.runtime.read().await;
+                    runtime
+                        .sessions()
+                        .session_snapshot(caller_session_id)
+                        .is_ok_and(|snapshot| snapshot.client_kind == ClientKind::PcWeb)
+                };
+                if is_pc_browser {
+                    return Err(ZeexError::PermissionDenied {
+                        path: caller_session_id.as_str().to_owned(),
+                    });
+                }
+                let mut runtime = self.runtime.write().await;
+                runtime
+                    .sessions_mut()
+                    .ensure_session(caller_session_id, ClientKind::Android)?;
+            }
+
+            let now = current_unix_secs();
+            let (event, terminated_sessions) = {
+                let mut coordinator = self.coordinator.write().await;
+                coordinator.execute_phone_auth_command(command, now)?
+            };
+            self.cleanup_terminated_sessions(&terminated_sessions, WsCloseReason::Revoked)
+                .await;
+            return Ok(event);
+        }
+
+        match command {
+            CoreCommand::UpdatePcAccessTransport {
+                session_id,
+                settings,
+            } => {
+                let _ = SessionId::new(session_id.as_str())?;
+                let _ = self
+                    .update_settings(settings.clone())
+                    .await
+                    .map_err(server_error_to_zeex_error)?;
+                let mut runtime = self.runtime.write().await;
+                runtime.execute(CoreCommand::UpdatePcAccessTransport {
+                    session_id,
+                    settings,
+                })
+            }
+            CoreCommand::ResetPcAccessTransport { session_id } => {
+                let _ = SessionId::new(session_id.as_str())?;
+                let _ = self
+                    .reset_to_secure_default()
+                    .await
+                    .map_err(server_error_to_zeex_error)?;
+                let mut runtime = self.runtime.write().await;
+                runtime.execute(CoreCommand::ResetPcAccessTransport { session_id })
+            }
+            other => {
+                let mut runtime = self.runtime.write().await;
+                runtime.execute(other)
+            }
+        }
     }
 
     pub async fn enable(
@@ -396,14 +651,14 @@ impl PcAccessServer {
             let transition = coordinator.enable(network)?;
             let tls_acceptor = extract_tls_acceptor(coordinator.controller())?;
             let perimeter = coordinator.controller().perimeter_policy()?;
-            if !transition.revoked_http_session_ids.is_empty() {
-                let mut runtime = self.runtime.write().await;
-                for session_id in &transition.revoked_http_session_ids {
-                    let _ = runtime.close_session(session_id);
-                }
-            }
             (transition, tls_acceptor, perimeter)
         };
+
+        self.cleanup_terminated_sessions(
+            &transition.revoked_http_session_ids,
+            WsCloseReason::Revoked,
+        )
+        .await;
 
         if existing_matches {
             if let Some(running) = listener_slot.as_mut() {
@@ -477,14 +732,14 @@ impl PcAccessServer {
             };
             let tls_acceptor = extract_tls_acceptor(coordinator.controller())?;
             let perimeter = coordinator.controller().perimeter_policy()?;
-            if !transition.revoked_http_session_ids.is_empty() {
-                let mut runtime = self.runtime.write().await;
-                for session_id in &transition.revoked_http_session_ids {
-                    let _ = runtime.close_session(session_id);
-                }
-            }
             (transition, tls_acceptor, perimeter)
         };
+
+        self.cleanup_terminated_sessions(
+            &transition.revoked_http_session_ids,
+            WsCloseReason::Revoked,
+        )
+        .await;
 
         let running = self.spawn_listener(
             tcp_listener,
@@ -499,20 +754,24 @@ impl PcAccessServer {
 
     pub async fn disable(&self) -> TransportTransition {
         let mut listener_slot = self.listener.lock().await;
-        let transition = {
+        let (transition, remaining_revoked) = {
             let mut coordinator = self.coordinator.write().await;
             let transition = coordinator.disable();
             let remaining_revoked = coordinator.auth_mut().revoke_all_sessions();
-            let mut runtime = self.runtime.write().await;
-            for session_id in &transition.revoked_http_session_ids {
-                let _ = runtime.close_session(session_id);
-            }
-            for session_id in &remaining_revoked {
-                let _ = runtime.close_session(session_id);
-            }
-            let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
-            transition
+            (transition, remaining_revoked)
         };
+        self.cleanup_terminated_sessions(
+            &transition.revoked_http_session_ids,
+            WsCloseReason::Revoked,
+        )
+        .await;
+        self.cleanup_terminated_sessions(&remaining_revoked, WsCloseReason::ServerStopped)
+            .await;
+        self.ws_hub.close_all(WsCloseReason::ServerStopped).await;
+        {
+            let mut runtime = self.runtime.write().await;
+            let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+        }
         if let Some(running) = listener_slot.take() {
             running.stop().await;
         }
@@ -562,14 +821,14 @@ impl PcAccessServer {
                 None
             };
             let perimeter = coordinator.controller().perimeter_policy()?;
-            if !transition.revoked_http_session_ids.is_empty() {
-                let mut runtime = self.runtime.write().await;
-                for session_id in &transition.revoked_http_session_ids {
-                    let _ = runtime.close_session(session_id);
-                }
-            }
             (transition, tls_acceptor, perimeter)
         };
+
+        self.cleanup_terminated_sessions(
+            &transition.revoked_http_session_ids,
+            WsCloseReason::Revoked,
+        )
+        .await;
 
         if transition.enabled {
             if needs_rebind {
@@ -632,14 +891,14 @@ impl PcAccessServer {
                 None
             };
             let perimeter = coordinator.controller().perimeter_policy()?;
-            if !transition.revoked_http_session_ids.is_empty() {
-                let mut runtime = self.runtime.write().await;
-                for session_id in &transition.revoked_http_session_ids {
-                    let _ = runtime.close_session(session_id);
-                }
-            }
             (transition, tls_acceptor, perimeter)
         };
+
+        self.cleanup_terminated_sessions(
+            &transition.revoked_http_session_ids,
+            WsCloseReason::Revoked,
+        )
+        .await;
 
         if transition.enabled
             && let Some(running) = listener_slot.as_mut()
@@ -661,6 +920,36 @@ impl PcAccessServer {
         Ok(transition)
     }
 
+    async fn cleanup_terminated_sessions(&self, session_ids: &[SessionId], reason: WsCloseReason) {
+        if session_ids.is_empty() {
+            return;
+        }
+        self.ws_hub.close_sessions(session_ids, reason).await;
+        let mut runtime = self.runtime.write().await;
+        let _ = runtime.destroy_sessions(session_ids);
+    }
+
+    fn app_state(&self) -> AppState {
+        AppState {
+            coordinator: Arc::clone(&self.coordinator),
+            runtime: Arc::clone(&self.runtime),
+            ws_hub: Arc::clone(&self.ws_hub),
+            response_budget: self.response_budget.clone(),
+        }
+    }
+
+    fn spawn_reaper_task(&self) -> JoinHandle<()> {
+        let state = self.app_state();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(EXPIRED_SESSION_REAPER_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let _ = sweep_and_cleanup_expired(&state, current_unix_secs()).await;
+            }
+        })
+    }
+
     fn spawn_listener(
         &self,
         tcp_listener: TcpListener,
@@ -671,11 +960,8 @@ impl PcAccessServer {
         let addr = tcp_listener
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-        let router = build_router(AppState {
-            coordinator: Arc::clone(&self.coordinator),
-            runtime: Arc::clone(&self.runtime),
-            response_budget: self.response_budget.clone(),
-        });
+        let router = build_router(self.app_state());
+        let reaper_task = self.spawn_reaper_task();
         let config = LiveTransportConfig {
             generation: 1,
             mode,
@@ -688,8 +974,67 @@ impl PcAccessServer {
             config,
             router,
             Arc::clone(&self.connection_slots),
+            reaper_task,
         )
         .map_err(|source| ServerError::Bind { addr, source })
+    }
+}
+
+#[must_use]
+pub fn auth_error_to_zeex_error(error: &AuthError, resource: &str) -> ZeexError {
+    match error {
+        AuthError::InvalidConfig { field, reason } | AuthError::InvalidInput { field, reason } => {
+            ZeexError::InvalidIdentifier {
+                field: field.clone(),
+                reason: reason.clone(),
+            }
+        }
+        AuthError::ChallengeNotFound => ZeexError::NotFound {
+            path: resource.to_owned(),
+        },
+        AuthError::ChallengeExpired | AuthError::ChallengeAlreadyFinalized => {
+            ZeexError::InvalidIdentifier {
+                field: String::from("challengeId"),
+                reason: error.to_string(),
+            }
+        }
+        AuthError::ChallengeVerificationFailed
+        | AuthError::InvalidClaimSecret
+        | AuthError::UnauthorizedSession
+        | AuthError::SessionAlreadyBound
+        | AuthError::SessionWsNotBound
+        | AuthError::InvalidWsBinding
+        | AuthError::WsConnectionMismatch
+        | AuthError::InvalidPairingCode
+        | AuthError::InvalidDownloadToken
+        | AuthError::DownloadTargetMismatch => ZeexError::PermissionDenied {
+            path: resource.to_owned(),
+        },
+        AuthError::RateLimited { .. }
+        | AuthError::TooManyPendingChallenges { .. }
+        | AuthError::TooManyActiveSessions { .. }
+        | AuthError::TooManyDownloadTokens { .. }
+        | AuthError::EntropyUnavailable { .. } => ZeexError::Internal {
+            detail: error.to_string(),
+        },
+    }
+}
+
+#[must_use]
+pub fn server_error_to_zeex_error(error: ServerError) -> ZeexError {
+    match error {
+        ServerError::Core(core_error)
+        | ServerError::Transport(TransportError::Core(core_error)) => core_error,
+        ServerError::Transport(other) => ZeexError::TransportSecurityViolation {
+            mode: TransportSecurityMode::Tls,
+            reason: other.to_string(),
+        },
+        ServerError::Auth(auth_error) => auth_error_to_zeex_error(&auth_error, "pc_access"),
+        ServerError::StorageDirInit { .. }
+        | ServerError::Bind { .. }
+        | ServerError::MissingTlsConfig => ZeexError::Internal {
+            detail: error.to_string(),
+        },
     }
 }
 

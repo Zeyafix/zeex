@@ -11,13 +11,14 @@ use serde_json::Value;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
-    CoreRuntime, PreviewRequest, RotationDirection, SessionId, TrashItemId, ZeexError,
+    CoreRuntime, PreviewRequest, RotationDirection, SessionId, TextDocumentSaveMode, TrashItemId,
+    ZeexError,
 };
 use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
 use zeex_server::server::ApiErrorResponse;
 use zeex_server::transport::TransportConfig;
 
-use crate::remote::{RemoteConfig, RemoteFailure, execute_command, fetch_session_id};
+use crate::remote::{RemoteConfig, RemoteFailure, execute_command, execute_command_with_session};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliConflictPolicy {
@@ -75,7 +76,7 @@ impl From<CliRotationDirection> for RotationDirection {
         .args(["root", "server_url"])
 ))]
 struct CommandTargetArgs {
-    #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint"])]
+    #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
     root: Option<PathBuf>,
     #[arg(long, requires = "token")]
     server_url: Option<String>,
@@ -83,6 +84,8 @@ struct CommandTargetArgs {
     token: Option<String>,
     #[arg(long, requires = "server_url")]
     tls_fingerprint: Option<String>,
+    #[arg(long, requires = "server_url")]
+    ws_binding_token: Option<String>,
 }
 
 enum ExecutionTarget {
@@ -100,6 +103,7 @@ impl CommandTargetArgs {
                 server_url,
                 bearer_token,
                 tls_fingerprint: self.tls_fingerprint,
+                ws_binding_token: self.ws_binding_token,
             }));
         }
         Err(String::from(
@@ -128,7 +132,7 @@ enum CliCommand {
     TransportDefaults,
     Health,
     Dispatch {
-        #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint"])]
+        #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
         root: Option<PathBuf>,
         #[arg(long, requires = "token")]
         server_url: Option<String>,
@@ -136,6 +140,8 @@ enum CliCommand {
         token: Option<String>,
         #[arg(long, requires = "server_url")]
         tls_fingerprint: Option<String>,
+        #[arg(long, requires = "server_url")]
+        ws_binding_token: Option<String>,
         #[arg(long)]
         command_json: String,
     },
@@ -285,6 +291,74 @@ enum CliCommand {
         #[arg(long, value_enum)]
         direction: CliRotationDirection,
     },
+    TextOpen {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        max_editable_bytes: Option<u64>,
+        #[arg(long)]
+        window_bytes: Option<u64>,
+    },
+    TextWindow {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 0)]
+        offset_bytes: u64,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+    TextEdit {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+        #[arg(long)]
+        content: String,
+    },
+    TextUndo {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+    },
+    TextRedo {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+    },
+    TextSave {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    TextClose {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        document_id: String,
+    },
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -366,28 +440,29 @@ fn execute_remote_command(
     }
 }
 
-fn resolve_target_session_id(
+fn execute_target_session_command(
     target: &ExecutionTarget,
-    session_id: Option<String>,
-    json_mode: bool,
-) -> Result<SessionId, String> {
-    match (target, session_id) {
-        (_, Some(explicit)) => parse_session_id(&explicit, json_mode),
-        (ExecutionTarget::Local(_), None) => parse_session_id("cli-session", json_mode),
-        (ExecutionTarget::Remote(config), None) => {
-            fetch_session_id(config).map_err(|failure| format_remote_failure(&failure, json_mode))
-        }
-    }
-}
-
-fn execute_target_command(
-    target: &ExecutionTarget,
-    command: CoreCommand,
+    session_id: Option<&str>,
+    build_command: impl FnOnce(SessionId) -> CoreCommand,
     json_mode: bool,
 ) -> Result<(), String> {
+    let parsed_session = session_id
+        .map(|raw| parse_session_id(raw, json_mode))
+        .transpose()?;
     match target {
-        ExecutionTarget::Local(root) => execute_local_command(root, command, json_mode),
-        ExecutionTarget::Remote(config) => execute_remote_command(config, &command, json_mode),
+        ExecutionTarget::Local(root) => {
+            let session = match parsed_session {
+                Some(session) => session,
+                None => parse_session_id("cli-session", json_mode)?,
+            };
+            execute_local_command(root, build_command(session), json_mode)
+        }
+        ExecutionTarget::Remote(config) => {
+            match execute_command_with_session(config, parsed_session, build_command) {
+                Ok(event) => emit_core_result(Ok(event), json_mode),
+                Err(failure) => Err(format_remote_failure(&failure, json_mode)),
+            }
+        }
     }
 }
 
@@ -478,6 +553,7 @@ fn run(cli: Cli) -> Result<(), String> {
             server_url,
             token,
             tls_fingerprint,
+            ws_binding_token,
             command_json,
         } => {
             let command: CoreCommand =
@@ -489,6 +565,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     server_url: url,
                     bearer_token,
                     tls_fingerprint,
+                    ws_binding_token,
                 };
                 execute_remote_command(&remote_config, &command, json_mode)
             } else {
@@ -711,10 +788,10 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
             path,
         } => {
             let execution_target = target.into_target()?;
-            let session = resolve_target_session_id(&execution_target, session_id, json_mode)?;
-            execute_target_command(
+            execute_target_session_command(
                 &execution_target,
-                CoreCommand::InspectImage {
+                session_id.as_deref(),
+                |session| CoreCommand::InspectImage {
                     session_id: session,
                     path,
                 },
@@ -729,10 +806,10 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
             max_height,
         } => {
             let execution_target = target.into_target()?;
-            let session = resolve_target_session_id(&execution_target, session_id, json_mode)?;
-            execute_target_command(
+            execute_target_session_command(
                 &execution_target,
-                CoreCommand::LoadImagePreview {
+                session_id.as_deref(),
+                |session| CoreCommand::LoadImagePreview {
                     session_id: session,
                     path,
                     request: PreviewRequest::new(max_width, max_height),
@@ -747,13 +824,147 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
             direction,
         } => {
             let execution_target = target.into_target()?;
-            let session = resolve_target_session_id(&execution_target, session_id, json_mode)?;
-            execute_target_command(
+            execute_target_session_command(
                 &execution_target,
-                CoreCommand::RotateImage {
+                session_id.as_deref(),
+                |session| CoreCommand::RotateImage {
                     session_id: session,
                     path,
                     direction: direction.into(),
+                },
+                json_mode,
+            )
+        }
+        other => run_text_command(other, json_mode),
+    }
+}
+
+fn run_text_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::TextOpen {
+            root,
+            session_id,
+            path,
+            max_editable_bytes,
+            window_bytes,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::OpenTextDocument {
+                    session_id: session,
+                    path,
+                    max_editable_bytes,
+                    window_bytes,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextWindow {
+            root,
+            session_id,
+            path,
+            offset_bytes,
+            max_bytes,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::ReadTextWindow {
+                    session_id: session,
+                    path,
+                    offset_bytes,
+                    max_bytes,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextEdit {
+            root,
+            session_id,
+            document_id,
+            content,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::UpdateTextDocument {
+                    session_id: session,
+                    document_id,
+                    content,
+                },
+                json_mode,
+            )
+        }
+        other => run_text_history_and_save_command(other, json_mode),
+    }
+}
+
+fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::TextUndo {
+            root,
+            session_id,
+            document_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::UndoTextDocument {
+                    session_id: session,
+                    document_id,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextRedo {
+            root,
+            session_id,
+            document_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::RedoTextDocument {
+                    session_id: session,
+                    document_id,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextSave {
+            root,
+            session_id,
+            document_id,
+            force,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            let mode = if force {
+                TextDocumentSaveMode::ForceOverwrite
+            } else {
+                TextDocumentSaveMode::StrictRevision
+            };
+            execute_local_command(
+                &root,
+                CoreCommand::SaveTextDocument {
+                    session_id: session,
+                    document_id,
+                    mode,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::TextClose {
+            root,
+            session_id,
+            document_id,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::CloseTextDocument {
+                    session_id: session,
+                    document_id,
                 },
                 json_mode,
             )
@@ -774,7 +985,13 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
         | CliCommand::ClearClipboard { .. }
         | CliCommand::Paste { .. }
         | CliCommand::ResolveConflict { .. }
-        | CliCommand::CancelConflict { .. } => Ok(()),
+        | CliCommand::CancelConflict { .. }
+        | CliCommand::ImageInspect { .. }
+        | CliCommand::ImagePreview { .. }
+        | CliCommand::ImageRotate { .. }
+        | CliCommand::TextOpen { .. }
+        | CliCommand::TextWindow { .. }
+        | CliCommand::TextEdit { .. } => Ok(()),
     }
 }
 

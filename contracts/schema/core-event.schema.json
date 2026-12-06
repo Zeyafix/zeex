@@ -464,6 +464,150 @@
     {
       "type": "object",
       "properties": {
+        "outcome": {
+          "$ref": "#/$defs/OpenedTextDocument"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "text_document_opened"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "outcome"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "text_window_read"
+        },
+        "window": {
+          "$ref": "#/$defs/TextWindow"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "window"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/TextEditorSnapshot"
+        },
+        "type": {
+          "type": "string",
+          "const": "text_document_updated"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId",
+        "snapshot"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "report": {
+          "$ref": "#/$defs/TextSaveReport"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/TextEditorSnapshot"
+        },
+        "type": {
+          "type": "string",
+          "const": "text_document_saved"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId",
+        "report",
+        "snapshot"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "actualState": {
+          "$ref": "#/$defs/ConflictActualState"
+        },
+        "documentId": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/TextRevision"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "text_document_external_conflict"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId",
+        "relativePath",
+        "expectedRevision",
+        "actualState"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "text_document_closed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
@@ -506,6 +650,144 @@
         "type",
         "error"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "pairingCode": {
+          "$ref": "#/$defs/PcPairingCodeSnapshot"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_pairing_code_issued"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "pairingCode"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "clientLabel": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transportMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_qr_pairing_approved"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "challengeId",
+        "clientLabel",
+        "transportMode"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_qr_pairing_rejected"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "challengeId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PcSessionInfo"
+          }
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_sessions_listed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "sessions"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "revoked": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "targetSessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "pc_session_revoked"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "targetSessionId",
+        "revoked"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "revokedSessionIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "all_pc_sessions_revoked"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "revokedSessionIds"
+      ]
     }
   ],
   "$defs": {
@@ -514,6 +796,72 @@
       "enum": [
         "copy",
         "cut"
+      ]
+    },
+    "ConflictActualState": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "deleted"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "modified"
+            },
+            "revision": {
+              "$ref": "#/$defs/TextRevision"
+            }
+          },
+          "required": [
+            "kind",
+            "revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "modified_too_large"
+            },
+            "modifiedSubsecNanos": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "modifiedUnixSecs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "sizeBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "sizeBytes"
+          ]
+        }
       ]
     },
     "ConflictOperation": {
@@ -838,6 +1186,14 @@
         "lossless_exif_orientation"
       ]
     },
+    "LineEndingStyle": {
+      "type": "string",
+      "enum": [
+        "lf",
+        "crlf",
+        "none"
+      ]
+    },
     "MoveReport": {
       "type": "object",
       "properties": {
@@ -875,6 +1231,50 @@
         "bytesMoved"
       ]
     },
+    "OpenedTextDocument": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "documentId": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "const": "editable"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/TextEditorSnapshot"
+            }
+          },
+          "required": [
+            "mode",
+            "documentId",
+            "snapshot"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "document": {
+              "$ref": "#/$defs/ReadOnlyTextDocument"
+            },
+            "initialWindow": {
+              "$ref": "#/$defs/TextWindow"
+            },
+            "mode": {
+              "type": "string",
+              "const": "read_only_too_large"
+            }
+          },
+          "required": [
+            "mode",
+            "document",
+            "initialWindow"
+          ]
+        }
+      ]
+    },
     "PcAccessTransportSettings": {
       "type": "object",
       "properties": {
@@ -907,6 +1307,115 @@
         "allowHttpOverrideAcknowledged",
         "autoResetHttpToTlsOnDisable",
         "autoResetHttpToTlsOnNetworkChange"
+      ]
+    },
+    "PcPairingCodeSnapshot": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "createdAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "expiresAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "code",
+        "createdAtUnixSecs",
+        "expiresAtUnixSecs"
+      ]
+    },
+    "PcSessionInfo": {
+      "type": "object",
+      "properties": {
+        "clientLabel": {
+          "type": "string"
+        },
+        "createdAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "lastHeartbeatUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transportMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        },
+        "wsConnected": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessionId",
+        "clientLabel",
+        "transportMode",
+        "createdAtUnixSecs",
+        "lastHeartbeatUnixSecs",
+        "wsConnected"
+      ]
+    },
+    "ReadOnlyTextDocument": {
+      "type": "object",
+      "properties": {
+        "hasUtf8Bom": {
+          "type": "boolean"
+        },
+        "lineEnding": {
+          "$ref": "#/$defs/LineEndingStyle"
+        },
+        "maxEditableBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "modifiedSubsecNanos": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "modifiedUnixSecs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "readonly": {
+          "type": "boolean"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "relativePath",
+        "sizeBytes",
+        "maxEditableBytes",
+        "lineEnding",
+        "hasUtf8Bom",
+        "readonly"
       ]
     },
     "RestoreEntryOutcome": {
@@ -1048,6 +1557,170 @@
     },
     "TabId": {
       "type": "string"
+    },
+    "TextEditorSnapshot": {
+      "type": "object",
+      "properties": {
+        "canRedo": {
+          "type": "boolean"
+        },
+        "canUndo": {
+          "type": "boolean"
+        },
+        "content": {
+          "type": "string"
+        },
+        "hasUtf8Bom": {
+          "type": "boolean"
+        },
+        "isDirty": {
+          "type": "boolean"
+        },
+        "lineEnding": {
+          "$ref": "#/$defs/LineEndingStyle"
+        },
+        "redoDepth": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "revision": {
+          "$ref": "#/$defs/TextRevision"
+        },
+        "undoDepth": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "relativePath",
+        "content",
+        "lineEnding",
+        "hasUtf8Bom",
+        "revision",
+        "isDirty",
+        "canUndo",
+        "canRedo",
+        "undoDepth",
+        "redoDepth"
+      ]
+    },
+    "TextRevision": {
+      "type": "object",
+      "properties": {
+        "contentHash": {
+          "type": "string"
+        },
+        "modifiedSubsecNanos": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "modifiedUnixSecs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "contentHash",
+        "sizeBytes"
+      ]
+    },
+    "TextSaveReport": {
+      "type": "object",
+      "properties": {
+        "bytesWritten": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "hasUtf8Bom": {
+          "type": "boolean"
+        },
+        "lineEnding": {
+          "$ref": "#/$defs/LineEndingStyle"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "revision": {
+          "$ref": "#/$defs/TextRevision"
+        }
+      },
+      "required": [
+        "relativePath",
+        "bytesWritten",
+        "lineEnding",
+        "hasUtf8Bom",
+        "revision"
+      ]
+    },
+    "TextWindow": {
+      "type": "object",
+      "properties": {
+        "byteOffset": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytesConsumed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "content": {
+          "type": "string"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "hasUtf8Bom": {
+          "type": "boolean"
+        },
+        "lineEnding": {
+          "$ref": "#/$defs/LineEndingStyle"
+        },
+        "nextByteOffset": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "totalBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "relativePath",
+        "content",
+        "byteOffset",
+        "nextByteOffset",
+        "bytesConsumed",
+        "totalBytes",
+        "hasMore",
+        "hasUtf8Bom",
+        "lineEnding"
+      ]
     },
     "TransferEntryOutcome": {
       "oneOf": [
@@ -1395,6 +2068,110 @@
             "path",
             "requiredBytes",
             "limitBytes"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "unsupported_text_extension"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "binary_text_file"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "invalid_text_encoding"
+            },
+            "path": {
+              "type": "string"
+            },
+            "validUpTo": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "validUpTo"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "invalid_text_window"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "resource_limit_exceeded"
+            },
+            "limitBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "reason": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "resource",
+            "limitBytes",
+            "reason"
           ]
         },
         {

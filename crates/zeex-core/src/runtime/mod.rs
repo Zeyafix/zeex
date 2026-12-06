@@ -1,8 +1,10 @@
 mod image;
 mod pending;
 mod persistence;
+mod text;
 
-pub use persistence::LOCAL_RUNTIME_STATE_FILE_NAME;
+pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
+pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -16,7 +18,10 @@ use crate::image::{ImageEngine, ImageEngineConfig};
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
-use crate::session::{ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager};
+use crate::runtime::text::OpenTextDocumentEntry;
+use crate::session::{
+    ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager, SessionSnapshot,
+};
 use crate::trash::{
     BatchTransferOutcome, ConflictActionInput, ConflictOperation, RestoreEntryOutcome,
     RestoreOutcome, TransferEntryOutcome, TransferItem, TrashItemId, TrashReason,
@@ -29,6 +34,8 @@ pub struct CoreRuntime {
     transport_settings: PcAccessTransportSettings,
     pending_conflicts: BTreeMap<String, PendingConflict>,
     next_conflict_sequence: u64,
+    open_text_documents: BTreeMap<String, OpenTextDocumentEntry>,
+    next_text_document_sequence: u64,
 }
 
 impl CoreRuntime {
@@ -53,6 +60,8 @@ impl CoreRuntime {
             transport_settings: PcAccessTransportSettings::secure_default(),
             pending_conflicts: BTreeMap::new(),
             next_conflict_sequence: 0,
+            open_text_documents: BTreeMap::new(),
+            next_text_document_sequence: 0,
         }
     }
 
@@ -86,29 +95,65 @@ impl CoreRuntime {
         self.pending_conflicts.len()
     }
 
-    pub fn close_session(&mut self, session_id: &SessionId) -> Result<bool, ZeexError> {
-        let _ = SessionId::new(session_id.as_str())?;
+    pub fn register_pc_session(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<SessionSnapshot, ZeexError> {
+        self.sessions.create_session(session_id, ClientKind::PcWeb)
+    }
+
+    pub fn destroy_session(&mut self, session_id: &SessionId) -> bool {
         self.pending_conflicts
-            .retain(|_, pending| pending.session_id != *session_id);
-        match self.sessions.destroy_session(session_id) {
-            Ok(()) => Ok(true),
-            Err(ZeexError::NotFound { .. }) => Ok(false),
-            Err(error) => Err(error),
+            .retain(|_, conflict| conflict.session_id != *session_id);
+        self.open_text_documents
+            .retain(|_, document| document.session_id != *session_id);
+        self.sessions.destroy_session(session_id).is_ok()
+    }
+
+    pub fn destroy_sessions(&mut self, session_ids: &[SessionId]) -> usize {
+        let mut destroyed = 0;
+        for session_id in session_ids {
+            if self.destroy_session(session_id) {
+                destroyed += 1;
+            }
         }
+        destroyed
     }
 
     pub fn close_sessions_by_kind(&mut self, client_kind: ClientKind) -> usize {
         let targets = self.sessions.list_session_ids_by_kind(client_kind);
-        let mut closed = 0_usize;
-        for session_id in &targets {
-            if self.close_session(session_id).unwrap_or(false) {
-                closed = closed.saturating_add(1);
-            }
-        }
-        closed
+        self.destroy_sessions(&targets)
+    }
+
+    #[must_use]
+    pub fn open_text_document_count(&self) -> usize {
+        self.open_text_documents.len()
+    }
+
+    #[must_use]
+    pub fn open_text_memory_bytes(&self) -> usize {
+        self.open_text_documents
+            .values()
+            .fold(0_usize, |acc, entry| {
+                acc.saturating_add(entry.buffer.memory_bytes())
+            })
+    }
+
+    pub fn close_session(&mut self, session_id: &SessionId) -> Result<(), ZeexError> {
+        self.sessions.destroy_session(session_id)?;
+        self.pending_conflicts
+            .retain(|_, conflict| conflict.session_id != *session_id);
+        self.open_text_documents
+            .retain(|_, document| document.session_id != *session_id);
+        Ok(())
     }
 
     pub fn execute(&mut self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
+        if command.is_phone_pc_management() {
+            return Err(ZeexError::Internal {
+                detail: String::from("PC access session command requires PcAccessServer"),
+            });
+        }
         match command {
             CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {
                 version: crate::contracts::ContractVersion::current(),
@@ -222,22 +267,7 @@ impl CoreRuntime {
             CoreCommand::ResetPcAccessTransport { session_id } => {
                 self.handle_reset_transport(session_id)
             }
-            CoreCommand::GetContractVersion
-            | CoreCommand::OpenTab { .. }
-            | CoreCommand::CloseTab { .. }
-            | CoreCommand::ListDirectory { .. }
-            | CoreCommand::CreateFile { .. }
-            | CoreCommand::CreateDirectory { .. }
-            | CoreCommand::RenameEntry { .. }
-            | CoreCommand::SetClipboard { .. }
-            | CoreCommand::ClearClipboard { .. }
-            | CoreCommand::CopyEntries { .. }
-            | CoreCommand::MoveEntries { .. }
-            | CoreCommand::PasteClipboard { .. }
-            | CoreCommand::MoveToTrash { .. }
-            | CoreCommand::ListTrash { .. } => Err(ZeexError::Internal {
-                detail: String::from("unexpected command routed to secondary dispatcher"),
-            }),
+            text_command => self.execute_text_command(text_command),
         }
     }
 

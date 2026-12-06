@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PcSessionInfo",
+  "type": "object",
+  "properties": {
+    "clientLabel": {
+      "type": "string"
+    },
+    "createdAtUnixSecs": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "lastHeartbeatUnixSecs": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "sessionId": {
+      "$ref": "#/$defs/SessionId"
+    },
+    "transportMode": {
+      "$ref": "#/$defs/TransportSecurityMode"
+    },
+    "wsConnected": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "sessionId",
+    "clientLabel",
+    "transportMode",
+    "createdAtUnixSecs",
+    "lastHeartbeatUnixSecs",
+    "wsConnected"
+  ],
+  "$defs": {
+    "SessionId": {
+      "type": "string"
+    },
+    "TransportSecurityMode": {
+      "type": "string",
+      "enum": [
+        "tls",
+        "http_trusted_network"
+      ]
+    }
+  }
+}

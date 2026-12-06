@@ -2,18 +2,23 @@ use std::io::{self, Read};
 use std::time::UNIX_EPOCH;
 
 use cap_std::fs::Metadata as CapMetadata;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::fs::STREAM_COPY_BUFFER_BYTES;
 
 const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TextRevision {
     pub content_hash: String,
+    #[ts(type = "number")]
     pub size_bytes: u64,
+    #[ts(type = "number | null")]
     pub modified_unix_secs: Option<u64>,
     pub modified_subsec_nanos: Option<u32>,
 }

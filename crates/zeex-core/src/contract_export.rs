@@ -9,8 +9,8 @@ use ts_rs::{Config, TS};
 
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
-    PcAccessTransportSettings, SessionId, StorageEntryKind, TabId, TransportSecurityMode,
-    ZeexError,
+    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionId, StorageEntryKind,
+    TabId, TransportSecurityMode, ZeexError,
 };
 use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
 use crate::image::{
@@ -18,6 +18,10 @@ use crate::image::{
     ImageRotationReport, JpegRotationMode, PreviewRequest, RotationDirection,
 };
 use crate::session::{ClipboardMode, SessionClipboard};
+use crate::text::{
+    ConflictActualState, LineEndingStyle, OpenedTextDocument, ReadOnlyTextDocument,
+    TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow,
+};
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, TransferEntryOutcome,
     TrashItemId, TrashItemMetadata, TrashReason,
@@ -138,12 +142,23 @@ pub fn render_typescript_files() -> Result<BTreeMap<String, String>, ContractExp
     export_ts_type::<ImagePreview>(&config, "ImagePreview.ts", &mut files)?;
     export_ts_type::<ImageChangeEvent>(&config, "ImageChangeEvent.ts", &mut files)?;
     export_ts_type::<ImageRotationReport>(&config, "ImageRotationReport.ts", &mut files)?;
+    export_ts_type::<LineEndingStyle>(&config, "LineEndingStyle.ts", &mut files)?;
+    export_ts_type::<TextRevision>(&config, "TextRevision.ts", &mut files)?;
+    export_ts_type::<ConflictActualState>(&config, "ConflictActualState.ts", &mut files)?;
+    export_ts_type::<TextDocumentSaveMode>(&config, "TextDocumentSaveMode.ts", &mut files)?;
+    export_ts_type::<TextEditorSnapshot>(&config, "TextEditorSnapshot.ts", &mut files)?;
+    export_ts_type::<ReadOnlyTextDocument>(&config, "ReadOnlyTextDocument.ts", &mut files)?;
+    export_ts_type::<TextWindow>(&config, "TextWindow.ts", &mut files)?;
+    export_ts_type::<OpenedTextDocument>(&config, "OpenedTextDocument.ts", &mut files)?;
+    export_ts_type::<TextSaveReport>(&config, "TextSaveReport.ts", &mut files)?;
     export_ts_type::<TransportSecurityMode>(&config, "TransportSecurityMode.ts", &mut files)?;
     export_ts_type::<PcAccessTransportSettings>(
         &config,
         "PcAccessTransportSettings.ts",
         &mut files,
     )?;
+    export_ts_type::<PcPairingCodeSnapshot>(&config, "PcPairingCodeSnapshot.ts", &mut files)?;
+    export_ts_type::<PcSessionInfo>(&config, "PcSessionInfo.ts", &mut files)?;
     export_ts_type::<ContextAction>(&config, "ContextAction.ts", &mut files)?;
     export_ts_type::<ZeexError>(&config, "ZeexError.ts", &mut files)?;
     export_ts_type::<CoreCommand>(&config, "CoreCommand.ts", &mut files)?;
@@ -194,11 +209,25 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<ImagePreview>("image-preview.schema.json", &mut files)?;
     export_json_schema::<ImageChangeEvent>("image-change-event.schema.json", &mut files)?;
     export_json_schema::<ImageRotationReport>("image-rotation-report.schema.json", &mut files)?;
+    export_json_schema::<LineEndingStyle>("line-ending-style.schema.json", &mut files)?;
+    export_json_schema::<TextRevision>("text-revision.schema.json", &mut files)?;
+    export_json_schema::<ConflictActualState>("conflict-actual-state.schema.json", &mut files)?;
+    export_json_schema::<TextDocumentSaveMode>("text-document-save-mode.schema.json", &mut files)?;
+    export_json_schema::<TextEditorSnapshot>("text-editor-snapshot.schema.json", &mut files)?;
+    export_json_schema::<ReadOnlyTextDocument>("read-only-text-document.schema.json", &mut files)?;
+    export_json_schema::<TextWindow>("text-window.schema.json", &mut files)?;
+    export_json_schema::<OpenedTextDocument>("opened-text-document.schema.json", &mut files)?;
+    export_json_schema::<TextSaveReport>("text-save-report.schema.json", &mut files)?;
     export_json_schema::<TransportSecurityMode>("transport-security-mode.schema.json", &mut files)?;
     export_json_schema::<PcAccessTransportSettings>(
         "pc-access-transport-settings.schema.json",
         &mut files,
     )?;
+    export_json_schema::<PcPairingCodeSnapshot>(
+        "pc-pairing-code-snapshot.schema.json",
+        &mut files,
+    )?;
+    export_json_schema::<PcSessionInfo>("pc-session-info.schema.json", &mut files)?;
     export_json_schema::<ContextAction>("context-action.schema.json", &mut files)?;
     export_json_schema::<ZeexError>("zeex-error.schema.json", &mut files)?;
     export_json_schema::<CoreCommand>("core-command.schema.json", &mut files)?;

@@ -327,6 +327,9 @@ val rustNativeInputs =
         fileTree(rustWorkspaceRoot.dir("crates/zeex-core")) {
             include("Cargo.toml", "uniffi.toml", "src/**")
         },
+        fileTree(rustWorkspaceRoot.dir("crates/zeex-server")) {
+            include("Cargo.toml", "src/**")
+        },
         fileTree(rustWorkspaceRoot.dir("crates/zeex-uniffi")) {
             include("Cargo.toml", "uniffi.toml", "src/**")
         },

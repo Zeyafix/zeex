@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 bytes = { workspace = true }
 clap = { workspace = true }
+futures-util = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
@@ -19,6 +20,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
 zeex-core = { workspace = true }
 zeex-server = { workspace = true }
 

@@ -1404,6 +1404,89 @@ public object FfiConverterTypePcAccessTransportSettings: FfiConverterRustBuffer<
     }
 }
 
+data class PcPairingCodeSnapshot (
+    var `code`: kotlin.String
+    ,
+    var `createdAtUnixSecs`: kotlin.ULong
+    ,
+    var `expiresAtUnixSecs`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypePcPairingCodeSnapshot: FfiConverterRustBuffer<PcPairingCodeSnapshot> {
+    override fun read(buf: ByteBuffer): PcPairingCodeSnapshot {
+        return PcPairingCodeSnapshot(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PcPairingCodeSnapshot) = (
+            FfiConverterString.allocationSize(value.`code`) +
+            FfiConverterULong.allocationSize(value.`createdAtUnixSecs`) +
+            FfiConverterULong.allocationSize(value.`expiresAtUnixSecs`)
+    )
+
+    override fun write(value: PcPairingCodeSnapshot, buf: ByteBuffer) {
+            FfiConverterString.write(value.`code`, buf)
+            FfiConverterULong.write(value.`createdAtUnixSecs`, buf)
+            FfiConverterULong.write(value.`expiresAtUnixSecs`, buf)
+    }
+}
+
+data class PcSessionInfo (
+    var `sessionId`: SessionId
+    ,
+    var `clientLabel`: kotlin.String
+    ,
+    var `transportMode`: TransportSecurityMode
+    ,
+    var `createdAtUnixSecs`: kotlin.ULong
+    ,
+    var `lastHeartbeatUnixSecs`: kotlin.ULong
+    ,
+    var `wsConnected`: kotlin.Boolean
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypePcSessionInfo: FfiConverterRustBuffer<PcSessionInfo> {
+    override fun read(buf: ByteBuffer): PcSessionInfo {
+        return PcSessionInfo(
+            FfiConverterTypeSessionId.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeTransportSecurityMode.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PcSessionInfo) = (
+            FfiConverterTypeSessionId.allocationSize(value.`sessionId`) +
+            FfiConverterString.allocationSize(value.`clientLabel`) +
+            FfiConverterTypeTransportSecurityMode.allocationSize(value.`transportMode`) +
+            FfiConverterULong.allocationSize(value.`createdAtUnixSecs`) +
+            FfiConverterULong.allocationSize(value.`lastHeartbeatUnixSecs`) +
+            FfiConverterBoolean.allocationSize(value.`wsConnected`)
+    )
+
+    override fun write(value: PcSessionInfo, buf: ByteBuffer) {
+            FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+            FfiConverterString.write(value.`clientLabel`, buf)
+            FfiConverterTypeTransportSecurityMode.write(value.`transportMode`, buf)
+            FfiConverterULong.write(value.`createdAtUnixSecs`, buf)
+            FfiConverterULong.write(value.`lastHeartbeatUnixSecs`, buf)
+            FfiConverterBoolean.write(value.`wsConnected`, buf)
+    }
+}
+
 data class PreviewRequest (
     var `maxWidth`: kotlin.UInt
     ,
@@ -1430,6 +1513,65 @@ public object FfiConverterTypePreviewRequest: FfiConverterRustBuffer<PreviewRequ
     override fun write(value: PreviewRequest, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`maxWidth`, buf)
             FfiConverterUInt.write(value.`maxHeight`, buf)
+    }
+}
+
+data class ReadOnlyTextDocument (
+    var `relativePath`: kotlin.String
+    ,
+    var `sizeBytes`: kotlin.ULong
+    ,
+    var `maxEditableBytes`: kotlin.ULong
+    ,
+    var `lineEnding`: LineEndingStyle
+    ,
+    var `hasUtf8Bom`: kotlin.Boolean
+    ,
+    var `readonly`: kotlin.Boolean
+    ,
+    var `modifiedUnixSecs`: kotlin.ULong?
+    ,
+    var `modifiedSubsecNanos`: kotlin.UInt?
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeReadOnlyTextDocument: FfiConverterRustBuffer<ReadOnlyTextDocument> {
+    override fun read(buf: ByteBuffer): ReadOnlyTextDocument {
+        return ReadOnlyTextDocument(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeLineEndingStyle.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ReadOnlyTextDocument) = (
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterULong.allocationSize(value.`sizeBytes`) +
+            FfiConverterULong.allocationSize(value.`maxEditableBytes`) +
+            FfiConverterTypeLineEndingStyle.allocationSize(value.`lineEnding`) +
+            FfiConverterBoolean.allocationSize(value.`hasUtf8Bom`) +
+            FfiConverterBoolean.allocationSize(value.`readonly`) +
+            FfiConverterOptionalULong.allocationSize(value.`modifiedUnixSecs`) +
+            FfiConverterOptionalUInt.allocationSize(value.`modifiedSubsecNanos`)
+    )
+
+    override fun write(value: ReadOnlyTextDocument, buf: ByteBuffer) {
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterULong.write(value.`sizeBytes`, buf)
+            FfiConverterULong.write(value.`maxEditableBytes`, buf)
+            FfiConverterTypeLineEndingStyle.write(value.`lineEnding`, buf)
+            FfiConverterBoolean.write(value.`hasUtf8Bom`, buf)
+            FfiConverterBoolean.write(value.`readonly`, buf)
+            FfiConverterOptionalULong.write(value.`modifiedUnixSecs`, buf)
+            FfiConverterOptionalUInt.write(value.`modifiedSubsecNanos`, buf)
     }
 }
 
@@ -1511,6 +1653,222 @@ public object FfiConverterTypeStorageEntryMetadata: FfiConverterRustBuffer<Stora
     }
 }
 
+data class TextEditorSnapshot (
+    var `relativePath`: kotlin.String
+    ,
+    var `content`: kotlin.String
+    ,
+    var `lineEnding`: LineEndingStyle
+    ,
+    var `hasUtf8Bom`: kotlin.Boolean
+    ,
+    var `revision`: TextRevision
+    ,
+    var `isDirty`: kotlin.Boolean
+    ,
+    var `canUndo`: kotlin.Boolean
+    ,
+    var `canRedo`: kotlin.Boolean
+    ,
+    var `undoDepth`: kotlin.ULong
+    ,
+    var `redoDepth`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeTextEditorSnapshot: FfiConverterRustBuffer<TextEditorSnapshot> {
+    override fun read(buf: ByteBuffer): TextEditorSnapshot {
+        return TextEditorSnapshot(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeLineEndingStyle.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeTextRevision.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TextEditorSnapshot) = (
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterString.allocationSize(value.`content`) +
+            FfiConverterTypeLineEndingStyle.allocationSize(value.`lineEnding`) +
+            FfiConverterBoolean.allocationSize(value.`hasUtf8Bom`) +
+            FfiConverterTypeTextRevision.allocationSize(value.`revision`) +
+            FfiConverterBoolean.allocationSize(value.`isDirty`) +
+            FfiConverterBoolean.allocationSize(value.`canUndo`) +
+            FfiConverterBoolean.allocationSize(value.`canRedo`) +
+            FfiConverterULong.allocationSize(value.`undoDepth`) +
+            FfiConverterULong.allocationSize(value.`redoDepth`)
+    )
+
+    override fun write(value: TextEditorSnapshot, buf: ByteBuffer) {
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterString.write(value.`content`, buf)
+            FfiConverterTypeLineEndingStyle.write(value.`lineEnding`, buf)
+            FfiConverterBoolean.write(value.`hasUtf8Bom`, buf)
+            FfiConverterTypeTextRevision.write(value.`revision`, buf)
+            FfiConverterBoolean.write(value.`isDirty`, buf)
+            FfiConverterBoolean.write(value.`canUndo`, buf)
+            FfiConverterBoolean.write(value.`canRedo`, buf)
+            FfiConverterULong.write(value.`undoDepth`, buf)
+            FfiConverterULong.write(value.`redoDepth`, buf)
+    }
+}
+
+data class TextRevision (
+    var `contentHash`: kotlin.String
+    ,
+    var `sizeBytes`: kotlin.ULong
+    ,
+    var `modifiedUnixSecs`: kotlin.ULong?
+    ,
+    var `modifiedSubsecNanos`: kotlin.UInt?
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeTextRevision: FfiConverterRustBuffer<TextRevision> {
+    override fun read(buf: ByteBuffer): TextRevision {
+        return TextRevision(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TextRevision) = (
+            FfiConverterString.allocationSize(value.`contentHash`) +
+            FfiConverterULong.allocationSize(value.`sizeBytes`) +
+            FfiConverterOptionalULong.allocationSize(value.`modifiedUnixSecs`) +
+            FfiConverterOptionalUInt.allocationSize(value.`modifiedSubsecNanos`)
+    )
+
+    override fun write(value: TextRevision, buf: ByteBuffer) {
+            FfiConverterString.write(value.`contentHash`, buf)
+            FfiConverterULong.write(value.`sizeBytes`, buf)
+            FfiConverterOptionalULong.write(value.`modifiedUnixSecs`, buf)
+            FfiConverterOptionalUInt.write(value.`modifiedSubsecNanos`, buf)
+    }
+}
+
+data class TextSaveReport (
+    var `relativePath`: kotlin.String
+    ,
+    var `bytesWritten`: kotlin.ULong
+    ,
+    var `lineEnding`: LineEndingStyle
+    ,
+    var `hasUtf8Bom`: kotlin.Boolean
+    ,
+    var `revision`: TextRevision
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeTextSaveReport: FfiConverterRustBuffer<TextSaveReport> {
+    override fun read(buf: ByteBuffer): TextSaveReport {
+        return TextSaveReport(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeLineEndingStyle.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeTextRevision.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TextSaveReport) = (
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterULong.allocationSize(value.`bytesWritten`) +
+            FfiConverterTypeLineEndingStyle.allocationSize(value.`lineEnding`) +
+            FfiConverterBoolean.allocationSize(value.`hasUtf8Bom`) +
+            FfiConverterTypeTextRevision.allocationSize(value.`revision`)
+    )
+
+    override fun write(value: TextSaveReport, buf: ByteBuffer) {
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterULong.write(value.`bytesWritten`, buf)
+            FfiConverterTypeLineEndingStyle.write(value.`lineEnding`, buf)
+            FfiConverterBoolean.write(value.`hasUtf8Bom`, buf)
+            FfiConverterTypeTextRevision.write(value.`revision`, buf)
+    }
+}
+
+data class TextWindow (
+    var `relativePath`: kotlin.String
+    ,
+    var `content`: kotlin.String
+    ,
+    var `byteOffset`: kotlin.ULong
+    ,
+    var `nextByteOffset`: kotlin.ULong
+    ,
+    var `bytesConsumed`: kotlin.ULong
+    ,
+    var `totalBytes`: kotlin.ULong
+    ,
+    var `hasMore`: kotlin.Boolean
+    ,
+    var `hasUtf8Bom`: kotlin.Boolean
+    ,
+    var `lineEnding`: LineEndingStyle
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeTextWindow: FfiConverterRustBuffer<TextWindow> {
+    override fun read(buf: ByteBuffer): TextWindow {
+        return TextWindow(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeLineEndingStyle.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TextWindow) = (
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterString.allocationSize(value.`content`) +
+            FfiConverterULong.allocationSize(value.`byteOffset`) +
+            FfiConverterULong.allocationSize(value.`nextByteOffset`) +
+            FfiConverterULong.allocationSize(value.`bytesConsumed`) +
+            FfiConverterULong.allocationSize(value.`totalBytes`) +
+            FfiConverterBoolean.allocationSize(value.`hasMore`) +
+            FfiConverterBoolean.allocationSize(value.`hasUtf8Bom`) +
+            FfiConverterTypeLineEndingStyle.allocationSize(value.`lineEnding`)
+    )
+
+    override fun write(value: TextWindow, buf: ByteBuffer) {
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterString.write(value.`content`, buf)
+            FfiConverterULong.write(value.`byteOffset`, buf)
+            FfiConverterULong.write(value.`nextByteOffset`, buf)
+            FfiConverterULong.write(value.`bytesConsumed`, buf)
+            FfiConverterULong.write(value.`totalBytes`, buf)
+            FfiConverterBoolean.write(value.`hasMore`, buf)
+            FfiConverterBoolean.write(value.`hasUtf8Bom`, buf)
+            FfiConverterTypeLineEndingStyle.write(value.`lineEnding`, buf)
+    }
+}
+
 data class TrashItemMetadata (
     var `id`: TrashItemId
     ,
@@ -1584,6 +1942,94 @@ public object FfiConverterTypeClipboardMode: FfiConverterRustBuffer<ClipboardMod
 
     override fun write(value: ClipboardMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+sealed class ConflictActualState {
+
+    object Deleted : ConflictActualState()
+
+    data class Modified(
+        val `revision`: com.zeex.core.uniffi.contracts.TextRevision) : ConflictActualState()
+
+    {
+
+        companion object
+    }
+
+    data class ModifiedTooLarge(
+        val `sizeBytes`: kotlin.ULong,
+        val `modifiedUnixSecs`: kotlin.ULong?,
+        val `modifiedSubsecNanos`: kotlin.UInt?) : ConflictActualState()
+
+    {
+
+        companion object
+    }
+
+    companion object
+}
+
+public object FfiConverterTypeConflictActualState : FfiConverterRustBuffer<ConflictActualState>{
+    override fun read(buf: ByteBuffer): ConflictActualState {
+        return when(buf.getInt()) {
+            1 -> ConflictActualState.Deleted
+            2 -> ConflictActualState.Modified(
+                FfiConverterTypeTextRevision.read(buf),
+                )
+            3 -> ConflictActualState.ModifiedTooLarge(
+                FfiConverterULong.read(buf),
+                FfiConverterOptionalULong.read(buf),
+                FfiConverterOptionalUInt.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: ConflictActualState): ULong = when(value) {
+        is ConflictActualState.Deleted -> {
+
+            (
+                4UL
+            )
+        }
+        is ConflictActualState.Modified -> {
+
+            (
+                4UL
+                + FfiConverterTypeTextRevision.allocationSize(value.`revision`)
+            )
+        }
+        is ConflictActualState.ModifiedTooLarge -> {
+
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`sizeBytes`)
+                + FfiConverterOptionalULong.allocationSize(value.`modifiedUnixSecs`)
+                + FfiConverterOptionalUInt.allocationSize(value.`modifiedSubsecNanos`)
+            )
+        }
+    }
+
+    override fun write(value: ConflictActualState, buf: ByteBuffer) {
+        when(value) {
+            is ConflictActualState.Deleted -> {
+                buf.putInt(1)
+                Unit
+            }
+            is ConflictActualState.Modified -> {
+                buf.putInt(2)
+                FfiConverterTypeTextRevision.write(value.`revision`, buf)
+                Unit
+            }
+            is ConflictActualState.ModifiedTooLarge -> {
+                buf.putInt(3)
+                FfiConverterULong.write(value.`sizeBytes`, buf)
+                FfiConverterOptionalULong.write(value.`modifiedUnixSecs`, buf)
+                FfiConverterOptionalUInt.write(value.`modifiedSubsecNanos`, buf)
+                Unit
+            }
+        }.let {  }
     }
 }
 
@@ -1867,6 +2313,75 @@ sealed class CoreCommand {
         companion object
     }
 
+    data class OpenTextDocument(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `path`: kotlin.String,
+        val `maxEditableBytes`: kotlin.ULong?,
+        val `windowBytes`: kotlin.ULong?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class ReadTextWindow(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `path`: kotlin.String,
+        val `offsetBytes`: kotlin.ULong,
+        val `maxBytes`: kotlin.ULong?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class UpdateTextDocument(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String,
+        val `content`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class UndoTextDocument(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RedoTextDocument(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class SaveTextDocument(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String,
+        val `mode`: com.zeex.core.uniffi.contracts.TextDocumentSaveMode) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class CloseTextDocument(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
     data class UpdatePcAccessTransport(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
         val `settings`: com.zeex.core.uniffi.contracts.PcAccessTransportSettings) : CoreCommand()
@@ -1877,6 +2392,59 @@ sealed class CoreCommand {
     }
 
     data class ResetPcAccessTransport(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class IssuePcPairingCode(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class ApprovePcQrPairing(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String,
+        val `verificationNonce`: kotlin.String,
+        val `clientLabel`: kotlin.String?) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RejectPcQrPairing(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class ListPcSessions(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RevokePcSession(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `targetSessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RevokeAllPcSessions(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
 
     {
@@ -1984,11 +2552,68 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterString.read(buf),
                 FfiConverterTypeRotationDirection.read(buf),
                 )
-            23 -> CoreCommand.UpdatePcAccessTransport(
+            23 -> CoreCommand.OpenTextDocument(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalULong.read(buf),
+                FfiConverterOptionalULong.read(buf),
+                )
+            24 -> CoreCommand.ReadTextWindow(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterOptionalULong.read(buf),
+                )
+            25 -> CoreCommand.UpdateTextDocument(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            26 -> CoreCommand.UndoTextDocument(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            27 -> CoreCommand.RedoTextDocument(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            28 -> CoreCommand.SaveTextDocument(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeTextDocumentSaveMode.read(buf),
+                )
+            29 -> CoreCommand.CloseTextDocument(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            30 -> CoreCommand.UpdatePcAccessTransport(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypePcAccessTransportSettings.read(buf),
                 )
-            24 -> CoreCommand.ResetPcAccessTransport(
+            31 -> CoreCommand.ResetPcAccessTransport(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            32 -> CoreCommand.IssuePcPairingCode(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            33 -> CoreCommand.ApprovePcQrPairing(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                )
+            34 -> CoreCommand.RejectPcQrPairing(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            35 -> CoreCommand.ListPcSessions(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            36 -> CoreCommand.RevokePcSession(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeSessionId.read(buf),
+                )
+            37 -> CoreCommand.RevokeAllPcSessions(
                 FfiConverterTypeSessionId.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -2179,6 +2804,68 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 + FfiConverterTypeRotationDirection.allocationSize(value.`direction`)
             )
         }
+        is CoreCommand.OpenTextDocument -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterOptionalULong.allocationSize(value.`maxEditableBytes`)
+                + FfiConverterOptionalULong.allocationSize(value.`windowBytes`)
+            )
+        }
+        is CoreCommand.ReadTextWindow -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterULong.allocationSize(value.`offsetBytes`)
+                + FfiConverterOptionalULong.allocationSize(value.`maxBytes`)
+            )
+        }
+        is CoreCommand.UpdateTextDocument -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+                + FfiConverterString.allocationSize(value.`content`)
+            )
+        }
+        is CoreCommand.UndoTextDocument -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+            )
+        }
+        is CoreCommand.RedoTextDocument -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+            )
+        }
+        is CoreCommand.SaveTextDocument -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+                + FfiConverterTypeTextDocumentSaveMode.allocationSize(value.`mode`)
+            )
+        }
+        is CoreCommand.CloseTextDocument -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+            )
+        }
         is CoreCommand.UpdatePcAccessTransport -> {
 
             (
@@ -2188,6 +2875,53 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
             )
         }
         is CoreCommand.ResetPcAccessTransport -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
+        is CoreCommand.IssuePcPairingCode -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
+        is CoreCommand.ApprovePcQrPairing -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+                + FfiConverterString.allocationSize(value.`verificationNonce`)
+                + FfiConverterOptionalString.allocationSize(value.`clientLabel`)
+            )
+        }
+        is CoreCommand.RejectPcQrPairing -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+            )
+        }
+        is CoreCommand.ListPcSessions -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
+        is CoreCommand.RevokePcSession -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeSessionId.allocationSize(value.`targetSessionId`)
+            )
+        }
+        is CoreCommand.RevokeAllPcSessions -> {
 
             (
                 4UL
@@ -2337,14 +3071,97 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterTypeRotationDirection.write(value.`direction`, buf)
                 Unit
             }
-            is CoreCommand.UpdatePcAccessTransport -> {
+            is CoreCommand.OpenTextDocument -> {
                 buf.putInt(23)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterOptionalULong.write(value.`maxEditableBytes`, buf)
+                FfiConverterOptionalULong.write(value.`windowBytes`, buf)
+                Unit
+            }
+            is CoreCommand.ReadTextWindow -> {
+                buf.putInt(24)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterULong.write(value.`offsetBytes`, buf)
+                FfiConverterOptionalULong.write(value.`maxBytes`, buf)
+                Unit
+            }
+            is CoreCommand.UpdateTextDocument -> {
+                buf.putInt(25)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                FfiConverterString.write(value.`content`, buf)
+                Unit
+            }
+            is CoreCommand.UndoTextDocument -> {
+                buf.putInt(26)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                Unit
+            }
+            is CoreCommand.RedoTextDocument -> {
+                buf.putInt(27)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                Unit
+            }
+            is CoreCommand.SaveTextDocument -> {
+                buf.putInt(28)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                FfiConverterTypeTextDocumentSaveMode.write(value.`mode`, buf)
+                Unit
+            }
+            is CoreCommand.CloseTextDocument -> {
+                buf.putInt(29)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                Unit
+            }
+            is CoreCommand.UpdatePcAccessTransport -> {
+                buf.putInt(30)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypePcAccessTransportSettings.write(value.`settings`, buf)
                 Unit
             }
             is CoreCommand.ResetPcAccessTransport -> {
-                buf.putInt(24)
+                buf.putInt(31)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.IssuePcPairingCode -> {
+                buf.putInt(32)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.ApprovePcQrPairing -> {
+                buf.putInt(33)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                FfiConverterString.write(value.`verificationNonce`, buf)
+                FfiConverterOptionalString.write(value.`clientLabel`, buf)
+                Unit
+            }
+            is CoreCommand.RejectPcQrPairing -> {
+                buf.putInt(34)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                Unit
+            }
+            is CoreCommand.ListPcSessions -> {
+                buf.putInt(35)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.RevokePcSession -> {
+                buf.putInt(36)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeSessionId.write(value.`targetSessionId`, buf)
+                Unit
+            }
+            is CoreCommand.RevokeAllPcSessions -> {
+                buf.putInt(37)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 Unit
             }
@@ -2530,6 +3347,66 @@ sealed class CoreEvent {
         companion object
     }
 
+    data class TextDocumentOpened(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `outcome`: com.zeex.core.uniffi.contracts.OpenedTextDocument) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TextWindowRead(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `window`: com.zeex.core.uniffi.contracts.TextWindow) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TextDocumentUpdated(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String,
+        val `snapshot`: com.zeex.core.uniffi.contracts.TextEditorSnapshot) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TextDocumentSaved(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String,
+        val `report`: com.zeex.core.uniffi.contracts.TextSaveReport,
+        val `snapshot`: com.zeex.core.uniffi.contracts.TextEditorSnapshot) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TextDocumentExternalConflict(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String,
+        val `relativePath`: kotlin.String,
+        val `expectedRevision`: com.zeex.core.uniffi.contracts.TextRevision,
+        val `actualState`: com.zeex.core.uniffi.contracts.ConflictActualState) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TextDocumentClosed(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `documentId`: kotlin.String) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
     data class PcAccessTransportUpdated(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
         val `settings`: com.zeex.core.uniffi.contracts.PcAccessTransportSettings) : CoreEvent()
@@ -2542,6 +3419,63 @@ sealed class CoreEvent {
     data class CommandFailed(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId?,
         val `error`: com.zeex.core.uniffi.contracts.ZeexException) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcPairingCodeIssued(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `pairingCode`: com.zeex.core.uniffi.contracts.PcPairingCodeSnapshot) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcQrPairingApproved(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String,
+        val `clientLabel`: kotlin.String,
+        val `transportMode`: com.zeex.core.uniffi.contracts.TransportSecurityMode) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcQrPairingRejected(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `challengeId`: kotlin.String) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcSessionsListed(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `sessions`: List<com.zeex.core.uniffi.contracts.PcSessionInfo>) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class PcSessionRevoked(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `targetSessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `revoked`: kotlin.Boolean) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class AllPcSessionsRevoked(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `revokedSessionIds`: List<com.zeex.core.uniffi.contracts.SessionId>) : CoreEvent()
 
     {
 
@@ -2640,13 +3574,70 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypeImageRotationReport.read(buf),
                 )
-            19 -> CoreEvent.PcAccessTransportUpdated(
+            19 -> CoreEvent.TextDocumentOpened(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeOpenedTextDocument.read(buf),
+                )
+            20 -> CoreEvent.TextWindowRead(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeTextWindow.read(buf),
+                )
+            21 -> CoreEvent.TextDocumentUpdated(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeTextEditorSnapshot.read(buf),
+                )
+            22 -> CoreEvent.TextDocumentSaved(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeTextSaveReport.read(buf),
+                FfiConverterTypeTextEditorSnapshot.read(buf),
+                )
+            23 -> CoreEvent.TextDocumentExternalConflict(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeTextRevision.read(buf),
+                FfiConverterTypeConflictActualState.read(buf),
+                )
+            24 -> CoreEvent.TextDocumentClosed(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            25 -> CoreEvent.PcAccessTransportUpdated(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypePcAccessTransportSettings.read(buf),
                 )
-            20 -> CoreEvent.CommandFailed(
+            26 -> CoreEvent.CommandFailed(
                 FfiConverterOptionalTypeSessionId.read(buf),
                 FfiConverterTypeZeexError.read(buf),
+                )
+            27 -> CoreEvent.PcPairingCodeIssued(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypePcPairingCodeSnapshot.read(buf),
+                )
+            28 -> CoreEvent.PcQrPairingApproved(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeTransportSecurityMode.read(buf),
+                )
+            29 -> CoreEvent.PcQrPairingRejected(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            30 -> CoreEvent.PcSessionsListed(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypePcSessionInfo.read(buf),
+                )
+            31 -> CoreEvent.PcSessionRevoked(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            32 -> CoreEvent.AllPcSessionsRevoked(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypeSessionId.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -2811,6 +3802,60 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterTypeImageRotationReport.allocationSize(value.`report`)
             )
         }
+        is CoreEvent.TextDocumentOpened -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeOpenedTextDocument.allocationSize(value.`outcome`)
+            )
+        }
+        is CoreEvent.TextWindowRead -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeTextWindow.allocationSize(value.`window`)
+            )
+        }
+        is CoreEvent.TextDocumentUpdated -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+                + FfiConverterTypeTextEditorSnapshot.allocationSize(value.`snapshot`)
+            )
+        }
+        is CoreEvent.TextDocumentSaved -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+                + FfiConverterTypeTextSaveReport.allocationSize(value.`report`)
+                + FfiConverterTypeTextEditorSnapshot.allocationSize(value.`snapshot`)
+            )
+        }
+        is CoreEvent.TextDocumentExternalConflict -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+                + FfiConverterString.allocationSize(value.`relativePath`)
+                + FfiConverterTypeTextRevision.allocationSize(value.`expectedRevision`)
+                + FfiConverterTypeConflictActualState.allocationSize(value.`actualState`)
+            )
+        }
+        is CoreEvent.TextDocumentClosed -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`documentId`)
+            )
+        }
         is CoreEvent.PcAccessTransportUpdated -> {
 
             (
@@ -2825,6 +3870,57 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 4UL
                 + FfiConverterOptionalTypeSessionId.allocationSize(value.`sessionId`)
                 + FfiConverterTypeZeexError.allocationSize(value.`error`)
+            )
+        }
+        is CoreEvent.PcPairingCodeIssued -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypePcPairingCodeSnapshot.allocationSize(value.`pairingCode`)
+            )
+        }
+        is CoreEvent.PcQrPairingApproved -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+                + FfiConverterString.allocationSize(value.`clientLabel`)
+                + FfiConverterTypeTransportSecurityMode.allocationSize(value.`transportMode`)
+            )
+        }
+        is CoreEvent.PcQrPairingRejected -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`challengeId`)
+            )
+        }
+        is CoreEvent.PcSessionsListed -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypePcSessionInfo.allocationSize(value.`sessions`)
+            )
+        }
+        is CoreEvent.PcSessionRevoked -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeSessionId.allocationSize(value.`targetSessionId`)
+                + FfiConverterBoolean.allocationSize(value.`revoked`)
+            )
+        }
+        is CoreEvent.AllPcSessionsRevoked -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypeSessionId.allocationSize(value.`revokedSessionIds`)
             )
         }
     }
@@ -2953,16 +4049,97 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterTypeImageRotationReport.write(value.`report`, buf)
                 Unit
             }
-            is CoreEvent.PcAccessTransportUpdated -> {
+            is CoreEvent.TextDocumentOpened -> {
                 buf.putInt(19)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeOpenedTextDocument.write(value.`outcome`, buf)
+                Unit
+            }
+            is CoreEvent.TextWindowRead -> {
+                buf.putInt(20)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeTextWindow.write(value.`window`, buf)
+                Unit
+            }
+            is CoreEvent.TextDocumentUpdated -> {
+                buf.putInt(21)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                FfiConverterTypeTextEditorSnapshot.write(value.`snapshot`, buf)
+                Unit
+            }
+            is CoreEvent.TextDocumentSaved -> {
+                buf.putInt(22)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                FfiConverterTypeTextSaveReport.write(value.`report`, buf)
+                FfiConverterTypeTextEditorSnapshot.write(value.`snapshot`, buf)
+                Unit
+            }
+            is CoreEvent.TextDocumentExternalConflict -> {
+                buf.putInt(23)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                FfiConverterString.write(value.`relativePath`, buf)
+                FfiConverterTypeTextRevision.write(value.`expectedRevision`, buf)
+                FfiConverterTypeConflictActualState.write(value.`actualState`, buf)
+                Unit
+            }
+            is CoreEvent.TextDocumentClosed -> {
+                buf.putInt(24)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`documentId`, buf)
+                Unit
+            }
+            is CoreEvent.PcAccessTransportUpdated -> {
+                buf.putInt(25)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypePcAccessTransportSettings.write(value.`settings`, buf)
                 Unit
             }
             is CoreEvent.CommandFailed -> {
-                buf.putInt(20)
+                buf.putInt(26)
                 FfiConverterOptionalTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypeZeexError.write(value.`error`, buf)
+                Unit
+            }
+            is CoreEvent.PcPairingCodeIssued -> {
+                buf.putInt(27)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypePcPairingCodeSnapshot.write(value.`pairingCode`, buf)
+                Unit
+            }
+            is CoreEvent.PcQrPairingApproved -> {
+                buf.putInt(28)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                FfiConverterString.write(value.`clientLabel`, buf)
+                FfiConverterTypeTransportSecurityMode.write(value.`transportMode`, buf)
+                Unit
+            }
+            is CoreEvent.PcQrPairingRejected -> {
+                buf.putInt(29)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`challengeId`, buf)
+                Unit
+            }
+            is CoreEvent.PcSessionsListed -> {
+                buf.putInt(30)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypePcSessionInfo.write(value.`sessions`, buf)
+                Unit
+            }
+            is CoreEvent.PcSessionRevoked -> {
+                buf.putInt(31)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeSessionId.write(value.`targetSessionId`, buf)
+                FfiConverterBoolean.write(value.`revoked`, buf)
+                Unit
+            }
+            is CoreEvent.AllPcSessionsRevoked -> {
+                buf.putInt(32)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypeSessionId.write(value.`revokedSessionIds`, buf)
                 Unit
             }
         }.let {  }
@@ -3038,6 +4215,104 @@ public object FfiConverterTypeJpegRotationMode: FfiConverterRustBuffer<JpegRotat
 
     override fun write(value: JpegRotationMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class LineEndingStyle {
+
+    LF,
+    CRLF,
+    NONE;
+
+    companion object
+}
+
+public object FfiConverterTypeLineEndingStyle: FfiConverterRustBuffer<LineEndingStyle> {
+    override fun read(buf: ByteBuffer) = try {
+        LineEndingStyle.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: LineEndingStyle) = 4UL
+
+    override fun write(value: LineEndingStyle, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+sealed class OpenedTextDocument {
+
+    data class Editable(
+        val `documentId`: kotlin.String,
+        val `snapshot`: com.zeex.core.uniffi.contracts.TextEditorSnapshot) : OpenedTextDocument()
+
+    {
+
+        companion object
+    }
+
+    data class ReadOnlyTooLarge(
+        val `document`: com.zeex.core.uniffi.contracts.ReadOnlyTextDocument,
+        val `initialWindow`: com.zeex.core.uniffi.contracts.TextWindow) : OpenedTextDocument()
+
+    {
+
+        companion object
+    }
+
+    companion object
+}
+
+public object FfiConverterTypeOpenedTextDocument : FfiConverterRustBuffer<OpenedTextDocument>{
+    override fun read(buf: ByteBuffer): OpenedTextDocument {
+        return when(buf.getInt()) {
+            1 -> OpenedTextDocument.Editable(
+                FfiConverterString.read(buf),
+                FfiConverterTypeTextEditorSnapshot.read(buf),
+                )
+            2 -> OpenedTextDocument.ReadOnlyTooLarge(
+                FfiConverterTypeReadOnlyTextDocument.read(buf),
+                FfiConverterTypeTextWindow.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: OpenedTextDocument): ULong = when(value) {
+        is OpenedTextDocument.Editable -> {
+
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`documentId`)
+                + FfiConverterTypeTextEditorSnapshot.allocationSize(value.`snapshot`)
+            )
+        }
+        is OpenedTextDocument.ReadOnlyTooLarge -> {
+
+            (
+                4UL
+                + FfiConverterTypeReadOnlyTextDocument.allocationSize(value.`document`)
+                + FfiConverterTypeTextWindow.allocationSize(value.`initialWindow`)
+            )
+        }
+    }
+
+    override fun write(value: OpenedTextDocument, buf: ByteBuffer) {
+        when(value) {
+            is OpenedTextDocument.Editable -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`documentId`, buf)
+                FfiConverterTypeTextEditorSnapshot.write(value.`snapshot`, buf)
+                Unit
+            }
+            is OpenedTextDocument.ReadOnlyTooLarge -> {
+                buf.putInt(2)
+                FfiConverterTypeReadOnlyTextDocument.write(value.`document`, buf)
+                FfiConverterTypeTextWindow.write(value.`initialWindow`, buf)
+                Unit
+            }
+        }.let {  }
     }
 }
 
@@ -3271,6 +4546,28 @@ public object FfiConverterTypeStorageEntryKind: FfiConverterRustBuffer<StorageEn
     override fun allocationSize(value: StorageEntryKind) = 4UL
 
     override fun write(value: StorageEntryKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class TextDocumentSaveMode {
+
+    STRICT_REVISION,
+    FORCE_OVERWRITE;
+
+    companion object
+}
+
+public object FfiConverterTypeTextDocumentSaveMode: FfiConverterRustBuffer<TextDocumentSaveMode> {
+    override fun read(buf: ByteBuffer) = try {
+        TextDocumentSaveMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: TextDocumentSaveMode) = 4UL
+
+    override fun write(value: TextDocumentSaveMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -3527,6 +4824,56 @@ sealed class ZeexException: kotlin.Exception() {
             get() = "path=${ `path` }, requiredBytes=${ `requiredBytes` }, limitBytes=${ `limitBytes` }"
     }
 
+    class UnsupportedTextExtension(
+
+        val `path`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }"
+    }
+
+    class BinaryTextFile(
+
+        val `path`: kotlin.String,
+
+        val `reason`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }, reason=${ `reason` }"
+    }
+
+    class InvalidTextEncoding(
+
+        val `path`: kotlin.String,
+
+        val `validUpTo`: kotlin.ULong
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }, validUpTo=${ `validUpTo` }"
+    }
+
+    class InvalidTextWindow(
+
+        val `path`: kotlin.String,
+
+        val `reason`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }, reason=${ `reason` }"
+    }
+
+    class ResourceLimitExceeded(
+
+        val `resource`: kotlin.String,
+
+        val `limitBytes`: kotlin.ULong,
+
+        val `reason`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "resource=${ `resource` }, limitBytes=${ `limitBytes` }, reason=${ `reason` }"
+    }
+
     class TransportSecurityViolation(
 
         val `mode`: TransportSecurityMode,
@@ -3592,11 +4939,31 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            11 -> ZeexException.TransportSecurityViolation(
+            11 -> ZeexException.UnsupportedTextExtension(
+                FfiConverterString.read(buf),
+                )
+            12 -> ZeexException.BinaryTextFile(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            13 -> ZeexException.InvalidTextEncoding(
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            14 -> ZeexException.InvalidTextWindow(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            15 -> ZeexException.ResourceLimitExceeded(
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                )
+            16 -> ZeexException.TransportSecurityViolation(
                 FfiConverterTypeTransportSecurityMode.read(buf),
                 FfiConverterString.read(buf),
                 )
-            12 -> ZeexException.Internal(
+            17 -> ZeexException.Internal(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -3661,6 +5028,36 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 + FfiConverterString.allocationSize(value.`path`)
                 + FfiConverterULong.allocationSize(value.`requiredBytes`)
                 + FfiConverterULong.allocationSize(value.`limitBytes`)
+            )
+            is ZeexException.UnsupportedTextExtension -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+            is ZeexException.BinaryTextFile -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is ZeexException.InvalidTextEncoding -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterULong.allocationSize(value.`validUpTo`)
+            )
+            is ZeexException.InvalidTextWindow -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is ZeexException.ResourceLimitExceeded -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`resource`)
+                + FfiConverterULong.allocationSize(value.`limitBytes`)
+                + FfiConverterString.allocationSize(value.`reason`)
             )
             is ZeexException.TransportSecurityViolation -> (
 
@@ -3735,20 +5132,76 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 FfiConverterULong.write(value.`limitBytes`, buf)
                 Unit
             }
-            is ZeexException.TransportSecurityViolation -> {
+            is ZeexException.UnsupportedTextExtension -> {
                 buf.putInt(11)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is ZeexException.BinaryTextFile -> {
+                buf.putInt(12)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is ZeexException.InvalidTextEncoding -> {
+                buf.putInt(13)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterULong.write(value.`validUpTo`, buf)
+                Unit
+            }
+            is ZeexException.InvalidTextWindow -> {
+                buf.putInt(14)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is ZeexException.ResourceLimitExceeded -> {
+                buf.putInt(15)
+                FfiConverterString.write(value.`resource`, buf)
+                FfiConverterULong.write(value.`limitBytes`, buf)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is ZeexException.TransportSecurityViolation -> {
+                buf.putInt(16)
                 FfiConverterTypeTransportSecurityMode.write(value.`mode`, buf)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
             is ZeexException.Internal -> {
-                buf.putInt(12)
+                buf.putInt(17)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
         }.let {  }
     }
 
+}
+
+public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
+    override fun read(buf: ByteBuffer): kotlin.UInt? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUInt.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UInt?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UInt?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUInt.write(value, buf)
+        }
+    }
 }
 
 public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
@@ -3773,6 +5226,32 @@ public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
         } else {
             buf.put(1)
             FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
+    override fun read(buf: ByteBuffer): kotlin.String? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterString.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.String?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.String?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterString.write(value, buf)
         }
     }
 }
@@ -3955,6 +5434,28 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     }
 }
 
+public object FfiConverterSequenceTypePcSessionInfo: FfiConverterRustBuffer<List<PcSessionInfo>> {
+    override fun read(buf: ByteBuffer): List<PcSessionInfo> {
+        val len = buf.getInt()
+        return List<PcSessionInfo>(len) {
+            FfiConverterTypePcSessionInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PcSessionInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePcSessionInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PcSessionInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePcSessionInfo.write(it, buf)
+        }
+    }
+}
+
 public object FfiConverterSequenceTypeStorageEntryMetadata: FfiConverterRustBuffer<List<StorageEntryMetadata>> {
     override fun read(buf: ByteBuffer): List<StorageEntryMetadata> {
         val len = buf.getInt()
@@ -4039,6 +5540,28 @@ public object FfiConverterSequenceTypeTransferEntryOutcome: FfiConverterRustBuff
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeTransferEntryOutcome.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeSessionId: FfiConverterRustBuffer<List<SessionId>> {
+    override fun read(buf: ByteBuffer): List<SessionId> {
+        val len = buf.getInt()
+        return List<SessionId>(len) {
+            FfiConverterTypeSessionId.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<SessionId>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeSessionId.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<SessionId>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeSessionId.write(it, buf)
         }
     }
 }
