@@ -8,6 +8,7 @@ pub(crate) mod path;
 pub const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
 pub const INTERNAL_TEMP_DIR_NAME: &str = ".zeex-temp";
 pub const INTERNAL_TRASH_DIR_NAME: &str = ".zeex-trash";
+pub const STAGING_COORD_LOCK_FILE_NAME: &str = "staging-coord.lock";
 pub const TEXT_SAVE_LOCK_FILE_NAME: &str = "text-save.lock";
 
 pub use metadata::StorageEntryMetadata;

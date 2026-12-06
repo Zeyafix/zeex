@@ -19,8 +19,8 @@ pub use contracts::{
 };
 pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
-    STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, TEXT_SAVE_LOCK_FILE_NAME,
-    ValidatedPath, validate_entry_name,
+    STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot,
+    TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath, validate_entry_name,
 };
 pub use image::{
     DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation, ImageChangeEvent, ImageEngine,
@@ -52,6 +52,6 @@ pub use text::{
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
     ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, SingleTransferOutcome,
-    TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata, TrashReason,
-    generate_non_conflicting_name,
+    TRASH_LOCK_FILE_NAME, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
+    TrashReason, generate_non_conflicting_name,
 };
