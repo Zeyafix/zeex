@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::response::Response;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use zeex_core::TransportSecurityMode;
 
 use crate::api::ApiEnvelope;
+use crate::server::budget::{BudgetedBody, ResponseBudgetPermit, ResponseMemoryBudget};
 use crate::transport::{PerimeterPolicy, PerimeterViolation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,49 @@ pub(crate) fn json_envelope_response<T: Serialize>(status: StatusCode, payload: 
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
+}
+
+pub(crate) fn budgeted_json_envelope_response<T: Serialize>(
+    budget: &ResponseMemoryBudget,
+    reserved_permit: Option<ResponseBudgetPermit>,
+    status: StatusCode,
+    payload: T,
+) -> Response {
+    let envelope = ApiEnvelope::new(payload);
+    let Ok(serialized) = serde_json::to_vec(&envelope) else {
+        return json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialization_error",
+            String::from("failed to serialize JSON response"),
+        );
+    };
+    let actual_len = serialized.len();
+    let permit = if let Some(mut existing) = reserved_permit {
+        if !existing.adjust_to_bytes(budget, actual_len) {
+            return memory_budget_exhausted_response();
+        }
+        existing
+    } else {
+        let Some(acquired) = budget.try_acquire_bytes(actual_len) else {
+            return memory_budget_exhausted_response();
+        };
+        acquired
+    };
+    let budgeted_body = BudgetedBody::new(Bytes::from(serialized), permit);
+    let mut response = Response::new(Body::new(budgeted_body));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+pub(crate) fn memory_budget_exhausted_response() -> Response {
+    json_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "memory_budget_exhausted",
+        String::from("in-flight HTTP response memory budget exhausted; retry shortly"),
+    )
 }
 
 pub(crate) fn json_error_response(status: StatusCode, code: &str, message: String) -> Response {

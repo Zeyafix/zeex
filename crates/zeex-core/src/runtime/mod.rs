@@ -86,6 +86,28 @@ impl CoreRuntime {
         self.pending_conflicts.len()
     }
 
+    pub fn close_session(&mut self, session_id: &SessionId) -> Result<bool, ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        self.pending_conflicts
+            .retain(|_, pending| pending.session_id != *session_id);
+        match self.sessions.destroy_session(session_id) {
+            Ok(()) => Ok(true),
+            Err(ZeexError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn close_sessions_by_kind(&mut self, client_kind: ClientKind) -> usize {
+        let targets = self.sessions.list_session_ids_by_kind(client_kind);
+        let mut closed = 0_usize;
+        for session_id in &targets {
+            if self.close_session(session_id).unwrap_or(false) {
+                closed = closed.saturating_add(1);
+            }
+        }
+        closed
+    }
+
     pub fn execute(&mut self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
         match command {
             CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {

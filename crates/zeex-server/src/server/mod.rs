@@ -1,7 +1,9 @@
+mod budget;
 mod guard;
 mod listener;
 mod router;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -12,11 +14,14 @@ use std::sync::Arc;
 use rustls_pki_types::CertificateDer;
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_rustls::TlsAcceptor;
-use zeex_core::{CoreRuntime, PcAccessTransportSettings, TransportSecurityMode, ZeexError};
+use zeex_core::{
+    ClientKind, CoreRuntime, PcAccessTransportSettings, SessionId, TransportSecurityMode, ZeexError,
+};
 
 use crate::auth::{AuthError, PcAuthManager, PcSessionSummary};
+use crate::server::budget::ResponseMemoryBudget;
 use crate::server::guard::current_unix_secs;
 use crate::server::listener::{ConnectionGroup, LiveTransportConfig, RunningListener};
 use crate::server::router::{AppState, build_router};
@@ -25,6 +30,7 @@ use crate::transport::{
     TransportTransition, validate_bind_host,
 };
 
+pub use budget::{MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
 pub use guard::ApiErrorResponse;
 
 #[derive(Debug, Error)]
@@ -149,6 +155,8 @@ pub struct PcAccessServer {
     coordinator: Arc<RwLock<PcAccessCoordinator>>,
     runtime: Arc<RwLock<CoreRuntime>>,
     listener: Mutex<Option<RunningListener>>,
+    response_budget: ResponseMemoryBudget,
+    connection_slots: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PcAccessServer {
@@ -161,12 +169,29 @@ impl fmt::Debug for PcAccessServer {
 
 impl PcAccessServer {
     #[must_use]
-    pub fn new(coordinator: PcAccessCoordinator, runtime: CoreRuntime) -> Self {
+    pub fn new(coordinator: PcAccessCoordinator, mut runtime: CoreRuntime) -> Self {
+        for session_id in coordinator.auth().tracked_session_ids() {
+            let _ = runtime
+                .sessions_mut()
+                .ensure_session(&session_id, ClientKind::PcWeb);
+        }
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
             runtime: Arc::new(RwLock::new(runtime)),
             listener: Mutex::new(None),
+            response_budget: ResponseMemoryBudget::default_budget(),
+            connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }
+    }
+
+    #[must_use]
+    pub fn max_inflight_response_bytes(&self) -> usize {
+        self.response_budget.capacity_bytes()
+    }
+
+    #[must_use]
+    pub fn inflight_response_bytes_used(&self) -> usize {
+        self.response_budget.in_use_bytes()
     }
 
     pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Result<Self, ServerError> {
@@ -260,7 +285,72 @@ impl PcAccessServer {
 
     pub async fn with_auth_mut<R>(&self, f: impl FnOnce(&mut PcAuthManager) -> R) -> R {
         let mut coordinator = self.coordinator.write().await;
-        f(coordinator.auth_mut())
+        let before_ids: BTreeSet<String> = coordinator
+            .auth()
+            .tracked_session_ids()
+            .into_iter()
+            .map(SessionId::into_inner)
+            .collect();
+        let result = f(coordinator.auth_mut());
+        let after_sessions = coordinator.auth().tracked_session_ids();
+        let after_ids: BTreeSet<String> = after_sessions
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+
+        let added: Vec<SessionId> = after_sessions
+            .into_iter()
+            .filter(|id| !before_ids.contains(id.as_str()))
+            .collect();
+        let removed: Vec<SessionId> = before_ids
+            .into_iter()
+            .filter(|id| !after_ids.contains(id))
+            .filter_map(|id| SessionId::new(id).ok())
+            .collect();
+
+        if !added.is_empty() || !removed.is_empty() {
+            let mut runtime = self.runtime.write().await;
+            for session_id in &added {
+                let _ = runtime
+                    .sessions_mut()
+                    .ensure_session(session_id, ClientKind::PcWeb);
+            }
+            for session_id in &removed {
+                let _ = runtime.close_session(session_id);
+            }
+        }
+        result
+    }
+
+    pub async fn revoke_session(&self, session_id: &SessionId) -> bool {
+        let mut coordinator = self.coordinator.write().await;
+        let revoked = coordinator.auth_mut().revoke_session(session_id);
+        let mut runtime = self.runtime.write().await;
+        let _ = runtime.close_session(session_id);
+        revoked
+    }
+
+    pub async fn revoke_all_sessions(&self) -> Vec<SessionId> {
+        let mut coordinator = self.coordinator.write().await;
+        let revoked = coordinator.auth_mut().revoke_all_sessions();
+        let mut runtime = self.runtime.write().await;
+        for session_id in &revoked {
+            let _ = runtime.close_session(session_id);
+        }
+        let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+        revoked
+    }
+
+    pub async fn sweep_expired_sessions(&self, now_unix_secs: u64) -> Vec<SessionId> {
+        let mut coordinator = self.coordinator.write().await;
+        let expired = coordinator.auth_mut().sweep_expired(now_unix_secs);
+        if !expired.is_empty() {
+            let mut runtime = self.runtime.write().await;
+            for session_id in &expired {
+                let _ = runtime.close_session(session_id);
+            }
+        }
+        expired
     }
 
     pub async fn with_runtime<R>(&self, f: impl FnOnce(&CoreRuntime) -> R) -> R {
@@ -306,6 +396,12 @@ impl PcAccessServer {
             let transition = coordinator.enable(network)?;
             let tls_acceptor = extract_tls_acceptor(coordinator.controller())?;
             let perimeter = coordinator.controller().perimeter_policy()?;
+            if !transition.revoked_http_session_ids.is_empty() {
+                let mut runtime = self.runtime.write().await;
+                for session_id in &transition.revoked_http_session_ids {
+                    let _ = runtime.close_session(session_id);
+                }
+            }
             (transition, tls_acceptor, perimeter)
         };
 
@@ -381,6 +477,12 @@ impl PcAccessServer {
             };
             let tls_acceptor = extract_tls_acceptor(coordinator.controller())?;
             let perimeter = coordinator.controller().perimeter_policy()?;
+            if !transition.revoked_http_session_ids.is_empty() {
+                let mut runtime = self.runtime.write().await;
+                for session_id in &transition.revoked_http_session_ids {
+                    let _ = runtime.close_session(session_id);
+                }
+            }
             (transition, tls_acceptor, perimeter)
         };
 
@@ -399,7 +501,17 @@ impl PcAccessServer {
         let mut listener_slot = self.listener.lock().await;
         let transition = {
             let mut coordinator = self.coordinator.write().await;
-            coordinator.disable()
+            let transition = coordinator.disable();
+            let remaining_revoked = coordinator.auth_mut().revoke_all_sessions();
+            let mut runtime = self.runtime.write().await;
+            for session_id in &transition.revoked_http_session_ids {
+                let _ = runtime.close_session(session_id);
+            }
+            for session_id in &remaining_revoked {
+                let _ = runtime.close_session(session_id);
+            }
+            let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+            transition
         };
         if let Some(running) = listener_slot.take() {
             running.stop().await;
@@ -450,6 +562,12 @@ impl PcAccessServer {
                 None
             };
             let perimeter = coordinator.controller().perimeter_policy()?;
+            if !transition.revoked_http_session_ids.is_empty() {
+                let mut runtime = self.runtime.write().await;
+                for session_id in &transition.revoked_http_session_ids {
+                    let _ = runtime.close_session(session_id);
+                }
+            }
             (transition, tls_acceptor, perimeter)
         };
 
@@ -514,6 +632,12 @@ impl PcAccessServer {
                 None
             };
             let perimeter = coordinator.controller().perimeter_policy()?;
+            if !transition.revoked_http_session_ids.is_empty() {
+                let mut runtime = self.runtime.write().await;
+                for session_id in &transition.revoked_http_session_ids {
+                    let _ = runtime.close_session(session_id);
+                }
+            }
             (transition, tls_acceptor, perimeter)
         };
 
@@ -550,6 +674,7 @@ impl PcAccessServer {
         let router = build_router(AppState {
             coordinator: Arc::clone(&self.coordinator),
             runtime: Arc::clone(&self.runtime),
+            response_budget: self.response_budget.clone(),
         });
         let config = LiveTransportConfig {
             generation: 1,
@@ -558,8 +683,13 @@ impl PcAccessServer {
             perimeter,
             connections: Arc::new(ConnectionGroup::new()),
         };
-        RunningListener::spawn(tcp_listener, config, router)
-            .map_err(|source| ServerError::Bind { addr, source })
+        RunningListener::spawn(
+            tcp_listener,
+            config,
+            router,
+            Arc::clone(&self.connection_slots),
+        )
+        .map_err(|source| ServerError::Bind { addr, source })
     }
 }
 

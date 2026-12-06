@@ -9,7 +9,7 @@ impl CoreRuntime {
         session_id: SessionId,
         path: &str,
     ) -> Result<CoreEvent, ZeexError> {
-        self.ensure_session(&session_id)?;
+        let _ = SessionId::new(session_id.as_str())?;
         let metadata = self
             .image_engine
             .inspect_image(self.sessions.root(), path)?;
@@ -25,7 +25,7 @@ impl CoreRuntime {
         path: &str,
         request: PreviewRequest,
     ) -> Result<CoreEvent, ZeexError> {
-        self.ensure_session(&session_id)?;
+        let _ = SessionId::new(session_id.as_str())?;
         let validated = self.sessions.root().resolve_non_root(path)?;
         let relative_path = validated.relative_path().to_owned();
         let (preview, cache_hit) = self.image_engine.decode_preview_with_cache_status(
@@ -47,7 +47,7 @@ impl CoreRuntime {
         path: &str,
         direction: RotationDirection,
     ) -> Result<CoreEvent, ZeexError> {
-        self.ensure_session(&session_id)?;
+        let _ = SessionId::new(session_id.as_str())?;
         let report = self
             .image_engine
             .rotate_image(self.sessions.root(), path, direction)?;

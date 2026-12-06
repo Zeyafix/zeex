@@ -437,6 +437,38 @@ pub enum CoreCommand {
     },
 }
 
+impl CoreCommand {
+    #[must_use]
+    pub const fn session_id(&self) -> Option<&SessionId> {
+        match self {
+            Self::GetContractVersion => None,
+            Self::OpenTab { session_id, .. }
+            | Self::CloseTab { session_id, .. }
+            | Self::ListDirectory { session_id, .. }
+            | Self::CreateFile { session_id, .. }
+            | Self::CreateDirectory { session_id, .. }
+            | Self::RenameEntry { session_id, .. }
+            | Self::SetClipboard { session_id, .. }
+            | Self::ClearClipboard { session_id }
+            | Self::CopyEntries { session_id, .. }
+            | Self::MoveEntries { session_id, .. }
+            | Self::PasteClipboard { session_id, .. }
+            | Self::MoveToTrash { session_id, .. }
+            | Self::ListTrash { session_id }
+            | Self::RestoreFromTrash { session_id, .. }
+            | Self::DeleteTrashItemPermanently { session_id, .. }
+            | Self::EmptyTrash { session_id }
+            | Self::ResolveConflict { session_id, .. }
+            | Self::CancelConflict { session_id, .. }
+            | Self::InspectImage { session_id, .. }
+            | Self::LoadImagePreview { session_id, .. }
+            | Self::RotateImage { session_id, .. }
+            | Self::UpdatePcAccessTransport { session_id, .. }
+            | Self::ResetPcAccessTransport { session_id } => Some(session_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]

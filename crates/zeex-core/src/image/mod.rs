@@ -447,6 +447,29 @@ impl ImageEngine {
         }
     }
 
+    pub fn estimate_preview_rgba_bytes(
+        &self,
+        root: &StorageRoot,
+        relative_path: &str,
+        request: PreviewRequest,
+    ) -> Result<usize, ZeexError> {
+        let metadata = self.inspect_image(root, relative_path)?;
+        let (target_width, target_height) = transform::compute_preview_dimensions(
+            metadata.display_width,
+            metadata.display_height,
+            request,
+            self.config.max_preview_rgba_bytes,
+        )?;
+        let pixel_bytes = u64::from(target_width)
+            .saturating_mul(u64::from(target_height))
+            .saturating_mul(4);
+        usize::try_from(pixel_bytes).map_err(|_| ZeexError::ImageMemoryLimitExceeded {
+            path: metadata.relative_path,
+            required_bytes: pixel_bytes,
+            limit_bytes: u64::try_from(self.config.max_preview_rgba_bytes).unwrap_or(u64::MAX),
+        })
+    }
+
     pub fn decode_preview(
         &self,
         root: &StorageRoot,

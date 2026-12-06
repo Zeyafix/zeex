@@ -367,6 +367,15 @@ impl SessionManager {
             .collect()
     }
 
+    #[must_use]
+    pub fn list_session_ids_by_kind(&self, client_kind: ClientKind) -> Vec<SessionId> {
+        self.sessions
+            .values()
+            .filter(|session| session.client_kind == client_kind)
+            .map(|session| session.session_id.clone())
+            .collect()
+    }
+
     pub fn session_snapshot(&self, session_id: &SessionId) -> Result<SessionSnapshot, ZeexError> {
         let session = self.session(session_id)?;
         self.build_session_snapshot(session)

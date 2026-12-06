@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,8 +15,11 @@ use zeex_core::{
     ClientKind, ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand,
     CoreEvent, CoreRuntime, FsChangeKind, INTERNAL_TEMP_DIR_NAME, ImageFormat, JpegRotationMode,
     LOCAL_RUNTIME_STATE_FILE_NAME, PreviewRequest, RotationDirection, SessionEvent, SessionId,
-    TabId,
+    TabId, TransportSecurityMode,
 };
+use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
+use zeex_server::server::PcAccessServer;
+use zeex_server::transport::NetworkIdentity;
 
 type TestResult = Result<(), Box<dyn Error>>;
 static CLI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1099,4 +1103,476 @@ fn cli_image_inspect_preview_rotate_and_dispatch_match_core_contracts() -> TestR
     }
 
     verify_cli_image_dispatch_png_and_errors(&root_arg, &initial_rgba_bytes)
+}
+
+fn pair_remote_cli_session(
+    auth: &mut PcAuthManager,
+    label: &str,
+    now_unix_secs: u64,
+) -> Result<IssuedPcSession, Box<dyn Error>> {
+    let challenge = auth.create_qr_challenge(label, TransportSecurityMode::Tls, now_unix_secs)?;
+    let parsed = QrPairingPayload::parse(&challenge.qr_payload)?;
+    auth.approve_qr_challenge(
+        &parsed.challenge_id,
+        &parsed.verification_nonce,
+        now_unix_secs,
+    )?;
+    match auth.claim_qr_challenge(
+        &challenge.challenge_id,
+        &challenge.claim_secret,
+        now_unix_secs,
+    )? {
+        QrClaimOutcome::Approved(issued) => Ok(issued),
+        other => Err(format!("expected approved QR claim, got {other:?}").into()),
+    }
+}
+
+async fn run_cli_json_ok_async(args: Vec<String>) -> Result<Value, Box<dyn Error>> {
+    let output =
+        tokio::task::spawn_blocking(move || Command::new(cli_binary()).args(&args).output())
+            .await??;
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+async fn run_cli_json_err_async(args: Vec<String>) -> Result<Value, Box<dyn Error>> {
+    let output =
+        tokio::task::spawn_blocking(move || Command::new(cli_binary()).args(&args).output())
+            .await??;
+    assert!(
+        !output.status.success(),
+        "expected cli failure, got stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Ok(serde_json::from_slice(&output.stderr)?)
+}
+
+async fn verify_remote_cli_negative_cases(
+    server_url: &str,
+    token: &str,
+    fingerprint: &str,
+    session_id: &str,
+) -> TestResult {
+    let wrong_fp = "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
+    let bad_fp_err = run_cli_json_err_async(vec![
+        String::from("--json"),
+        String::from("image-inspect"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--session-id"),
+        session_id.to_owned(),
+        String::from("--tls-fingerprint"),
+        String::from(wrong_fp),
+        String::from("--path"),
+        String::from("photos/camera.jpg"),
+    ])
+    .await?;
+    assert_eq!(
+        data_str(&bad_fp_err, "code"),
+        Some("tls_verification_failed")
+    );
+
+    let missing_fp_err = run_cli_json_err_async(vec![
+        String::from("--json"),
+        String::from("image-inspect"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--session-id"),
+        session_id.to_owned(),
+        String::from("--path"),
+        String::from("photos/camera.jpg"),
+    ])
+    .await?;
+    assert_eq!(
+        data_str(&missing_fp_err, "code"),
+        Some("missing_tls_fingerprint")
+    );
+
+    let mismatch_err = run_cli_json_err_async(vec![
+        String::from("--json"),
+        String::from("image-rotate"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--session-id"),
+        String::from("android-observer"),
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+        String::from("--path"),
+        String::from("photos/camera.jpg"),
+        String::from("--direction"),
+        String::from("right"),
+    ])
+    .await?;
+    assert_eq!(data_str(&mismatch_err, "code"), Some("session_mismatch"));
+
+    let unsupported_err = run_cli_json_err_async(vec![
+        String::from("--json"),
+        String::from("image-inspect"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--session-id"),
+        session_id.to_owned(),
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+        String::from("--path"),
+        String::from("photos/notes.txt"),
+    ])
+    .await?;
+    assert_eq!(
+        data_str(&unsupported_err, "code"),
+        Some("unsupported_image_format")
+    );
+
+    let corrupt_err = run_cli_json_err_async(vec![
+        String::from("--json"),
+        String::from("image-preview"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--session-id"),
+        session_id.to_owned(),
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+        String::from("--path"),
+        String::from("photos/corrupt.png"),
+    ])
+    .await?;
+    assert_eq!(data_str(&corrupt_err, "code"), Some("invalid_image_data"));
+    Ok(())
+}
+
+async fn verify_remote_cli_inspect_and_cached_preview(
+    server_url: &str,
+    token: &str,
+    fingerprint: &str,
+    session_id: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let inspected = run_cli_json_ok_async(vec![
+        String::from("--json"),
+        String::from("image-inspect"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--session-id"),
+        session_id.to_owned(),
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+        String::from("--path"),
+        String::from("photos/camera.jpg"),
+    ])
+    .await?;
+    assert_eq!(data_str(&inspected, "type"), Some("image_inspected"));
+    let CoreEvent::ImageInspected { metadata, .. } = serde_json::from_value(
+        inspected
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote image-inspect response")?,
+    )?
+    else {
+        return Err("expected remote ImageInspected event".into());
+    };
+    assert_eq!(metadata.format, ImageFormat::Jpeg);
+    assert_eq!((metadata.display_width, metadata.display_height), (64, 32));
+
+    let preview_first = run_cli_json_ok_async(vec![
+        String::from("--json"),
+        String::from("image-preview"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+        String::from("--path"),
+        String::from("photos/camera.jpg"),
+        String::from("--max-width"),
+        String::from("32"),
+        String::from("--max-height"),
+        String::from("32"),
+    ])
+    .await?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: first_preview,
+        cache_hit: first_hit,
+        ..
+    } = serde_json::from_value(
+        preview_first
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote image-preview response")?,
+    )?
+    else {
+        return Err("expected remote ImagePreviewLoaded event".into());
+    };
+    assert!(!first_hit);
+    assert_eq!((first_preview.width, first_preview.height), (32, 16));
+
+    let preview_cached = run_cli_json_ok_async(vec![
+        String::from("--json"),
+        String::from("image-preview"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--session-id"),
+        session_id.to_owned(),
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+        String::from("--path"),
+        String::from("photos/camera.jpg"),
+        String::from("--max-width"),
+        String::from("32"),
+        String::from("--max-height"),
+        String::from("32"),
+    ])
+    .await?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: cached_preview,
+        cache_hit: second_hit,
+        ..
+    } = serde_json::from_value(
+        preview_cached
+            .get("data")
+            .cloned()
+            .ok_or("missing data in cached remote image-preview response")?,
+    )?
+    else {
+        return Err("expected cached remote ImagePreviewLoaded event".into());
+    };
+    assert!(second_hit);
+    assert_eq!(cached_preview, first_preview);
+    Ok(first_preview.rgba_bytes)
+}
+
+fn remote_cli_args(
+    subcommand: &str,
+    server_url: &str,
+    token: &str,
+    fingerprint: &str,
+    session_id: Option<&str>,
+    extra: &[&str],
+) -> Vec<String> {
+    let mut args = vec![
+        String::from("--json"),
+        subcommand.to_owned(),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+    ];
+    if let Some(sid) = session_id {
+        args.push(String::from("--session-id"));
+        args.push(sid.to_owned());
+    }
+    for item in extra {
+        args.push((*item).to_owned());
+    }
+    args
+}
+
+async fn verify_remote_cli_rotations_and_dispatch(
+    server: &PcAccessServer,
+    server_url: &str,
+    token: &str,
+    fingerprint: &str,
+    pc_session: &SessionId,
+    android_observer: &SessionId,
+    initial_rgba: &[u8],
+) -> TestResult {
+    let sid = pc_session.as_str();
+    let rotated_right = run_cli_json_ok_async(remote_cli_args(
+        "image-rotate",
+        server_url,
+        token,
+        fingerprint,
+        Some(sid),
+        &["--path", "photos/camera.jpg", "--direction", "right"],
+    ))
+    .await?;
+    let CoreEvent::ImageRotated { report, .. } = serde_json::from_value(
+        rotated_right
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote image-rotate response")?,
+    )?
+    else {
+        return Err("expected remote ImageRotated event".into());
+    };
+    assert_eq!(
+        report.jpeg_rotation_mode,
+        Some(JpegRotationMode::LosslessDct)
+    );
+    assert_eq!((report.width, report.height), (32, 64));
+
+    let observer_events = server
+        .with_runtime_mut(|rt| rt.sessions_mut().drain_events(android_observer))
+        .await?;
+    assert!(observer_events.iter().any(|event| matches!(
+        event,
+        SessionEvent::FsChanged(change)
+            if change.kind == FsChangeKind::Modified
+                && change.origin_session_id == *pc_session
+                && change.affected_paths == vec![String::from("photos/camera.jpg")]
+                && change.parent_directories == vec![String::from("photos")]
+    )));
+
+    let _ = run_cli_json_ok_async(remote_cli_args(
+        "image-rotate",
+        server_url,
+        token,
+        fingerprint,
+        Some(sid),
+        &["--path", "photos/camera.jpg", "--direction", "left"],
+    ))
+    .await?;
+
+    let restored_preview = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        server_url,
+        token,
+        fingerprint,
+        Some(sid),
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
+    .await?;
+    let CoreEvent::ImagePreviewLoaded { preview, .. } = serde_json::from_value(
+        restored_preview
+            .get("data")
+            .cloned()
+            .ok_or("missing data in restored remote preview")?,
+    )?
+    else {
+        return Err("expected restored remote ImagePreviewLoaded event".into());
+    };
+    assert_eq!(preview.rgba_bytes, initial_rgba);
+
+    let png_dispatch_json = serde_json::to_string(&CoreCommand::RotateImage {
+        session_id: pc_session.clone(),
+        path: String::from("photos/sprite.png"),
+        direction: RotationDirection::Left90,
+    })?;
+    let png_dispatched = run_cli_json_ok_async(remote_cli_args(
+        "dispatch",
+        server_url,
+        token,
+        fingerprint,
+        None,
+        &["--command-json", &png_dispatch_json],
+    ))
+    .await?;
+    let CoreEvent::ImageRotated {
+        report: png_report, ..
+    } = serde_json::from_value(
+        png_dispatched
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote dispatch PNG rotate")?,
+    )?
+    else {
+        return Err("expected remote PNG ImageRotated event".into());
+    };
+    assert_eq!(png_report.format, ImageFormat::Png);
+    assert_eq!((png_report.width, png_report.height), (16, 32));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_remote_https_image_inspect_preview_rotate_and_dispatch_match_local_contracts()
+-> TestResult {
+    let state_dir = TempTestDir::create("remote-image-state")?;
+    let storage_dir = TempTestDir::create("remote-image-storage")?;
+    fs::create_dir_all(storage_dir.path().join("photos"))?;
+    fs::write(
+        storage_dir.path().join("photos").join("camera.jpg"),
+        encode_cli_test_jpeg(64, 32)?,
+    )?;
+    fs::write(
+        storage_dir.path().join("photos").join("sprite.png"),
+        encode_cli_test_png(32, 16)?,
+    )?;
+    fs::write(
+        storage_dir.path().join("photos").join("notes.txt"),
+        b"hello",
+    )?;
+    fs::write(
+        storage_dir.path().join("photos").join("corrupt.png"),
+        b"\x89PNG\r\n\x1a\nbroken",
+    )?;
+
+    let server = PcAccessServer::with_state_and_storage_dir(state_dir.path(), storage_dir.path())?;
+    let network = NetworkIdentity::new(
+        "wifi:studio",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 20))],
+    )?;
+    let _ = server.enable_with_ephemeral_port(network).await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("missing bound listener addr")?;
+    let fingerprint = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing leaf TLS fingerprint")?;
+    let now = PcAccessServer::now_unix_secs();
+    let issued = server
+        .with_auth_mut(|auth| pair_remote_cli_session(auth, "Remote CLI Agent", now))
+        .await?;
+    let pc_session = issued.summary.session_id;
+    let android_observer = SessionId::new("android-observer")?;
+    server
+        .with_runtime_mut(|rt| {
+            rt.sessions_mut()
+                .create_session(android_observer.clone(), ClientKind::Android)
+        })
+        .await?;
+
+    let server_url = format!("https://127.0.0.1:{}", addr.port());
+    let token = issued.bearer_token;
+    let session_str = pc_session.as_str().to_owned();
+
+    let initial_rgba = verify_remote_cli_inspect_and_cached_preview(
+        &server_url,
+        &token,
+        &fingerprint,
+        &session_str,
+    )
+    .await?;
+
+    verify_remote_cli_rotations_and_dispatch(
+        &server,
+        &server_url,
+        &token,
+        &fingerprint,
+        &pc_session,
+        &android_observer,
+        &initial_rgba,
+    )
+    .await?;
+
+    verify_remote_cli_negative_cases(&server_url, &token, &fingerprint, &session_str).await?;
+    let _ = server.disable().await;
+    Ok(())
 }

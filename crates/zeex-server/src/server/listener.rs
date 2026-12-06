@@ -14,7 +14,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
@@ -112,6 +112,7 @@ impl RunningListener {
         listener: TcpListener,
         initial_config: LiveTransportConfig,
         router: Router,
+        connection_slots: Arc<Semaphore>,
     ) -> Result<Self, io::Error> {
         let bind_addr = listener.local_addr()?;
         let next_generation = initial_config.generation.saturating_add(1);
@@ -123,6 +124,7 @@ impl RunningListener {
             config_rx,
             listener_shutdown_rx,
             router,
+            connection_slots,
         ));
 
         Ok(Self {
@@ -211,6 +213,7 @@ async fn accept_loop(
     config_rx: watch::Receiver<Arc<LiveTransportConfig>>,
     mut shutdown_rx: watch::Receiver<bool>,
     router: Router,
+    connection_slots: Arc<Semaphore>,
 ) {
     loop {
         let accepted = tokio::select! {
@@ -219,6 +222,10 @@ async fn accept_loop(
             result = listener.accept() => result,
         };
         let Ok((stream, peer_addr)) = accepted else {
+            continue;
+        };
+        let Ok(connection_permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+            drop(stream);
             continue;
         };
         let _ = stream.set_nodelay(true);
@@ -232,6 +239,7 @@ async fn accept_loop(
                 config,
                 connection_config_rx,
                 router_clone,
+                connection_permit,
             )
             .await;
         });
@@ -244,6 +252,7 @@ async fn serve_connection(
     config: Arc<LiveTransportConfig>,
     config_rx: watch::Receiver<Arc<LiveTransportConfig>>,
     router: Router,
+    _connection_permit: OwnedSemaphorePermit,
 ) {
     let _guard = config.connections.track();
     let mut conn_shutdown_rx = config.connections.subscribe();

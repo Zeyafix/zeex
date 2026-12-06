@@ -24,7 +24,7 @@ use zeex_core::{
 };
 use zeex_server::api::ApiEnvelope;
 use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
-use zeex_server::server::PcAccessServer;
+use zeex_server::server::{ApiErrorResponse, MAX_INFLIGHT_RESPONSE_BYTES, PcAccessServer};
 use zeex_server::transport::{NetworkIdentity, default_crypto_provider};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -146,6 +146,7 @@ struct LiveCommandClient {
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
     bearer_token: String,
+    session_id: SessionId,
 }
 
 impl LiveCommandClient {
@@ -178,6 +179,23 @@ impl LiveCommandClient {
         let envelope: ApiEnvelope<ZeexError> = serde_json::from_str(&body)?;
         Ok(envelope.data)
     }
+
+    async fn execute_api_error(
+        &self,
+        command: &CoreCommand,
+        expected_status: u16,
+    ) -> Result<ApiErrorResponse, Box<dyn Error>> {
+        let (status, body) = post_command_https(
+            self.addr,
+            Arc::clone(&self.client_config),
+            Some(&self.bearer_token),
+            command,
+        )
+        .await?;
+        assert_eq!(status, expected_status);
+        let envelope: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&body)?;
+        Ok(envelope.data)
+    }
 }
 
 async fn setup_live_server(
@@ -203,6 +221,7 @@ async fn setup_live_server(
         addr,
         client_config,
         bearer_token: issued.bearer_token,
+        session_id: issued.summary.session_id,
     };
     Ok((server, client))
 }
@@ -218,7 +237,7 @@ async fn live_https_commands_endpoint_executes_conflict_aware_copy_paste_trash_a
     fs::write(storage_dir.path().join("dst").join("notes.txt"), b"v1-disk")?;
 
     let (server, client) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
-    let session_id = SessionId::new("pc-http-agent")?;
+    let session_id = client.session_id.clone();
 
     let (unauth_status, _) = post_command_https(
         client.addr,
@@ -508,7 +527,7 @@ async fn live_https_commands_endpoint_handles_image_preview_rotation_broadcast_a
     )?;
 
     let (server, client) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
-    let pc_session = SessionId::new("pc-image-tab")?;
+    let pc_session = client.session_id.clone();
     let android_observer = SessionId::new("android-gallery-observer")?;
     server
         .with_runtime_mut(|rt| {
@@ -593,5 +612,376 @@ async fn live_https_commands_endpoint_handles_image_preview_rotation_broadcast_a
 
     verify_https_image_errors_and_png_rotation(&client, pc_session).await?;
     let _ = server.disable().await;
+    Ok(())
+}
+
+async fn open_slow_preview_reader(
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    bearer_token: &str,
+    command: &CoreCommand,
+) -> Result<(u16, usize, tokio_rustls::client::TlsStream<TcpStream>), Box<dyn Error>> {
+    let body = serde_json::to_string(command)?;
+    let host_header = format!("127.0.0.1:{}", addr.port());
+    let request = format!(
+        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {bearer_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let tcp = TcpStream::connect(addr).await?;
+    let connector = TlsConnector::from(client_config);
+    let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let mut tls = connector.connect(server_name, tcp).await?;
+    tls.write_all(request.as_bytes()).await?;
+    tls.flush().await?;
+
+    let mut header_buf = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        let read = tls.read(&mut byte).await?;
+        if read == 0 {
+            return Err("unexpected EOF while reading slow-reader response headers".into());
+        }
+        header_buf.push(byte[0]);
+        if header_buf.len() > 16 * 1024 {
+            return Err("response headers exceeded 16 KiB".into());
+        }
+    }
+    let head = String::from_utf8(header_buf)?;
+    let status_line = head.lines().next().ok_or("missing status line")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing status code")?
+        .parse()?;
+    let content_length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    Ok((status, content_length, tls))
+}
+
+#[tokio::test]
+async fn live_https_preview_enforces_aggregate_inflight_response_memory_budget() -> TestResult {
+    let state_dir = TempTestDir::create("budget-state")?;
+    let storage_dir = TempTestDir::create("budget-storage")?;
+    fs::create_dir_all(storage_dir.path().join("gallery"))?;
+    fs::write(
+        storage_dir.path().join("gallery").join("large.jpg"),
+        encode_server_test_jpeg(4096, 1536)?,
+    )?;
+
+    let (server, client) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
+    assert_eq!(
+        server.max_inflight_response_bytes(),
+        MAX_INFLIGHT_RESPONSE_BYTES
+    );
+    assert_eq!(server.inflight_response_bytes_used(), 0);
+
+    let full_preview_command = CoreCommand::LoadImagePreview {
+        session_id: client.session_id.clone(),
+        path: String::from("gallery/large.jpg"),
+        request: PreviewRequest::new(u32::MAX, u32::MAX),
+    };
+
+    let (first_status, content_length, slow_reader) = open_slow_preview_reader(
+        client.addr,
+        Arc::clone(&client.client_config),
+        &client.bearer_token,
+        &full_preview_command,
+    )
+    .await?;
+    assert_eq!(first_status, 200);
+    assert!(content_length > 32 * 1024 * 1024);
+    assert!(server.inflight_response_bytes_used() >= 32 * 1024 * 1024);
+    assert!(server.inflight_response_bytes_used() <= MAX_INFLIGHT_RESPONSE_BYTES);
+
+    let mut rejected_tasks = Vec::new();
+    for _ in 0..4 {
+        let addr = client.addr;
+        let tls_cfg = Arc::clone(&client.client_config);
+        let token = client.bearer_token.clone();
+        let cmd = full_preview_command.clone();
+        rejected_tasks.push(tokio::spawn(async move {
+            post_command_https(addr, tls_cfg, Some(&token), &cmd)
+                .await
+                .map_err(|error| error.to_string())
+        }));
+    }
+    for handle in rejected_tasks {
+        let (status, body) = handle.await??;
+        assert_eq!(status, 503);
+        let envelope: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&body)?;
+        assert_eq!(envelope.data.code, "memory_budget_exhausted");
+    }
+
+    let inspect_during_stall = client
+        .execute(&CoreCommand::InspectImage {
+            session_id: client.session_id.clone(),
+            path: String::from("gallery/large.jpg"),
+        })
+        .await?;
+    assert!(matches!(
+        inspect_during_stall,
+        CoreEvent::ImageInspected { .. }
+    ));
+
+    drop(slow_reader);
+    let mut released = false;
+    for _ in 0..40 {
+        if server.inflight_response_bytes_used() == 0 {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(released);
+
+    let CoreEvent::ImagePreviewLoaded { preview, .. } =
+        client.execute(&full_preview_command).await?
+    else {
+        return Err("expected ImagePreviewLoaded after slow reader closed".into());
+    };
+    assert_eq!((preview.width, preview.height), (4096, 1536));
+    assert_eq!(preview.rgba_bytes.len(), 24 * 1024 * 1024);
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_https_commands_reject_mismatched_session_ownership_with_forbidden() -> TestResult {
+    let state_dir = TempTestDir::create("ownership-state")?;
+    let storage_dir = TempTestDir::create("ownership-storage")?;
+    fs::create_dir_all(storage_dir.path().join("gallery"))?;
+    let initial_bytes = encode_server_test_jpeg(64, 32)?;
+    fs::write(
+        storage_dir.path().join("gallery").join("shot.jpg"),
+        &initial_bytes,
+    )?;
+
+    let (server, client_a) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
+    let android_session = SessionId::new("android-primary")?;
+    server
+        .with_runtime_mut(|rt| {
+            rt.sessions_mut()
+                .create_session(android_session.clone(), ClientKind::Android)
+        })
+        .await?;
+    let now = PcAccessServer::now_unix_secs();
+    let issued_b = server
+        .with_auth_mut(|auth| pair_via_qr(auth, "PC Peer B", TransportSecurityMode::Tls, now))
+        .await?;
+
+    let spoofed_inspect = client_a
+        .execute_api_error(
+            &CoreCommand::InspectImage {
+                session_id: android_session.clone(),
+                path: String::from("gallery/shot.jpg"),
+            },
+            403,
+        )
+        .await?;
+    assert_eq!(spoofed_inspect.code, "session_mismatch");
+
+    let spoofed_rotate_android = client_a
+        .execute_api_error(
+            &CoreCommand::RotateImage {
+                session_id: android_session.clone(),
+                path: String::from("gallery/shot.jpg"),
+                direction: RotationDirection::Right90,
+            },
+            403,
+        )
+        .await?;
+    assert_eq!(spoofed_rotate_android.code, "session_mismatch");
+
+    let spoofed_rotate_peer = client_a
+        .execute_api_error(
+            &CoreCommand::RotateImage {
+                session_id: issued_b.summary.session_id,
+                path: String::from("gallery/shot.jpg"),
+                direction: RotationDirection::Left90,
+            },
+            403,
+        )
+        .await?;
+    assert_eq!(spoofed_rotate_peer.code, "session_mismatch");
+
+    assert_eq!(
+        fs::read(storage_dir.path().join("gallery").join("shot.jpg"))?,
+        initial_bytes
+    );
+    let android_events_before = server
+        .with_runtime_mut(|rt| rt.sessions_mut().drain_events(&android_session))
+        .await?;
+    assert_eq!(android_events_before.len(), 0);
+
+    let CoreEvent::ImageRotated { session_id, report } = client_a
+        .execute(&CoreCommand::RotateImage {
+            session_id: client_a.session_id.clone(),
+            path: String::from("gallery/shot.jpg"),
+            direction: RotationDirection::Right90,
+        })
+        .await?
+    else {
+        return Err("expected ImageRotated for own authenticated session".into());
+    };
+    assert_eq!(session_id, client_a.session_id);
+    assert_eq!((report.width, report.height), (32, 64));
+
+    let android_events_after = server
+        .with_runtime_mut(|rt| rt.sessions_mut().drain_events(&android_session))
+        .await?;
+    assert!(android_events_after.iter().any(|event| matches!(
+        event,
+        SessionEvent::FsChanged(change)
+            if change.kind == FsChangeKind::Modified
+                && change.origin_session_id == client_a.session_id
+    )));
+
+    let _ = server.disable().await;
+    Ok(())
+}
+
+async fn assert_missing_image_requests_do_not_leak_sessions(
+    server: &PcAccessServer,
+    client: &LiveCommandClient,
+) -> TestResult {
+    for missing in [
+        "gallery/miss-1.jpg",
+        "gallery/miss-2.png",
+        "gallery/miss-3.jpg",
+    ] {
+        let missing_err = client
+            .execute_error(
+                &CoreCommand::InspectImage {
+                    session_id: client.session_id.clone(),
+                    path: String::from(missing),
+                },
+                404,
+            )
+            .await?;
+        assert!(matches!(missing_err, ZeexError::NotFound { .. }));
+    }
+
+    for invented in ["invented-1", "invented-2", "invented-3"] {
+        let mismatch = client
+            .execute_api_error(
+                &CoreCommand::InspectImage {
+                    session_id: SessionId::new(invented)?,
+                    path: String::from("gallery/miss-1.jpg"),
+                },
+                403,
+            )
+            .await?;
+        assert_eq!(mismatch.code, "session_mismatch");
+    }
+
+    let direct_missing = server
+        .with_runtime_mut(|rt| {
+            rt.execute(CoreCommand::LoadImagePreview {
+                session_id: SessionId::new("direct-invented")?,
+                path: String::from("gallery/miss-1.jpg"),
+                request: PreviewRequest::new(64, 64),
+            })
+        })
+        .await;
+    assert!(matches!(direct_missing, Err(ZeexError::NotFound { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_https_session_lifecycle_prevents_missing_file_leaks_and_tears_down_on_revoke_and_disable()
+-> TestResult {
+    let state_dir = TempTestDir::create("lifecycle-state")?;
+    let storage_dir = TempTestDir::create("lifecycle-storage")?;
+    fs::create_dir_all(storage_dir.path().join("gallery"))?;
+
+    let (server, client_one) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
+    let android_session = SessionId::new("android-primary")?;
+    server
+        .with_runtime_mut(|rt| {
+            rt.sessions_mut()
+                .create_session(android_session.clone(), ClientKind::Android)
+        })
+        .await?;
+
+    assert_eq!(
+        server
+            .with_runtime(|rt| rt.sessions().list_session_ids().len())
+            .await,
+        2
+    );
+
+    assert_missing_image_requests_do_not_leak_sessions(&server, &client_one).await?;
+    assert_eq!(
+        server
+            .with_runtime(|rt| rt.sessions().list_session_ids().len())
+            .await,
+        2
+    );
+
+    let now = PcAccessServer::now_unix_secs();
+    let issued_two = server
+        .with_auth_mut(|auth| pair_via_qr(auth, "PC Tab 2", TransportSecurityMode::Tls, now))
+        .await?;
+    let issued_three = server
+        .with_auth_mut(|auth| pair_via_qr(auth, "PC Tab 3", TransportSecurityMode::Tls, now))
+        .await?;
+    assert_eq!(
+        server
+            .with_runtime(|rt| rt.sessions().list_session_ids().len())
+            .await,
+        4
+    );
+
+    assert!(server.revoke_session(&client_one.session_id).await);
+    assert_eq!(
+        server
+            .with_runtime(|rt| rt.sessions().list_session_ids().len())
+            .await,
+        3
+    );
+    let (revoked_status, _) = post_command_https(
+        client_one.addr,
+        Arc::clone(&client_one.client_config),
+        Some(&client_one.bearer_token),
+        &CoreCommand::InspectImage {
+            session_id: client_one.session_id.clone(),
+            path: String::from("gallery/miss-1.jpg"),
+        },
+    )
+    .await?;
+    assert_eq!(revoked_status, 401);
+
+    let revoked_via_auth_mut = server
+        .with_auth_mut(|auth| auth.revoke_session(&issued_two.summary.session_id))
+        .await;
+    assert!(revoked_via_auth_mut);
+    assert_eq!(
+        server
+            .with_runtime(|rt| rt.sessions().list_session_ids().len())
+            .await,
+        2
+    );
+
+    let _ = server.disable().await;
+    let remaining_sessions = server
+        .with_runtime(|rt| rt.sessions().list_session_ids())
+        .await;
+    assert_eq!(remaining_sessions, vec![android_session]);
+    assert!(
+        server
+            .authenticate_bearer(&issued_three.bearer_token, PcAccessServer::now_unix_secs())
+            .await
+            .is_err()
+    );
     Ok(())
 }
