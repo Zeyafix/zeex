@@ -301,7 +301,7 @@ fn remove_persisted_state_file(root: &StorageRoot) -> Result<(), ZeexError> {
             temp_dir
                 .remove_file(LOCAL_RUNTIME_STATE_FILE_NAME)
                 .map_err(|error| map_io_error(LOCAL_RUNTIME_STATE_REPORTED_PATH, &error))?;
-            sync_dir_handle(&temp_dir);
+            sync_dir_handle(&temp_dir, LOCAL_RUNTIME_STATE_REPORTED_PATH)?;
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

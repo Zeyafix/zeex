@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::contracts::ZeexError;
-use crate::fs::STREAM_COPY_BUFFER_BYTES;
 use crate::fs::atomic::{PublishMode, StageDirGuard, stream_copy_with_buffer};
 use crate::fs::confined::{
     is_case_only_same_entry, is_segment_path_same_or_descendant, is_symlink_or_reparse_point,
@@ -16,6 +15,7 @@ use crate::fs::confined::{
 use crate::fs::error::{is_cross_device_error, map_io_error};
 use crate::fs::metadata::{StorageEntryMetadata, metadata_for_entry_in_dir};
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments, validate_entry_name};
+use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -93,6 +93,51 @@ pub(crate) struct ConfinedEntryTarget<'a> {
     pub(crate) leaf: &'a str,
     pub(crate) segments: &'a [String],
     pub(crate) reported_path: &'a str,
+}
+
+#[derive(Debug)]
+pub(crate) enum ConfinedMoveError {
+    SourceIntact(ZeexError),
+    DestinationPublished(ZeexError),
+}
+
+impl ConfinedMoveError {
+    pub(crate) fn into_error(self) -> ZeexError {
+        match self {
+            Self::SourceIntact(error) | Self::DestinationPublished(error) => error,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_CROSS_DEVICE_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ScopedForceCrossDeviceMoveGuard {
+    previous: bool,
+}
+
+#[cfg(test)]
+impl ScopedForceCrossDeviceMoveGuard {
+    pub(crate) fn enable() -> Self {
+        let previous = FORCE_CROSS_DEVICE_MOVE.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedForceCrossDeviceMoveGuard {
+    fn drop(&mut self) {
+        FORCE_CROSS_DEVICE_MOVE.with(|flag| flag.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+fn is_cross_device_move_forced() -> bool {
+    FORCE_CROSS_DEVICE_MOVE.with(std::cell::Cell::get)
 }
 
 impl StorageRoot {
@@ -176,8 +221,8 @@ impl StorageRoot {
         from_parent
             .rename(&from_leaf, &to_parent, &to_leaf)
             .map_err(|error| map_io_error(&to_canonical_rel, &error))?;
-        sync_dir_handle(&to_parent);
-        sync_dir_handle(&from_parent);
+        sync_dir_handle(&to_parent, &to_canonical_rel)?;
+        sync_dir_handle(&from_parent, &from_canonical_rel)?;
 
         metadata_for_entry_in_dir(&to_parent, &to_leaf, &to_canonical_rel)
     }
@@ -236,10 +281,17 @@ impl StorageRoot {
 
         ensure_target_slot_available(&to_parent, &to_leaf, to.relative_path(), case_only_same)?;
 
+        #[cfg(test)]
+        if is_cross_device_move_forced() {
+            drop(from_parent);
+            drop(to_parent);
+            return self.move_via_streaming_fallback(&from, &to);
+        }
+
         match from_parent.rename(&from_leaf, &to_parent, &to_leaf) {
             Ok(()) => {
-                sync_dir_handle(&to_parent);
-                sync_dir_handle(&from_parent);
+                sync_dir_handle(&to_parent, to.relative_path())?;
+                sync_dir_handle(&from_parent, from.relative_path())?;
                 let (files_moved, bytes_moved) = if from_meta.is_file() {
                     (1, from_meta.len())
                 } else {
@@ -386,9 +438,9 @@ impl StorageRoot {
             while let Some(item) = progress.work_stack.pop() {
                 self.copy_directory_children_into_stage(&stage_root, &item, &mut progress)?;
             }
-            sync_dir_handle(&stage_root);
+            sync_dir_handle(&stage_root, dest_relative)?;
         }
-        sync_dir_handle(stage_guard.temp_dir());
+        sync_dir_handle(stage_guard.temp_dir(), INTERNAL_TEMP_DIR_NAME)?;
 
         Ok((
             stage_guard,
@@ -432,8 +484,8 @@ impl StorageRoot {
             .rename(stage_guard.dir_name(), &publish_parent, &publish_leaf)
             .map_err(|error| map_io_error(dest_relative, &error))?;
         stage_guard.disarm();
-        sync_dir_handle(&publish_parent);
-        sync_dir_handle(stage_guard.temp_dir());
+        sync_dir_handle(&publish_parent, dest_relative)?;
+        sync_dir_handle(stage_guard.temp_dir(), INTERNAL_TEMP_DIR_NAME)?;
         Ok(())
     }
 
@@ -591,7 +643,7 @@ impl StorageRoot {
                 });
             }
         }
-        sync_dir_handle(&stage_dir);
+        sync_dir_handle(&stage_dir, &item.dest_relative)?;
         Ok(())
     }
 
@@ -639,7 +691,7 @@ impl StorageRoot {
         let (remove_parent, remove_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, fresh_from.relative_path())?;
         remove_entry_in_dir(&remove_parent, &remove_leaf, fresh_from.relative_path())?;
-        sync_dir_handle(&remove_parent);
+        sync_dir_handle(&remove_parent, fresh_from.relative_path())?;
 
         Ok(MoveReport {
             source_relative_path: report.source_relative_path,
@@ -651,86 +703,118 @@ impl StorageRoot {
         })
     }
 
+    fn move_entry_between_dirs_fallback(
+        &self,
+        from: &ConfinedEntryTarget<'_>,
+        to: &ConfinedEntryTarget<'_>,
+        from_meta: &cap_std::fs::Metadata,
+    ) -> Result<(), ConfinedMoveError> {
+        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+        if from_meta.is_file() {
+            let mut source_file =
+                open_regular_file_read(from.parent_dir, from.leaf, from.reported_path)
+                    .map_err(ConfinedMoveError::SourceIntact)?;
+            let bytes_copied = self
+                .atomic_write_into_dir(
+                    to.parent_dir,
+                    to.leaf,
+                    to.reported_path,
+                    &mut source_file,
+                    &mut buffer,
+                    PublishMode::CreateNewOnly,
+                )
+                .map_err(ConfinedMoveError::SourceIntact)?;
+            drop(source_file);
+            let dest_meta = to
+                .parent_dir
+                .symlink_metadata(to.leaf)
+                .map_err(|meta_error| {
+                    ConfinedMoveError::SourceIntact(map_io_error(to.reported_path, &meta_error))
+                })?;
+            if dest_meta.len() != bytes_copied {
+                return Err(ConfinedMoveError::SourceIntact(ZeexError::Internal {
+                    detail: format!(
+                        "destination size verification failed after cross-device move to {}",
+                        to.reported_path
+                    ),
+                }));
+            }
+            remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)
+                .map_err(ConfinedMoveError::DestinationPublished)?;
+            sync_dir_handle(from.parent_dir, from.reported_path)
+                .map_err(ConfinedMoveError::DestinationPublished)?;
+            Ok(())
+        } else if from_meta.is_dir() {
+            let _ = open_regular_subdir(
+                from.parent_dir,
+                from.leaf,
+                from.reported_path,
+                "source path is not a directory",
+            )
+            .map_err(ConfinedMoveError::SourceIntact)?;
+            let _ = self
+                .copy_directory_staged(
+                    from.segments,
+                    from.reported_path,
+                    to.segments,
+                    to.reported_path,
+                    &mut buffer,
+                )
+                .map_err(ConfinedMoveError::SourceIntact)?;
+            remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)
+                .map_err(ConfinedMoveError::DestinationPublished)?;
+            sync_dir_handle(from.parent_dir, from.reported_path)
+                .map_err(ConfinedMoveError::DestinationPublished)?;
+            Ok(())
+        } else {
+            Err(ConfinedMoveError::SourceIntact(ZeexError::InvalidPath {
+                path: from.reported_path.to_owned(),
+                reason: String::from("unsupported filesystem entry type for cross-device move"),
+            }))
+        }
+    }
+
     pub(crate) fn move_entry_between_dirs(
         &self,
         from: &ConfinedEntryTarget<'_>,
         to: &ConfinedEntryTarget<'_>,
-    ) -> Result<(), ZeexError> {
+    ) -> Result<(), ConfinedMoveError> {
         let from_meta = from
             .parent_dir
             .symlink_metadata(from.leaf)
-            .map_err(|error| map_io_error(from.reported_path, &error))?;
+            .map_err(|error| {
+                ConfinedMoveError::SourceIntact(map_io_error(from.reported_path, &error))
+            })?;
         if is_symlink_or_reparse_point(&from_meta) {
-            return Err(ZeexError::InvalidPath {
+            return Err(ConfinedMoveError::SourceIntact(ZeexError::InvalidPath {
                 path: from.reported_path.to_owned(),
                 reason: String::from("path escapes storage root through symlink or mount"),
-            });
+            }));
         }
 
-        ensure_target_slot_available(to.parent_dir, to.leaf, to.reported_path, false)?;
+        ensure_target_slot_available(to.parent_dir, to.leaf, to.reported_path, false)
+            .map_err(ConfinedMoveError::SourceIntact)?;
+
+        #[cfg(test)]
+        if is_cross_device_move_forced() {
+            return self.move_entry_between_dirs_fallback(from, to, &from_meta);
+        }
 
         match from.parent_dir.rename(from.leaf, to.parent_dir, to.leaf) {
             Ok(()) => {
-                sync_dir_handle(to.parent_dir);
-                sync_dir_handle(from.parent_dir);
+                sync_dir_handle(to.parent_dir, to.reported_path)
+                    .map_err(ConfinedMoveError::DestinationPublished)?;
+                sync_dir_handle(from.parent_dir, from.reported_path)
+                    .map_err(ConfinedMoveError::DestinationPublished)?;
                 Ok(())
             }
             Err(error) if is_cross_device_error(&error) => {
-                let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
-                if from_meta.is_file() {
-                    let mut source_file =
-                        open_regular_file_read(from.parent_dir, from.leaf, from.reported_path)?;
-                    let bytes_copied = self.atomic_write_into_dir(
-                        to.parent_dir,
-                        to.leaf,
-                        to.reported_path,
-                        &mut source_file,
-                        &mut buffer,
-                        PublishMode::CreateNewOnly,
-                    )?;
-                    drop(source_file);
-                    let dest_meta = to
-                        .parent_dir
-                        .symlink_metadata(to.leaf)
-                        .map_err(|meta_error| map_io_error(to.reported_path, &meta_error))?;
-                    if dest_meta.len() != bytes_copied {
-                        return Err(ZeexError::Internal {
-                            detail: format!(
-                                "destination size verification failed after cross-device move to {}",
-                                to.reported_path
-                            ),
-                        });
-                    }
-                    remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)?;
-                    sync_dir_handle(from.parent_dir);
-                    Ok(())
-                } else if from_meta.is_dir() {
-                    let _ = open_regular_subdir(
-                        from.parent_dir,
-                        from.leaf,
-                        from.reported_path,
-                        "source path is not a directory",
-                    )?;
-                    let _ = self.copy_directory_staged(
-                        from.segments,
-                        from.reported_path,
-                        to.segments,
-                        to.reported_path,
-                        &mut buffer,
-                    )?;
-                    remove_entry_in_dir(from.parent_dir, from.leaf, from.reported_path)?;
-                    sync_dir_handle(from.parent_dir);
-                    Ok(())
-                } else {
-                    Err(ZeexError::InvalidPath {
-                        path: from.reported_path.to_owned(),
-                        reason: String::from(
-                            "unsupported filesystem entry type for cross-device move",
-                        ),
-                    })
-                }
+                self.move_entry_between_dirs_fallback(from, to, &from_meta)
             }
-            Err(error) => Err(map_io_error(to.reported_path, &error)),
+            Err(error) => Err(ConfinedMoveError::SourceIntact(map_io_error(
+                to.reported_path,
+                &error,
+            ))),
         }
     }
 }
@@ -1019,6 +1103,135 @@ mod tests {
         assert!(!storage_dir.join("dst_move").exists());
         assert_eq!(fs::read(good_file.resolved_path())?, payload);
         assert_eq!(count_entries(&root.internal_temp_dir())?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_sync_failure_during_stage_prevents_publish_and_cleans_stage_dir() -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+
+        let temp_dir = UnitTempDir::create("stage-dir-sync-failure")?;
+        let root = StorageRoot::new(temp_dir.path())?;
+
+        root.create_directory("src_dir")?;
+        root.create_directory("src_dir/nested")?;
+        let leaf = root.resolve_non_root("src_dir/nested/data.bin")?;
+        root.atomic_write_bytes(&leaf, b"staged-sync-payload")?;
+
+        let sync_fault = ScopedDirSyncFaultGuard::install(|reported_path| {
+            if reported_path == "dst_dir/nested" {
+                Some(io::Error::other("simulated staged directory sync failure"))
+            } else {
+                None
+            }
+        });
+
+        let copy_result = root.copy_entry("src_dir", "dst_dir");
+        drop(sync_fault);
+
+        assert!(matches!(copy_result, Err(ZeexError::Internal { .. })));
+        assert!(!temp_dir.path().join("dst_dir").exists());
+        assert_eq!(count_entries(&root.internal_temp_dir())?, 0);
+        assert_eq!(fs::read(leaf.resolved_path())?, b"staged-sync-payload");
+        Ok(())
+    }
+
+    #[test]
+    fn destination_dir_sync_failure_prevents_fallback_source_deletion_for_file_and_directory()
+    -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+
+        let temp_dir = UnitTempDir::create("fallback-dest-sync-failure")?;
+        let root = StorageRoot::new(temp_dir.path())?;
+
+        let src_file = root.resolve_non_root("src_file.bin")?;
+        root.atomic_write_bytes(&src_file, b"keep-file-source")?;
+        let dst_file = root.resolve_non_root("dst_file.bin")?;
+
+        let file_sync_fault = ScopedDirSyncFaultGuard::install(|reported_path| {
+            if reported_path == "dst_file.bin" {
+                Some(io::Error::other("simulated file destination sync failure"))
+            } else {
+                None
+            }
+        });
+        let file_move_result = root.move_via_streaming_fallback(&src_file, &dst_file);
+        drop(file_sync_fault);
+
+        assert!(matches!(file_move_result, Err(ZeexError::Internal { .. })));
+        assert_eq!(fs::read(src_file.resolved_path())?, b"keep-file-source");
+
+        root.create_directory("src_tree")?;
+        root.create_directory("src_tree/sub")?;
+        let tree_leaf = root.resolve_non_root("src_tree/sub/payload.bin")?;
+        root.atomic_write_bytes(&tree_leaf, b"keep-dir-source")?;
+
+        let src_tree = root.resolve_non_root("src_tree")?;
+        let dst_tree = root.resolve_non_root("dst_tree")?;
+        let dst_tree_abs = temp_dir.path().join("dst_tree");
+
+        let dir_sync_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == "dst_tree" && dst_tree_abs.exists() {
+                Some(io::Error::other(
+                    "simulated directory publish parent sync failure",
+                ))
+            } else {
+                None
+            }
+        });
+        let dir_move_result = root.move_via_streaming_fallback(&src_tree, &dst_tree);
+        drop(dir_sync_fault);
+
+        assert!(matches!(dir_move_result, Err(ZeexError::Internal { .. })));
+        assert_eq!(fs::read(tree_leaf.resolved_path())?, b"keep-dir-source");
+        Ok(())
+    }
+
+    #[test]
+    fn partial_source_removal_failure_preserves_published_destination_in_fallback_move()
+    -> TestResult {
+        use crate::fs::confined::ScopedRemoveEntryFaultGuard;
+
+        let temp_dir = UnitTempDir::create("fallback-partial-source-removal")?;
+        let root = StorageRoot::new(temp_dir.path())?;
+
+        root.create_directory("src_partial")?;
+        root.create_directory("src_partial/a")?;
+        root.create_directory("src_partial/b")?;
+        let first = root.resolve_non_root("src_partial/a/first.txt")?;
+        let second = root.resolve_non_root("src_partial/b/second.txt")?;
+        root.atomic_write_bytes(&first, b"first-bytes")?;
+        root.atomic_write_bytes(&second, b"second-bytes")?;
+
+        let force_exdev = ScopedForceCrossDeviceMoveGuard::enable();
+        let mut removed_files = 0_usize;
+        let remove_fault = ScopedRemoveEntryFaultGuard::install(move |entry_name| {
+            if entry_name == "first.txt" || entry_name == "second.txt" {
+                if removed_files >= 1 {
+                    return Some(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "simulated mid-cleanup permission denied",
+                    ));
+                }
+                removed_files = removed_files.saturating_add(1);
+            }
+            None
+        });
+
+        let move_result = root.move_entry("src_partial", "dst_partial");
+        drop(remove_fault);
+        drop(force_exdev);
+
+        assert!(move_result.is_err());
+        assert!(temp_dir.path().join("src_partial").is_dir());
+        let remaining_source_files = usize::from(first.resolved_path().exists())
+            + usize::from(second.resolved_path().exists());
+        assert_eq!(remaining_source_files, 1);
+
+        let dst_first = root.resolve_non_root("dst_partial/a/first.txt")?;
+        let dst_second = root.resolve_non_root("dst_partial/b/second.txt")?;
+        assert_eq!(fs::read(dst_first.resolved_path())?, b"first-bytes");
+        assert_eq!(fs::read(dst_second.resolved_path())?, b"second-bytes");
         Ok(())
     }
 }

@@ -94,7 +94,7 @@ impl Drop for StageDirGuard {
         if self.armed {
             let _ =
                 remove_confined_dir_tree(&self.temp_dir, &self.dir_name, INTERNAL_TEMP_DIR_NAME);
-            sync_dir_handle(&self.temp_dir);
+            let _ = sync_dir_handle(&self.temp_dir, INTERNAL_TEMP_DIR_NAME);
         }
         unregister_active_staging_dir(&self.dir_name);
     }
@@ -282,8 +282,8 @@ fn publish_temp_file_into_dir(
         }
     }
 
-    sync_dir_handle(target_parent);
-    sync_dir_handle(guard.temp_dir());
+    sync_dir_handle(target_parent, reported_path)?;
+    sync_dir_handle(guard.temp_dir(), INTERNAL_TEMP_DIR_NAME)?;
     Ok(())
 }
 
@@ -546,7 +546,7 @@ impl StorageRoot {
         }
 
         if removed_count > 0 {
-            sync_dir_handle(&temp_dir);
+            sync_dir_handle(&temp_dir, INTERNAL_TEMP_DIR_NAME)?;
         }
 
         Ok(removed_count)

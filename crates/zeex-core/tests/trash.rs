@@ -1379,3 +1379,67 @@ fn interrupted_permanent_delete_and_interrupted_restore_reconcile_cleanly() -> T
     );
     Ok(())
 }
+
+#[test]
+fn concurrent_cross_handle_trash_moves_and_reconciling_reads_preserve_every_item() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let temp = TempTestDir::create("concurrent-trash-moves-reads")?;
+    let writer_root = StorageRoot::new(temp.path())?;
+    let reader_root = StorageRoot::new(temp.path())?;
+
+    let item_count: usize = 24;
+    for index in 0..item_count {
+        let relative = format!("concurrent-{index:02}.txt");
+        let payload = format!("payload-{index:02}");
+        write_storage_file(&writer_root, &relative, payload.as_bytes())?;
+    }
+
+    let start = Arc::new(Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_start = Arc::clone(&start);
+    let reader_done = Arc::clone(&done);
+
+    let reader_handle = thread::spawn(move || -> Result<(), ZeexError> {
+        let _ = reader_start.wait();
+        while !reader_done.load(Ordering::Acquire) {
+            let listed = reader_root.list_trash()?;
+            for item in listed {
+                let _ = reader_root.get_trash_item(&item.id)?;
+            }
+        }
+        let _ = reader_root.list_trash()?;
+        Ok(())
+    });
+
+    let _ = start.wait();
+    let mut trashed = Vec::with_capacity(item_count);
+    for index in 0..item_count {
+        let relative = format!("concurrent-{index:02}.txt");
+        trashed.push(writer_root.move_to_trash(&relative, TrashReason::Deleted)?);
+    }
+    done.store(true, Ordering::Release);
+
+    reader_handle
+        .join()
+        .map_err(|_| "concurrent trash reader thread panicked")??;
+
+    let listed = writer_root.list_trash()?;
+    assert_eq!(listed.len(), item_count);
+
+    for (index, item) in trashed.iter().enumerate() {
+        let expected_path = format!("concurrent-{index:02}.txt");
+        let expected_payload = format!("payload-{index:02}");
+        assert_eq!(writer_root.get_trash_item(&item.id)?, *item);
+        let restored = writer_root.restore_from_trash(&item.id, None)?;
+        assert!(matches!(restored, RestoreOutcome::Restored { .. }));
+        assert_eq!(
+            read_storage_file(&writer_root, &expected_path)?,
+            expected_payload.as_bytes()
+        );
+    }
+    assert_trash_empty(&writer_root)?;
+    Ok(())
+}

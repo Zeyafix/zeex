@@ -225,7 +225,7 @@ pub(crate) fn ensure_regular_subdir(
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => match parent.create_dir(segment) {
             Ok(()) => {
-                sync_dir_handle(parent);
+                sync_dir_handle(parent, reported_path)?;
             }
             Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(create_error) => return Err(map_io_error(reported_path, &create_error)),
@@ -436,6 +436,8 @@ pub(crate) fn remove_confined_dir_tree(
                             dir_name: child_name,
                         });
                     } else {
+                        #[cfg(test)]
+                        check_injected_remove_entry_fault(&child_name, reported_path)?;
                         current_dir
                             .remove_file(&child_name)
                             .map_err(|error| map_io_error(reported_path, &error))?;
@@ -452,6 +454,8 @@ pub(crate) fn remove_confined_dir_tree(
                     reported_path,
                     "parent path is not a directory",
                 )?;
+                #[cfg(test)]
+                check_injected_remove_entry_fault(&current_name, reported_path)?;
                 parent_dir
                     .remove_dir(&current_name)
                     .map_err(|error| map_io_error(reported_path, &error))?;
@@ -636,6 +640,8 @@ fn remove_confined_regular_dir_tree(
                             dir_name: child_name,
                         });
                     } else {
+                        #[cfg(test)]
+                        check_injected_remove_entry_fault(&child_name, reported_path)?;
                         current_dir
                             .remove_file(&child_name)
                             .map_err(|error| map_io_error(reported_path, &error))?;
@@ -652,6 +658,8 @@ fn remove_confined_regular_dir_tree(
                     reported_path,
                     "parent path is not a directory",
                 )?;
+                #[cfg(test)]
+                check_injected_remove_entry_fault(&current_name, reported_path)?;
                 parent_dir
                     .remove_dir(&current_name)
                     .map_err(|error| map_io_error(reported_path, &error))?;
@@ -662,13 +670,180 @@ fn remove_confined_regular_dir_tree(
     Ok(())
 }
 
-#[cfg(unix)]
-pub(crate) fn sync_dir_handle(dir: &Dir) {
-    if let Ok(cloned) = dir.try_clone() {
-        let std_file = cloned.into_std_file();
-        let _ = std_file.sync_all();
+#[cfg(test)]
+type EntryFaultHook = Box<dyn FnMut(&str) -> Option<io::Error>>;
+
+#[cfg(test)]
+thread_local! {
+    static DIR_SYNC_FAULT_HOOK: std::cell::RefCell<Option<EntryFaultHook>> =
+        std::cell::RefCell::new(None);
+    static REMOVE_ENTRY_FAULT_HOOK: std::cell::RefCell<Option<EntryFaultHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ScopedDirSyncFaultGuard;
+
+#[cfg(test)]
+impl ScopedDirSyncFaultGuard {
+    pub(crate) fn install<F>(predicate: F) -> Self
+    where
+        F: FnMut(&str) -> Option<io::Error> + 'static,
+    {
+        DIR_SYNC_FAULT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(predicate));
+        });
+        Self
     }
 }
 
+#[cfg(test)]
+impl Drop for ScopedDirSyncFaultGuard {
+    fn drop(&mut self) {
+        DIR_SYNC_FAULT_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ScopedRemoveEntryFaultGuard;
+
+#[cfg(test)]
+impl ScopedRemoveEntryFaultGuard {
+    pub(crate) fn install<F>(predicate: F) -> Self
+    where
+        F: FnMut(&str) -> Option<io::Error> + 'static,
+    {
+        REMOVE_ENTRY_FAULT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(predicate));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedRemoveEntryFaultGuard {
+    fn drop(&mut self) {
+        REMOVE_ENTRY_FAULT_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn check_injected_remove_entry_fault(
+    entry_name: &str,
+    reported_path: &str,
+) -> Result<(), ZeexError> {
+    let injected = REMOVE_ENTRY_FAULT_HOOK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        guard.as_mut().and_then(|hook| hook(entry_name))
+    });
+    if let Some(error) = injected {
+        return Err(map_io_error(reported_path, &error));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir_handle_os(dir: &Dir, reported_path: &str) -> Result<(), ZeexError> {
+    let cloned = clone_dir(dir, reported_path)?;
+    let std_file = cloned.into_std_file();
+    std_file
+        .sync_all()
+        .map_err(|error| map_io_error(reported_path, &error))
+}
+
 #[cfg(not(unix))]
-pub(crate) fn sync_dir_handle(_dir: &Dir) {}
+fn sync_dir_handle_os(dir: &Dir, reported_path: &str) -> Result<(), ZeexError> {
+    let _cloned = clone_dir(dir, reported_path)?;
+    Ok(())
+}
+
+pub(crate) fn sync_dir_handle(dir: &Dir, reported_path: &str) -> Result<(), ZeexError> {
+    #[cfg(test)]
+    {
+        let injected = DIR_SYNC_FAULT_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            guard.as_mut().and_then(|hook| hook(reported_path))
+        });
+        if let Some(error) = injected {
+            return Err(map_io_error(reported_path, &error));
+        }
+    }
+    sync_dir_handle_os(dir, reported_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+    static CONFINED_UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct ConfinedUnitTempDir {
+        path: PathBuf,
+    }
+
+    impl ConfinedUnitTempDir {
+        fn create(label: &str) -> Result<Self, Box<dyn Error>> {
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let repo_root = manifest_dir
+                .parent()
+                .and_then(Path::parent)
+                .ok_or("failed to resolve workspace root")?;
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let seq = CONFINED_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = repo_root.join("temp").join(format!(
+                "zeex-confined-unit-{label}-{}-{nanos}-{seq}",
+                process::id()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ConfinedUnitTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn sync_dir_handle_succeeds_on_valid_dir_and_propagates_sync_failures() -> TestResult {
+        let temp = ConfinedUnitTempDir::create("sync-dir-handle")?;
+        let dir = open_root_dir(temp.path(), "root")?;
+
+        sync_dir_handle(&dir, "root")?;
+
+        let _fault = ScopedDirSyncFaultGuard::install(|reported_path| {
+            if reported_path == "barrier" {
+                Some(io::Error::other("simulated directory sync failure"))
+            } else {
+                None
+            }
+        });
+        assert!(matches!(
+            sync_dir_handle(&dir, "barrier"),
+            Err(ZeexError::Internal { .. })
+        ));
+        sync_dir_handle(&dir, "other")?;
+        Ok(())
+    }
+}

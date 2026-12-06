@@ -14,6 +14,7 @@ use crate::fs::confined::{
 };
 use crate::fs::error::map_io_error;
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
+use crate::trash::TrashStoreCoordinator;
 
 const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -24,6 +25,7 @@ const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
 pub struct StorageRoot {
     canonical_root: PathBuf,
     root_dir: Arc<Dir>,
+    trash_coordinator: Arc<TrashStoreCoordinator>,
 }
 
 impl PartialEq for StorageRoot {
@@ -273,9 +275,11 @@ impl StorageRoot {
             });
         }
         let root_dir = Arc::new(open_root_dir(&canonical_root, &display)?);
+        let trash_coordinator = TrashStoreCoordinator::for_root(&canonical_root);
         let root = Self {
             canonical_root,
             root_dir,
+            trash_coordinator,
         };
         let _ = root.cleanup_stale_staging();
         Ok(root)
@@ -392,6 +396,10 @@ impl StorageRoot {
 
     pub(crate) fn root_dir(&self) -> &Dir {
         &self.root_dir
+    }
+
+    pub(crate) fn trash_coordinator(&self) -> &Arc<TrashStoreCoordinator> {
+        &self.trash_coordinator
     }
 
     pub(crate) fn open_confined_dir_for_relative(
