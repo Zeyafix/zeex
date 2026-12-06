@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::version::TLS13;
 use rustls::{ClientConfig, RootCertStore};
@@ -15,6 +15,7 @@ use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use zeex_core::{
     ClipboardMode, ConflictActualState, ConflictOperation, ConflictPolicy, ConflictResolution,
     CoreCommand, CoreEvent, DEFAULT_MAX_EDITABLE_TEXT_BYTES, LineEndingStyle, OpenedTextDocument,
@@ -23,7 +24,9 @@ use zeex_core::{
 };
 use zeex_server::api::ApiEnvelope;
 use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
-use zeex_server::server::{MAX_COMMANDS_BODY_BYTES, PcAccessServer};
+use zeex_server::server::{
+    MAX_COMMANDS_BODY_BYTES, PcAccessServer, WS_BINDING_HEADER_NAME, WsServerMessage,
+};
 use zeex_server::transport::{NetworkIdentity, default_crypto_provider};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -103,18 +106,122 @@ fn pair_via_qr(
     }
 }
 
+async fn read_ws_text_frame(
+    stream: &mut TlsStream<TcpStream>,
+    buffer: &mut Vec<u8>,
+) -> Result<String, Box<dyn Error>> {
+    async fn read_exact_buf(
+        stream: &mut TlsStream<TcpStream>,
+        buffer: &mut Vec<u8>,
+        count: usize,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut chunk = [0_u8; 1024];
+        while buffer.len() < count {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+                .await
+                .map_err(|_| "timed out reading WS frame")??;
+            if n == 0 {
+                return Err("WS stream closed before initial session_bound frame".into());
+            }
+            buffer.extend_from_slice(chunk.get(..n).ok_or("invalid WS read slice")?);
+        }
+        let rest = buffer.split_off(count);
+        Ok(std::mem::replace(buffer, rest))
+    }
+
+    let header = read_exact_buf(stream, buffer, 2).await?;
+    let first = header.first().copied().unwrap_or(0);
+    let second = header.get(1).copied().unwrap_or(0);
+    let opcode = first & 0x0f;
+    if opcode != 0x1 {
+        return Err(format!("expected WS text frame, got opcode {opcode}").into());
+    }
+    let length_code = second & 0x7f;
+    let payload_len: usize = match length_code {
+        0..=125 => usize::from(length_code),
+        126 => {
+            let ext = read_exact_buf(stream, buffer, 2).await?;
+            usize::from(u16::from_be_bytes([
+                ext.first().copied().unwrap_or(0),
+                ext.get(1).copied().unwrap_or(0),
+            ]))
+        }
+        _ => {
+            let ext = read_exact_buf(stream, buffer, 8).await?;
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&ext);
+            usize::try_from(u64::from_be_bytes(bytes))?
+        }
+    };
+    let payload = read_exact_buf(stream, buffer, payload_len).await?;
+    Ok(String::from_utf8(payload)?)
+}
+
+async fn connect_ws_and_bind(
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    bearer_token: &str,
+) -> Result<(TlsStream<TcpStream>, String), Box<dyn Error>> {
+    let host_header = format!("127.0.0.1:{}", addr.port());
+    let request = format!(
+        "GET /api/ws HTTP/1.1\r\nHost: {host_header}\r\nOrigin: https://{host_header}\r\nAuthorization: Bearer {bearer_token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    let tcp = TcpStream::connect(addr).await?;
+    let connector = TlsConnector::from(client_config);
+    let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let mut tls = connector.connect(server_name, tcp).await?;
+    tls.write_all(request.as_bytes()).await?;
+    tls.flush().await?;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut chunk))
+            .await
+            .map_err(|_| "timed out reading WS upgrade response")??;
+        if n == 0 {
+            return Err("WS connection closed during upgrade".into());
+        }
+        raw.extend_from_slice(chunk.get(..n).ok_or("invalid WS handshake read slice")?);
+        if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8(raw.get(..header_end).ok_or("invalid head slice")?.to_vec())?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or("missing WS status code")?
+        .parse()?;
+    assert_eq!(status, 101);
+    let mut leftover = raw.get(header_end..).unwrap_or(&[]).to_vec();
+    let bound_text = read_ws_text_frame(&mut tls, &mut leftover).await?;
+    let WsServerMessage::SessionBound {
+        ws_binding_token, ..
+    } = serde_json::from_str::<WsServerMessage>(&bound_text)?
+    else {
+        return Err(format!("expected session_bound frame, got {bound_text}").into());
+    };
+    Ok((tls, ws_binding_token))
+}
+
 async fn post_raw_command_https(
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
     bearer_token: Option<&str>,
+    ws_binding_token: Option<&str>,
     raw_body: &[u8],
 ) -> Result<(u16, String), Box<dyn Error>> {
     let host_header = format!("127.0.0.1:{}", addr.port());
     let auth_header = bearer_token.map_or_else(String::new, |token| {
         format!("Authorization: Bearer {token}\r\n")
     });
+    let binding_header = ws_binding_token.map_or_else(String::new, |binding| {
+        format!("{WS_BINDING_HEADER_NAME}: {binding}\r\n")
+    });
     let head_prefix = format!(
-        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\n{auth_header}{binding_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         raw_body.len()
     );
 
@@ -145,10 +252,11 @@ async fn post_command_https(
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
     bearer_token: Option<&str>,
+    ws_binding_token: Option<&str>,
     command: &CoreCommand,
 ) -> Result<(u16, String), Box<dyn Error>> {
     let body = serde_json::to_vec(command)?;
-    post_raw_command_https(addr, client_config, bearer_token, &body).await
+    post_raw_command_https(addr, client_config, bearer_token, ws_binding_token, &body).await
 }
 
 struct LiveCommandClient {
@@ -156,6 +264,8 @@ struct LiveCommandClient {
     client_config: Arc<ClientConfig>,
     session_id: SessionId,
     bearer_token: String,
+    ws_binding_token: String,
+    _ws_stream: TlsStream<TcpStream>,
 }
 
 impl LiveCommandClient {
@@ -164,6 +274,7 @@ impl LiveCommandClient {
             self.addr,
             Arc::clone(&self.client_config),
             Some(&self.bearer_token),
+            Some(&self.ws_binding_token),
             command,
         )
         .await?;
@@ -181,6 +292,7 @@ impl LiveCommandClient {
             self.addr,
             Arc::clone(&self.client_config),
             Some(&self.bearer_token),
+            Some(&self.ws_binding_token),
             command,
         )
         .await?;
@@ -188,6 +300,31 @@ impl LiveCommandClient {
         let envelope: ApiEnvelope<ZeexError> = serde_json::from_str(&body)?;
         Ok(envelope.data)
     }
+}
+
+async fn create_bound_tls_client(
+    server: &PcAccessServer,
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    label: &str,
+) -> Result<LiveCommandClient, Box<dyn Error>> {
+    let now = PcAccessServer::now_unix_secs();
+    let issued = server
+        .with_auth_mut(|auth| pair_via_qr(auth, label, TransportSecurityMode::Tls, now))
+        .await?;
+    let _ = server
+        .with_runtime_mut(|runtime| runtime.register_pc_session(issued.summary.session_id.clone()))
+        .await?;
+    let (ws_stream, ws_binding_token) =
+        connect_ws_and_bind(addr, Arc::clone(&client_config), &issued.bearer_token).await?;
+    Ok(LiveCommandClient {
+        addr,
+        client_config,
+        session_id: issued.summary.session_id,
+        bearer_token: issued.bearer_token,
+        ws_binding_token,
+        _ws_stream: ws_stream,
+    })
 }
 
 async fn setup_live_server(
@@ -205,17 +342,62 @@ async fn setup_live_server(
         .await
         .ok_or("missing bound listener addr")?;
     let client_config = build_tls_client(server.ca_cert_der().await)?;
-    let now = PcAccessServer::now_unix_secs();
-    let issued = server
-        .with_auth_mut(|auth| pair_via_qr(auth, "PC Agent", TransportSecurityMode::Tls, now))
-        .await?;
-    let client = LiveCommandClient {
-        addr,
-        client_config,
-        session_id: issued.summary.session_id,
-        bearer_token: issued.bearer_token,
-    };
+    let client = create_bound_tls_client(&server, addr, client_config, "PC Agent").await?;
     Ok((server, client))
+}
+
+async fn assert_command_auth_and_session_binding(
+    client: &LiveCommandClient,
+    session_id: &SessionId,
+) -> TestResult {
+    let (unauth_status, _) = post_command_https(
+        client.addr,
+        Arc::clone(&client.client_config),
+        None,
+        None,
+        &CoreCommand::ListTrash {
+            session_id: session_id.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(unauth_status, 401);
+
+    let (missing_binding_status, _) = post_command_https(
+        client.addr,
+        Arc::clone(&client.client_config),
+        Some(&client.bearer_token),
+        None,
+        &CoreCommand::ListTrash {
+            session_id: session_id.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(missing_binding_status, 403);
+
+    let (wrong_binding_status, _) = post_command_https(
+        client.addr,
+        Arc::clone(&client.client_config),
+        Some(&client.bearer_token),
+        Some("zx_wsb_forged_binding"),
+        &CoreCommand::ListTrash {
+            session_id: session_id.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(wrong_binding_status, 403);
+
+    let (spoofed_status, _) = post_command_https(
+        client.addr,
+        Arc::clone(&client.client_config),
+        Some(&client.bearer_token),
+        Some(&client.ws_binding_token),
+        &CoreCommand::ListTrash {
+            session_id: SessionId::new("pc-spoofed-other-tab")?,
+        },
+    )
+    .await?;
+    assert_eq!(spoofed_status, 403);
+    Ok(())
 }
 
 #[tokio::test]
@@ -230,17 +412,7 @@ async fn live_https_commands_endpoint_executes_conflict_aware_copy_paste_trash_a
 
     let (server, client) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
     let session_id = client.session_id.clone();
-
-    let (unauth_status, _) = post_command_https(
-        client.addr,
-        Arc::clone(&client.client_config),
-        None,
-        &CoreCommand::ListTrash {
-            session_id: session_id.clone(),
-        },
-    )
-    .await?;
-    assert_eq!(unauth_status, 401);
+    assert_command_auth_and_session_binding(&client, &session_id).await?;
 
     let CoreEvent::TransferCompleted { entries, .. } = client
         .execute(&CoreCommand::CopyEntries {
@@ -610,6 +782,7 @@ async fn live_https_commands_accepts_full_two_mib_text_edit_and_rejects_oversize
         client.addr,
         Arc::clone(&client.client_config),
         Some(&client.bearer_token),
+        Some(&client.ws_binding_token),
         &oversized_body,
     )
     .await?;
@@ -622,12 +795,13 @@ async fn live_https_commands_accepts_full_two_mib_text_edit_and_rejects_oversize
 async fn post_command_plain_http(
     addr: SocketAddr,
     bearer_token: &str,
+    ws_binding_token: &str,
     command: &CoreCommand,
 ) -> Result<(u16, String), Box<dyn Error>> {
     let body = serde_json::to_vec(command)?;
     let host_header = format!("127.0.0.1:{}", addr.port());
     let head_prefix = format!(
-        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {bearer_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {bearer_token}\r\n{WS_BINDING_HEADER_NAME}: {ws_binding_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut stream = TcpStream::connect(addr).await?;
@@ -663,19 +837,28 @@ async fn verify_network_reset_and_disable_purge_open_text_documents(
         auto_reset_http_to_tls_on_network_change: true,
     };
     let _ = server.update_settings(http_settings).await?;
-    let http_session = server
+    let now = PcAccessServer::now_unix_secs();
+    let (http_session, http_ws_binding) = server
         .with_auth_mut(|auth| {
-            pair_via_qr(
+            let issued = pair_via_qr(
                 auth,
                 "PC HTTP Tab",
                 TransportSecurityMode::HttpTrustedNetwork,
-                PcAccessServer::now_unix_secs(),
-            )
+                now,
+            )?;
+            let bound = auth.bind_ws_connection(&issued.bearer_token, now)?;
+            Ok::<_, Box<dyn Error>>((issued, bound.ws_binding_token))
+        })
+        .await?;
+    let _ = server
+        .with_runtime_mut(|runtime| {
+            runtime.register_pc_session(http_session.summary.session_id.clone())
         })
         .await?;
     let (http_open_status, _) = post_command_plain_http(
         addr,
         &http_session.bearer_token,
+        &http_ws_binding,
         &CoreCommand::OpenTextDocument {
             session_id: http_session.summary.session_id.clone(),
             path: String::from("secret.txt"),
@@ -705,22 +888,13 @@ async fn verify_network_reset_and_disable_purge_open_text_documents(
         0
     );
 
-    let tls_before_disable = server
-        .with_auth_mut(|auth| {
-            pair_via_qr(
-                auth,
-                "PC TLS Before Disable",
-                TransportSecurityMode::Tls,
-                PcAccessServer::now_unix_secs(),
-            )
-        })
-        .await?;
-    let disable_client = LiveCommandClient {
+    let disable_client = create_bound_tls_client(
+        server,
         addr,
-        client_config: build_tls_client(server.ca_cert_der().await)?,
-        session_id: tls_before_disable.summary.session_id,
-        bearer_token: tls_before_disable.bearer_token,
-    };
+        build_tls_client(server.ca_cert_der().await)?,
+        "PC TLS Before Disable",
+    )
+    .await?;
     let _ = disable_client
         .execute(&CoreCommand::OpenTextDocument {
             session_id: disable_client.session_id.clone(),
@@ -788,16 +962,13 @@ async fn live_https_commands_binds_session_id_and_purges_open_text_documents_on_
     fs::write(storage_dir.path().join("secret.txt"), b"draft-seed\n")?;
 
     let (server, client_a) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
-    let now = PcAccessServer::now_unix_secs();
-    let issued_b = server
-        .with_auth_mut(|auth| pair_via_qr(auth, "PC Peer B", TransportSecurityMode::Tls, now))
-        .await?;
-    let client_b = LiveCommandClient {
-        addr: client_a.addr,
-        client_config: Arc::clone(&client_a.client_config),
-        session_id: issued_b.summary.session_id,
-        bearer_token: issued_b.bearer_token,
-    };
+    let client_b = create_bound_tls_client(
+        &server,
+        client_a.addr,
+        Arc::clone(&client_a.client_config),
+        "PC Peer B",
+    )
+    .await?;
 
     let CoreEvent::TextDocumentOpened {
         outcome: OpenedTextDocument::Editable {
@@ -843,6 +1014,7 @@ async fn live_https_commands_binds_session_id_and_purges_open_text_documents_on_
         client_a.addr,
         Arc::clone(&client_a.client_config),
         Some(&client_a.bearer_token),
+        Some(&client_a.ws_binding_token),
         &CoreCommand::ListTrash {
             session_id: client_a.session_id.clone(),
         },

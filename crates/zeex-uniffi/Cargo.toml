@@ -10,12 +10,20 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 thiserror = { workspace = true }
+tokio = { workspace = true }
 uniffi = { workspace = true, default-features = false, features = ["macro-scaffolding"] }
 zeex-core = { workspace = true, features = ["uniffi"] }
+zeex-server = { workspace = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 camino = { workspace = true }
 uniffi = { workspace = true, features = ["bindgen", "cargo-metadata"] }
+
+[dev-dependencies]
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [[bin]]
 name = "uniffi-bindgen"

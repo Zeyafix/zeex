@@ -17,7 +17,9 @@ use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
 use crate::runtime::text::OpenTextDocumentEntry;
-use crate::session::{ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager};
+use crate::session::{
+    ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager, SessionSnapshot,
+};
 use crate::trash::{
     BatchTransferOutcome, ConflictActionInput, ConflictOperation, RestoreEntryOutcome,
     RestoreOutcome, TransferEntryOutcome, TransferItem, TrashItemId, TrashReason,
@@ -76,6 +78,31 @@ impl CoreRuntime {
         self.pending_conflicts.len()
     }
 
+    pub fn register_pc_session(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<SessionSnapshot, ZeexError> {
+        self.sessions.create_session(session_id, ClientKind::PcWeb)
+    }
+
+    pub fn destroy_session(&mut self, session_id: &SessionId) -> bool {
+        self.pending_conflicts
+            .retain(|_, conflict| conflict.session_id != *session_id);
+        self.open_text_documents
+            .retain(|_, document| document.session_id != *session_id);
+        self.sessions.destroy_session(session_id).is_ok()
+    }
+
+    pub fn destroy_sessions(&mut self, session_ids: &[SessionId]) -> usize {
+        let mut destroyed = 0;
+        for session_id in session_ids {
+            if self.destroy_session(session_id) {
+                destroyed += 1;
+            }
+        }
+        destroyed
+    }
+
     #[must_use]
     pub fn open_text_document_count(&self) -> usize {
         self.open_text_documents.len()
@@ -100,6 +127,11 @@ impl CoreRuntime {
     }
 
     pub fn execute(&mut self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
+        if command.is_phone_pc_management() {
+            return Err(ZeexError::Internal {
+                detail: String::from("PC access session command requires PcAccessServer"),
+            });
+        }
         match command {
             CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {
                 version: crate::contracts::ContractVersion::current(),

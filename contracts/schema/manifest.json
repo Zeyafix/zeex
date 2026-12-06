@@ -20,6 +20,8 @@
     "move-report.schema.json",
     "opened-text-document.schema.json",
     "pc-access-transport-settings.schema.json",
+    "pc-pairing-code-snapshot.schema.json",
+    "pc-session-info.schema.json",
     "read-only-text-document.schema.json",
     "restore-entry-outcome.schema.json",
     "restore-outcome.schema.json",

@@ -477,6 +477,41 @@ pub enum CoreCommand {
     ResetPcAccessTransport {
         session_id: SessionId,
     },
+
+    #[serde(rename_all = "camelCase")]
+    IssuePcPairingCode {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ApprovePcQrPairing {
+        session_id: SessionId,
+        challenge_id: String,
+        verification_nonce: String,
+        client_label: Option<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RejectPcQrPairing {
+        session_id: SessionId,
+        challenge_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ListPcSessions {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RevokePcSession {
+        session_id: SessionId,
+        target_session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RevokeAllPcSessions {
+        session_id: SessionId,
+    },
 }
 
 impl CoreCommand {
@@ -510,9 +545,64 @@ impl CoreCommand {
             | Self::SaveTextDocument { session_id, .. }
             | Self::CloseTextDocument { session_id, .. }
             | Self::UpdatePcAccessTransport { session_id, .. }
-            | Self::ResetPcAccessTransport { session_id } => Some(session_id),
+            | Self::ResetPcAccessTransport { session_id }
+            | Self::IssuePcPairingCode { session_id }
+            | Self::ApprovePcQrPairing { session_id, .. }
+            | Self::RejectPcQrPairing { session_id, .. }
+            | Self::ListPcSessions { session_id }
+            | Self::RevokePcSession { session_id, .. }
+            | Self::RevokeAllPcSessions { session_id } => Some(session_id),
         }
     }
+
+    #[must_use]
+    pub const fn is_phone_pc_management(&self) -> bool {
+        matches!(
+            self,
+            Self::IssuePcPairingCode { .. }
+                | Self::ApprovePcQrPairing { .. }
+                | Self::RejectPcQrPairing { .. }
+                | Self::ListPcSessions { .. }
+                | Self::RevokePcSession { .. }
+                | Self::RevokeAllPcSessions { .. }
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct PcPairingCodeSnapshot {
+    pub code: String,
+    #[ts(type = "number")]
+    pub created_at_unix_secs: u64,
+    #[ts(type = "number")]
+    pub expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for PcPairingCodeSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PcPairingCodeSnapshot")
+            .field("code", &"[REDACTED]")
+            .field("created_at_unix_secs", &self.created_at_unix_secs)
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct PcSessionInfo {
+    pub session_id: SessionId,
+    pub client_label: String,
+    pub transport_mode: TransportSecurityMode,
+    #[ts(type = "number")]
+    pub created_at_unix_secs: u64,
+    #[ts(type = "number")]
+    pub last_heartbeat_unix_secs: u64,
+    pub ws_connected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -677,6 +767,45 @@ pub enum CoreEvent {
         session_id: Option<SessionId>,
         error: ZeexError,
     },
+
+    #[serde(rename_all = "camelCase")]
+    PcPairingCodeIssued {
+        session_id: SessionId,
+        pairing_code: PcPairingCodeSnapshot,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcQrPairingApproved {
+        session_id: SessionId,
+        challenge_id: String,
+        client_label: String,
+        transport_mode: TransportSecurityMode,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcQrPairingRejected {
+        session_id: SessionId,
+        challenge_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcSessionsListed {
+        session_id: SessionId,
+        sessions: Vec<PcSessionInfo>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    PcSessionRevoked {
+        session_id: SessionId,
+        target_session_id: SessionId,
+        revoked: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    AllPcSessionsRevoked {
+        session_id: SessionId,
+        revoked_session_ids: Vec<SessionId>,
+    },
 }
 
 fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
@@ -765,6 +894,14 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::SaveTextDocument { .. }
         | CoreCommand::CloseTextDocument { .. } => Err(ZeexError::Internal {
             detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
+        }),
+        CoreCommand::IssuePcPairingCode { .. }
+        | CoreCommand::ApprovePcQrPairing { .. }
+        | CoreCommand::RejectPcQrPairing { .. }
+        | CoreCommand::ListPcSessions { .. }
+        | CoreCommand::RevokePcSession { .. }
+        | CoreCommand::RevokeAllPcSessions { .. } => Err(ZeexError::Internal {
+            detail: String::from("PC access session command requires PcAccessServer"),
         }),
     }
 }

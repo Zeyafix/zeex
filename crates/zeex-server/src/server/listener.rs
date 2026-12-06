@@ -104,6 +104,7 @@ pub(crate) struct RunningListener {
     config_tx: watch::Sender<Arc<LiveTransportConfig>>,
     listener_shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
+    reaper_task: Option<JoinHandle<()>>,
     next_generation: u64,
 }
 
@@ -112,6 +113,7 @@ impl RunningListener {
         listener: TcpListener,
         initial_config: LiveTransportConfig,
         router: Router,
+        reaper_task: JoinHandle<()>,
     ) -> Result<Self, io::Error> {
         let bind_addr = listener.local_addr()?;
         let next_generation = initial_config.generation.saturating_add(1);
@@ -130,6 +132,7 @@ impl RunningListener {
             config_tx,
             listener_shutdown_tx,
             accept_task: Some(accept_task),
+            reaper_task: Some(reaper_task),
             next_generation,
         })
     }
@@ -181,6 +184,9 @@ impl RunningListener {
         if let Some(task) = self.accept_task.take() {
             let _ = task.await;
         }
+        if let Some(reaper) = self.reaper_task.take() {
+            reaper.abort();
+        }
     }
 }
 
@@ -191,6 +197,9 @@ impl Drop for RunningListener {
         current.connections.shutdown_now();
         if let Some(task) = self.accept_task.take() {
             task.abort();
+        }
+        if let Some(reaper) = self.reaper_task.take() {
+            reaper.abort();
         }
     }
 }
@@ -340,7 +349,8 @@ async fn serve_http1_stream<S>(
 
     let connection = http1::Builder::new()
         .keep_alive(true)
-        .serve_connection(TokioIo::new(stream), service);
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
     tokio::pin!(connection);
 
     tokio::select! {

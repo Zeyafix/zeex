@@ -5,17 +5,22 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use http::{HeaderMap, StatusCode};
+use http::header::RETRY_AFTER;
+use http::{HeaderMap, HeaderValue, StatusCode};
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, ZeexError};
+use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
 
 use crate::api::{HealthSnapshot, dispatch_runtime_command};
-use crate::auth::{AuthPolicy, PcSessionSummary};
+use crate::auth::{AuthError, AuthPolicy, PcSessionSummary, QrClaimOutcome};
 use crate::server::PcAccessCoordinator;
 use crate::server::guard::{
-    ConnectionContext, current_unix_secs, extract_bearer_token, json_envelope_response,
-    json_error_response,
+    ConnectionContext, current_unix_secs, extract_bearer_token, extract_ws_binding_token,
+    json_envelope_response, json_error_response,
 };
+use crate::server::ws::{WsCloseReason, WsSessionHub, handle_ws_upgrade};
+
+const DEFAULT_PC_CLIENT_LABEL: &str = "PC Browser";
 
 pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -23,11 +28,48 @@ pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct AppState {
     pub(crate) coordinator: Arc<RwLock<PcAccessCoordinator>>,
     pub(crate) runtime: Arc<RwLock<CoreRuntime>>,
+    pub(crate) ws_hub: Arc<WsSessionHub>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateQrChallengeRequest {
+    pub client_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimQrChallengeRequest {
+    pub challenge_id: String,
+    pub claim_secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangePairingCodeRequest {
+    pub code: String,
+    pub client_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueDownloadTokenRequest {
+    pub relative_path: String,
+    #[serde(default)]
+    pub is_directory: bool,
 }
 
 pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(handle_health))
+        .route("/api/auth/qr/challenge", post(handle_qr_challenge))
+        .route("/api/auth/qr/claim", post(handle_qr_claim))
+        .route("/api/auth/code/exchange", post(handle_code_exchange))
+        .route(
+            "/api/auth/download-token",
+            post(handle_issue_download_token),
+        )
+        .route("/api/ws", get(handle_ws_upgrade))
         .route("/api/session/status", get(handle_session_status))
         .route(
             "/api/commands",
@@ -35,6 +77,25 @@ pub(crate) fn build_router(state: AppState) -> Router {
         )
         .fallback(handle_not_found)
         .with_state(state)
+}
+
+pub(crate) async fn sweep_and_cleanup_expired(
+    state: &AppState,
+    now_unix_secs: u64,
+) -> Vec<SessionId> {
+    let expired = {
+        let mut coordinator = state.coordinator.write().await;
+        coordinator.auth_mut().sweep_expired(now_unix_secs)
+    };
+    if !expired.is_empty() {
+        state
+            .ws_hub
+            .close_sessions(&expired, WsCloseReason::Expired)
+            .await;
+        let mut runtime = state.runtime.write().await;
+        let _ = runtime.destroy_sessions(&expired);
+    }
+    expired
 }
 
 async fn handle_health(State(state): State<AppState>) -> Response {
@@ -51,6 +112,230 @@ async fn handle_health(State(state): State<AppState>) -> Response {
     json_envelope_response(StatusCode::OK, snapshot)
 }
 
+async fn handle_qr_challenge(
+    State(state): State<AppState>,
+    Extension(context): Extension<ConnectionContext>,
+    body: Bytes,
+) -> Response {
+    let request: CreateQrChallengeRequest = if body.is_empty() {
+        CreateQrChallengeRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_payload",
+                    error.to_string(),
+                );
+            }
+        }
+    };
+    let label = request
+        .client_label
+        .as_deref()
+        .unwrap_or(DEFAULT_PC_CLIENT_LABEL);
+    let now = current_unix_secs();
+
+    let created = {
+        let mut coordinator = state.coordinator.write().await;
+        coordinator
+            .auth_mut()
+            .create_qr_challenge(label, context.transport_mode, now)
+    };
+
+    match created {
+        Ok(challenge) => json_envelope_response(StatusCode::OK, challenge),
+        Err(error) => auth_error_response(&error),
+    }
+}
+
+async fn register_pc_runtime_session(
+    state: &AppState,
+    session_id: &SessionId,
+) -> Result<(), Box<Response>> {
+    let registered = {
+        let mut runtime = state.runtime.write().await;
+        runtime.register_pc_session(session_id.clone())
+    };
+    if let Err(error) = registered {
+        let mut coordinator = state.coordinator.write().await;
+        let _ = coordinator.auth_mut().revoke_session(session_id);
+        return Err(Box::new(json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session_registration_failed",
+            error.to_string(),
+        )));
+    }
+    let still_active = {
+        let coordinator = state.coordinator.read().await;
+        coordinator.auth().has_session_id(session_id)
+    };
+    if !still_active {
+        let mut runtime = state.runtime.write().await;
+        let _ = runtime.destroy_session(session_id);
+        return Err(Box::new(auth_error_response(
+            &AuthError::UnauthorizedSession,
+        )));
+    }
+    Ok(())
+}
+
+async fn handle_qr_claim(
+    State(state): State<AppState>,
+    Extension(context): Extension<ConnectionContext>,
+    body: Bytes,
+) -> Response {
+    let request: ClaimQrChallengeRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_payload",
+                error.to_string(),
+            );
+        }
+    };
+    let now = current_unix_secs();
+    let _ = sweep_and_cleanup_expired(&state, now).await;
+
+    let claim_result = {
+        let mut coordinator = state.coordinator.write().await;
+        coordinator
+            .auth_mut()
+            .claim_qr_challenge(&request.challenge_id, &request.claim_secret, now)
+    };
+
+    match claim_result {
+        Ok(QrClaimOutcome::Approved(issued)) => {
+            if issued.summary.transport_mode != context.transport_mode {
+                let mut coordinator = state.coordinator.write().await;
+                let _ = coordinator
+                    .auth_mut()
+                    .revoke_session(&issued.summary.session_id);
+                return json_error_response(
+                    StatusCode::FORBIDDEN,
+                    "transport_mode_mismatch",
+                    String::from("QR challenge transport mode does not match current transport"),
+                );
+            }
+            if let Err(response) =
+                register_pc_runtime_session(&state, &issued.summary.session_id).await
+            {
+                return *response;
+            }
+            json_envelope_response(StatusCode::OK, QrClaimOutcome::Approved(issued))
+        }
+        Ok(other) => json_envelope_response(StatusCode::OK, other),
+        Err(error) => auth_error_response(&error),
+    }
+}
+
+async fn handle_code_exchange(
+    State(state): State<AppState>,
+    Extension(context): Extension<ConnectionContext>,
+    body: Bytes,
+) -> Response {
+    let request: ExchangePairingCodeRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_payload",
+                error.to_string(),
+            );
+        }
+    };
+    let label = request
+        .client_label
+        .as_deref()
+        .unwrap_or(DEFAULT_PC_CLIENT_LABEL);
+    let client_key = context.peer_addr.ip().to_string();
+    let now = current_unix_secs();
+    let _ = sweep_and_cleanup_expired(&state, now).await;
+
+    let exchange_result = {
+        let mut coordinator = state.coordinator.write().await;
+        coordinator.auth_mut().exchange_pairing_code(
+            &client_key,
+            &request.code,
+            label,
+            context.transport_mode,
+            now,
+        )
+    };
+
+    match exchange_result {
+        Ok(issued) => {
+            if let Err(response) =
+                register_pc_runtime_session(&state, &issued.summary.session_id).await
+            {
+                return *response;
+            }
+            json_envelope_response(StatusCode::OK, issued)
+        }
+        Err(error) => auth_error_response(&error),
+    }
+}
+
+async fn handle_issue_download_token(
+    State(state): State<AppState>,
+    Extension(context): Extension<ConnectionContext>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authenticate_request(&state, &headers, context).await {
+        return *response;
+    }
+    let Some(token) = extract_bearer_token(&headers) else {
+        return auth_error_response(&AuthError::UnauthorizedSession);
+    };
+    let Some(ws_binding_token) = extract_ws_binding_token(&headers) else {
+        return auth_error_response(&AuthError::InvalidWsBinding);
+    };
+
+    let request: IssueDownloadTokenRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_payload",
+                error.to_string(),
+            );
+        }
+    };
+
+    let now = current_unix_secs();
+    let issued = {
+        let mut coordinator = state.coordinator.write().await;
+        match coordinator.authenticate_bound_session_for_transport(
+            token,
+            Some(ws_binding_token),
+            context.transport_mode,
+            now,
+        ) {
+            Ok(_) => coordinator.auth_mut().issue_download_token(
+                token,
+                ws_binding_token,
+                &request.relative_path,
+                request.is_directory,
+                now,
+            ),
+            Err(error) => Err(error),
+        }
+    };
+
+    match issued {
+        Ok(download_token) => json_envelope_response(StatusCode::OK, download_token),
+        Err(error) => {
+            if matches!(error, AuthError::UnauthorizedSession) {
+                let _ = sweep_and_cleanup_expired(&state, now).await;
+            }
+            auth_error_response(&error)
+        }
+    }
+}
+
 async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -63,17 +348,26 @@ async fn authenticate_request(
             String::from("missing or malformed Bearer authorization header"),
         )));
     };
+    let ws_binding_token = extract_ws_binding_token(headers);
     let now = current_unix_secs();
-    let coordinator = state.coordinator.read().await;
-    coordinator
-        .authenticate_for_transport(token, context.transport_mode, now)
-        .map_err(|error| {
-            Box::new(json_error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized_session",
-                error.to_string(),
-            ))
-        })
+    let result = {
+        let coordinator = state.coordinator.read().await;
+        coordinator.authenticate_bound_session_for_transport(
+            token,
+            ws_binding_token,
+            context.transport_mode,
+            now,
+        )
+    };
+    match result {
+        Ok(summary) => Ok(summary),
+        Err(error) => {
+            if matches!(error, AuthError::UnauthorizedSession) {
+                let _ = sweep_and_cleanup_expired(state, now).await;
+            }
+            Err(Box::new(auth_error_response(&error)))
+        }
+    }
 }
 
 async fn handle_session_status(
@@ -93,17 +387,15 @@ async fn handle_commands(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(token) = extract_bearer_token(&headers) else {
-        return json_error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized_session",
-            String::from("missing or malformed Bearer authorization header"),
-        );
-    };
-
-    let session = match authenticate_request(&state, &headers, context).await {
-        Ok(session) => session,
+    let summary = match authenticate_request(&state, &headers, context).await {
+        Ok(summary) => summary,
         Err(response) => return *response,
+    };
+    let Some(token) = extract_bearer_token(&headers) else {
+        return auth_error_response(&AuthError::UnauthorizedSession);
+    };
+    let Some(ws_binding_token) = extract_ws_binding_token(&headers) else {
+        return auth_error_response(&AuthError::InvalidWsBinding);
     };
 
     let command: CoreCommand = match serde_json::from_slice(&body) {
@@ -117,8 +409,23 @@ async fn handle_commands(
         }
     };
 
+    if command.is_phone_pc_management()
+        || matches!(
+            command,
+            CoreCommand::UpdatePcAccessTransport { .. }
+                | CoreCommand::ResetPcAccessTransport { .. }
+        )
+    {
+        return json_envelope_response(
+            StatusCode::FORBIDDEN,
+            ZeexError::PermissionDenied {
+                path: String::from("pc_access"),
+            },
+        );
+    }
+
     if let Some(command_session_id) = command.session_id()
-        && *command_session_id != session.session_id
+        && *command_session_id != summary.session_id
     {
         return json_envelope_response(
             StatusCode::FORBIDDEN,
@@ -130,19 +437,14 @@ async fn handle_commands(
 
     let result = {
         let coordinator = state.coordinator.read().await;
-        let verified = match coordinator.authenticate_for_transport(
+        let verified = match coordinator.authenticate_bound_session_for_transport(
             token,
+            Some(ws_binding_token),
             context.transport_mode,
             current_unix_secs(),
         ) {
             Ok(verified) => verified,
-            Err(error) => {
-                return json_error_response(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthorized_session",
-                    error.to_string(),
-                );
-            }
+            Err(error) => return auth_error_response(&error),
         };
         if let Some(command_session_id) = command.session_id()
             && *command_session_id != verified.session_id
@@ -155,6 +457,18 @@ async fn handle_commands(
             );
         }
         let mut runtime = state.runtime.write().await;
+        if command.session_id().is_some()
+            && runtime
+                .sessions()
+                .session_snapshot(&verified.session_id)
+                .is_err()
+        {
+            return json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized_session",
+                AuthError::UnauthorizedSession.to_string(),
+            );
+        }
         dispatch_runtime_command(&mut runtime, command)
     };
 
@@ -173,6 +487,50 @@ async fn handle_not_found() -> Response {
         "not_found",
         String::from("endpoint not found"),
     )
+}
+
+fn auth_error_response(error: &AuthError) -> Response {
+    let (status, code) = match error {
+        AuthError::InvalidConfig { .. } => (StatusCode::BAD_REQUEST, "invalid_config"),
+        AuthError::InvalidInput { .. } => (StatusCode::BAD_REQUEST, "invalid_input"),
+        AuthError::EntropyUnavailable { .. } => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "entropy_unavailable")
+        }
+        AuthError::TooManyPendingChallenges { .. } => {
+            (StatusCode::TOO_MANY_REQUESTS, "too_many_pending_challenges")
+        }
+        AuthError::TooManyActiveSessions { .. } => {
+            (StatusCode::TOO_MANY_REQUESTS, "too_many_active_sessions")
+        }
+        AuthError::TooManyDownloadTokens { .. } => {
+            (StatusCode::TOO_MANY_REQUESTS, "too_many_download_tokens")
+        }
+        AuthError::ChallengeNotFound => (StatusCode::NOT_FOUND, "challenge_not_found"),
+        AuthError::ChallengeExpired => (StatusCode::CONFLICT, "challenge_expired"),
+        AuthError::ChallengeVerificationFailed => {
+            (StatusCode::FORBIDDEN, "challenge_verification_failed")
+        }
+        AuthError::ChallengeAlreadyFinalized => {
+            (StatusCode::CONFLICT, "challenge_already_finalized")
+        }
+        AuthError::InvalidClaimSecret => (StatusCode::FORBIDDEN, "invalid_claim_secret"),
+        AuthError::InvalidPairingCode => (StatusCode::UNAUTHORIZED, "invalid_pairing_code"),
+        AuthError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+        AuthError::UnauthorizedSession => (StatusCode::UNAUTHORIZED, "unauthorized_session"),
+        AuthError::SessionAlreadyBound => (StatusCode::CONFLICT, "session_already_bound"),
+        AuthError::SessionWsNotBound => (StatusCode::FORBIDDEN, "session_ws_not_bound"),
+        AuthError::InvalidWsBinding => (StatusCode::FORBIDDEN, "invalid_ws_binding"),
+        AuthError::WsConnectionMismatch => (StatusCode::FORBIDDEN, "ws_connection_mismatch"),
+        AuthError::InvalidDownloadToken => (StatusCode::UNAUTHORIZED, "invalid_download_token"),
+        AuthError::DownloadTargetMismatch => (StatusCode::FORBIDDEN, "download_target_mismatch"),
+    };
+    let mut response = json_error_response(status, code, error.to_string());
+    if let AuthError::RateLimited { retry_after_secs } = error
+        && let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string())
+    {
+        response.headers_mut().insert(RETRY_AFTER, value);
+    }
+    response
 }
 
 const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {

@@ -594,7 +594,27 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_zeex_uniffi_checksum_func_validate_pc_access_transport_settings(
     ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_ca_cert_der(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_ca_sha256_fingerprint(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_disable(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_enable(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_enable_ephemeral(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_execute_command(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_leaf_sha256_fingerprint(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_local_addr(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_on_network_changed(
+    ): Int
     external fun uniffi_zeex_uniffi_checksum_method_zeexcoreruntime_execute(
+    ): Int
+    external fun uniffi_zeex_uniffi_checksum_constructor_zeexpcaccessserver_open(
     ): Int
     external fun uniffi_zeex_uniffi_checksum_constructor_zeexcoreruntime_open(
     ): Int
@@ -617,6 +637,30 @@ internal object UniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_zeex_uniffi_fn_clone_zeexpcaccessserver(`handle`: Long,uniffi_out_err: Pointer,
+    ): Long
+    external fun uniffi_zeex_uniffi_fn_free_zeexpcaccessserver(`handle`: Long,uniffi_out_err: Pointer,
+    ): Unit
+    external fun uniffi_zeex_uniffi_fn_constructor_zeexpcaccessserver_open(`stateDir`: RustBuffer.ByValue,`storageRoot`: RustBuffer.ByValue,uniffi_out_err: Pointer,
+    ): Long
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_ca_cert_der(`ptr`: Long,uniffi_out_err: Pointer,
+    ): RustBuffer.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_ca_sha256_fingerprint(`ptr`: Long,uniffi_out_err: Pointer,
+    ): RustBuffer.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_disable(`ptr`: Long,uniffi_out_err: Pointer,
+    ): RustBufferPcAccessTransportSettings.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_enable(`ptr`: Long,`networkKey`: RustBuffer.ByValue,`localIps`: RustBuffer.ByValue,uniffi_out_err: Pointer,
+    ): RustBufferPcAccessTransportSettings.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_enable_ephemeral(`ptr`: Long,`networkKey`: RustBuffer.ByValue,`localIps`: RustBuffer.ByValue,uniffi_out_err: Pointer,
+    ): RustBufferPcAccessTransportSettings.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_execute_command(`ptr`: Long,`command`: RustBufferCoreCommand.ByValue,uniffi_out_err: Pointer,
+    ): RustBufferCoreEvent.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_leaf_sha256_fingerprint(`ptr`: Long,uniffi_out_err: Pointer,
+    ): RustBuffer.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_local_addr(`ptr`: Long,uniffi_out_err: Pointer,
+    ): RustBuffer.ByValue
+    external fun uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_on_network_changed(`ptr`: Long,`networkKey`: RustBuffer.ByValue,`localIps`: RustBuffer.ByValue,uniffi_out_err: Pointer,
+    ): RustBufferPcAccessTransportSettings.ByValue
     external fun uniffi_zeex_uniffi_fn_clone_zeexcoreruntime(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
     external fun uniffi_zeex_uniffi_fn_free_zeexcoreruntime(`handle`: Long,uniffi_out_err: Pointer,
@@ -763,7 +807,37 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_zeex_uniffi_checksum_func_validate_pc_access_transport_settings() and 0xFFFF) != 36740) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_ca_cert_der() and 0xFFFF) != 63949) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_ca_sha256_fingerprint() and 0xFFFF) != 32016) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_disable() and 0xFFFF) != 50958) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_enable() and 0xFFFF) != 14067) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_enable_ephemeral() and 0xFFFF) != 10603) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_execute_command() and 0xFFFF) != 54436) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_leaf_sha256_fingerprint() and 0xFFFF) != 49521) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_local_addr() and 0xFFFF) != 14488) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_method_zeexpcaccessserver_on_network_changed() and 0xFFFF) != 62013) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_zeex_uniffi_checksum_method_zeexcoreruntime_execute() and 0xFFFF) != 64125) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_zeex_uniffi_checksum_constructor_zeexpcaccessserver_open() and 0xFFFF) != 8824) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_zeex_uniffi_checksum_constructor_zeexcoreruntime_open() and 0xFFFF) != 58952) {
@@ -922,6 +996,22 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 public interface ZeexCoreRuntimeInterface {
 
     fun `execute`(`command`: CoreCommand): CoreEvent
@@ -1060,6 +1150,314 @@ public object FfiConverterTypeZeexCoreRuntime: FfiConverter<ZeexCoreRuntime, Lon
 
     override fun write(value: ZeexCoreRuntime, buf: ByteBuffer) {
         buf.putLong(lower(value))
+    }
+}
+
+public interface ZeexPcAccessServerInterface {
+
+    fun `caCertDer`(): kotlin.ByteArray
+
+    fun `caSha256Fingerprint`(): kotlin.String
+
+    fun `disable`(): PcAccessTransportSettings
+
+    fun `enable`(`networkKey`: kotlin.String, `localIps`: List<kotlin.String>): PcAccessTransportSettings
+
+    fun `enableEphemeral`(`networkKey`: kotlin.String, `localIps`: List<kotlin.String>): PcAccessTransportSettings
+
+    fun `executeCommand`(`command`: CoreCommand): CoreEvent
+
+    fun `leafSha256Fingerprint`(): kotlin.String?
+
+    fun `localAddr`(): kotlin.String?
+
+    fun `onNetworkChanged`(`networkKey`: kotlin.String, `localIps`: List<kotlin.String>): PcAccessTransportSettings
+
+    companion object
+}
+
+open class ZeexPcAccessServer: Disposable, AutoCloseable, ZeexPcAccessServerInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
+
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_zeex_uniffi_fn_free_zeexpcaccessserver(handle, status)
+            }
+        }
+    }
+
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_zeex_uniffi_fn_clone_zeexpcaccessserver(handle, status).also {
+
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
+        }
+    }
+
+    override fun `caCertDer`(): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_ca_cert_der(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+    override fun `caSha256Fingerprint`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_ca_sha256_fingerprint(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+    override fun `disable`(): PcAccessTransportSettings {
+            return FfiConverterTypePcAccessTransportSettings.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_disable(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+    @Throws(ZeexException::class)override fun `enable`(`networkKey`: kotlin.String, `localIps`: List<kotlin.String>): PcAccessTransportSettings {
+            return FfiConverterTypePcAccessTransportSettings.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ZeexExceptionExternalErrorHandler) { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_enable(
+        it,
+
+        FfiConverterString.lower(`networkKey`),
+        FfiConverterSequenceString.lower(`localIps`),_status)
+}
+    }
+    )
+    }
+
+    @Throws(ZeexException::class)override fun `enableEphemeral`(`networkKey`: kotlin.String, `localIps`: List<kotlin.String>): PcAccessTransportSettings {
+            return FfiConverterTypePcAccessTransportSettings.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ZeexExceptionExternalErrorHandler) { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_enable_ephemeral(
+        it,
+
+        FfiConverterString.lower(`networkKey`),
+        FfiConverterSequenceString.lower(`localIps`),_status)
+}
+    }
+    )
+    }
+
+    @Throws(ZeexException::class)override fun `executeCommand`(`command`: CoreCommand): CoreEvent {
+            return FfiConverterTypeCoreEvent.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ZeexExceptionExternalErrorHandler) { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_execute_command(
+        it,
+
+        FfiConverterTypeCoreCommand.lower(`command`),_status)
+}
+    }
+    )
+    }
+
+    override fun `leafSha256Fingerprint`(): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_leaf_sha256_fingerprint(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+    override fun `localAddr`(): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_local_addr(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+    @Throws(ZeexException::class)override fun `onNetworkChanged`(`networkKey`: kotlin.String, `localIps`: List<kotlin.String>): PcAccessTransportSettings {
+            return FfiConverterTypePcAccessTransportSettings.lift(
+    callWithHandle {
+    uniffiRustCallWithError(ZeexExceptionExternalErrorHandler) { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_method_zeexpcaccessserver_on_network_changed(
+        it,
+
+        FfiConverterString.lower(`networkKey`),
+        FfiConverterSequenceString.lower(`localIps`),_status)
+}
+    }
+    )
+    }
+
+    companion object {
+
+    @Throws(ZeexException::class) fun `open`(`stateDir`: kotlin.String, `storageRoot`: kotlin.String): ZeexPcAccessServer {
+            return FfiConverterTypeZeexPcAccessServer.lift(
+    uniffiRustCallWithError(ZeexExceptionExternalErrorHandler) { _status ->
+    UniffiLib.uniffi_zeex_uniffi_fn_constructor_zeexpcaccessserver_open(
+
+        FfiConverterString.lower(`stateDir`),
+        FfiConverterString.lower(`storageRoot`),_status)
+}
+    )
+    }
+
+    }
+
+}
+
+public object FfiConverterTypeZeexPcAccessServer: FfiConverter<ZeexPcAccessServer, Long> {
+    override fun lower(value: ZeexPcAccessServer): Long {
+        return value.uniffiCloneHandle()
+    }
+
+    override fun lift(value: Long): ZeexPcAccessServer {
+        return ZeexPcAccessServer(UniffiWithHandle, value)
+    }
+
+    override fun read(buf: ByteBuffer): ZeexPcAccessServer {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: ZeexPcAccessServer) = 8UL
+
+    override fun write(value: ZeexPcAccessServer, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
+    override fun read(buf: ByteBuffer): kotlin.String? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterString.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.String?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.String?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
+        }
     }
 }
 
