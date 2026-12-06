@@ -28,7 +28,7 @@ use zeex_server::api::{ApiEnvelope, HealthSnapshot};
 use zeex_server::auth::{
     AuthError, IssuedPcSession, PcAuthManager, PcSessionSummary, QrClaimOutcome, QrPairingPayload,
 };
-use zeex_server::server::{ApiErrorResponse, PcAccessServer};
+use zeex_server::server::{ApiErrorResponse, PcAccessServer, WS_BINDING_HEADER_NAME};
 use zeex_server::transport::{
     CA_CERT_FILE_NAME, CA_KEY_FILE_NAME, LocalBindHost, NetworkIdentity, PerimeterPolicy,
     PerimeterViolation, TlsCertificateManager, TlsError, TransportController, TransportError,
@@ -899,8 +899,14 @@ fn controller_auto_resets_http_on_same_key_ip_change_and_ignores_duplicate_ip_se
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
-    let download_token =
-        auth.issue_download_token(&http_session.bearer_token, "docs/a.txt", false, now)?;
+    let http_bound = auth.bind_ws_connection(&http_session.bearer_token, now)?;
+    let download_token = auth.issue_download_token(
+        &http_session.bearer_token,
+        &http_bound.ws_binding_token,
+        "docs/a.txt",
+        false,
+        now,
+    )?;
     let pending_qr = auth.create_qr_challenge(
         "Same-Key Pending QR",
         TransportSecurityMode::HttpTrustedNetwork,
@@ -1302,14 +1308,26 @@ async fn send_plain_http_once(
     send_http1_request(&mut tcp, raw_request).await
 }
 
+struct BoundServerSession {
+    issued: IssuedPcSession,
+    ws_binding_token: String,
+}
+
 async fn pair_server_session(
     server: &PcAccessServer,
     label: &str,
     mode: TransportSecurityMode,
-) -> Result<IssuedPcSession, Box<dyn Error>> {
+) -> Result<BoundServerSession, Box<dyn Error>> {
     let now = PcAccessServer::now_unix_secs();
     server
-        .with_auth_mut(|auth| pair_session_via_qr(auth, label, mode, now))
+        .with_auth_mut(|auth| {
+            let issued = pair_session_via_qr(auth, label, mode, now)?;
+            let bound = auth.bind_ws_connection(&issued.bearer_token, now)?;
+            Ok(BoundServerSession {
+                issued,
+                ws_binding_token: bound.ws_binding_token,
+            })
+        })
         .await
 }
 
@@ -1373,9 +1391,11 @@ async fn live_server_starts_exclusively_over_https_by_default_and_rejects_plain_
 
     let tls_session =
         pair_server_session(&server, "Default TLS Browser", TransportSecurityMode::Tls).await?;
-    let auth_status_request = format!(
-        "GET /api/session/status HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        tls_session.bearer_token
+    let auth_status_request = status_request(
+        &host_header,
+        &tls_session.issued.bearer_token,
+        &tls_session.ws_binding_token,
+        "close",
     );
     let auth_status_response = send_https_once(
         addr,
@@ -1389,7 +1409,7 @@ async fn live_server_starts_exclusively_over_https_by_default_and_rejects_plain_
         serde_json::from_str(&auth_status_response.body)?;
     assert_eq!(
         session_envelope.data.session_id,
-        tls_session.summary.session_id
+        tls_session.issued.summary.session_id
     );
     assert_eq!(
         session_envelope.data.transport_mode,
@@ -1398,8 +1418,9 @@ async fn live_server_starts_exclusively_over_https_by_default_and_rejects_plain_
 
     let command_body = serde_json::to_string(&CoreCommand::GetContractVersion)?;
     let command_request = format!(
-        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{command_body}",
-        tls_session.bearer_token,
+        "POST /api/commands HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\n{WS_BINDING_HEADER_NAME}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{command_body}",
+        tls_session.issued.bearer_token,
+        tls_session.ws_binding_token,
         command_body.len()
     );
     let command_response = send_https_once(
@@ -1444,9 +1465,14 @@ fn loopback_tls_settings(port: u16) -> PcAccessTransportSettings {
     }
 }
 
-fn status_request(host: &str, bearer_token: &str, connection: &str) -> String {
+fn status_request(
+    host: &str,
+    bearer_token: &str,
+    ws_binding_token: &str,
+    connection: &str,
+) -> String {
     format!(
-        "GET /api/session/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer_token}\r\nConnection: {connection}\r\n\r\n"
+        "GET /api/session/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer_token}\r\n{WS_BINDING_HEADER_NAME}: {ws_binding_token}\r\nConnection: {connection}\r\n\r\n"
     )
 }
 
@@ -1557,7 +1583,12 @@ async fn live_server_switches_between_https_and_trusted_http_with_acknowledgemen
         TransportSecurityMode::HttpTrustedNetwork
     );
 
-    let tls_token_req = status_request(&host_header, &tls_session.bearer_token, "close");
+    let tls_token_req = status_request(
+        &host_header,
+        &tls_session.issued.bearer_token,
+        &tls_session.ws_binding_token,
+        "close",
+    );
     assert_eq!(
         send_plain_http_once(addr, &tls_token_req).await?.status,
         401
@@ -1569,7 +1600,12 @@ async fn live_server_switches_between_https_and_trusted_http_with_acknowledgemen
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
-    let http_status_req = status_request(&host_header, &http_session.bearer_token, "close");
+    let http_status_req = status_request(
+        &host_header,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "close",
+    );
     assert_eq!(
         send_plain_http_once(addr, &http_status_req).await?.status,
         200
@@ -1580,7 +1616,7 @@ async fn live_server_switches_between_https_and_trusted_http_with_acknowledgemen
         addr,
         ca_der,
         &health_req,
-        &http_session,
+        &http_session.issued,
         &http_status_req,
         &tls_token_req,
     )
@@ -1596,7 +1632,7 @@ async fn assert_post_network_change_tls_enforcement(
     ca_der: CertificateDer<'static>,
     home_ip: IpAddr,
     cafe_ip: IpAddr,
-    old_http_bearer: &str,
+    old_http_session: &BoundServerSession,
 ) -> TestResult {
     let loopback_host = format!("127.0.0.1:{}", addr.port());
     let cafe_host = format!("{cafe_ip}:{}", addr.port());
@@ -1644,7 +1680,9 @@ async fn assert_post_network_change_tls_enforcement(
         403
     );
 
-    let old_status_req = status_request(&loopback_host, old_http_bearer, "close");
+    let old_http_bearer = &old_http_session.issued.bearer_token;
+    let old_http_binding = &old_http_session.ws_binding_token;
+    let old_status_req = status_request(&loopback_host, old_http_bearer, old_http_binding, "close");
     assert_eq!(
         send_https_once(
             addr,
@@ -1659,7 +1697,7 @@ async fn assert_post_network_change_tls_enforcement(
 
     let command_body = serde_json::to_string(&CoreCommand::GetContractVersion)?;
     let old_command_req = format!(
-        "POST /api/commands HTTP/1.1\r\nHost: {loopback_host}\r\nAuthorization: Bearer {old_http_bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{command_body}",
+        "POST /api/commands HTTP/1.1\r\nHost: {loopback_host}\r\nAuthorization: Bearer {old_http_bearer}\r\n{WS_BINDING_HEADER_NAME}: {old_http_binding}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{command_body}",
         command_body.len()
     );
     assert_eq!(
@@ -1676,7 +1714,12 @@ async fn assert_post_network_change_tls_enforcement(
 
     let fresh_tls_session =
         pair_server_session(server, "Cafe TLS Tab", TransportSecurityMode::Tls).await?;
-    let fresh_status_req = status_request(&cafe_host, &fresh_tls_session.bearer_token, "close");
+    let fresh_status_req = status_request(
+        &cafe_host,
+        &fresh_tls_session.issued.bearer_token,
+        &fresh_tls_session.ws_binding_token,
+        "close",
+    );
     assert_eq!(
         send_https_once(
             addr,
@@ -1689,6 +1732,45 @@ async fn assert_post_network_change_tls_enforcement(
         200
     );
     Ok(())
+}
+
+struct HttpArtifacts {
+    session: BoundServerSession,
+    download_token_value: String,
+    qr_challenge_id: String,
+    qr_claim_secret: String,
+}
+
+async fn prepare_http_session_artifacts(
+    server: &PcAccessServer,
+    tab_label: &str,
+    qr_label: &str,
+    now: u64,
+) -> Result<HttpArtifacts, Box<dyn Error>> {
+    let session =
+        pair_server_session(server, tab_label, TransportSecurityMode::HttpTrustedNetwork).await?;
+    let download_token = server
+        .with_auth_mut(|auth| {
+            auth.issue_download_token(
+                &session.issued.bearer_token,
+                &session.ws_binding_token,
+                "docs/note.txt",
+                false,
+                now,
+            )
+        })
+        .await?;
+    let pending_qr = server
+        .with_auth_mut(|auth| {
+            auth.create_qr_challenge(qr_label, TransportSecurityMode::HttpTrustedNetwork, now)
+        })
+        .await?;
+    Ok(HttpArtifacts {
+        session,
+        download_token_value: download_token.token,
+        qr_challenge_id: pending_qr.challenge_id,
+        qr_claim_secret: pending_qr.claim_secret,
+    })
 }
 
 async fn assert_http_auth_artifacts_revoked(
@@ -1745,29 +1827,16 @@ async fn live_server_auto_resets_to_tls_reissues_cert_and_revokes_http_sessions_
         .await?;
 
     let now = PcAccessServer::now_unix_secs();
-    let http_session = pair_server_session(
-        &server,
-        "Roaming HTTP Tab",
-        TransportSecurityMode::HttpTrustedNetwork,
-    )
-    .await?;
-    let http_download_token = server
-        .with_auth_mut(|auth| {
-            auth.issue_download_token(&http_session.bearer_token, "docs/note.txt", false, now)
-        })
-        .await?;
-    let pending_http_qr = server
-        .with_auth_mut(|auth| {
-            auth.create_qr_challenge(
-                "Pending HTTP QR",
-                TransportSecurityMode::HttpTrustedNetwork,
-                now,
-            )
-        })
-        .await?;
+    let artifacts =
+        prepare_http_session_artifacts(&server, "Roaming HTTP Tab", "Pending HTTP QR", now).await?;
+    let http_session = artifacts.session;
 
-    let keep_alive_request =
-        status_request(&loopback_host, &http_session.bearer_token, "keep-alive");
+    let keep_alive_request = status_request(
+        &loopback_host,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "keep-alive",
+    );
     let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
     assert_eq!(
         send_http1_request(&mut keep_alive_stream, &keep_alive_request)
@@ -1786,7 +1855,7 @@ async fn live_server_auto_resets_to_tls_reissues_cert_and_revokes_http_sessions_
     assert!(changed.revoked_http_sessions);
     assert_eq!(
         changed.revoked_http_session_ids,
-        vec![http_session.summary.session_id]
+        vec![http_session.issued.summary.session_id.clone()]
     );
     assert!(changed.certificate_reissued);
     let cafe_fingerprint = changed
@@ -1796,10 +1865,10 @@ async fn live_server_auto_resets_to_tls_reissues_cert_and_revokes_http_sessions_
 
     assert_http_auth_artifacts_revoked(
         &server,
-        &http_session.bearer_token,
-        &http_download_token.token,
-        &pending_http_qr.challenge_id,
-        &pending_http_qr.claim_secret,
+        &http_session.issued.bearer_token,
+        &artifacts.download_token_value,
+        &artifacts.qr_challenge_id,
+        &artifacts.qr_claim_secret,
     )
     .await;
     assert!(
@@ -1819,7 +1888,7 @@ async fn live_server_auto_resets_to_tls_reissues_cert_and_revokes_http_sessions_
         ca_der,
         home_ip,
         cafe_ip,
-        &http_session.bearer_token,
+        &http_session,
     )
     .await?;
 
@@ -1852,29 +1921,21 @@ async fn live_server_auto_resets_to_tls_on_same_key_ip_change_with_revocation_an
         .await?;
 
     let now = PcAccessServer::now_unix_secs();
-    let http_session = pair_server_session(
+    let artifacts = prepare_http_session_artifacts(
         &server,
         "Same-Key HTTP Tab",
-        TransportSecurityMode::HttpTrustedNetwork,
+        "Same-Key Pending HTTP QR",
+        now,
     )
     .await?;
-    let http_download_token = server
-        .with_auth_mut(|auth| {
-            auth.issue_download_token(&http_session.bearer_token, "docs/note.txt", false, now)
-        })
-        .await?;
-    let pending_http_qr = server
-        .with_auth_mut(|auth| {
-            auth.create_qr_challenge(
-                "Same-Key Pending HTTP QR",
-                TransportSecurityMode::HttpTrustedNetwork,
-                now,
-            )
-        })
-        .await?;
+    let http_session = artifacts.session;
 
-    let keep_alive_request =
-        status_request(&loopback_host, &http_session.bearer_token, "keep-alive");
+    let keep_alive_request = status_request(
+        &loopback_host,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "keep-alive",
+    );
     let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
     assert_eq!(
         send_http1_request(&mut keep_alive_stream, &keep_alive_request)
@@ -1893,7 +1954,7 @@ async fn live_server_auto_resets_to_tls_on_same_key_ip_change_with_revocation_an
     assert!(changed.revoked_http_sessions);
     assert_eq!(
         changed.revoked_http_session_ids,
-        vec![http_session.summary.session_id]
+        vec![http_session.issued.summary.session_id.clone()]
     );
     assert!(changed.certificate_reissued);
     let new_fingerprint = changed
@@ -1903,10 +1964,10 @@ async fn live_server_auto_resets_to_tls_on_same_key_ip_change_with_revocation_an
 
     assert_http_auth_artifacts_revoked(
         &server,
-        &http_session.bearer_token,
-        &http_download_token.token,
-        &pending_http_qr.challenge_id,
-        &pending_http_qr.claim_secret,
+        &http_session.issued.bearer_token,
+        &artifacts.download_token_value,
+        &artifacts.qr_challenge_id,
+        &artifacts.qr_claim_secret,
     )
     .await;
     assert!(
@@ -1926,7 +1987,7 @@ async fn live_server_auto_resets_to_tls_on_same_key_ip_change_with_revocation_an
         ca_der,
         home_ip,
         new_ip,
-        &http_session.bearer_token,
+        &http_session,
     )
     .await?;
 
@@ -1961,7 +2022,12 @@ async fn live_server_preserves_http_on_harmless_duplicate_network_callback() -> 
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
-    let keep_alive_req = status_request(&home_host, &http_session.bearer_token, "keep-alive");
+    let keep_alive_req = status_request(
+        &home_host,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "keep-alive",
+    );
     let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
     assert_eq!(
         send_http1_request(&mut keep_alive_stream, &keep_alive_req)
@@ -1986,7 +2052,10 @@ async fn live_server_preserves_http_on_harmless_duplicate_network_callback() -> 
     assert!(!duplicate.certificate_reissued);
     assert!(
         server
-            .authenticate_bearer(&http_session.bearer_token, PcAccessServer::now_unix_secs())
+            .authenticate_bearer(
+                &http_session.issued.bearer_token,
+                PcAccessServer::now_unix_secs()
+            )
             .await
             .is_ok()
     );
@@ -1996,7 +2065,12 @@ async fn live_server_preserves_http_on_harmless_duplicate_network_callback() -> 
             .status,
         200
     );
-    let fresh_home_req = status_request(&home_host, &http_session.bearer_token, "close");
+    let fresh_home_req = status_request(
+        &home_host,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "close",
+    );
     assert_eq!(
         send_plain_http_once(addr, &fresh_home_req).await?.status,
         200
@@ -2035,7 +2109,12 @@ async fn live_server_preserves_http_and_updates_perimeter_on_opt_out_same_key_ip
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
-    let keep_alive_req = status_request(&home_host, &http_session.bearer_token, "keep-alive");
+    let keep_alive_req = status_request(
+        &home_host,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "keep-alive",
+    );
     let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
     assert_eq!(
         send_http1_request(&mut keep_alive_stream, &keep_alive_req)
@@ -2058,7 +2137,10 @@ async fn live_server_preserves_http_and_updates_perimeter_on_opt_out_same_key_ip
     assert!(!opt_out_transition.certificate_reissued);
     assert!(
         server
-            .authenticate_bearer(&http_session.bearer_token, PcAccessServer::now_unix_secs())
+            .authenticate_bearer(
+                &http_session.issued.bearer_token,
+                PcAccessServer::now_unix_secs()
+            )
             .await
             .is_ok()
     );
@@ -2069,12 +2151,22 @@ async fn live_server_preserves_http_and_updates_perimeter_on_opt_out_same_key_ip
     );
 
     let new_host = format!("{new_ip}:{port}");
-    let fresh_new_ip_req = status_request(&new_host, &http_session.bearer_token, "close");
+    let fresh_new_ip_req = status_request(
+        &new_host,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "close",
+    );
     assert_eq!(
         send_plain_http_once(addr, &fresh_new_ip_req).await?.status,
         200
     );
-    let fresh_home_req = status_request(&home_host, &http_session.bearer_token, "close");
+    let fresh_home_req = status_request(
+        &home_host,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "close",
+    );
     assert_eq!(
         send_plain_http_once(addr, &fresh_home_req).await?.status,
         403
@@ -2120,9 +2212,11 @@ async fn live_server_auto_resets_to_tls_closes_listener_and_revokes_http_session
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
-    let status_req = format!(
-        "GET /api/session/status HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nConnection: keep-alive\r\n\r\n",
-        http_session.bearer_token
+    let status_req = status_request(
+        &host_header,
+        &http_session.issued.bearer_token,
+        &http_session.ws_binding_token,
+        "keep-alive",
     );
     let mut keep_alive_stream = TokioTcpStream::connect(addr).await?;
     let before_disable = send_http1_request(&mut keep_alive_stream, &status_req).await?;
@@ -2135,12 +2229,15 @@ async fn live_server_auto_resets_to_tls_closes_listener_and_revokes_http_session
     assert!(disabled.revoked_http_sessions);
     assert_eq!(
         disabled.revoked_http_session_ids,
-        vec![http_session.summary.session_id]
+        vec![http_session.issued.summary.session_id]
     );
     assert!(server.local_addr().await.is_none());
     assert_eq!(
         server
-            .authenticate_bearer(&http_session.bearer_token, PcAccessServer::now_unix_secs())
+            .authenticate_bearer(
+                &http_session.issued.bearer_token,
+                PcAccessServer::now_unix_secs()
+            )
             .await,
         Err(AuthError::UnauthorizedSession)
     );
@@ -2167,9 +2264,11 @@ async fn live_server_auto_resets_to_tls_closes_listener_and_revokes_http_session
         addr,
         ca_der,
         ServerName::try_from("localhost")?,
-        &format!(
-            "GET /api/session/status HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            http_session.bearer_token
+        &status_request(
+            &host_header,
+            &http_session.issued.bearer_token,
+            &http_session.ws_binding_token,
+            "close",
         ),
     )
     .await?;
@@ -2182,8 +2281,10 @@ async fn live_server_auto_resets_to_tls_closes_listener_and_revokes_http_session
 async fn assert_https_perimeter_enforcement(
     addr: SocketAddr,
     ca_der: CertificateDer<'static>,
-    tls_bearer: &str,
+    tls_session: &BoundServerSession,
 ) -> TestResult {
+    let tls_bearer = &tls_session.issued.bearer_token;
+    let tls_binding = &tls_session.ws_binding_token;
     let port = addr.port();
     for valid_host in [
         format!("127.0.0.1:{port}"),
@@ -2222,7 +2323,7 @@ async fn assert_https_perimeter_enforcement(
         let err_body: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&health_resp.body)?;
         assert_eq!(err_body.data.code, "perimeter_violation");
 
-        let auth_req = status_request(&forged_host, tls_bearer, "close");
+        let auth_req = status_request(&forged_host, tls_bearer, tls_binding, "close");
         let auth_resp = send_https_once(
             addr,
             ca_der.clone(),
@@ -2242,7 +2343,7 @@ async fn assert_https_perimeter_enforcement(
         format!("https://192.168.1.99:{port}"),
     ] {
         let req = format!(
-            "GET /api/session/status HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: {forged_origin}\r\nAuthorization: Bearer {tls_bearer}\r\nConnection: close\r\n\r\n"
+            "GET /api/session/status HTTP/1.1\r\nHost: {valid_host}\r\nOrigin: {forged_origin}\r\nAuthorization: Bearer {tls_bearer}\r\n{WS_BINDING_HEADER_NAME}: {tls_binding}\r\nConnection: close\r\n\r\n"
         );
         let resp = send_https_once(
             addr,
@@ -2288,7 +2389,7 @@ async fn live_server_enforces_host_and_origin_perimeter_guards_over_https_and_ht
 
     let tls_session =
         pair_server_session(&server, "Perimeter TLS Tab", TransportSecurityMode::Tls).await?;
-    assert_https_perimeter_enforcement(addr, ca_der, &tls_session.bearer_token).await?;
+    assert_https_perimeter_enforcement(addr, ca_der, &tls_session).await?;
 
     let _ = server
         .update_settings(loopback_http_settings(port, true))

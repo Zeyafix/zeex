@@ -13,6 +13,8 @@ export type { LineEndingStyle } from "./LineEndingStyle";
 export type { MoveReport } from "./MoveReport";
 export type { OpenedTextDocument } from "./OpenedTextDocument";
 export type { PcAccessTransportSettings } from "./PcAccessTransportSettings";
+export type { PcPairingCodeSnapshot } from "./PcPairingCodeSnapshot";
+export type { PcSessionInfo } from "./PcSessionInfo";
 export type { ReadOnlyTextDocument } from "./ReadOnlyTextDocument";
 export type { RestoreEntryOutcome } from "./RestoreEntryOutcome";
 export type { RestoreOutcome } from "./RestoreOutcome";
