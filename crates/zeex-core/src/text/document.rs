@@ -1,10 +1,13 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use cap_std::fs::{File as CapFile, Metadata as CapMetadata};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::{StorageRoot, ValidatedPath};
+use crate::text::buffer::TextEditorSnapshot;
 use crate::text::error::{ConflictActualState, TextError, map_io_error};
 use crate::text::format::{
     BINARY_PROBE_BYTES, LineEndingStyle, UTF8_BOM, check_control_byte_ratio, check_no_nul_bytes,
@@ -16,6 +19,7 @@ use crate::text::revision::{
 };
 
 pub const DEFAULT_MAX_EDITABLE_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_EDITABLE_TEXT_BYTES_LIMIT: usize = DEFAULT_MAX_EDITABLE_TEXT_BYTES;
 pub const DEFAULT_TEXT_WINDOW_BYTES: usize = 64 * 1024;
 pub const MAX_TEXT_WINDOW_BYTES: usize = 512 * 1024;
 const MAX_CONFLICT_HASH_BYTES: u64 = 16 * 1024 * 1024;
@@ -46,15 +50,19 @@ pub struct TextDocument {
     pub revision: TextRevision,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ReadOnlyTextDocument {
     pub relative_path: String,
+    #[ts(type = "number")]
     pub size_bytes: u64,
-    pub max_editable_bytes: usize,
+    #[ts(type = "number")]
+    pub max_editable_bytes: u64,
     pub line_ending: LineEndingStyle,
     pub has_utf8_bom: bool,
     pub readonly: bool,
+    #[ts(type = "number | null")]
     pub modified_unix_secs: Option<u64>,
     pub modified_subsec_nanos: Option<u32>,
 }
@@ -66,18 +74,47 @@ pub enum TextOpenOutcome {
     ReadOnlyTooLarge(ReadOnlyTextDocument),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TextWindow {
     pub relative_path: String,
     pub content: String,
+    #[ts(type = "number")]
     pub byte_offset: u64,
+    #[ts(type = "number")]
     pub next_byte_offset: u64,
+    #[ts(type = "number")]
     pub bytes_consumed: u64,
+    #[ts(type = "number")]
     pub total_bytes: u64,
     pub has_more: bool,
     pub has_utf8_bom: bool,
     pub line_ending: LineEndingStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum OpenedTextDocument {
+    #[serde(rename_all = "camelCase")]
+    Editable {
+        document_id: String,
+        snapshot: TextEditorSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReadOnlyTooLarge {
+        document: ReadOnlyTextDocument,
+        initial_window: TextWindow,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "snake_case")]
+pub enum TextDocumentSaveMode {
+    StrictRevision,
+    ForceOverwrite,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,10 +137,12 @@ pub struct TextSaveRequest {
     pub mode: TextSaveMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TextSaveReport {
     pub relative_path: String,
+    #[ts(type = "number")]
     pub bytes_written: u64,
     pub line_ending: LineEndingStyle,
     pub has_utf8_bom: bool,
@@ -148,7 +187,7 @@ fn open_read_only_summary(
     Ok(ReadOnlyTextDocument {
         relative_path: validated.relative_path().to_owned(),
         size_bytes,
-        max_editable_bytes,
+        max_editable_bytes: u64::try_from(max_editable_bytes).unwrap_or(u64::MAX),
         line_ending,
         has_utf8_bom,
         readonly: metadata.permissions().readonly(),
@@ -170,6 +209,16 @@ pub fn open_text_document_with_options(
     options: TextOpenOptions,
 ) -> Result<TextOpenOutcome, TextError> {
     let validated = resolve_txt_path(root, relative_path)?;
+    if options.max_editable_bytes > MAX_EDITABLE_TEXT_BYTES_LIMIT {
+        return Err(TextError::LimitExceeded {
+            path: validated.relative_path().to_owned(),
+            limit_bytes: MAX_EDITABLE_TEXT_BYTES_LIMIT,
+            reason: format!(
+                "max_editable_bytes ({}) exceeds maximum allowed size of {MAX_EDITABLE_TEXT_BYTES_LIMIT} bytes",
+                options.max_editable_bytes
+            ),
+        });
+    }
     let (mut file, file_meta) = root.open_regular_file_with_metadata(validated.relative_path())?;
     let reported_size = file_meta.len();
     let max_bytes_u64 = u64::try_from(options.max_editable_bytes).unwrap_or(u64::MAX);
@@ -210,7 +259,7 @@ pub fn open_text_document_with_options(
         return Ok(TextOpenOutcome::ReadOnlyTooLarge(ReadOnlyTextDocument {
             relative_path: validated.relative_path().to_owned(),
             size_bytes: actual_size,
-            max_editable_bytes: options.max_editable_bytes,
+            max_editable_bytes: max_bytes_u64,
             line_ending,
             has_utf8_bom,
             readonly: fresh_meta.permissions().readonly(),
@@ -371,6 +420,14 @@ pub fn read_text_window(
             reason: String::from("max_bytes must be greater than zero"),
         });
     }
+    if max_bytes > MAX_TEXT_WINDOW_BYTES {
+        return Err(TextError::InvalidWindowRequest {
+            path: reported_path.to_owned(),
+            reason: format!(
+                "max_bytes ({max_bytes}) exceeds maximum allowed window size of {MAX_TEXT_WINDOW_BYTES} bytes"
+            ),
+        });
+    }
 
     let (mut file, file_meta) = root.open_regular_file_with_metadata(reported_path)?;
     let total_bytes = file_meta.len();
@@ -379,7 +436,7 @@ pub fn read_text_window(
         return Ok(empty_eof_window(reported_path, total_bytes));
     }
 
-    let clamped_max = max_bytes.min(MAX_TEXT_WINDOW_BYTES);
+    let clamped_max = max_bytes;
     let backtrack = usize::try_from(byte_offset.min(3)).unwrap_or(0);
     let seek_pos = byte_offset.saturating_sub(u64::try_from(backtrack).unwrap_or(0));
     let read_budget = backtrack.saturating_add(clamped_max).saturating_add(4);
@@ -538,34 +595,48 @@ pub fn save_text_document(
     let validated = resolve_txt_path(root, &request.relative_path)?;
     let reported_path = validated.relative_path();
 
+    if request.content.len() > MAX_EDITABLE_TEXT_BYTES_LIMIT {
+        return Err(TextError::LimitExceeded {
+            path: reported_path.to_owned(),
+            limit_bytes: MAX_EDITABLE_TEXT_BYTES_LIMIT,
+            reason: format!(
+                "text content ({} bytes) exceeds maximum editable size of {MAX_EDITABLE_TEXT_BYTES_LIMIT} bytes",
+                request.content.len()
+            ),
+        });
+    }
+
     check_no_nul_bytes(reported_path, request.content.as_bytes())?;
     check_control_byte_ratio(reported_path, request.content.as_bytes())?;
 
-    match &request.mode {
-        TextSaveMode::IfUnmodified { expected_revision } => {
-            verify_expected_revision(root, &validated, expected_revision)?;
-        }
-        TextSaveMode::ForceOverwrite => {
-            root.check_replaceable_regular_file_or_missing(reported_path)?;
-        }
-    }
-
     let (encoded_bytes, effective_line_ending) =
         encode_text_for_save(&request.content, request.line_ending, request.has_utf8_bom);
-    let saved_meta = root.atomic_write_bytes_and_metadata(&validated, &encoded_bytes)?;
 
-    let bytes_written = u64::try_from(encoded_bytes.len()).unwrap_or(saved_meta.len());
-    let revision = TextRevision::from_hash_and_metadata(
-        hash_bytes_hex(&encoded_bytes),
-        bytes_written,
-        &saved_meta,
-    );
+    root.with_text_save_lock(|| {
+        match &request.mode {
+            TextSaveMode::IfUnmodified { expected_revision } => {
+                verify_expected_revision(root, &validated, expected_revision)?;
+            }
+            TextSaveMode::ForceOverwrite => {
+                root.check_replaceable_regular_file_or_missing(reported_path)?;
+            }
+        }
 
-    Ok(TextSaveReport {
-        relative_path: reported_path.to_owned(),
-        bytes_written,
-        line_ending: effective_line_ending,
-        has_utf8_bom: request.has_utf8_bom,
-        revision,
+        let saved_meta = root.atomic_write_bytes_and_metadata(&validated, &encoded_bytes)?;
+
+        let bytes_written = u64::try_from(encoded_bytes.len()).unwrap_or(saved_meta.len());
+        let revision = TextRevision::from_hash_and_metadata(
+            hash_bytes_hex(&encoded_bytes),
+            bytes_written,
+            &saved_meta,
+        );
+
+        Ok(TextSaveReport {
+            relative_path: reported_path.to_owned(),
+            bytes_written,
+            line_ending: effective_line_ending,
+            has_utf8_bom: request.has_utf8_bom,
+            revision,
+        })
     })
 }

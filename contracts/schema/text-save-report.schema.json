@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TextSaveReport",
+  "type": "object",
+  "properties": {
+    "bytesWritten": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "hasUtf8Bom": {
+      "type": "boolean"
+    },
+    "lineEnding": {
+      "$ref": "#/$defs/LineEndingStyle"
+    },
+    "relativePath": {
+      "type": "string"
+    },
+    "revision": {
+      "$ref": "#/$defs/TextRevision"
+    }
+  },
+  "required": [
+    "relativePath",
+    "bytesWritten",
+    "lineEnding",
+    "hasUtf8Bom",
+    "revision"
+  ],
+  "$defs": {
+    "LineEndingStyle": {
+      "type": "string",
+      "enum": [
+        "lf",
+        "crlf",
+        "none"
+      ]
+    },
+    "TextRevision": {
+      "type": "object",
+      "properties": {
+        "contentHash": {
+          "type": "string"
+        },
+        "modifiedSubsecNanos": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "modifiedUnixSecs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "contentHash",
+        "sizeBytes"
+      ]
+    }
+  }
+}

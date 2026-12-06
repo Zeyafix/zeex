@@ -35,7 +35,7 @@ use crate::transport::{
 pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
 pub use router::{
     ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
-    IssueDownloadTokenRequest,
+    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
 };
 pub use ws::WsServerMessage;
 
@@ -463,8 +463,40 @@ impl PcAccessServer {
     }
 
     pub async fn with_auth_mut<R>(&self, f: impl FnOnce(&mut PcAuthManager) -> R) -> R {
-        let mut coordinator = self.coordinator.write().await;
-        f(coordinator.auth_mut())
+        let (result, removed) = {
+            let mut coordinator = self.coordinator.write().await;
+            let before = coordinator.auth().session_ids();
+            let result = f(coordinator.auth_mut());
+            let after = coordinator.auth().session_ids();
+            let removed: Vec<SessionId> = before
+                .into_iter()
+                .filter(|id| !after.contains(id))
+                .collect();
+            (result, removed)
+        };
+        self.cleanup_terminated_sessions(&removed, WsCloseReason::Revoked)
+            .await;
+        result
+    }
+
+    pub async fn revoke_session(&self, session_id: &SessionId) -> bool {
+        let revoked = {
+            let mut coordinator = self.coordinator.write().await;
+            coordinator.auth_mut().revoke_session(session_id)
+        };
+        self.cleanup_terminated_sessions(std::slice::from_ref(session_id), WsCloseReason::Revoked)
+            .await;
+        revoked
+    }
+
+    pub async fn revoke_all_sessions(&self) -> Vec<SessionId> {
+        let revoked = {
+            let mut coordinator = self.coordinator.write().await;
+            coordinator.auth_mut().revoke_all_sessions()
+        };
+        self.cleanup_terminated_sessions(&revoked, WsCloseReason::Revoked)
+            .await;
+        revoked
     }
 
     pub async fn with_runtime<R>(&self, f: impl FnOnce(&CoreRuntime) -> R) -> R {
@@ -685,15 +717,19 @@ impl PcAccessServer {
 
     pub async fn disable(&self) -> TransportTransition {
         let mut listener_slot = self.listener.lock().await;
-        let transition = {
+        let (transition, remaining_revoked) = {
             let mut coordinator = self.coordinator.write().await;
-            coordinator.disable()
+            let transition = coordinator.disable();
+            let remaining_revoked = coordinator.auth_mut().revoke_all_sessions();
+            (transition, remaining_revoked)
         };
         self.cleanup_terminated_sessions(
             &transition.revoked_http_session_ids,
             WsCloseReason::Revoked,
         )
         .await;
+        self.cleanup_terminated_sessions(&remaining_revoked, WsCloseReason::ServerStopped)
+            .await;
         self.ws_hub.close_all(WsCloseReason::ServerStopped).await;
         if let Some(running) = listener_slot.take() {
             running.stop().await;

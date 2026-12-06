@@ -14,6 +14,10 @@ use crate::contracts::{
 };
 use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
 use crate::session::{ClipboardMode, SessionClipboard};
+use crate::text::{
+    ConflictActualState, LineEndingStyle, OpenedTextDocument, ReadOnlyTextDocument,
+    TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow,
+};
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, TransferEntryOutcome,
     TrashItemId, TrashItemMetadata, TrashReason,
@@ -125,6 +129,15 @@ pub fn render_typescript_files() -> Result<BTreeMap<String, String>, ContractExp
     export_ts_type::<TransferEntryOutcome>(&config, "TransferEntryOutcome.ts", &mut files)?;
     export_ts_type::<RestoreEntryOutcome>(&config, "RestoreEntryOutcome.ts", &mut files)?;
     export_ts_type::<RestoreOutcome>(&config, "RestoreOutcome.ts", &mut files)?;
+    export_ts_type::<LineEndingStyle>(&config, "LineEndingStyle.ts", &mut files)?;
+    export_ts_type::<TextRevision>(&config, "TextRevision.ts", &mut files)?;
+    export_ts_type::<ConflictActualState>(&config, "ConflictActualState.ts", &mut files)?;
+    export_ts_type::<TextDocumentSaveMode>(&config, "TextDocumentSaveMode.ts", &mut files)?;
+    export_ts_type::<TextEditorSnapshot>(&config, "TextEditorSnapshot.ts", &mut files)?;
+    export_ts_type::<ReadOnlyTextDocument>(&config, "ReadOnlyTextDocument.ts", &mut files)?;
+    export_ts_type::<TextWindow>(&config, "TextWindow.ts", &mut files)?;
+    export_ts_type::<OpenedTextDocument>(&config, "OpenedTextDocument.ts", &mut files)?;
+    export_ts_type::<TextSaveReport>(&config, "TextSaveReport.ts", &mut files)?;
     export_ts_type::<TransportSecurityMode>(&config, "TransportSecurityMode.ts", &mut files)?;
     export_ts_type::<PcAccessTransportSettings>(
         &config,
@@ -174,6 +187,15 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<TransferEntryOutcome>("transfer-entry-outcome.schema.json", &mut files)?;
     export_json_schema::<RestoreEntryOutcome>("restore-entry-outcome.schema.json", &mut files)?;
     export_json_schema::<RestoreOutcome>("restore-outcome.schema.json", &mut files)?;
+    export_json_schema::<LineEndingStyle>("line-ending-style.schema.json", &mut files)?;
+    export_json_schema::<TextRevision>("text-revision.schema.json", &mut files)?;
+    export_json_schema::<ConflictActualState>("conflict-actual-state.schema.json", &mut files)?;
+    export_json_schema::<TextDocumentSaveMode>("text-document-save-mode.schema.json", &mut files)?;
+    export_json_schema::<TextEditorSnapshot>("text-editor-snapshot.schema.json", &mut files)?;
+    export_json_schema::<ReadOnlyTextDocument>("read-only-text-document.schema.json", &mut files)?;
+    export_json_schema::<TextWindow>("text-window.schema.json", &mut files)?;
+    export_json_schema::<OpenedTextDocument>("opened-text-document.schema.json", &mut files)?;
+    export_json_schema::<TextSaveReport>("text-save-report.schema.json", &mut files)?;
     export_json_schema::<TransportSecurityMode>("transport-security-mode.schema.json", &mut files)?;
     export_json_schema::<PcAccessTransportSettings>(
         "pc-access-transport-settings.schema.json",

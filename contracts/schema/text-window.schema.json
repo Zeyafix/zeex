@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TextWindow",
+  "type": "object",
+  "properties": {
+    "byteOffset": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "bytesConsumed": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "content": {
+      "type": "string"
+    },
+    "hasMore": {
+      "type": "boolean"
+    },
+    "hasUtf8Bom": {
+      "type": "boolean"
+    },
+    "lineEnding": {
+      "$ref": "#/$defs/LineEndingStyle"
+    },
+    "nextByteOffset": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "relativePath": {
+      "type": "string"
+    },
+    "totalBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "relativePath",
+    "content",
+    "byteOffset",
+    "nextByteOffset",
+    "bytesConsumed",
+    "totalBytes",
+    "hasMore",
+    "hasUtf8Bom",
+    "lineEnding"
+  ],
+  "$defs": {
+    "LineEndingStyle": {
+      "type": "string",
+      "enum": [
+        "lf",
+        "crlf",
+        "none"
+      ]
+    }
+  }
+}

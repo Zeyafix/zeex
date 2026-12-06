@@ -413,6 +413,12 @@ impl SessionRegistry {
         active
     }
 
+    pub(crate) fn session_ids(&self) -> Vec<SessionId> {
+        let mut ids: Vec<SessionId> = self.sessions_by_id.keys().cloned().collect();
+        ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        ids
+    }
+
     pub(crate) fn revoke_session(&mut self, session_id: &SessionId) -> bool {
         let Some(record) = self.sessions_by_id.remove(session_id) else {
             return false;

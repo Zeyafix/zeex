@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::header::RETRY_AFTER;
@@ -21,6 +21,8 @@ use crate::server::guard::{
 use crate::server::ws::{WsCloseReason, WsSessionHub, handle_ws_upgrade};
 
 const DEFAULT_PC_CLIENT_LABEL: &str = "PC Browser";
+
+pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -69,7 +71,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
         )
         .route("/api/ws", get(handle_ws_upgrade))
         .route("/api/session/status", get(handle_session_status))
-        .route("/api/commands", post(handle_commands))
+        .route(
+            "/api/commands",
+            post(handle_commands).layer(DefaultBodyLimit::max(MAX_COMMANDS_BODY_BYTES)),
+        )
         .fallback(handle_not_found)
         .with_state(state)
 }
@@ -386,6 +391,12 @@ async fn handle_commands(
         Ok(summary) => summary,
         Err(response) => return *response,
     };
+    let Some(token) = extract_bearer_token(&headers) else {
+        return auth_error_response(&AuthError::UnauthorizedSession);
+    };
+    let Some(ws_binding_token) = extract_ws_binding_token(&headers) else {
+        return auth_error_response(&AuthError::InvalidWsBinding);
+    };
 
     let command: CoreCommand = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -425,11 +436,31 @@ async fn handle_commands(
     }
 
     let result = {
+        let coordinator = state.coordinator.read().await;
+        let verified = match coordinator.authenticate_bound_session_for_transport(
+            token,
+            Some(ws_binding_token),
+            context.transport_mode,
+            current_unix_secs(),
+        ) {
+            Ok(verified) => verified,
+            Err(error) => return auth_error_response(&error),
+        };
+        if let Some(command_session_id) = command.session_id()
+            && *command_session_id != verified.session_id
+        {
+            return json_envelope_response(
+                StatusCode::FORBIDDEN,
+                ZeexError::PermissionDenied {
+                    path: command_session_id.as_str().to_owned(),
+                },
+            );
+        }
         let mut runtime = state.runtime.write().await;
         if command.session_id().is_some()
             && runtime
                 .sessions()
-                .session_snapshot(&summary.session_id)
+                .session_snapshot(&verified.session_id)
                 .is_err()
         {
             return json_error_response(
@@ -506,7 +537,12 @@ const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
     match error {
         ZeexError::InvalidIdentifier { .. }
         | ZeexError::InvalidPath { .. }
-        | ZeexError::UnsupportedAction { .. } => StatusCode::BAD_REQUEST,
+        | ZeexError::UnsupportedAction { .. }
+        | ZeexError::InvalidTextWindow { .. } => StatusCode::BAD_REQUEST,
+        ZeexError::UnsupportedTextExtension { .. }
+        | ZeexError::BinaryTextFile { .. }
+        | ZeexError::InvalidTextEncoding { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        ZeexError::ResourceLimitExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         ZeexError::NotFound { .. } => StatusCode::NOT_FOUND,
         ZeexError::AlreadyExists { .. } | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
         ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {

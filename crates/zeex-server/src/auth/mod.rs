@@ -472,6 +472,11 @@ impl PcAuthManager {
             .list_active_sessions(now_unix_secs, &self.config)
     }
 
+    #[must_use]
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        self.sessions.session_ids()
+    }
+
     pub fn revoke_session(&mut self, session_id: &SessionId) -> bool {
         let removed = self.sessions.revoke_session(session_id);
         if removed {
