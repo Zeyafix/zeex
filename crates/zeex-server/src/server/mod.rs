@@ -32,11 +32,12 @@ use crate::transport::{
     TransportTransition, validate_bind_host,
 };
 
-pub use guard::ApiErrorResponse;
+pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
 pub use router::{
     ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
     IssueDownloadTokenRequest,
 };
+pub use ws::WsServerMessage;
 
 const EXPIRED_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -149,17 +150,19 @@ impl PcAccessCoordinator {
         self.auth.authenticate_bearer(bearer_token, now_unix_secs)
     }
 
-    pub fn authenticate_for_transport(
+    pub fn authenticate_bound_session_for_transport(
         &self,
         bearer_token: &str,
+        ws_binding_token: Option<&str>,
         transport_mode: TransportSecurityMode,
         now_unix_secs: u64,
     ) -> Result<PcSessionSummary, AuthError> {
-        let summary = self.auth.authenticate_bearer(bearer_token, now_unix_secs)?;
-        if summary.transport_mode != transport_mode {
-            return Err(AuthError::UnauthorizedSession);
-        }
-        Ok(summary)
+        self.auth.authenticate_bound_session_for_transport(
+            bearer_token,
+            ws_binding_token,
+            transport_mode,
+            now_unix_secs,
+        )
     }
 
     pub fn bind_ws_connection_for_transport(
@@ -915,6 +918,8 @@ pub fn auth_error_to_zeex_error(error: &AuthError, resource: &str) -> ZeexError 
         | AuthError::InvalidClaimSecret
         | AuthError::UnauthorizedSession
         | AuthError::SessionAlreadyBound
+        | AuthError::SessionWsNotBound
+        | AuthError::InvalidWsBinding
         | AuthError::WsConnectionMismatch
         | AuthError::InvalidPairingCode
         | AuthError::InvalidDownloadToken

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use crate::server::guard::{
 use crate::server::router::{AppState, sweep_and_cleanup_expired};
 
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(150);
+const INITIAL_HANDSHAKE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CLOSE_CODE_REVOKED: u16 = 4000;
 const WS_CLOSE_CODE_EXPIRED: u16 = 4001;
 const WS_CLOSE_CODE_SERVER_STOPPED: u16 = 1001;
@@ -131,14 +133,55 @@ enum WsClientMessage {
     Heartbeat,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum WsServerMessage {
+pub enum WsServerMessage {
+    #[serde(rename_all = "camelCase")]
+    SessionBound {
+        session_id: SessionId,
+        connection_id: WsConnectionId,
+        ws_binding_token: String,
+        heartbeat_timeout_secs: u64,
+    },
     #[serde(rename_all = "camelCase")]
     Pong {
         session_id: SessionId,
         server_unix_secs: u64,
     },
+}
+
+impl fmt::Debug for WsServerMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionBound {
+                session_id,
+                connection_id,
+                ws_binding_token: _,
+                heartbeat_timeout_secs,
+            } => formatter
+                .debug_struct("SessionBound")
+                .field("session_id", session_id)
+                .field("connection_id", connection_id)
+                .field("ws_binding_token", &"[REDACTED]")
+                .field("heartbeat_timeout_secs", heartbeat_timeout_secs)
+                .finish(),
+            Self::Pong {
+                session_id,
+                server_unix_secs,
+            } => formatter
+                .debug_struct("Pong")
+                .field("session_id", session_id)
+                .field("server_unix_secs", server_unix_secs)
+                .finish(),
+        }
+    }
+}
+
+struct WsSessionSettings {
+    ws_binding_token: String,
+    heartbeat_timeout_secs: u64,
+    ping_interval: Duration,
+    tick_interval: Duration,
 }
 
 struct WsSessionCleanupGuard {
@@ -277,6 +320,7 @@ pub(crate) async fn handle_ws_upgrade(
 
     let session_id = bound.summary.session_id.clone();
     let connection_id = bound.connection_id.clone();
+    let ws_binding_token = bound.ws_binding_token;
     let close_rx = state
         .ws_hub
         .register(session_id.clone(), connection_id.clone())
@@ -297,8 +341,12 @@ pub(crate) async fn handle_ws_upgrade(
         );
     }
 
-    let ping_interval = Duration::from_secs((heartbeat_timeout_secs / 3).clamp(1, 15));
-    let tick_interval = Duration::from_millis(250);
+    let settings = WsSessionSettings {
+        ws_binding_token,
+        heartbeat_timeout_secs,
+        ping_interval: Duration::from_secs((heartbeat_timeout_secs / 3).clamp(1, 15)),
+        tick_interval: Duration::from_millis(250),
+    };
     let cleanup_guard = WsSessionCleanupGuard {
         session_id,
         connection_id,
@@ -308,15 +356,7 @@ pub(crate) async fn handle_ws_upgrade(
         cleaned_up: false,
     };
 
-    ws.on_upgrade(move |socket| {
-        run_ws_session(
-            socket,
-            close_rx,
-            cleanup_guard,
-            ping_interval,
-            tick_interval,
-        )
-    })
+    ws.on_upgrade(move |socket| run_ws_session(socket, close_rx, cleanup_guard, settings))
 }
 
 async fn wait_for_close_reason(rx: &mut watch::Receiver<Option<WsCloseReason>>) -> WsCloseReason {
@@ -401,13 +441,65 @@ async fn handle_incoming_ws_message(
     }
 }
 
+async fn send_initial_session_bound(
+    socket: &mut WebSocket,
+    cleanup_guard: &WsSessionCleanupGuard,
+    ws_binding_token: String,
+    heartbeat_timeout_secs: u64,
+) -> bool {
+    let message = WsServerMessage::SessionBound {
+        session_id: cleanup_guard.session_id.clone(),
+        connection_id: cleanup_guard.connection_id.clone(),
+        ws_binding_token,
+        heartbeat_timeout_secs,
+    };
+    let Ok(encoded) = serde_json::to_string(&message) else {
+        send_close_frame(socket, WsCloseReason::Revoked).await;
+        return false;
+    };
+    drop(message);
+    matches!(
+        tokio::time::timeout(
+            INITIAL_HANDSHAKE_SEND_TIMEOUT,
+            socket.send(Message::Text(encoded.into())),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
 async fn run_ws_session(
     mut socket: WebSocket,
     mut close_rx: watch::Receiver<Option<WsCloseReason>>,
     mut cleanup_guard: WsSessionCleanupGuard,
-    ping_interval: Duration,
-    tick_interval: Duration,
+    settings: WsSessionSettings,
 ) {
+    let WsSessionSettings {
+        ws_binding_token,
+        heartbeat_timeout_secs,
+        ping_interval,
+        tick_interval,
+    } = settings;
+
+    let immediate_close = *close_rx.borrow();
+    if let Some(reason) = immediate_close {
+        send_close_frame(&mut socket, reason).await;
+        cleanup_guard.finish().await;
+        return;
+    }
+
+    if !send_initial_session_bound(
+        &mut socket,
+        &cleanup_guard,
+        ws_binding_token,
+        heartbeat_timeout_secs,
+    )
+    .await
+    {
+        cleanup_guard.finish().await;
+        return;
+    }
+
     let mut ticker = tokio::time::interval(tick_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_ping = Instant::now();

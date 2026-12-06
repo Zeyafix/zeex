@@ -15,6 +15,7 @@ const DOMAIN_QR_CLAIM_SECRET: &[u8] = b"zeex-qr-claim-v1";
 const DOMAIN_QR_VERIFICATION_NONCE: &[u8] = b"zeex-qr-nonce-v1";
 const DOMAIN_PAIRING_CODE: &[u8] = b"zeex-pairing-code-v1";
 const DOMAIN_DOWNLOAD_TOKEN: &[u8] = b"zeex-download-token-v1";
+const DOMAIN_WS_BINDING_TOKEN: &[u8] = b"zeex-ws-binding-v1";
 
 #[must_use]
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -143,4 +144,9 @@ pub(crate) fn digest_pairing_code(code: &str) -> TokenDigest {
 #[must_use]
 pub(crate) fn digest_download_token(token: &str) -> TokenDigest {
     TokenDigest::hash_domain(DOMAIN_DOWNLOAD_TOKEN, token.as_bytes())
+}
+
+#[must_use]
+pub(crate) fn digest_ws_binding_token(token: &str) -> TokenDigest {
+    TokenDigest::hash_domain(DOMAIN_WS_BINDING_TOKEN, token.as_bytes())
 }

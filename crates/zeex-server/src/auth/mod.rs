@@ -177,6 +177,12 @@ pub enum AuthError {
     #[error("PC session is already bound to an active browser tab connection")]
     SessionAlreadyBound,
 
+    #[error("PC session is not yet bound to an active WebSocket connection")]
+    SessionWsNotBound,
+
+    #[error("WebSocket session binding header is missing or invalid")]
+    InvalidWsBinding,
+
     #[error("WebSocket connection does not own this PC session")]
     WsConnectionMismatch,
 
@@ -356,6 +362,37 @@ impl PcAuthManager {
             .authenticate_bearer(bearer_token, now_unix_secs, &self.config)
     }
 
+    pub fn authenticate_bound_session(
+        &self,
+        bearer_token: &str,
+        ws_binding_token: &str,
+        now_unix_secs: u64,
+    ) -> Result<PcSessionSummary, AuthError> {
+        self.sessions.authenticate_bound_session(
+            bearer_token,
+            Some(ws_binding_token),
+            None,
+            now_unix_secs,
+            &self.config,
+        )
+    }
+
+    pub fn authenticate_bound_session_for_transport(
+        &self,
+        bearer_token: &str,
+        ws_binding_token: Option<&str>,
+        transport_mode: TransportSecurityMode,
+        now_unix_secs: u64,
+    ) -> Result<PcSessionSummary, AuthError> {
+        self.sessions.authenticate_bound_session(
+            bearer_token,
+            ws_binding_token,
+            Some(transport_mode),
+            now_unix_secs,
+            &self.config,
+        )
+    }
+
     #[must_use]
     pub fn has_session_id(&self, session_id: &SessionId) -> bool {
         self.sessions.contains_session_id(session_id)
@@ -459,13 +496,18 @@ impl PcAuthManager {
     pub fn issue_download_token(
         &mut self,
         bearer_token: &str,
+        ws_binding_token: &str,
         relative_path: &str,
         is_directory: bool,
         now_unix_secs: u64,
     ) -> Result<IssuedDownloadToken, AuthError> {
-        let summary =
-            self.sessions
-                .authenticate_bearer(bearer_token, now_unix_secs, &self.config)?;
+        let summary = self.sessions.authenticate_bound_session(
+            bearer_token,
+            Some(ws_binding_token),
+            None,
+            now_unix_secs,
+            &self.config,
+        )?;
         self.download_tokens.issue_token(
             summary.session_id,
             relative_path,

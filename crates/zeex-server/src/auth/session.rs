@@ -4,7 +4,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeex_core::{PcSessionInfo, SessionId, TransportSecurityMode};
 
-use super::crypto::{TokenDigest, digest_bearer_token, generate_random_hex};
+use super::crypto::{
+    TokenDigest, digest_bearer_token, digest_ws_binding_token, generate_random_hex,
+};
 use super::{AuthConfig, AuthError, validate_label};
 
 pub const DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS: u64 = 15;
@@ -14,6 +16,7 @@ pub const DEFAULT_MAX_ACTIVE_SESSIONS: usize = 32;
 const SESSION_ID_ENTROPY_BYTES: usize = 16;
 const BEARER_TOKEN_ENTROPY_BYTES: usize = 32;
 const WS_CONNECTION_ID_ENTROPY_BYTES: usize = 16;
+const WS_BINDING_TOKEN_ENTROPY_BYTES: usize = 32;
 
 pub type PcSessionSummary = PcSessionInfo;
 
@@ -38,11 +41,23 @@ impl fmt::Display for WsConnectionId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoundWsSession {
     pub summary: PcSessionSummary,
     pub connection_id: WsConnectionId,
+    pub ws_binding_token: String,
+}
+
+impl fmt::Debug for BoundWsSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BoundWsSession")
+            .field("summary", &self.summary)
+            .field("connection_id", &self.connection_id)
+            .field("ws_binding_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +79,13 @@ impl fmt::Debug for IssuedPcSession {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WsBindingState {
-    AwaitingFirstWs { deadline_unix_secs: u64 },
-    Bound { connection_id: WsConnectionId },
+    AwaitingFirstWs {
+        deadline_unix_secs: u64,
+    },
+    Bound {
+        connection_id: WsConnectionId,
+        binding_token_digest: TokenDigest,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -110,7 +130,8 @@ impl SessionRecord {
         matches!(
             &self.ws_binding,
             WsBindingState::Bound {
-                connection_id: active_id
+                connection_id: active_id,
+                ..
             } if active_id == connection_id
         )
     }
@@ -201,6 +222,44 @@ impl SessionRegistry {
         Ok(record.summary())
     }
 
+    pub(crate) fn authenticate_bound_session(
+        &self,
+        bearer_token: &str,
+        ws_binding_token: Option<&str>,
+        expected_transport: Option<TransportSecurityMode>,
+        now_unix_secs: u64,
+        config: &AuthConfig,
+    ) -> Result<PcSessionSummary, AuthError> {
+        let token_digest = digest_bearer_token(bearer_token);
+        let Some(session_id) = self.session_id_by_token.get(&token_digest) else {
+            return Err(AuthError::UnauthorizedSession);
+        };
+        let Some(record) = self.sessions_by_id.get(session_id) else {
+            return Err(AuthError::UnauthorizedSession);
+        };
+        if record.is_expired(now_unix_secs, config) {
+            return Err(AuthError::UnauthorizedSession);
+        }
+        if expected_transport.is_some_and(|mode| record.transport_mode != mode) {
+            return Err(AuthError::UnauthorizedSession);
+        }
+        match &record.ws_binding {
+            WsBindingState::AwaitingFirstWs { .. } => Err(AuthError::SessionWsNotBound),
+            WsBindingState::Bound {
+                binding_token_digest,
+                ..
+            } => {
+                let Some(presented) = ws_binding_token else {
+                    return Err(AuthError::InvalidWsBinding);
+                };
+                if digest_ws_binding_token(presented) != *binding_token_digest {
+                    return Err(AuthError::InvalidWsBinding);
+                }
+                Ok(record.summary())
+            }
+        }
+    }
+
     pub(crate) fn is_session_active(
         &self,
         session_id: &SessionId,
@@ -242,14 +301,21 @@ impl SessionRegistry {
                     "ws-{}",
                     generate_random_hex(WS_CONNECTION_ID_ENTROPY_BYTES)?
                 ));
+                let ws_binding_token = format!(
+                    "zx_wsb_{}",
+                    generate_random_hex(WS_BINDING_TOKEN_ENTROPY_BYTES)?
+                );
+                let binding_token_digest = digest_ws_binding_token(&ws_binding_token);
                 record.ws_binding = WsBindingState::Bound {
                     connection_id: connection_id.clone(),
+                    binding_token_digest,
                 };
                 record.last_heartbeat_unix_secs =
                     record.last_heartbeat_unix_secs.max(now_unix_secs);
                 Ok(BoundWsSession {
                     summary: record.summary(),
                     connection_id,
+                    ws_binding_token,
                 })
             }
             WsBindingState::Bound { .. } => Err(AuthError::SessionAlreadyBound),

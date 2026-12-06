@@ -32,7 +32,8 @@ use zeex_server::auth::{
 };
 use zeex_server::server::{
     ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
-    ExchangePairingCodeRequest, IssueDownloadTokenRequest, PcAccessServer,
+    ExchangePairingCodeRequest, IssueDownloadTokenRequest, PcAccessServer, WS_BINDING_HEADER_NAME,
+    WsServerMessage,
 };
 use zeex_server::transport::{NetworkIdentity, default_crypto_provider};
 
@@ -96,11 +97,15 @@ async fn send_https_request(
     method: &str,
     path: &str,
     bearer_token: Option<&str>,
+    ws_binding_token: Option<&str>,
     json_body: Option<&str>,
 ) -> Result<HttpResponse, Box<dyn Error>> {
     let host_header = format!("127.0.0.1:{}", addr.port());
     let auth_header = bearer_token.map_or_else(String::new, |token| {
         format!("Authorization: Bearer {token}\r\n")
+    });
+    let binding_header = ws_binding_token.map_or_else(String::new, |binding| {
+        format!("{WS_BINDING_HEADER_NAME}: {binding}\r\n")
     });
     let body_text = json_body.unwrap_or("");
     let content_headers = if json_body.is_some() {
@@ -112,7 +117,7 @@ async fn send_https_request(
         String::new()
     };
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nOrigin: https://{host_header}\r\n{auth_header}{content_headers}Connection: close\r\n\r\n{body_text}"
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nOrigin: https://{host_header}\r\n{auth_header}{binding_header}{content_headers}Connection: close\r\n\r\n{body_text}"
     );
 
     let tcp = TcpStream::connect(addr).await?;
@@ -146,11 +151,20 @@ async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
     client_config: Arc<ClientConfig>,
     path: &str,
     bearer_token: Option<&str>,
+    ws_binding_token: Option<&str>,
     payload: &Req,
 ) -> Result<(u16, String, Option<ApiEnvelope<Resp>>), Box<dyn Error>> {
     let body = serde_json::to_string(payload)?;
-    let resp =
-        send_https_request(addr, client_config, "POST", path, bearer_token, Some(&body)).await?;
+    let resp = send_https_request(
+        addr,
+        client_config,
+        "POST",
+        path,
+        bearer_token,
+        ws_binding_token,
+        Some(&body),
+    )
+    .await?;
     let parsed = if resp.status == 200 {
         Some(serde_json::from_str(&resp.body)?)
     } else {
@@ -241,7 +255,42 @@ async fn connect_wss(
     }
 }
 
+struct WsBoundHandshake {
+    session_id: SessionId,
+    connection_id: zeex_server::auth::WsConnectionId,
+    ws_binding_token: String,
+    heartbeat_timeout_secs: u64,
+}
+
 impl LiveWsClient {
+    async fn read_session_bound(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<WsBoundHandshake, Box<dyn Error>> {
+        let Some(WsFrame::Text(text)) = self.read_frame(timeout).await? else {
+            return Err("expected initial session_bound text frame".into());
+        };
+        let message: WsServerMessage = serde_json::from_str(&text)?;
+        let debug_repr = format!("{message:?}");
+        let WsServerMessage::SessionBound {
+            session_id,
+            connection_id,
+            ws_binding_token,
+            heartbeat_timeout_secs,
+        } = message
+        else {
+            return Err(format!("expected WsServerMessage::SessionBound, got {text}").into());
+        };
+        assert_ne!(ws_binding_token, "");
+        assert!(!debug_repr.contains(&ws_binding_token));
+        Ok(WsBoundHandshake {
+            session_id,
+            connection_id,
+            ws_binding_token,
+            heartbeat_timeout_secs,
+        })
+    }
+
     async fn send_masked_frame(
         &mut self,
         opcode: u8,
@@ -566,8 +615,10 @@ fn assert_download_revocation_and_bounds(
     session_http: &IssuedPcSession,
     now: u64,
 ) -> TestResult {
+    let bound_http = manager.bind_ws_connection(&session_http.bearer_token, now + 4)?;
     let revoked_session_token = manager.issue_download_token(
         &session_http.bearer_token,
+        &bound_http.ws_binding_token,
         "music/song.mp3",
         false,
         now + 5,
@@ -592,6 +643,7 @@ fn assert_download_revocation_and_bounds(
     let bound = manager.bind_ws_connection(&disconnected_parent.bearer_token, now + 10)?;
     let orphan_token = manager.issue_download_token(
         &disconnected_parent.bearer_token,
+        &bound.ws_binding_token,
         "archive.zip",
         false,
         now + 11,
@@ -609,11 +661,29 @@ fn assert_download_revocation_and_bounds(
     let mut bounded = PcAuthManager::with_config(bounded_config)?;
     let bounded_session = pair_via_qr(&mut bounded, "Bounded", TransportSecurityMode::Tls, now)?;
     let bounded_ws = bounded.bind_ws_connection(&bounded_session.bearer_token, now)?;
-    let _ = bounded.issue_download_token(&bounded_session.bearer_token, "a.txt", false, now)?;
-    let _ = bounded.issue_download_token(&bounded_session.bearer_token, "b.txt", false, now)?;
+    let _ = bounded.issue_download_token(
+        &bounded_session.bearer_token,
+        &bounded_ws.ws_binding_token,
+        "a.txt",
+        false,
+        now,
+    )?;
+    let _ = bounded.issue_download_token(
+        &bounded_session.bearer_token,
+        &bounded_ws.ws_binding_token,
+        "b.txt",
+        false,
+        now,
+    )?;
     assert_eq!(bounded.active_download_token_count(now), 2);
     assert_eq!(
-        bounded.issue_download_token(&bounded_session.bearer_token, "c.txt", false, now),
+        bounded.issue_download_token(
+            &bounded_session.bearer_token,
+            &bounded_ws.ws_binding_token,
+            "c.txt",
+            false,
+            now,
+        ),
         Err(AuthError::TooManyDownloadTokens { limit: 2 })
     );
     let after_ttl = now + DEFAULT_DOWNLOAD_TOKEN_TTL_SECS;
@@ -622,8 +692,13 @@ fn assert_download_revocation_and_bounds(
         &bounded_ws.connection_id,
         after_ttl,
     )?;
-    let recovered =
-        bounded.issue_download_token(&bounded_session.bearer_token, "c.txt", false, after_ttl)?;
+    let recovered = bounded.issue_download_token(
+        &bounded_session.bearer_token,
+        &bounded_ws.ws_binding_token,
+        "c.txt",
+        false,
+        after_ttl,
+    )?;
     assert_eq!(recovered.relative_path, "c.txt");
     assert_eq!(bounded.active_download_token_count(after_ttl), 1);
     Ok(())
@@ -964,6 +1039,37 @@ fn assert_unbound_and_stale_session_expiry(
     Ok(())
 }
 
+fn assert_bound_session_token_checks(
+    manager: &PcAuthManager,
+    closing_tab: &IssuedPcSession,
+    closing_bound: &zeex_server::auth::BoundWsSession,
+    healthy_bound: &zeex_server::auth::BoundWsSession,
+    start: u64,
+) {
+    assert!(!format!("{closing_bound:?}").contains(&closing_bound.ws_binding_token));
+    assert_eq!(
+        manager.authenticate_bound_session(&closing_tab.bearer_token, "zx_wsb_wrong", start + 1),
+        Err(AuthError::InvalidWsBinding)
+    );
+    assert!(
+        manager
+            .authenticate_bound_session(
+                &closing_tab.bearer_token,
+                &closing_bound.ws_binding_token,
+                start + 1,
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        manager.authenticate_bound_session(
+            &closing_tab.bearer_token,
+            &healthy_bound.ws_binding_token,
+            start + 2,
+        ),
+        Err(AuthError::InvalidWsBinding)
+    );
+}
+
 #[test]
 fn session_lifecycle_enforces_exclusive_ws_binding_immediate_disconnect_and_ttl() -> TestResult {
     let mut manager = PcAuthManager::new();
@@ -989,6 +1095,11 @@ fn session_lifecycle_enforces_exclusive_ws_binding_immediate_disconnect_and_ttl(
         start,
     )?;
 
+    assert_eq!(
+        manager.authenticate_bound_session(&closing_tab.bearer_token, "zx_wsb_unused", start),
+        Err(AuthError::SessionWsNotBound)
+    );
+
     let closing_bound = manager.bind_ws_connection(&closing_tab.bearer_token, start + 1)?;
     assert!(closing_bound.summary.ws_connected);
     assert_eq!(
@@ -998,6 +1109,13 @@ fn session_lifecycle_enforces_exclusive_ws_binding_immediate_disconnect_and_ttl(
 
     let stale_bound = manager.bind_ws_connection(&stale_tab.bearer_token, start + 1)?;
     let healthy_bound = manager.bind_ws_connection(&healthy_tab.bearer_token, start + 1)?;
+    assert_bound_session_token_checks(
+        &manager,
+        &closing_tab,
+        &closing_bound,
+        &healthy_bound,
+        start,
+    );
 
     assert_eq!(
         manager.record_ws_heartbeat(
@@ -1021,6 +1139,14 @@ fn session_lifecycle_enforces_exclusive_ws_binding_immediate_disconnect_and_ttl(
     )?);
     assert_eq!(
         manager.authenticate_bearer(&closing_tab.bearer_token, start + 3),
+        Err(AuthError::UnauthorizedSession)
+    );
+    assert_eq!(
+        manager.authenticate_bound_session(
+            &closing_tab.bearer_token,
+            &closing_bound.ws_binding_token,
+            start + 3,
+        ),
         Err(AuthError::UnauthorizedSession)
     );
     assert_eq!(
@@ -1136,6 +1262,54 @@ fn phone_revocation_terminates_single_all_and_http_only_sessions() -> TestResult
     Ok(())
 }
 
+fn assert_download_binding_and_path_guards(
+    manager: &mut PcAuthManager,
+    session_tls: &IssuedPcSession,
+    now: u64,
+) -> Result<zeex_server::auth::BoundWsSession, Box<dyn Error>> {
+    assert_eq!(
+        manager.issue_download_token(
+            &session_tls.bearer_token,
+            "zx_wsb_unbound",
+            "notes/readme.txt",
+            false,
+            now,
+        ),
+        Err(AuthError::SessionWsNotBound)
+    );
+    let bound_tls = manager.bind_ws_connection(&session_tls.bearer_token, now)?;
+    assert_eq!(
+        manager.issue_download_token(
+            &session_tls.bearer_token,
+            "zx_wsb_wrong",
+            "notes/readme.txt",
+            false,
+            now,
+        ),
+        Err(AuthError::InvalidWsBinding)
+    );
+    for bad_path in [
+        "",
+        "../secret.txt",
+        "/leading.txt",
+        "trailing/",
+        "a\\b.txt",
+        "a//b.txt",
+    ] {
+        assert!(matches!(
+            manager.issue_download_token(
+                &session_tls.bearer_token,
+                &bound_tls.ws_binding_token,
+                bad_path,
+                false,
+                now,
+            ),
+            Err(AuthError::InvalidInput { .. })
+        ));
+    }
+    Ok(bound_tls)
+}
+
 #[test]
 fn download_tokens_are_single_use_path_bound_short_lived_and_invalidated_on_session_revoke()
 -> TestResult {
@@ -1143,7 +1317,13 @@ fn download_tokens_are_single_use_path_bound_short_lived_and_invalidated_on_sess
     let now = 6_000_000_000;
 
     assert_eq!(
-        manager.issue_download_token("invalid-bearer", "notes/readme.txt", false, now),
+        manager.issue_download_token(
+            "invalid-bearer",
+            "zx_wsb_invalid",
+            "notes/readme.txt",
+            false,
+            now
+        ),
         Err(AuthError::UnauthorizedSession)
     );
 
@@ -1160,21 +1340,15 @@ fn download_tokens_are_single_use_path_bound_short_lived_and_invalidated_on_sess
         now,
     )?;
 
-    for bad_path in [
-        "",
-        "../secret.txt",
-        "/leading.txt",
-        "trailing/",
-        "a\\b.txt",
-        "a//b.txt",
-    ] {
-        assert!(matches!(
-            manager.issue_download_token(&session_tls.bearer_token, bad_path, false, now),
-            Err(AuthError::InvalidInput { .. })
-        ));
-    }
+    let bound_tls = assert_download_binding_and_path_guards(&mut manager, &session_tls, now)?;
 
-    let root_zip_token = manager.issue_download_token(&session_tls.bearer_token, "", true, now)?;
+    let root_zip_token = manager.issue_download_token(
+        &session_tls.bearer_token,
+        &bound_tls.ws_binding_token,
+        "",
+        true,
+        now,
+    )?;
     let root_zip_auth = manager.consume_download_token(&root_zip_token.token, "", true, now + 1)?;
     assert_eq!(
         root_zip_auth,
@@ -1185,8 +1359,13 @@ fn download_tokens_are_single_use_path_bound_short_lived_and_invalidated_on_sess
         }
     );
 
-    let file_token =
-        manager.issue_download_token(&session_tls.bearer_token, "docs/report.txt", false, now)?;
+    let file_token = manager.issue_download_token(
+        &session_tls.bearer_token,
+        &bound_tls.ws_binding_token,
+        "docs/report.txt",
+        false,
+        now,
+    )?;
     assert_eq!(
         file_token.expires_at_unix_secs,
         now + DEFAULT_DOWNLOAD_TOKEN_TTL_SECS
@@ -1218,8 +1397,13 @@ fn download_tokens_are_single_use_path_bound_short_lived_and_invalidated_on_sess
         Err(AuthError::InvalidDownloadToken)
     );
 
-    let expiring_token =
-        manager.issue_download_token(&session_tls.bearer_token, "photos/a.jpg", false, now + 5)?;
+    let expiring_token = manager.issue_download_token(
+        &session_tls.bearer_token,
+        &bound_tls.ws_binding_token,
+        "photos/a.jpg",
+        false,
+        now + 5,
+    )?;
     assert_eq!(
         manager.consume_download_token(
             &expiring_token.token,
@@ -1283,6 +1467,7 @@ async fn pair_live_qr_over_https(
         Arc::clone(&client_config),
         "/api/auth/qr/challenge",
         None,
+        None,
         &CreateQrChallengeRequest {
             client_label: Some(initial_label.to_owned()),
         },
@@ -1297,6 +1482,7 @@ async fn pair_live_qr_over_https(
         addr,
         Arc::clone(&client_config),
         "/api/auth/qr/claim",
+        None,
         None,
         &ClaimQrChallengeRequest {
             challenge_id: created.challenge_id.clone(),
@@ -1327,19 +1513,25 @@ async fn pair_live_qr_over_https(
         }
     ));
 
-    let (claim_status, _, claim_env): (_, _, Option<ApiEnvelope<QrClaimOutcome>>) = post_json(
+    let claim_body = serde_json::to_string(&ClaimQrChallengeRequest {
+        challenge_id: created.challenge_id,
+        claim_secret: created.claim_secret,
+    })?;
+    let claim_resp = send_https_request(
         addr,
         client_config,
+        "POST",
         "/api/auth/qr/claim",
         None,
-        &ClaimQrChallengeRequest {
-            challenge_id: created.challenge_id,
-            claim_secret: created.claim_secret,
-        },
+        None,
+        Some(&claim_body),
     )
     .await?;
-    assert_eq!(claim_status, 200);
-    match claim_env.ok_or("missing approved claim response")?.data {
+    assert_eq!(claim_resp.status, 200);
+    assert!(!claim_resp.body.contains("wsBindingToken"));
+    assert!(!claim_resp.body.contains("zx_wsb_"));
+    let claim_env: ApiEnvelope<QrClaimOutcome> = serde_json::from_str(&claim_resp.body)?;
+    match claim_env.data {
         QrClaimOutcome::Approved(issued) => Ok(issued),
         other => Err(format!("expected approved QR claim, got {other:?}").into()),
     }
@@ -1349,6 +1541,7 @@ async fn assert_live_pc_commands_and_guards(
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
     issued: &IssuedPcSession,
+    ws_binding_token: &str,
     phone_session: &SessionId,
 ) -> Result<IssuedDownloadToken, Box<dyn Error>> {
     let (open_tab_status, _, open_tab_env): (_, _, Option<ApiEnvelope<CoreEvent>>) = post_json(
@@ -1356,6 +1549,7 @@ async fn assert_live_pc_commands_and_guards(
         Arc::clone(&client_config),
         "/api/commands",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         &CoreCommand::OpenTab {
             session_id: issued.summary.session_id.clone(),
             path: String::from("notes"),
@@ -1373,6 +1567,7 @@ async fn assert_live_pc_commands_and_guards(
         Arc::clone(&client_config),
         "/api/commands",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         &CoreCommand::SetClipboard {
             session_id: issued.summary.session_id.clone(),
             mode: ClipboardMode::Copy,
@@ -1391,6 +1586,7 @@ async fn assert_live_pc_commands_and_guards(
         Arc::clone(&client_config),
         "/api/commands",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         &CoreCommand::ListTrash {
             session_id: phone_session.clone(),
         },
@@ -1403,6 +1599,7 @@ async fn assert_live_pc_commands_and_guards(
         Arc::clone(&client_config),
         "/api/commands",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         &CoreCommand::RevokeAllPcSessions {
             session_id: issued.summary.session_id.clone(),
         },
@@ -1415,6 +1612,7 @@ async fn assert_live_pc_commands_and_guards(
         Arc::clone(&client_config),
         "/api/commands",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         &CoreCommand::ResetPcAccessTransport {
             session_id: issued.summary.session_id.clone(),
         },
@@ -1427,6 +1625,7 @@ async fn assert_live_pc_commands_and_guards(
         client_config,
         "/api/auth/download-token",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         &IssueDownloadTokenRequest {
             relative_path: String::from("notes/hello.txt"),
             is_directory: false,
@@ -1442,6 +1641,7 @@ async fn assert_closed_session_rejected(
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
     issued: &IssuedPcSession,
+    ws_binding_token: &str,
     download_token: &IssuedDownloadToken,
 ) -> TestResult {
     let status_after_close = send_https_request(
@@ -1450,6 +1650,7 @@ async fn assert_closed_session_rejected(
         "GET",
         "/api/session/status",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         None,
     )
     .await?;
@@ -1460,12 +1661,27 @@ async fn assert_closed_session_rejected(
         Arc::clone(&client_config),
         "/api/commands",
         Some(&issued.bearer_token),
+        Some(ws_binding_token),
         &CoreCommand::ListTrash {
             session_id: issued.summary.session_id.clone(),
         },
     )
     .await?;
     assert_eq!(cmd_after_close, 401);
+
+    let (dl_after_close_http, _, _): (_, _, Option<ApiEnvelope<IssuedDownloadToken>>) = post_json(
+        addr,
+        Arc::clone(&client_config),
+        "/api/auth/download-token",
+        Some(&issued.bearer_token),
+        Some(ws_binding_token),
+        &IssueDownloadTokenRequest {
+            relative_path: String::from("notes/hello.txt"),
+            is_directory: false,
+        },
+    )
+    .await?;
+    assert_eq!(dl_after_close_http, 401);
 
     let reconnect_outcome =
         connect_wss(addr, client_config, "/api/ws", Some(&issued.bearer_token)).await?;
@@ -1497,6 +1713,35 @@ async fn assert_closed_session_rejected(
         runtime_snapshot_after_close,
         Err(ZeexError::NotFound { .. })
     ));
+    Ok(())
+}
+
+async fn connect_and_bind_ws(
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    bearer_token: &str,
+) -> Result<(Box<LiveWsClient>, WsBoundHandshake), Box<dyn Error>> {
+    let WsConnectOutcome::Connected(mut ws) =
+        connect_wss(addr, client_config, "/api/ws", Some(bearer_token)).await?
+    else {
+        return Err("expected WebSocket tab connection to succeed".into());
+    };
+    let bound = ws.read_session_bound(Duration::from_secs(2)).await?;
+    Ok((ws, bound))
+}
+
+async fn assert_second_tab_ws_conflict(
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    bearer_token: &str,
+) -> TestResult {
+    let outcome = connect_wss(addr, client_config, "/api/ws", Some(bearer_token)).await?;
+    let WsConnectOutcome::Rejected { status, body } = outcome else {
+        return Err("expected second WebSocket tab with same token to be rejected".into());
+    };
+    assert_eq!(status, 409);
+    let err: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&body)?;
+    assert_eq!(err.data.code, "session_already_bound");
     Ok(())
 }
 
@@ -1542,16 +1787,14 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
         .await?;
     assert_eq!(initial_snapshot.client_kind, ClientKind::PcWeb);
 
-    let WsConnectOutcome::Connected(mut ws_tab1) = connect_wss(
-        addr,
-        Arc::clone(&client_config),
-        "/api/ws",
-        Some(&issued.bearer_token),
-    )
-    .await?
-    else {
-        return Err("expected first WebSocket tab connection to succeed".into());
-    };
+    let (mut ws_tab1, bound_tab1) =
+        connect_and_bind_ws(addr, Arc::clone(&client_config), &issued.bearer_token).await?;
+    assert_eq!(bound_tab1.session_id, issued.summary.session_id);
+    assert_ne!(bound_tab1.connection_id.as_str(), "");
+    assert_eq!(
+        bound_tab1.heartbeat_timeout_secs,
+        DEFAULT_HEARTBEAT_TIMEOUT_SECS
+    );
 
     let status_resp = send_https_request(
         addr,
@@ -1559,6 +1802,7 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
         "GET",
         "/api/session/status",
         Some(&issued.bearer_token),
+        Some(&bound_tab1.ws_binding_token),
         None,
     )
     .await?;
@@ -1574,27 +1818,12 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
         addr,
         Arc::clone(&client_config),
         &issued,
+        &bound_tab1.ws_binding_token,
         &phone_session,
     )
     .await?;
 
-    let second_tab_outcome = connect_wss(
-        addr,
-        Arc::clone(&client_config),
-        "/api/ws",
-        Some(&issued.bearer_token),
-    )
-    .await?;
-    let WsConnectOutcome::Rejected {
-        status: second_status,
-        body: second_body,
-    } = second_tab_outcome
-    else {
-        return Err("expected second WebSocket tab with same token to be rejected".into());
-    };
-    assert_eq!(second_status, 409);
-    let second_err: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&second_body)?;
-    assert_eq!(second_err.data.code, "session_already_bound");
+    assert_second_tab_ws_conflict(addr, Arc::clone(&client_config), &issued.bearer_token).await?;
 
     ws_tab1.send_text("{\"type\":\"heartbeat\"}").await?;
     let still_alive_pong = ws_tab1.read_frame(Duration::from_secs(2)).await?;
@@ -1607,7 +1836,15 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
     drop(ws_tab1);
 
     wait_until_session_removed(&server, &issued.summary.session_id).await?;
-    assert_closed_session_rejected(&server, addr, client_config, &issued, &download_token).await?;
+    assert_closed_session_rejected(
+        &server,
+        addr,
+        client_config,
+        &issued,
+        &bound_tab1.ws_binding_token,
+        &download_token,
+    )
+    .await?;
 
     let _ = server.disable().await;
     Ok(())
@@ -1666,6 +1903,7 @@ async fn assert_live_code_rate_limit_lockout(
             Arc::clone(&lockout_tls),
             "/api/auth/code/exchange",
             None,
+            None,
             &ExchangePairingCodeRequest {
                 code: candidate.to_owned(),
                 client_label: Some(String::from("Bad Attempt")),
@@ -1680,6 +1918,7 @@ async fn assert_live_code_rate_limit_lockout(
             lockout_addr,
             lockout_tls,
             "/api/auth/code/exchange",
+            None,
             None,
             &ExchangePairingCodeRequest {
                 code: rotated_code.code,
@@ -1722,26 +1961,32 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
         return Err("expected PcPairingCodeIssued on clean server".into());
     };
 
-    let (exchange_status, _, exchange_env): (_, _, Option<ApiEnvelope<IssuedPcSession>>) =
-        post_json(
-            addr,
-            Arc::clone(&tls_client),
-            "/api/auth/code/exchange",
-            None,
-            &ExchangePairingCodeRequest {
-                code: pairing_code.code.clone(),
-                client_label: Some(String::from("One-Time Key Tab")),
-            },
-        )
-        .await?;
-    assert_eq!(exchange_status, 200);
-    let issued = exchange_env.ok_or("missing IssuedPcSession")?.data;
+    let exchange_body = serde_json::to_string(&ExchangePairingCodeRequest {
+        code: pairing_code.code.clone(),
+        client_label: Some(String::from("One-Time Key Tab")),
+    })?;
+    let exchange_resp = send_https_request(
+        addr,
+        Arc::clone(&tls_client),
+        "POST",
+        "/api/auth/code/exchange",
+        None,
+        None,
+        Some(&exchange_body),
+    )
+    .await?;
+    assert_eq!(exchange_resp.status, 200);
+    assert!(!exchange_resp.body.contains("wsBindingToken"));
+    assert!(!exchange_resp.body.contains("zx_wsb_"));
+    let exchange_env: ApiEnvelope<IssuedPcSession> = serde_json::from_str(&exchange_resp.body)?;
+    let issued = exchange_env.data;
     assert_eq!(issued.summary.client_label, "One-Time Key Tab");
 
     let (replay_status, _, _): (_, _, Option<ApiEnvelope<IssuedPcSession>>) = post_json(
         addr,
         Arc::clone(&tls_client),
         "/api/auth/code/exchange",
+        None,
         None,
         &ExchangePairingCodeRequest {
             code: pairing_code.code,
@@ -1761,6 +2006,8 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
     else {
         return Err("expected query-token WS upgrade to succeed".into());
     };
+    let bound = ws.read_session_bound(Duration::from_secs(2)).await?;
+    assert_eq!(bound.session_id, issued.summary.session_id);
     ws.send_text("{\"type\":\"ping\"}").await?;
     let pong = ws.read_frame(Duration::from_secs(2)).await?;
     assert!(matches!(pong, Some(WsFrame::Text(text)) if text.contains("\"type\":\"pong\"")));
@@ -1775,6 +2022,7 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
 
 struct ConnectedPcTab {
     session: IssuedPcSession,
+    ws_binding_token: String,
     ws: LiveWsClient,
 }
 
@@ -1806,6 +2054,7 @@ async fn setup_two_connected_pc_sessions(
         Arc::clone(&tls_client),
         "/api/auth/code/exchange",
         None,
+        None,
         &ExchangePairingCodeRequest {
             code: pairing_code.code,
             client_label: Some(String::from("PC Tab B")),
@@ -1814,7 +2063,7 @@ async fn setup_two_connected_pc_sessions(
     .await?;
     let pc_b = pc_b_env.ok_or("missing PC Tab B session")?.data;
 
-    let WsConnectOutcome::Connected(ws_a) = connect_wss(
+    let WsConnectOutcome::Connected(mut ws_a) = connect_wss(
         addr,
         Arc::clone(&tls_client),
         "/api/ws",
@@ -1824,18 +2073,22 @@ async fn setup_two_connected_pc_sessions(
     else {
         return Err("expected PC Tab A WS connect".into());
     };
-    let WsConnectOutcome::Connected(ws_b) =
+    let bound_a = ws_a.read_session_bound(Duration::from_secs(2)).await?;
+    let WsConnectOutcome::Connected(mut ws_b) =
         connect_wss(addr, tls_client, "/api/ws", Some(&pc_b.bearer_token)).await?
     else {
         return Err("expected PC Tab B WS connect".into());
     };
+    let bound_b = ws_b.read_session_bound(Duration::from_secs(2)).await?;
     Ok((
         ConnectedPcTab {
             session: pc_a,
+            ws_binding_token: bound_a.ws_binding_token,
             ws: *ws_a,
         },
         ConnectedPcTab {
             session: pc_b,
+            ws_binding_token: bound_b.ws_binding_token,
             ws: *ws_b,
         },
     ))
@@ -1870,6 +2123,7 @@ async fn assert_single_and_bulk_revocation(
         "GET",
         "/api/session/status",
         Some(&tab_a.session.bearer_token),
+        Some(&tab_a.ws_binding_token),
         None,
     )
     .await?;
@@ -1931,6 +2185,7 @@ async fn assert_single_and_bulk_revocation(
         "GET",
         "/api/session/status",
         Some(&tab_b.session.bearer_token),
+        Some(&tab_b.ws_binding_token),
         None,
     )
     .await?;
@@ -1978,6 +2233,7 @@ async fn live_https_phone_revocation_immediately_closes_ws_rejects_http_and_wipe
         Arc::clone(&tls_client),
         "/api/commands",
         Some(&tab_a.session.bearer_token),
+        Some(&tab_a.ws_binding_token),
         &CoreCommand::CopyEntries {
             session_id: tab_a.session.summary.session_id.clone(),
             sources: vec![String::from("src/doc.txt")],
@@ -2003,6 +2259,7 @@ async fn live_https_phone_revocation_immediately_closes_ws_rejects_http_and_wipe
         Arc::clone(&tls_client),
         "/api/auth/download-token",
         Some(&tab_a.session.bearer_token),
+        Some(&tab_a.ws_binding_token),
         &IssueDownloadTokenRequest {
             relative_path: String::from("src/doc.txt"),
             is_directory: false,
@@ -2091,6 +2348,7 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
         "/api/session/status",
         Some(&unbound.bearer_token),
         None,
+        None,
     )
     .await?;
     assert_eq!(unbound_status.status, 401);
@@ -2115,6 +2373,8 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
     else {
         return Err("expected silent tab WS connect".into());
     };
+    let silent_bound = ws_silent.read_session_bound(Duration::from_secs(2)).await?;
+    assert_eq!(silent_bound.heartbeat_timeout_secs, 2);
 
     let close_info = wait_for_ws_close_frame(&mut ws_silent, Duration::from_secs(5)).await?;
     assert_eq!(close_info, Some((4001, String::from("session expired"))));
@@ -2126,6 +2386,7 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
         "GET",
         "/api/session/status",
         Some(&silent.bearer_token),
+        Some(&silent_bound.ws_binding_token),
         None,
     )
     .await?;
@@ -2210,6 +2471,10 @@ async fn live_https_concurrent_ws_upgrades_bind_exclusively_to_single_tab() -> T
     }
     assert_eq!(conflict_count, 3);
     let mut winning_ws = winner.ok_or("expected one concurrent WebSocket upgrade to succeed")?;
+    let winning_bound = winning_ws
+        .read_session_bound(Duration::from_secs(2))
+        .await?;
+    assert_eq!(winning_bound.session_id, issued.summary.session_id);
 
     winning_ws.send_text("{\"type\":\"ping\"}").await?;
     let pong = winning_ws.read_frame(Duration::from_secs(2)).await?;
@@ -2225,6 +2490,287 @@ async fn live_https_concurrent_ws_upgrades_bind_exclusively_to_single_tab() -> T
         WsConnectOutcome::Rejected { status: 401, .. }
     ));
 
+    let _ = server.disable().await;
+    Ok(())
+}
+
+fn assert_http_error_code(
+    resp: &HttpResponse,
+    expected_status: u16,
+    expected_code: &str,
+) -> TestResult {
+    assert_eq!(resp.status, expected_status);
+    let err: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&resp.body)?;
+    assert_eq!(err.data.code, expected_code);
+    Ok(())
+}
+
+async fn assert_pre_ws_http_rejected(
+    server: &PcAccessServer,
+    addr: SocketAddr,
+    tls_client: Arc<ClientConfig>,
+    issued: &IssuedPcSession,
+) -> TestResult {
+    let status_resp = send_https_request(
+        addr,
+        Arc::clone(&tls_client),
+        "GET",
+        "/api/session/status",
+        Some(&issued.bearer_token),
+        None,
+        None,
+    )
+    .await?;
+    assert_http_error_code(&status_resp, 403, "session_ws_not_bound")?;
+
+    let open_tab_body = serde_json::to_string(&CoreCommand::OpenTab {
+        session_id: issued.summary.session_id.clone(),
+        path: String::from("notes"),
+    })?;
+    let cmd_resp = send_https_request(
+        addr,
+        Arc::clone(&tls_client),
+        "POST",
+        "/api/commands",
+        Some(&issued.bearer_token),
+        None,
+        Some(&open_tab_body),
+    )
+    .await?;
+    assert_http_error_code(&cmd_resp, 403, "session_ws_not_bound")?;
+
+    let dl_body = serde_json::to_string(&IssueDownloadTokenRequest {
+        relative_path: String::from("notes/hello.txt"),
+        is_directory: false,
+    })?;
+    let dl_resp = send_https_request(
+        addr,
+        tls_client,
+        "POST",
+        "/api/auth/download-token",
+        Some(&issued.bearer_token),
+        None,
+        Some(&dl_body),
+    )
+    .await?;
+    assert_http_error_code(&dl_resp, 403, "session_ws_not_bound")?;
+
+    let snapshot = server
+        .with_runtime(|runtime| {
+            runtime
+                .sessions()
+                .session_snapshot(&issued.summary.session_id)
+        })
+        .await?;
+    assert_eq!(snapshot.tabs.len(), 1);
+    assert_eq!(
+        server
+            .with_auth(|auth| auth.active_download_token_count(PcAccessServer::now_unix_secs()))
+            .await,
+        0
+    );
+    Ok(())
+}
+
+async fn assert_client_b_http_hijack_rejected(
+    server: &PcAccessServer,
+    addr: SocketAddr,
+    tls_client: Arc<ClientConfig>,
+    client_a: &IssuedPcSession,
+    other_session_binding: &str,
+    expected_tabs: usize,
+    expected_dl_count: usize,
+) -> TestResult {
+    let open_tab_body = serde_json::to_string(&CoreCommand::OpenTab {
+        session_id: client_a.summary.session_id.clone(),
+        path: String::from("notes"),
+    })?;
+    let dl_body = serde_json::to_string(&IssueDownloadTokenRequest {
+        relative_path: String::from("notes/hello.txt"),
+        is_directory: false,
+    })?;
+
+    for bad_binding in [
+        None,
+        Some("zx_wsb_forged_token"),
+        Some(other_session_binding),
+    ] {
+        let cmd_resp = send_https_request(
+            addr,
+            Arc::clone(&tls_client),
+            "POST",
+            "/api/commands",
+            Some(&client_a.bearer_token),
+            bad_binding,
+            Some(&open_tab_body),
+        )
+        .await?;
+        assert_http_error_code(&cmd_resp, 403, "invalid_ws_binding")?;
+
+        let dl_resp = send_https_request(
+            addr,
+            Arc::clone(&tls_client),
+            "POST",
+            "/api/auth/download-token",
+            Some(&client_a.bearer_token),
+            bad_binding,
+            Some(&dl_body),
+        )
+        .await?;
+        assert_http_error_code(&dl_resp, 403, "invalid_ws_binding")?;
+
+        let status_resp = send_https_request(
+            addr,
+            Arc::clone(&tls_client),
+            "GET",
+            "/api/session/status",
+            Some(&client_a.bearer_token),
+            bad_binding,
+            None,
+        )
+        .await?;
+        assert_http_error_code(&status_resp, 403, "invalid_ws_binding")?;
+    }
+
+    let snapshot = server
+        .with_runtime(|runtime| {
+            runtime
+                .sessions()
+                .session_snapshot(&client_a.summary.session_id)
+        })
+        .await?;
+    assert_eq!(snapshot.tabs.len(), expected_tabs);
+    assert_eq!(
+        server
+            .with_auth(|auth| auth.active_download_token_count(PcAccessServer::now_unix_secs()))
+            .await,
+        expected_dl_count
+    );
+    Ok(())
+}
+
+async fn execute_client_a_bound_actions(
+    addr: SocketAddr,
+    tls_client: Arc<ClientConfig>,
+    client_a: &IssuedPcSession,
+    ws_binding_token: &str,
+) -> Result<IssuedDownloadToken, Box<dyn Error>> {
+    let (open_status, _, open_env): (_, _, Option<ApiEnvelope<CoreEvent>>) = post_json(
+        addr,
+        Arc::clone(&tls_client),
+        "/api/commands",
+        Some(&client_a.bearer_token),
+        Some(ws_binding_token),
+        &CoreCommand::OpenTab {
+            session_id: client_a.summary.session_id.clone(),
+            path: String::from("notes"),
+        },
+    )
+    .await?;
+    assert_eq!(open_status, 200);
+    assert!(matches!(
+        open_env.ok_or("missing Client A TabOpened")?.data,
+        CoreEvent::TabOpened { .. }
+    ));
+
+    let (dl_status, _, dl_env): (_, _, Option<ApiEnvelope<IssuedDownloadToken>>) = post_json(
+        addr,
+        tls_client,
+        "/api/auth/download-token",
+        Some(&client_a.bearer_token),
+        Some(ws_binding_token),
+        &IssueDownloadTokenRequest {
+            relative_path: String::from("notes/hello.txt"),
+            is_directory: false,
+        },
+    )
+    .await?;
+    assert_eq!(dl_status, 200);
+    Ok(dl_env.ok_or("missing Client A download token")?.data)
+}
+
+#[tokio::test]
+async fn live_https_second_tab_cannot_reuse_session_over_http_without_active_ws_binding()
+-> TestResult {
+    let state_dir = TempTestDir::create("live-ws-binding-state")?;
+    let storage_dir = TempTestDir::create("live-ws-binding-storage")?;
+    fs::create_dir_all(storage_dir.path().join("notes"))?;
+    fs::write(storage_dir.path().join("notes").join("hello.txt"), b"hello")?;
+
+    let server = PcAccessServer::with_state_and_storage_dir(state_dir.path(), storage_dir.path())?;
+    let network = NetworkIdentity::new(
+        "wifi:home",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55))],
+    )?;
+    let _ = server.enable_with_ephemeral_port(network).await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("missing bound listener addr")?;
+    let tls_client = build_tls_client(server.ca_cert_der().await)?;
+    let phone_session = SessionId::new("android-phone")?;
+
+    let client_a = pair_live_qr_over_https(
+        &server,
+        addr,
+        Arc::clone(&tls_client),
+        &phone_session,
+        "Client A Tab",
+        None,
+    )
+    .await?;
+    assert_pre_ws_http_rejected(&server, addr, Arc::clone(&tls_client), &client_a).await?;
+
+    let (mut ws_a, bound_a) =
+        connect_and_bind_ws(addr, Arc::clone(&tls_client), &client_a.bearer_token).await?;
+    assert_eq!(bound_a.session_id, client_a.summary.session_id);
+    let dl_a = execute_client_a_bound_actions(
+        addr,
+        Arc::clone(&tls_client),
+        &client_a,
+        &bound_a.ws_binding_token,
+    )
+    .await?;
+
+    let client_c = pair_live_qr_over_https(
+        &server,
+        addr,
+        Arc::clone(&tls_client),
+        &phone_session,
+        "Client C Tab",
+        None,
+    )
+    .await?;
+    let (mut ws_c, bound_c) =
+        connect_and_bind_ws(addr, Arc::clone(&tls_client), &client_c.bearer_token).await?;
+
+    assert_second_tab_ws_conflict(addr, Arc::clone(&tls_client), &client_a.bearer_token).await?;
+    assert_client_b_http_hijack_rejected(
+        &server,
+        addr,
+        Arc::clone(&tls_client),
+        &client_a,
+        &bound_c.ws_binding_token,
+        2,
+        1,
+    )
+    .await?;
+
+    ws_a.send_close().await?;
+    drop(ws_a);
+    wait_until_session_removed(&server, &client_a.summary.session_id).await?;
+    assert_closed_session_rejected(
+        &server,
+        addr,
+        Arc::clone(&tls_client),
+        &client_a,
+        &bound_a.ws_binding_token,
+        &dl_a,
+    )
+    .await?;
+
+    ws_c.send_close().await?;
+    drop(ws_c);
     let _ = server.disable().await;
     Ok(())
 }

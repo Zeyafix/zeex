@@ -11,6 +11,8 @@ use zeex_core::TransportSecurityMode;
 use crate::api::ApiEnvelope;
 use crate::transport::{PerimeterPolicy, PerimeterViolation};
 
+pub const WS_BINDING_HEADER_NAME: &str = "x-zeex-ws-binding";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConnectionContext {
     pub(crate) transport_mode: TransportSecurityMode,
@@ -82,6 +84,19 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
     }
+    if token.is_empty() || token.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(token)
+}
+
+pub(crate) fn extract_ws_binding_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(WS_BINDING_HEADER_NAME).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let token = first.to_str().ok()?;
     if token.is_empty() || token.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return None;
     }

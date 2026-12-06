@@ -15,8 +15,8 @@ use crate::api::{HealthSnapshot, dispatch_runtime_command};
 use crate::auth::{AuthError, AuthPolicy, PcSessionSummary, QrClaimOutcome};
 use crate::server::PcAccessCoordinator;
 use crate::server::guard::{
-    ConnectionContext, current_unix_secs, extract_bearer_token, json_envelope_response,
-    json_error_response,
+    ConnectionContext, current_unix_secs, extract_bearer_token, extract_ws_binding_token,
+    json_envelope_response, json_error_response,
 };
 use crate::server::ws::{WsCloseReason, WsSessionHub, handle_ws_upgrade};
 
@@ -279,22 +279,15 @@ async fn handle_issue_download_token(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(token) = extract_bearer_token(&headers) else {
-        return json_error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized_session",
-            String::from("missing or malformed Bearer authorization header"),
-        );
-    };
-    let now = current_unix_secs();
-    let auth_check = {
-        let coordinator = state.coordinator.read().await;
-        coordinator.authenticate_for_transport(token, context.transport_mode, now)
-    };
-    if let Err(error) = auth_check {
-        let _ = sweep_and_cleanup_expired(&state, now).await;
-        return auth_error_response(&error);
+    if let Err(response) = authenticate_request(&state, &headers, context).await {
+        return *response;
     }
+    let Some(token) = extract_bearer_token(&headers) else {
+        return auth_error_response(&AuthError::UnauthorizedSession);
+    };
+    let Some(ws_binding_token) = extract_ws_binding_token(&headers) else {
+        return auth_error_response(&AuthError::InvalidWsBinding);
+    };
 
     let request: IssueDownloadTokenRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -307,11 +300,18 @@ async fn handle_issue_download_token(
         }
     };
 
+    let now = current_unix_secs();
     let issued = {
         let mut coordinator = state.coordinator.write().await;
-        match coordinator.authenticate_for_transport(token, context.transport_mode, now) {
+        match coordinator.authenticate_bound_session_for_transport(
+            token,
+            Some(ws_binding_token),
+            context.transport_mode,
+            now,
+        ) {
             Ok(_) => coordinator.auth_mut().issue_download_token(
                 token,
+                ws_binding_token,
                 &request.relative_path,
                 request.is_directory,
                 now,
@@ -322,7 +322,12 @@ async fn handle_issue_download_token(
 
     match issued {
         Ok(download_token) => json_envelope_response(StatusCode::OK, download_token),
-        Err(error) => auth_error_response(&error),
+        Err(error) => {
+            if matches!(error, AuthError::UnauthorizedSession) {
+                let _ = sweep_and_cleanup_expired(&state, now).await;
+            }
+            auth_error_response(&error)
+        }
     }
 }
 
@@ -338,20 +343,24 @@ async fn authenticate_request(
             String::from("missing or malformed Bearer authorization header"),
         )));
     };
+    let ws_binding_token = extract_ws_binding_token(headers);
     let now = current_unix_secs();
     let result = {
         let coordinator = state.coordinator.read().await;
-        coordinator.authenticate_for_transport(token, context.transport_mode, now)
+        coordinator.authenticate_bound_session_for_transport(
+            token,
+            ws_binding_token,
+            context.transport_mode,
+            now,
+        )
     };
     match result {
         Ok(summary) => Ok(summary),
         Err(error) => {
-            let _ = sweep_and_cleanup_expired(state, now).await;
-            Err(Box::new(json_error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized_session",
-                error.to_string(),
-            )))
+            if matches!(error, AuthError::UnauthorizedSession) {
+                let _ = sweep_and_cleanup_expired(state, now).await;
+            }
+            Err(Box::new(auth_error_response(&error)))
         }
     }
 }
@@ -478,6 +487,8 @@ fn auth_error_response(error: &AuthError) -> Response {
         AuthError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         AuthError::UnauthorizedSession => (StatusCode::UNAUTHORIZED, "unauthorized_session"),
         AuthError::SessionAlreadyBound => (StatusCode::CONFLICT, "session_already_bound"),
+        AuthError::SessionWsNotBound => (StatusCode::FORBIDDEN, "session_ws_not_bound"),
+        AuthError::InvalidWsBinding => (StatusCode::FORBIDDEN, "invalid_ws_binding"),
         AuthError::WsConnectionMismatch => (StatusCode::FORBIDDEN, "ws_connection_mismatch"),
         AuthError::InvalidDownloadToken => (StatusCode::UNAUTHORIZED, "invalid_download_token"),
         AuthError::DownloadTargetMismatch => (StatusCode::FORBIDDEN, "download_target_mismatch"),
