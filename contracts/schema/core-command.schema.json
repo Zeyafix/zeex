@@ -444,6 +444,184 @@
     {
       "type": "object",
       "properties": {
+        "maxEditableBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "open_text_document"
+        },
+        "windowBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "maxBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "offsetBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "read_text_window"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path",
+        "offsetBytes"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "update_text_document"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId",
+        "content"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "undo_text_document"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "redo_text_document"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/TextDocumentSaveMode"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "save_text_document"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId",
+        "mode"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "close_text_document"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
@@ -548,6 +726,13 @@
     },
     "TabId": {
       "type": "string"
+    },
+    "TextDocumentSaveMode": {
+      "type": "string",
+      "enum": [
+        "strict_revision",
+        "force_overwrite"
+      ]
     },
     "TransportSecurityMode": {
       "type": "string",

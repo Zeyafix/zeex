@@ -126,6 +126,13 @@ function applyLocalSeedCommand(state: WorkspaceSeedState, command: CoreCommand):
     case "empty_trash":
     case "resolve_conflict":
     case "cancel_conflict":
+    case "open_text_document":
+    case "read_text_window":
+    case "update_text_document":
+    case "undo_text_document":
+    case "redo_text_document":
+    case "save_text_document":
+    case "close_text_document":
     case "update_pc_access_transport":
     case "reset_pc_access_transport":
       return {
