@@ -126,6 +126,9 @@ function applyLocalSeedCommand(state: WorkspaceSeedState, command: CoreCommand):
     case "empty_trash":
     case "resolve_conflict":
     case "cancel_conflict":
+    case "inspect_image":
+    case "load_image_preview":
+    case "rotate_image":
     case "open_text_document":
     case "read_text_window":
     case "update_text_document":

@@ -1,3 +1,4 @@
+mod image;
 mod pending;
 mod persistence;
 mod text;
@@ -13,6 +14,7 @@ use crate::contracts::{
     SessionId, TabId, ZeexError,
 };
 use crate::fs::StorageRoot;
+use crate::image::{ImageEngine, ImageEngineConfig};
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
@@ -28,6 +30,7 @@ use crate::trash::{
 #[derive(Debug)]
 pub struct CoreRuntime {
     sessions: SessionManager,
+    image_engine: ImageEngine,
     transport_settings: PcAccessTransportSettings,
     pending_conflicts: BTreeMap<String, PendingConflict>,
     next_conflict_sequence: u64,
@@ -43,8 +46,17 @@ impl CoreRuntime {
 
     #[must_use]
     pub fn from_storage_root(storage_root: StorageRoot) -> Self {
+        Self::from_storage_root_with_image_config(storage_root, ImageEngineConfig::default())
+    }
+
+    #[must_use]
+    pub fn from_storage_root_with_image_config(
+        storage_root: StorageRoot,
+        image_config: ImageEngineConfig,
+    ) -> Self {
         Self {
             sessions: SessionManager::new(storage_root),
+            image_engine: ImageEngine::with_config(image_config),
             transport_settings: PcAccessTransportSettings::secure_default(),
             pending_conflicts: BTreeMap::new(),
             next_conflict_sequence: 0,
@@ -66,6 +78,11 @@ impl CoreRuntime {
     #[must_use]
     pub const fn sessions_mut(&mut self) -> &mut SessionManager {
         &mut self.sessions
+    }
+
+    #[must_use]
+    pub const fn image_engine(&self) -> &ImageEngine {
+        &self.image_engine
     }
 
     #[must_use]
@@ -101,6 +118,11 @@ impl CoreRuntime {
             }
         }
         destroyed
+    }
+
+    pub fn close_sessions_by_kind(&mut self, client_kind: ClientKind) -> usize {
+        let targets = self.sessions.list_session_ids_by_kind(client_kind);
+        self.destroy_sessions(&targets)
     }
 
     #[must_use]
@@ -197,6 +219,15 @@ impl CoreRuntime {
                 self.handle_move_to_trash(session_id, &paths)
             }
             CoreCommand::ListTrash { session_id } => self.handle_list_trash(session_id),
+            other => self.execute_trash_image_or_transport(other),
+        }
+    }
+
+    fn execute_trash_image_or_transport(
+        &mut self,
+        command: CoreCommand,
+    ) -> Result<CoreEvent, ZeexError> {
+        match command {
             CoreCommand::RestoreFromTrash {
                 session_id,
                 item_ids,
@@ -216,6 +247,19 @@ impl CoreRuntime {
                 session_id,
                 conflict_id,
             } => self.handle_cancel_conflict(session_id, &conflict_id),
+            CoreCommand::InspectImage { session_id, path } => {
+                self.handle_inspect_image(session_id, &path)
+            }
+            CoreCommand::LoadImagePreview {
+                session_id,
+                path,
+                request,
+            } => self.handle_load_image_preview(session_id, &path, request),
+            CoreCommand::RotateImage {
+                session_id,
+                path,
+                direction,
+            } => self.handle_rotate_image(session_id, &path, direction),
             CoreCommand::UpdatePcAccessTransport {
                 session_id,
                 settings,
@@ -229,6 +273,12 @@ impl CoreRuntime {
 
     fn ensure_session(&mut self, session_id: &SessionId) -> Result<(), ZeexError> {
         self.sessions.ensure_session(session_id, ClientKind::Cli)
+    }
+
+    fn invalidate_image_cache_for_paths(&self, paths: &[String]) {
+        for path in paths {
+            let _ = self.image_engine.invalidate_path_or_prefix(path);
+        }
     }
 
     fn allocate_conflict_id(&mut self) -> String {
@@ -292,6 +342,7 @@ impl CoreRuntime {
         self.ensure_session(&session_id)?;
         let entry = self.sessions.root().create_file(path)?;
         let affected_paths = vec![entry.relative_path.clone()];
+        self.invalidate_image_cache_for_paths(&affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
         self.sessions.publish_fs_change(
             &session_id,
@@ -310,6 +361,7 @@ impl CoreRuntime {
         self.ensure_session(&session_id)?;
         let entry = self.sessions.root().create_directory(path)?;
         let affected_paths = vec![entry.relative_path.clone()];
+        self.invalidate_image_cache_for_paths(&affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
         self.sessions.publish_fs_change(
             &session_id,
@@ -334,6 +386,7 @@ impl CoreRuntime {
             .root()
             .rename_entry(&normalized_from, to_path)?;
         let affected_paths = vec![normalized_from.clone(), entry.relative_path.clone()];
+        self.invalidate_image_cache_for_paths(&affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
         self.sessions.publish_fs_change(
             &session_id,
@@ -477,6 +530,7 @@ impl CoreRuntime {
             BatchTransferOutcome::Completed(report) => {
                 let (affected_paths, parent_dirs) =
                     collect_transfer_mutation_paths(&report.entries);
+                self.invalidate_image_cache_for_paths(&affected_paths);
                 self.sessions.publish_fs_change(
                     &session_id,
                     change_kind,
@@ -500,6 +554,7 @@ impl CoreRuntime {
                 remaining,
             } => {
                 let (affected_paths, parent_dirs) = collect_transfer_mutation_paths(&completed);
+                self.invalidate_image_cache_for_paths(&affected_paths);
                 self.sessions.publish_fs_change(
                     &session_id,
                     change_kind,
@@ -564,6 +619,7 @@ impl CoreRuntime {
             .iter()
             .map(|item| item.original_relative_path.clone())
             .collect();
+        self.invalidate_image_cache_for_paths(&affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
         self.sessions.publish_fs_change(
             &session_id,
@@ -674,6 +730,7 @@ impl CoreRuntime {
                     });
                 }
                 RestoreOutcome::Conflict { prompt } => {
+                    self.invalidate_image_cache_for_paths(&newly_restored_paths);
                     self.sessions.publish_fs_change(
                         &session_id,
                         FsChangeKind::RestoredFromTrash,
@@ -693,6 +750,7 @@ impl CoreRuntime {
             }
         }
 
+        self.invalidate_image_cache_for_paths(&newly_restored_paths);
         self.sessions.publish_fs_change(
             &session_id,
             FsChangeKind::RestoredFromTrash,

@@ -14,9 +14,11 @@ use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError}
 use crate::api::{HealthSnapshot, dispatch_runtime_command};
 use crate::auth::{AuthError, AuthPolicy, PcSessionSummary, QrClaimOutcome};
 use crate::server::PcAccessCoordinator;
+use crate::server::budget::{ResponseBudgetPermit, ResponseMemoryBudget};
 use crate::server::guard::{
-    ConnectionContext, current_unix_secs, extract_bearer_token, extract_ws_binding_token,
-    json_envelope_response, json_error_response,
+    ConnectionContext, budgeted_json_envelope_response, current_unix_secs, extract_bearer_token,
+    extract_ws_binding_token, json_envelope_response, json_error_response,
+    memory_budget_exhausted_response,
 };
 use crate::server::ws::{WsCloseReason, WsSessionHub, handle_ws_upgrade};
 
@@ -24,11 +26,14 @@ const DEFAULT_PC_CLIENT_LABEL: &str = "PC Browser";
 
 pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+const PREVIEW_ENVELOPE_OVERHEAD_BYTES: usize = 1024;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) coordinator: Arc<RwLock<PcAccessCoordinator>>,
     pub(crate) runtime: Arc<RwLock<CoreRuntime>>,
     pub(crate) ws_hub: Arc<WsSessionHub>,
+    pub(crate) response_budget: ResponseMemoryBudget,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +114,11 @@ async fn handle_health(State(state): State<AppState>) -> Response {
         transport,
         auth: AuthPolicy::secure_default(),
     };
-    json_envelope_response(StatusCode::OK, snapshot)
+    budgeted_json_envelope_response(&state.response_budget, None, StatusCode::OK, snapshot)
+}
+
+fn unauthorized_response(message: String) -> Response {
+    json_error_response(StatusCode::UNAUTHORIZED, "unauthorized_session", message)
 }
 
 async fn handle_qr_challenge(
@@ -342,11 +351,9 @@ async fn authenticate_request(
     context: ConnectionContext,
 ) -> Result<PcSessionSummary, Box<Response>> {
     let Some(token) = extract_bearer_token(headers) else {
-        return Err(Box::new(json_error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized_session",
-            String::from("missing or malformed Bearer authorization header"),
-        )));
+        return Err(Box::new(unauthorized_response(String::from(
+            "missing or malformed Bearer authorization header",
+        ))));
     };
     let ws_binding_token = extract_ws_binding_token(headers);
     let now = current_unix_secs();
@@ -376,9 +383,88 @@ async fn handle_session_status(
     headers: HeaderMap,
 ) -> Response {
     match authenticate_request(&state, &headers, context).await {
-        Ok(summary) => json_envelope_response(StatusCode::OK, summary),
+        Ok(summary) => {
+            budgeted_json_envelope_response(&state.response_budget, None, StatusCode::OK, summary)
+        }
         Err(response) => *response,
     }
+}
+
+fn estimate_preview_response_bytes(rgba_bytes: usize, path: &str, session_id: &SessionId) -> usize {
+    let base64_bytes = rgba_bytes.div_ceil(3).saturating_mul(4);
+    base64_bytes
+        .saturating_add(path.len())
+        .saturating_add(session_id.as_str().len())
+        .saturating_add(PREVIEW_ENVELOPE_OVERHEAD_BYTES)
+}
+
+fn reserve_command_response_budget(
+    state: &AppState,
+    runtime: &CoreRuntime,
+    command: &CoreCommand,
+    session_id: &SessionId,
+) -> Result<Option<ResponseBudgetPermit>, Box<Response>> {
+    let CoreCommand::LoadImagePreview { path, request, .. } = command else {
+        return Ok(None);
+    };
+    match runtime
+        .image_engine()
+        .estimate_preview_rgba_bytes(runtime.root(), path, *request)
+    {
+        Ok(rgba_bytes) => {
+            let estimated_json = estimate_preview_response_bytes(rgba_bytes, path, session_id);
+            let Some(permit) = state.response_budget.try_acquire_bytes(estimated_json) else {
+                return Err(Box::new(memory_budget_exhausted_response()));
+            };
+            Ok(Some(permit))
+        }
+        Err(error) => {
+            let status = status_for_zeex_error(&error);
+            Err(Box::new(budgeted_json_envelope_response(
+                &state.response_budget,
+                None,
+                status,
+                error,
+            )))
+        }
+    }
+}
+
+fn validate_pc_command_policy(
+    state: &AppState,
+    command: &CoreCommand,
+    authenticated_session_id: &SessionId,
+) -> Result<(), Box<Response>> {
+    if command.is_phone_pc_management()
+        || matches!(
+            command,
+            CoreCommand::UpdatePcAccessTransport { .. }
+                | CoreCommand::ResetPcAccessTransport { .. }
+        )
+    {
+        return Err(Box::new(budgeted_json_envelope_response(
+            &state.response_budget,
+            None,
+            StatusCode::FORBIDDEN,
+            ZeexError::PermissionDenied {
+                path: String::from("pc_access"),
+            },
+        )));
+    }
+
+    if let Some(command_session_id) = command.session_id()
+        && *command_session_id != *authenticated_session_id
+    {
+        return Err(Box::new(budgeted_json_envelope_response(
+            &state.response_budget,
+            None,
+            StatusCode::FORBIDDEN,
+            ZeexError::PermissionDenied {
+                path: command_session_id.as_str().to_owned(),
+            },
+        )));
+    }
+    Ok(())
 }
 
 async fn handle_commands(
@@ -409,33 +495,11 @@ async fn handle_commands(
         }
     };
 
-    if command.is_phone_pc_management()
-        || matches!(
-            command,
-            CoreCommand::UpdatePcAccessTransport { .. }
-                | CoreCommand::ResetPcAccessTransport { .. }
-        )
-    {
-        return json_envelope_response(
-            StatusCode::FORBIDDEN,
-            ZeexError::PermissionDenied {
-                path: String::from("pc_access"),
-            },
-        );
+    if let Err(response) = validate_pc_command_policy(&state, &command, &summary.session_id) {
+        return *response;
     }
 
-    if let Some(command_session_id) = command.session_id()
-        && *command_session_id != summary.session_id
-    {
-        return json_envelope_response(
-            StatusCode::FORBIDDEN,
-            ZeexError::PermissionDenied {
-                path: command_session_id.as_str().to_owned(),
-            },
-        );
-    }
-
-    let result = {
+    let (result, reserved_permit) = {
         let coordinator = state.coordinator.read().await;
         let verified = match coordinator.authenticate_bound_session_for_transport(
             token,
@@ -446,15 +510,8 @@ async fn handle_commands(
             Ok(verified) => verified,
             Err(error) => return auth_error_response(&error),
         };
-        if let Some(command_session_id) = command.session_id()
-            && *command_session_id != verified.session_id
-        {
-            return json_envelope_response(
-                StatusCode::FORBIDDEN,
-                ZeexError::PermissionDenied {
-                    path: command_session_id.as_str().to_owned(),
-                },
-            );
+        if let Err(response) = validate_pc_command_policy(&state, &command, &verified.session_id) {
+            return *response;
         }
         let mut runtime = state.runtime.write().await;
         if command.session_id().is_some()
@@ -469,14 +526,27 @@ async fn handle_commands(
                 AuthError::UnauthorizedSession.to_string(),
             );
         }
-        dispatch_runtime_command(&mut runtime, command)
+        let reserved_permit =
+            match reserve_command_response_budget(&state, &runtime, &command, &verified.session_id)
+            {
+                Ok(permit) => permit,
+                Err(response) => return *response,
+            };
+        let dispatch_result = dispatch_runtime_command(&mut runtime, command);
+        (dispatch_result, reserved_permit)
     };
 
     match result {
-        Ok(event) => json_envelope_response(StatusCode::OK, event),
+        Ok(event) => budgeted_json_envelope_response(
+            &state.response_budget,
+            reserved_permit,
+            StatusCode::OK,
+            event,
+        ),
         Err(error) => {
+            drop(reserved_permit);
             let status = status_for_zeex_error(&error);
-            json_envelope_response(status, error)
+            budgeted_json_envelope_response(&state.response_budget, None, status, error)
         }
     }
 }
@@ -539,10 +609,14 @@ const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
         | ZeexError::InvalidPath { .. }
         | ZeexError::UnsupportedAction { .. }
         | ZeexError::InvalidTextWindow { .. } => StatusCode::BAD_REQUEST,
-        ZeexError::UnsupportedTextExtension { .. }
+        ZeexError::UnsupportedImageFormat { .. }
+        | ZeexError::InvalidImageData { .. }
+        | ZeexError::UnsupportedTextExtension { .. }
         | ZeexError::BinaryTextFile { .. }
         | ZeexError::InvalidTextEncoding { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        ZeexError::ResourceLimitExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        ZeexError::ImageMemoryLimitExceeded { .. } | ZeexError::ResourceLimitExceeded { .. } => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
         ZeexError::NotFound { .. } => StatusCode::NOT_FOUND,
         ZeexError::AlreadyExists { .. } | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
         ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PreviewRequest",
+  "type": "object",
+  "properties": {
+    "maxHeight": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "maxWidth": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "maxWidth",
+    "maxHeight"
+  ]
+}

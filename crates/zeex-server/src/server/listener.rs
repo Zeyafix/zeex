@@ -14,12 +14,13 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use zeex_core::TransportSecurityMode;
 
+use crate::server::budget::HTTP1_MAX_BUF_BYTES;
 use crate::server::guard::{ConnectionContext, json_error_response, validate_request_perimeter};
 use crate::transport::PerimeterPolicy;
 
@@ -113,6 +114,7 @@ impl RunningListener {
         listener: TcpListener,
         initial_config: LiveTransportConfig,
         router: Router,
+        connection_slots: Arc<Semaphore>,
         reaper_task: JoinHandle<()>,
     ) -> Result<Self, io::Error> {
         let bind_addr = listener.local_addr()?;
@@ -125,6 +127,7 @@ impl RunningListener {
             config_rx,
             listener_shutdown_rx,
             router,
+            connection_slots,
         ));
 
         Ok(Self {
@@ -220,6 +223,7 @@ async fn accept_loop(
     config_rx: watch::Receiver<Arc<LiveTransportConfig>>,
     mut shutdown_rx: watch::Receiver<bool>,
     router: Router,
+    connection_slots: Arc<Semaphore>,
 ) {
     loop {
         let accepted = tokio::select! {
@@ -228,6 +232,10 @@ async fn accept_loop(
             result = listener.accept() => result,
         };
         let Ok((stream, peer_addr)) = accepted else {
+            continue;
+        };
+        let Ok(connection_permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+            drop(stream);
             continue;
         };
         let _ = stream.set_nodelay(true);
@@ -241,6 +249,7 @@ async fn accept_loop(
                 config,
                 connection_config_rx,
                 router_clone,
+                connection_permit,
             )
             .await;
         });
@@ -253,6 +262,7 @@ async fn serve_connection(
     config: Arc<LiveTransportConfig>,
     config_rx: watch::Receiver<Arc<LiveTransportConfig>>,
     router: Router,
+    _connection_permit: OwnedSemaphorePermit,
 ) {
     let _guard = config.connections.track();
     let mut conn_shutdown_rx = config.connections.subscribe();
@@ -297,6 +307,12 @@ async fn serve_connection(
             .await;
         }
     }
+}
+
+pub(crate) fn build_http1_server() -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(true).max_buf_size(HTTP1_MAX_BUF_BYTES);
+    builder
 }
 
 async fn serve_http1_stream<S>(
@@ -347,8 +363,7 @@ async fn serve_http1_stream<S>(
         }
     });
 
-    let connection = http1::Builder::new()
-        .keep_alive(true)
+    let connection = build_http1_server()
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
     tokio::pin!(connection);

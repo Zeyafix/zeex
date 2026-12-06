@@ -1,18 +1,24 @@
 #![forbid(unsafe_code)]
 
+mod remote;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
-    CoreRuntime, SessionId, TextDocumentSaveMode, TrashItemId, ZeexError,
+    CoreRuntime, PreviewRequest, RotationDirection, SessionId, TextDocumentSaveMode, TrashItemId,
+    ZeexError,
 };
 use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
+use zeex_server::server::ApiErrorResponse;
 use zeex_server::transport::TransportConfig;
+
+use crate::remote::{RemoteConfig, RemoteFailure, execute_command, execute_command_with_session};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliConflictPolicy {
@@ -46,6 +52,66 @@ impl From<CliClipboardMode> for ClipboardMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRotationDirection {
+    #[value(alias = "left90")]
+    Left,
+    #[value(alias = "right90")]
+    Right,
+}
+
+impl From<CliRotationDirection> for RotationDirection {
+    fn from(value: CliRotationDirection) -> Self {
+        match value {
+            CliRotationDirection::Left => Self::Left90,
+            CliRotationDirection::Right => Self::Right90,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("execution_target")
+        .required(true)
+        .args(["root", "server_url"])
+))]
+struct CommandTargetArgs {
+    #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
+    root: Option<PathBuf>,
+    #[arg(long, requires = "token")]
+    server_url: Option<String>,
+    #[arg(long, requires = "server_url")]
+    token: Option<String>,
+    #[arg(long, requires = "server_url")]
+    tls_fingerprint: Option<String>,
+    #[arg(long, requires = "server_url")]
+    ws_binding_token: Option<String>,
+}
+
+enum ExecutionTarget {
+    Local(PathBuf),
+    Remote(RemoteConfig),
+}
+
+impl CommandTargetArgs {
+    fn into_target(self) -> Result<ExecutionTarget, String> {
+        if let Some(root) = self.root {
+            return Ok(ExecutionTarget::Local(root));
+        }
+        if let (Some(server_url), Some(bearer_token)) = (self.server_url, self.token) {
+            return Ok(ExecutionTarget::Remote(RemoteConfig {
+                server_url,
+                bearer_token,
+                tls_fingerprint: self.tls_fingerprint,
+                ws_binding_token: self.ws_binding_token,
+            }));
+        }
+        Err(String::from(
+            "specify either --root/--local or --server-url with --token",
+        ))
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "zeex-cli", version)]
 struct Cli {
@@ -66,8 +132,16 @@ enum CliCommand {
     TransportDefaults,
     Health,
     Dispatch {
-        #[arg(long, alias = "local")]
+        #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
         root: Option<PathBuf>,
+        #[arg(long, requires = "token")]
+        server_url: Option<String>,
+        #[arg(long, requires = "server_url")]
+        token: Option<String>,
+        #[arg(long, requires = "server_url")]
+        tls_fingerprint: Option<String>,
+        #[arg(long, requires = "server_url")]
+        ws_binding_token: Option<String>,
         #[arg(long)]
         command_json: String,
     },
@@ -187,6 +261,36 @@ enum CliCommand {
         #[arg(long)]
         conflict_id: String,
     },
+    ImageInspect {
+        #[command(flatten)]
+        target: CommandTargetArgs,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        path: String,
+    },
+    ImagePreview {
+        #[command(flatten)]
+        target: CommandTargetArgs,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 1024)]
+        max_width: u32,
+        #[arg(long, default_value_t = 1024)]
+        max_height: u32,
+    },
+    ImageRotate {
+        #[command(flatten)]
+        target: CommandTargetArgs,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        path: String,
+        #[arg(long, value_enum)]
+        direction: CliRotationDirection,
+    },
     TextOpen {
         #[arg(long, alias = "local")]
         root: PathBuf,
@@ -294,6 +398,74 @@ fn execute_local_command(root: &Path, command: CoreCommand, json_mode: bool) -> 
     emit_core_result(result, json_mode)
 }
 
+fn format_remote_failure(failure: &RemoteFailure, json_mode: bool) -> String {
+    match failure {
+        RemoteFailure::Core(error) => format_zeex_error(error, json_mode),
+        RemoteFailure::Api { status, error } => {
+            if json_mode {
+                serde_json::to_string_pretty(&ApiEnvelope::new(error))
+                    .unwrap_or_else(|_| error.message.clone())
+            } else {
+                format!(
+                    "HTTP {}: {} ({})",
+                    status.as_u16(),
+                    error.message,
+                    error.code
+                )
+            }
+        }
+        RemoteFailure::Transport(error) => {
+            if json_mode {
+                let payload = ApiErrorResponse {
+                    code: error.code.to_owned(),
+                    message: error.message.clone(),
+                };
+                serde_json::to_string_pretty(&ApiEnvelope::new(payload))
+                    .unwrap_or_else(|_| error.message.clone())
+            } else {
+                error.message.clone()
+            }
+        }
+    }
+}
+
+fn execute_remote_command(
+    config: &RemoteConfig,
+    command: &CoreCommand,
+    json_mode: bool,
+) -> Result<(), String> {
+    match execute_command(config, command) {
+        Ok(event) => emit_core_result(Ok(event), json_mode),
+        Err(failure) => Err(format_remote_failure(&failure, json_mode)),
+    }
+}
+
+fn execute_target_session_command(
+    target: &ExecutionTarget,
+    session_id: Option<&str>,
+    build_command: impl FnOnce(SessionId) -> CoreCommand,
+    json_mode: bool,
+) -> Result<(), String> {
+    let parsed_session = session_id
+        .map(|raw| parse_session_id(raw, json_mode))
+        .transpose()?;
+    match target {
+        ExecutionTarget::Local(root) => {
+            let session = match parsed_session {
+                Some(session) => session,
+                None => parse_session_id("cli-session", json_mode)?,
+            };
+            execute_local_command(root, build_command(session), json_mode)
+        }
+        ExecutionTarget::Remote(config) => {
+            match execute_command_with_session(config, parsed_session, build_command) {
+                Ok(event) => emit_core_result(Ok(event), json_mode),
+                Err(failure) => Err(format_remote_failure(&failure, json_mode)),
+            }
+        }
+    }
+}
+
 fn build_conflict_resolution(
     on_conflict: Option<CliConflictPolicy>,
     apply_to_all: bool,
@@ -376,12 +548,28 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        CliCommand::Dispatch { root, command_json } => {
+        CliCommand::Dispatch {
+            root,
+            server_url,
+            token,
+            tls_fingerprint,
+            ws_binding_token,
+            command_json,
+        } => {
             let command: CoreCommand =
                 serde_json::from_str(&command_json).map_err(|error| error.to_string())?;
-            match root {
-                Some(storage_root) => execute_local_command(&storage_root, command, json_mode),
-                None => emit_core_result(dispatch_command(command), json_mode),
+            if let Some(storage_root) = root {
+                execute_local_command(&storage_root, command, json_mode)
+            } else if let (Some(url), Some(bearer_token)) = (server_url, token) {
+                let remote_config = RemoteConfig {
+                    server_url: url,
+                    bearer_token,
+                    tls_fingerprint,
+                    ws_binding_token,
+                };
+                execute_remote_command(&remote_config, &command, json_mode)
+            } else {
+                emit_core_result(dispatch_command(command), json_mode)
             }
         }
         other => run_local_storage_command(other, json_mode),
@@ -588,6 +776,65 @@ fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> R
                 json_mode,
             )
         }
+        other => run_image_command(other, json_mode),
+    }
+}
+
+fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::ImageInspect {
+            target,
+            session_id,
+            path,
+        } => {
+            let execution_target = target.into_target()?;
+            execute_target_session_command(
+                &execution_target,
+                session_id.as_deref(),
+                |session| CoreCommand::InspectImage {
+                    session_id: session,
+                    path,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ImagePreview {
+            target,
+            session_id,
+            path,
+            max_width,
+            max_height,
+        } => {
+            let execution_target = target.into_target()?;
+            execute_target_session_command(
+                &execution_target,
+                session_id.as_deref(),
+                |session| CoreCommand::LoadImagePreview {
+                    session_id: session,
+                    path,
+                    request: PreviewRequest::new(max_width, max_height),
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ImageRotate {
+            target,
+            session_id,
+            path,
+            direction,
+        } => {
+            let execution_target = target.into_target()?;
+            execute_target_session_command(
+                &execution_target,
+                session_id.as_deref(),
+                |session| CoreCommand::RotateImage {
+                    session_id: session,
+                    path,
+                    direction: direction.into(),
+                },
+                json_mode,
+            )
+        }
         other => run_text_command(other, json_mode),
     }
 }
@@ -739,6 +986,9 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::Paste { .. }
         | CliCommand::ResolveConflict { .. }
         | CliCommand::CancelConflict { .. }
+        | CliCommand::ImageInspect { .. }
+        | CliCommand::ImagePreview { .. }
+        | CliCommand::ImageRotate { .. }
         | CliCommand::TextOpen { .. }
         | CliCommand::TextWindow { .. }
         | CliCommand::TextEdit { .. } => Ok(()),

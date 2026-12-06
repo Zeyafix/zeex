@@ -6,6 +6,9 @@ use thiserror::Error;
 use ts_rs::TS;
 
 use crate::fs::StorageEntryMetadata;
+use crate::image::{
+    ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
+};
 use crate::session::{ClipboardMode, SessionClipboard};
 use crate::text::{
     ConflictActualState, OpenedTextDocument, TextDocumentSaveMode, TextEditorSnapshot,
@@ -253,6 +256,26 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     UnsupportedAction { action: ContextAction },
 
+    #[error("unsupported image format at {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    UnsupportedImageFormat { path: String, reason: String },
+
+    #[error("invalid image data at {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidImageData { path: String, reason: String },
+
+    #[error(
+        "image memory limit exceeded at {path}: required {required_bytes} bytes, limit {limit_bytes} bytes"
+    )]
+    #[serde(rename_all = "camelCase")]
+    ImageMemoryLimitExceeded {
+        path: String,
+        #[ts(type = "number")]
+        required_bytes: u64,
+        #[ts(type = "number")]
+        limit_bytes: u64,
+    },
+
     #[error("unsupported text file extension at {path}: only .txt files are supported")]
     #[serde(rename_all = "camelCase")]
     UnsupportedTextExtension { path: String },
@@ -416,6 +439,26 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    InspectImage {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    LoadImagePreview {
+        session_id: SessionId,
+        path: String,
+        request: PreviewRequest,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RotateImage {
+        session_id: SessionId,
+        path: String,
+        direction: RotationDirection,
+    },
+
+    #[serde(rename_all = "camelCase")]
     OpenTextDocument {
         session_id: SessionId,
         path: String,
@@ -537,6 +580,9 @@ impl CoreCommand {
             | Self::EmptyTrash { session_id }
             | Self::ResolveConflict { session_id, .. }
             | Self::CancelConflict { session_id, .. }
+            | Self::InspectImage { session_id, .. }
+            | Self::LoadImagePreview { session_id, .. }
+            | Self::RotateImage { session_id, .. }
             | Self::OpenTextDocument { session_id, .. }
             | Self::ReadTextWindow { session_id, .. }
             | Self::UpdateTextDocument { session_id, .. }
@@ -715,6 +761,26 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
+    ImageInspected {
+        session_id: SessionId,
+        metadata: ImageMetadata,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImagePreviewLoaded {
+        session_id: SessionId,
+        relative_path: String,
+        preview: ImagePreview,
+        cache_hit: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImageRotated {
+        session_id: SessionId,
+        report: ImageRotationReport,
+    },
+
+    #[serde(rename_all = "camelCase")]
     TextDocumentOpened {
         session_id: SessionId,
         outcome: OpenedTextDocument,
@@ -886,6 +952,9 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::EmptyTrash { .. }
         | CoreCommand::ResolveConflict { .. }
         | CoreCommand::CancelConflict { .. }
+        | CoreCommand::InspectImage { .. }
+        | CoreCommand::LoadImagePreview { .. }
+        | CoreCommand::RotateImage { .. }
         | CoreCommand::OpenTextDocument { .. }
         | CoreCommand::ReadTextWindow { .. }
         | CoreCommand::UpdateTextDocument { .. }

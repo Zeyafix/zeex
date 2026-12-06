@@ -689,7 +689,7 @@ impl ScanBitWriter {
 }
 
 fn jpeg_dct_error(reported_path: &str, detail: impl Into<String>) -> ZeexError {
-    ZeexError::InvalidPath {
+    ZeexError::InvalidImageData {
         path: reported_path.to_owned(),
         reason: detail.into(),
     }

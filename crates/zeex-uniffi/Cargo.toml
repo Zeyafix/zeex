@@ -20,6 +20,8 @@ camino = { workspace = true }
 uniffi = { workspace = true, features = ["bindgen", "cargo-metadata"] }
 
 [dev-dependencies]
+jpeg-encoder = "0.7.1"
+png = "0.18.1"
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }

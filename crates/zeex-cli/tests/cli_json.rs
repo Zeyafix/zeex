@@ -2,18 +2,40 @@
 
 use std::error::Error;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
-use zeex_core::{
-    ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand,
-    DEFAULT_MAX_EDITABLE_TEXT_BYTES, INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME,
-    MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_RUNTIME_STATE_BYTES, MAX_TEXT_WINDOW_BYTES, SessionId,
-    TabId, UTF8_BOM,
+use futures_util::StreamExt;
+use http::header::{
+    AUTHORIZATION, CONNECTION, HOST, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
 };
+use http::{HeaderValue, Method, Request};
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
+use png::{BitDepth, ColorType as PngColorType, Compression, Encoder as PngEncoder};
+use rustls::version::TLS13;
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::{CertificateDer, ServerName};
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use zeex_core::{
+    ClientKind, ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand,
+    CoreEvent, CoreRuntime, DEFAULT_MAX_EDITABLE_TEXT_BYTES, FsChangeKind, INTERNAL_TEMP_DIR_NAME,
+    ImageFormat, JpegRotationMode, LOCAL_RUNTIME_STATE_FILE_NAME, MAX_EDITABLE_TEXT_BYTES_LIMIT,
+    MAX_RUNTIME_STATE_BYTES, MAX_TEXT_WINDOW_BYTES, PreviewRequest, RotationDirection,
+    SessionEvent, SessionId, TabId, TransportSecurityMode, UTF8_BOM,
+};
+use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
+use zeex_server::server::{PcAccessServer, WsServerMessage};
+use zeex_server::transport::{NetworkIdentity, default_crypto_provider};
 
 type TestResult = Result<(), Box<dyn Error>>;
 static CLI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -809,6 +831,863 @@ fn cli_clipboard_cut_paste_conflict_cancel_and_overwrite_across_processes() -> T
     restore_all_trashed_overwrite(&root_arg, "owner", 2)?;
     assert_eq!(fs::read(temp.path().join("dst").join("a.txt"))?, b"dst-a");
     assert_eq!(fs::read(temp.path().join("dst").join("b.txt"))?, b"dst-b");
+    Ok(())
+}
+
+fn encode_cli_test_jpeg(width: u16, height: u16) -> Result<Vec<u8>, Box<dyn Error>> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mut pixels = Vec::with_capacity(w * h * 3);
+    for row in 0..h {
+        for col in 0..w {
+            let color = match (row < h / 2, col < w / 2) {
+                (true, true) => [215_u8, 35, 35],
+                (true, false) => [35_u8, 215, 35],
+                (false, true) => [35_u8, 35, 215],
+                (false, false) => [225_u8, 215, 40],
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut out, 88);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.encode(&pixels, width, height, JpegColorType::Rgb)?;
+    Ok(out)
+}
+
+fn encode_cli_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn Error>> {
+    let pixel_width = usize::try_from(width)?;
+    let pixel_height = usize::try_from(height)?;
+    let mut pixels = Vec::with_capacity(pixel_width * pixel_height * 4);
+    for row in 0..pixel_height {
+        for col in 0..pixel_width {
+            let red = u8::try_from((col * 13 + row * 5) % 256)?;
+            let green = u8::try_from((row * 7 + col * 11 + 19) % 256)?;
+            let blue = u8::try_from((col * 5 + row * 9 + 53) % 256)?;
+            pixels.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = PngEncoder::new(&mut out, width, height);
+        encoder.set_color(PngColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&pixels)?;
+    }
+    Ok(out)
+}
+
+fn verify_cli_image_dispatch_png_and_errors(
+    root_arg: &str,
+    initial_rgba_bytes: &[u8],
+) -> TestResult {
+    let rotate_left_cmd = serde_json::to_string(&CoreCommand::RotateImage {
+        session_id: SessionId::new("cli-agent")?,
+        path: String::from("photos/camera.jpg"),
+        direction: RotationDirection::Left90,
+    })?;
+    let dispatched_left = run_cli_json_ok(&[
+        "--json",
+        "dispatch",
+        "--root",
+        root_arg,
+        "--command-json",
+        &rotate_left_cmd,
+    ])?;
+    assert_eq!(data_str(&dispatched_left, "type"), Some("image_rotated"));
+
+    let preview_cmd = serde_json::to_string(&CoreCommand::LoadImagePreview {
+        session_id: SessionId::new("cli-agent")?,
+        path: String::from("photos/camera.jpg"),
+        request: PreviewRequest::new(32, 32),
+    })?;
+    let restored_payload = run_cli_json_ok(&[
+        "--json",
+        "dispatch",
+        "--root",
+        root_arg,
+        "--command-json",
+        &preview_cmd,
+    ])?;
+    let restored_event: CoreEvent = serde_json::from_value(
+        restored_payload
+            .get("data")
+            .cloned()
+            .ok_or("missing data in dispatch preview response")?,
+    )?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: restored_preview,
+        ..
+    } = restored_event
+    else {
+        return Err("expected restored ImagePreviewLoaded event".into());
+    };
+    assert_eq!(restored_preview.rgba_bytes, initial_rgba_bytes);
+
+    let png_rotated = run_cli_json_ok(&[
+        "--json",
+        "image-rotate",
+        "--local",
+        root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/sprite.png",
+        "--direction",
+        "left",
+    ])?;
+    let CoreEvent::ImageRotated {
+        report: png_report, ..
+    } = serde_json::from_value(
+        png_rotated
+            .get("data")
+            .cloned()
+            .ok_or("missing data in PNG image-rotate response")?,
+    )?
+    else {
+        return Err("expected PNG ImageRotated event".into());
+    };
+    assert_eq!(png_report.format, ImageFormat::Png);
+    assert_eq!((png_report.width, png_report.height), (16, 32));
+
+    let unsupported = run_cli_json_err(&[
+        "--json",
+        "image-inspect",
+        "--local",
+        root_arg,
+        "--path",
+        "photos/notes.txt",
+    ])?;
+    assert_eq!(
+        data_str(&unsupported, "code"),
+        Some("unsupported_image_format")
+    );
+
+    let corrupt = run_cli_json_err(&[
+        "--json",
+        "image-preview",
+        "--local",
+        root_arg,
+        "--path",
+        "photos/corrupt.png",
+    ])?;
+    assert_eq!(data_str(&corrupt, "code"), Some("invalid_image_data"));
+    Ok(())
+}
+
+fn verify_cli_inspect_and_preview(root_arg: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let inspected = run_cli_json_ok(&[
+        "--json",
+        "image-inspect",
+        "--local",
+        root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/camera.jpg",
+    ])?;
+    assert_eq!(data_str(&inspected, "type"), Some("image_inspected"));
+    let inspect_event: CoreEvent = serde_json::from_value(
+        inspected
+            .get("data")
+            .cloned()
+            .ok_or("missing data in image-inspect response")?,
+    )?;
+    let CoreEvent::ImageInspected { metadata, .. } = inspect_event else {
+        return Err("expected ImageInspected event".into());
+    };
+    assert_eq!(metadata.format, ImageFormat::Jpeg);
+    assert_eq!((metadata.display_width, metadata.display_height), (64, 32));
+
+    let preview_payload = run_cli_json_ok(&[
+        "--json",
+        "image-preview",
+        "--local",
+        root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/camera.jpg",
+        "--max-width",
+        "32",
+        "--max-height",
+        "32",
+    ])?;
+    assert_eq!(
+        data_str(&preview_payload, "type"),
+        Some("image_preview_loaded")
+    );
+    assert!(
+        preview_payload
+            .get("data")
+            .and_then(|value| value.get("preview"))
+            .and_then(|value| value.get("rgbaBytes"))
+            .and_then(Value::as_str)
+            .is_some()
+    );
+    let initial_preview_event: CoreEvent = serde_json::from_value(
+        preview_payload
+            .get("data")
+            .cloned()
+            .ok_or("missing data in image-preview response")?,
+    )?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: initial_preview,
+        ..
+    } = initial_preview_event
+    else {
+        return Err("expected ImagePreviewLoaded event".into());
+    };
+    assert_eq!((initial_preview.width, initial_preview.height), (32, 16));
+    assert_eq!(initial_preview.rgba_bytes.len(), 32 * 16 * 4);
+    Ok(initial_preview.rgba_bytes)
+}
+
+#[test]
+fn cli_image_inspect_preview_rotate_and_dispatch_match_core_contracts() -> TestResult {
+    let temp = TempTestDir::create("image-commands")?;
+    fs::create_dir_all(temp.path().join("photos"))?;
+    fs::write(
+        temp.path().join("photos").join("camera.jpg"),
+        encode_cli_test_jpeg(64, 32)?,
+    )?;
+    fs::write(
+        temp.path().join("photos").join("sprite.png"),
+        encode_cli_test_png(32, 16)?,
+    )?;
+    fs::write(temp.path().join("photos").join("notes.txt"), b"hello")?;
+    fs::write(
+        temp.path().join("photos").join("corrupt.png"),
+        b"\x89PNG\r\n\x1a\nbroken",
+    )?;
+    let root_arg = temp.path().to_string_lossy().into_owned();
+
+    let observer_id = SessionId::new("android-observer")?;
+    {
+        let mut runtime = CoreRuntime::open_persisted(temp.path())?;
+        let _ = runtime
+            .sessions_mut()
+            .create_session(observer_id.clone(), ClientKind::Android)?;
+        runtime.save_persisted_state()?;
+    }
+
+    let initial_rgba_bytes = verify_cli_inspect_and_preview(&root_arg)?;
+
+    let rotated_right = run_cli_json_ok(&[
+        "--json",
+        "image-rotate",
+        "--local",
+        &root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/camera.jpg",
+        "--direction",
+        "right",
+    ])?;
+    let right_event: CoreEvent = serde_json::from_value(
+        rotated_right
+            .get("data")
+            .cloned()
+            .ok_or("missing data in image-rotate response")?,
+    )?;
+    let CoreEvent::ImageRotated { report, .. } = right_event else {
+        return Err("expected ImageRotated event".into());
+    };
+    assert_eq!(
+        report.jpeg_rotation_mode,
+        Some(JpegRotationMode::LosslessDct)
+    );
+    assert_eq!((report.width, report.height), (32, 64));
+
+    {
+        let mut persisted_runtime = CoreRuntime::open_persisted(temp.path())?;
+        let observer_events = persisted_runtime
+            .sessions_mut()
+            .drain_events(&observer_id)?;
+        assert!(observer_events.iter().any(|event| matches!(
+            event,
+            SessionEvent::FsChanged(change)
+                if change.kind == FsChangeKind::Modified
+                    && change.origin_session_id.as_str() == "cli-agent"
+                    && change.affected_paths == vec![String::from("photos/camera.jpg")]
+                    && change.parent_directories == vec![String::from("photos")]
+        )));
+    }
+
+    verify_cli_image_dispatch_png_and_errors(&root_arg, &initial_rgba_bytes)
+}
+
+fn pair_remote_cli_session(
+    auth: &mut PcAuthManager,
+    label: &str,
+    now_unix_secs: u64,
+) -> Result<IssuedPcSession, Box<dyn Error>> {
+    let challenge = auth.create_qr_challenge(label, TransportSecurityMode::Tls, now_unix_secs)?;
+    let parsed = QrPairingPayload::parse(&challenge.qr_payload)?;
+    auth.approve_qr_challenge(
+        &parsed.challenge_id,
+        &parsed.verification_nonce,
+        now_unix_secs,
+    )?;
+    match auth.claim_qr_challenge(
+        &challenge.challenge_id,
+        &challenge.claim_secret,
+        now_unix_secs,
+    )? {
+        QrClaimOutcome::Approved(issued) => Ok(issued),
+        other => Err(format!("expected approved QR claim, got {other:?}").into()),
+    }
+}
+
+async fn bind_test_wss_session(
+    addr: SocketAddr,
+    ca_cert_der: CertificateDer<'static>,
+    bearer_token: &str,
+) -> Result<(WebSocketStream<TlsStream<TcpStream>>, String), Box<dyn Error>> {
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert_der)?;
+    let tls_config = Arc::new(
+        ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_protocol_versions(&[&TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let tcp = TcpStream::connect(addr).await?;
+    let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let tls = TlsConnector::from(tls_config)
+        .connect(server_name, tcp)
+        .await?;
+    let host_header = format!("127.0.0.1:{}", addr.port());
+    let ws_request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("wss://{host_header}/api/ws"))
+        .header(HOST, HeaderValue::from_str(&host_header)?)
+        .header(
+            ORIGIN,
+            HeaderValue::from_str(&format!("https://{host_header}"))?,
+        )
+        .header(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {bearer_token}"))?,
+        )
+        .header(CONNECTION, HeaderValue::from_static("Upgrade"))
+        .header(UPGRADE, HeaderValue::from_static("websocket"))
+        .header(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"))
+        .header(SEC_WEBSOCKET_KEY, HeaderValue::from_str(&generate_key())?)
+        .body(())?;
+    let (mut ws_stream, _) = tokio_tungstenite::client_async(ws_request, tls).await?;
+    let Some(Ok(WsMessage::Text(text))) =
+        tokio::time::timeout(Duration::from_secs(5), ws_stream.next()).await?
+    else {
+        return Err("expected initial session_bound text frame".into());
+    };
+    let WsServerMessage::SessionBound {
+        ws_binding_token, ..
+    } = serde_json::from_str::<WsServerMessage>(&text)?
+    else {
+        return Err(format!("unexpected WS frame: {text}").into());
+    };
+    Ok((ws_stream, ws_binding_token))
+}
+
+async fn run_cli_json_ok_async(args: Vec<String>) -> Result<Value, Box<dyn Error>> {
+    let output =
+        tokio::task::spawn_blocking(move || Command::new(cli_binary()).args(&args).output())
+            .await??;
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+async fn run_cli_json_err_async(args: Vec<String>) -> Result<Value, Box<dyn Error>> {
+    let output =
+        tokio::task::spawn_blocking(move || Command::new(cli_binary()).args(&args).output())
+            .await??;
+    assert!(
+        !output.status.success(),
+        "expected cli failure, got stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Ok(serde_json::from_slice(&output.stderr)?)
+}
+
+struct RemoteSessionParams<'a> {
+    server_url: &'a str,
+    token: &'a str,
+    fingerprint: &'a str,
+    ws_binding: Option<&'a str>,
+}
+
+fn remote_cli_args(
+    subcommand: &str,
+    params: &RemoteSessionParams<'_>,
+    session_id: Option<&str>,
+    extra: &[&str],
+) -> Vec<String> {
+    let mut args = vec![
+        String::from("--json"),
+        subcommand.to_owned(),
+        String::from("--server-url"),
+        params.server_url.to_owned(),
+        String::from("--token"),
+        params.token.to_owned(),
+        String::from("--tls-fingerprint"),
+        params.fingerprint.to_owned(),
+    ];
+    if let Some(binding) = params.ws_binding {
+        args.push(String::from("--ws-binding-token"));
+        args.push(binding.to_owned());
+    }
+    if let Some(sid) = session_id {
+        args.push(String::from("--session-id"));
+        args.push(sid.to_owned());
+    }
+    for item in extra {
+        args.push((*item).to_owned());
+    }
+    args
+}
+
+async fn verify_remote_cli_negative_cases(
+    params: &RemoteSessionParams<'_>,
+    session_id: &str,
+) -> TestResult {
+    let wrong_fp = "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
+    let bad_fp_params = RemoteSessionParams {
+        fingerprint: wrong_fp,
+        ..*params
+    };
+    let bad_fp_err = run_cli_json_err_async(remote_cli_args(
+        "image-inspect",
+        &bad_fp_params,
+        Some(session_id),
+        &["--path", "photos/camera.jpg"],
+    ))
+    .await?;
+    assert_eq!(
+        data_str(&bad_fp_err, "code"),
+        Some("tls_verification_failed")
+    );
+
+    let missing_fp_err = run_cli_json_err_async(vec![
+        String::from("--json"),
+        String::from("image-inspect"),
+        String::from("--server-url"),
+        params.server_url.to_owned(),
+        String::from("--token"),
+        params.token.to_owned(),
+        String::from("--session-id"),
+        session_id.to_owned(),
+        String::from("--path"),
+        String::from("photos/camera.jpg"),
+    ])
+    .await?;
+    assert_eq!(
+        data_str(&missing_fp_err, "code"),
+        Some("missing_tls_fingerprint")
+    );
+
+    let forged_binding_params = RemoteSessionParams {
+        ws_binding: Some("zx_wsb_forged_cli_token"),
+        ..*params
+    };
+    let forged_binding_err = run_cli_json_err_async(remote_cli_args(
+        "image-inspect",
+        &forged_binding_params,
+        Some(session_id),
+        &["--path", "photos/camera.jpg"],
+    ))
+    .await?;
+    assert_eq!(
+        data_str(&forged_binding_err, "code"),
+        Some("invalid_ws_binding")
+    );
+
+    let mismatch_err = run_cli_json_err_async(remote_cli_args(
+        "image-rotate",
+        params,
+        Some("android-observer"),
+        &["--path", "photos/camera.jpg", "--direction", "right"],
+    ))
+    .await?;
+    assert_eq!(data_str(&mismatch_err, "code"), Some("permission_denied"));
+
+    let unsupported_err = run_cli_json_err_async(remote_cli_args(
+        "image-inspect",
+        params,
+        Some(session_id),
+        &["--path", "photos/notes.txt"],
+    ))
+    .await?;
+    assert_eq!(
+        data_str(&unsupported_err, "code"),
+        Some("unsupported_image_format")
+    );
+
+    let corrupt_err = run_cli_json_err_async(remote_cli_args(
+        "image-preview",
+        params,
+        Some(session_id),
+        &["--path", "photos/corrupt.png"],
+    ))
+    .await?;
+    assert_eq!(data_str(&corrupt_err, "code"), Some("invalid_image_data"));
+    Ok(())
+}
+
+async fn verify_remote_cli_inspect_and_cached_preview(
+    params: &RemoteSessionParams<'_>,
+    session_id: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let inspected = run_cli_json_ok_async(remote_cli_args(
+        "image-inspect",
+        params,
+        Some(session_id),
+        &["--path", "photos/camera.jpg"],
+    ))
+    .await?;
+    assert_eq!(data_str(&inspected, "type"), Some("image_inspected"));
+    let CoreEvent::ImageInspected { metadata, .. } = serde_json::from_value(
+        inspected
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote image-inspect response")?,
+    )?
+    else {
+        return Err("expected remote ImageInspected event".into());
+    };
+    assert_eq!(metadata.format, ImageFormat::Jpeg);
+    assert_eq!((metadata.display_width, metadata.display_height), (64, 32));
+
+    let preview_first = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        params,
+        None,
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
+    .await?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: first_preview,
+        cache_hit: first_hit,
+        ..
+    } = serde_json::from_value(
+        preview_first
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote image-preview response")?,
+    )?
+    else {
+        return Err("expected remote ImagePreviewLoaded event".into());
+    };
+    assert!(!first_hit);
+    assert_eq!((first_preview.width, first_preview.height), (32, 16));
+
+    let preview_cached = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        params,
+        Some(session_id),
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
+    .await?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: cached_preview,
+        cache_hit: second_hit,
+        ..
+    } = serde_json::from_value(
+        preview_cached
+            .get("data")
+            .cloned()
+            .ok_or("missing data in cached remote image-preview response")?,
+    )?
+    else {
+        return Err("expected cached remote ImagePreviewLoaded event".into());
+    };
+    assert!(second_hit);
+    assert_eq!(cached_preview, first_preview);
+    Ok(first_preview.rgba_bytes)
+}
+
+async fn verify_remote_cli_rotations_and_dispatch(
+    server: &PcAccessServer,
+    params: &RemoteSessionParams<'_>,
+    pc_session: &SessionId,
+    android_observer: &SessionId,
+    initial_rgba: &[u8],
+) -> TestResult {
+    let sid = pc_session.as_str();
+    let rotated_right = run_cli_json_ok_async(remote_cli_args(
+        "image-rotate",
+        params,
+        Some(sid),
+        &["--path", "photos/camera.jpg", "--direction", "right"],
+    ))
+    .await?;
+    let CoreEvent::ImageRotated { report, .. } = serde_json::from_value(
+        rotated_right
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote image-rotate response")?,
+    )?
+    else {
+        return Err("expected remote ImageRotated event".into());
+    };
+    assert_eq!(
+        report.jpeg_rotation_mode,
+        Some(JpegRotationMode::LosslessDct)
+    );
+    assert_eq!((report.width, report.height), (32, 64));
+
+    let observer_events = server
+        .with_runtime_mut(|rt| rt.sessions_mut().drain_events(android_observer))
+        .await?;
+    assert!(observer_events.iter().any(|event| matches!(
+        event,
+        SessionEvent::FsChanged(change)
+            if change.kind == FsChangeKind::Modified
+                && change.origin_session_id == *pc_session
+                && change.affected_paths == vec![String::from("photos/camera.jpg")]
+                && change.parent_directories == vec![String::from("photos")]
+    )));
+
+    let _ = run_cli_json_ok_async(remote_cli_args(
+        "image-rotate",
+        params,
+        Some(sid),
+        &["--path", "photos/camera.jpg", "--direction", "left"],
+    ))
+    .await?;
+
+    let restored_preview = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        params,
+        Some(sid),
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
+    .await?;
+    let CoreEvent::ImagePreviewLoaded { preview, .. } = serde_json::from_value(
+        restored_preview
+            .get("data")
+            .cloned()
+            .ok_or("missing data in restored remote preview")?,
+    )?
+    else {
+        return Err("expected restored remote ImagePreviewLoaded event".into());
+    };
+    assert_eq!(preview.rgba_bytes, initial_rgba);
+
+    let png_dispatch_json = serde_json::to_string(&CoreCommand::RotateImage {
+        session_id: pc_session.clone(),
+        path: String::from("photos/sprite.png"),
+        direction: RotationDirection::Left90,
+    })?;
+    let png_dispatched = run_cli_json_ok_async(remote_cli_args(
+        "dispatch",
+        params,
+        None,
+        &["--command-json", &png_dispatch_json],
+    ))
+    .await?;
+    let CoreEvent::ImageRotated {
+        report: png_report, ..
+    } = serde_json::from_value(
+        png_dispatched
+            .get("data")
+            .cloned()
+            .ok_or("missing data in remote dispatch PNG rotate")?,
+    )?
+    else {
+        return Err("expected remote PNG ImageRotated event".into());
+    };
+    assert_eq!(png_report.format, ImageFormat::Png);
+    assert_eq!((png_report.width, png_report.height), (16, 32));
+    Ok(())
+}
+
+async fn verify_remote_cli_auto_ws_binding_and_teardown(
+    server: &PcAccessServer,
+    server_url: &str,
+    fingerprint: &str,
+) -> TestResult {
+    let now = PcAccessServer::now_unix_secs();
+    let auto_session = server
+        .with_auth_mut(|auth| pair_remote_cli_session(auth, "Auto-Bind CLI", now))
+        .await?;
+    let auto_params = RemoteSessionParams {
+        server_url,
+        token: &auto_session.bearer_token,
+        fingerprint,
+        ws_binding: None,
+    };
+    let auto_preview = run_cli_json_ok_async(remote_cli_args(
+        "image-preview",
+        &auto_params,
+        None,
+        &[
+            "--path",
+            "photos/camera.jpg",
+            "--max-width",
+            "32",
+            "--max-height",
+            "32",
+        ],
+    ))
+    .await?;
+    let CoreEvent::ImagePreviewLoaded {
+        session_id: bound_session_id,
+        preview,
+        ..
+    } = serde_json::from_value(
+        auto_preview
+            .get("data")
+            .cloned()
+            .ok_or("missing data in auto-bound image-preview response")?,
+    )?
+    else {
+        return Err("expected ImagePreviewLoaded from auto-bound CLI".into());
+    };
+    assert_eq!(bound_session_id, auto_session.summary.session_id);
+    assert_eq!((preview.width, preview.height), (32, 16));
+
+    let mut cleaned_up = false;
+    for _ in 0..40 {
+        let alive = server
+            .with_auth(|auth| auth.has_session_id(&auto_session.summary.session_id))
+            .await;
+        if !alive {
+            cleaned_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(cleaned_up);
+
+    let dispatch_session = server
+        .with_auth_mut(|auth| pair_remote_cli_session(auth, "Auto-Bind Dispatch CLI", now))
+        .await?;
+    let dispatch_params = RemoteSessionParams {
+        server_url,
+        token: &dispatch_session.bearer_token,
+        fingerprint,
+        ws_binding: None,
+    };
+    let inspect_json = serde_json::to_string(&CoreCommand::InspectImage {
+        session_id: dispatch_session.summary.session_id.clone(),
+        path: String::from("photos/camera.jpg"),
+    })?;
+    let dispatched = run_cli_json_ok_async(remote_cli_args(
+        "dispatch",
+        &dispatch_params,
+        None,
+        &["--command-json", &inspect_json],
+    ))
+    .await?;
+    assert_eq!(data_str(&dispatched, "type"), Some("image_inspected"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_remote_https_image_inspect_preview_rotate_and_dispatch_match_local_contracts()
+-> TestResult {
+    let state_dir = TempTestDir::create("remote-image-state")?;
+    let storage_dir = TempTestDir::create("remote-image-storage")?;
+    fs::create_dir_all(storage_dir.path().join("photos"))?;
+    fs::write(
+        storage_dir.path().join("photos").join("camera.jpg"),
+        encode_cli_test_jpeg(64, 32)?,
+    )?;
+    fs::write(
+        storage_dir.path().join("photos").join("sprite.png"),
+        encode_cli_test_png(32, 16)?,
+    )?;
+    fs::write(
+        storage_dir.path().join("photos").join("notes.txt"),
+        b"hello",
+    )?;
+    fs::write(
+        storage_dir.path().join("photos").join("corrupt.png"),
+        b"\x89PNG\r\n\x1a\nbroken",
+    )?;
+
+    let server = PcAccessServer::with_state_and_storage_dir(state_dir.path(), storage_dir.path())?;
+    let network = NetworkIdentity::new(
+        "wifi:studio",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 20))],
+    )?;
+    let _ = server.enable_with_ephemeral_port(network).await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("missing bound listener addr")?;
+    let fingerprint = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing leaf TLS fingerprint")?;
+    let now = PcAccessServer::now_unix_secs();
+    let issued = server
+        .with_auth_mut(|auth| pair_remote_cli_session(auth, "Remote CLI Agent", now))
+        .await?;
+    let pc_session = issued.summary.session_id;
+    let android_observer = SessionId::new("android-observer")?;
+    server
+        .with_runtime_mut(|rt| {
+            rt.sessions_mut()
+                .create_session(android_observer.clone(), ClientKind::Android)
+        })
+        .await?;
+
+    let (_ws_stream, ws_binding_token) =
+        bind_test_wss_session(addr, server.ca_cert_der().await, &issued.bearer_token).await?;
+    let server_url = format!("https://127.0.0.1:{}", addr.port());
+    let session_str = pc_session.as_str().to_owned();
+    let params = RemoteSessionParams {
+        server_url: &server_url,
+        token: &issued.bearer_token,
+        fingerprint: &fingerprint,
+        ws_binding: Some(&ws_binding_token),
+    };
+
+    let initial_rgba = verify_remote_cli_inspect_and_cached_preview(&params, &session_str).await?;
+
+    verify_remote_cli_rotations_and_dispatch(
+        &server,
+        &params,
+        &pc_session,
+        &android_observer,
+        &initial_rgba,
+    )
+    .await?;
+
+    verify_remote_cli_negative_cases(&params, &session_str).await?;
+    verify_remote_cli_auto_ws_binding_and_teardown(&server, &server_url, &fingerprint).await?;
+    let _ = server.disable().await;
     Ok(())
 }
 

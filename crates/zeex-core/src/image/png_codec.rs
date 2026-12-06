@@ -31,9 +31,17 @@ pub(crate) struct PngHeaderInfo {
 }
 
 fn png_error(reported_path: &str, detail: impl Into<String>) -> ZeexError {
-    ZeexError::InvalidPath {
+    ZeexError::InvalidImageData {
         path: reported_path.to_owned(),
         reason: detail.into(),
+    }
+}
+
+fn png_memory_limit_error(reported_path: &str, required_bytes: u64, limit_bytes: u64) -> ZeexError {
+    ZeexError::ImageMemoryLimitExceeded {
+        path: reported_path.to_owned(),
+        required_bytes,
+        limit_bytes,
     }
 }
 
@@ -520,18 +528,12 @@ pub(crate) fn rotate_png_bytes<R: Read + Seek>(
     let rgba_equivalent_bytes = u64::from(header.width)
         .checked_mul(u64::from(header.height))
         .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| {
-            png_error(
-                reported_path,
-                "PNG dimensions exceed rotation memory budget",
-            )
-        })?;
+        .ok_or_else(|| png_memory_limit_error(reported_path, u64::MAX, limit_u64))?;
     if rgba_equivalent_bytes > limit_u64 {
-        return Err(png_error(
+        return Err(png_memory_limit_error(
             reported_path,
-            format!(
-                "PNG image exceeds rotation memory budget ({rgba_equivalent_bytes} bytes > {limit_u64} bytes)"
-            ),
+            rgba_equivalent_bytes,
+            limit_u64,
         ));
     }
 
@@ -547,18 +549,14 @@ pub(crate) fn rotate_png_bytes<R: Read + Seek>(
         .read_info()
         .map_err(|error| png_error(reported_path, format!("corrupt PNG image: {error}")))?;
 
-    let buffer_size = reader.output_buffer_size().ok_or_else(|| {
-        png_error(
-            reported_path,
-            "PNG decoded size exceeds rotation memory budget",
-        )
-    })?;
+    let buffer_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| png_memory_limit_error(reported_path, u64::MAX, limit_u64))?;
     if buffer_size > max_png_rotation_rgba_bytes {
-        return Err(png_error(
+        return Err(png_memory_limit_error(
             reported_path,
-            format!(
-                "PNG decoded buffer exceeds rotation memory budget ({buffer_size} bytes > {max_png_rotation_rgba_bytes} bytes)"
-            ),
+            u64::try_from(buffer_size).unwrap_or(u64::MAX),
+            limit_u64,
         ));
     }
 

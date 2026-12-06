@@ -1,3 +1,4 @@
+mod budget;
 mod guard;
 mod listener;
 mod router;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use rustls_pki_types::CertificateDer;
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use zeex_core::{
@@ -23,6 +24,7 @@ use zeex_core::{
 };
 
 use crate::auth::{AuthConfig, AuthError, BoundWsSession, PcAuthManager, PcSessionSummary};
+use crate::server::budget::ResponseMemoryBudget;
 use crate::server::guard::current_unix_secs;
 use crate::server::listener::{ConnectionGroup, LiveTransportConfig, RunningListener};
 use crate::server::router::{AppState, build_router, sweep_and_cleanup_expired};
@@ -32,6 +34,7 @@ use crate::transport::{
     TransportTransition, validate_bind_host,
 };
 
+pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
 pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
 pub use router::{
     ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
@@ -341,6 +344,8 @@ pub struct PcAccessServer {
     runtime: Arc<RwLock<CoreRuntime>>,
     ws_hub: Arc<WsSessionHub>,
     listener: Mutex<Option<RunningListener>>,
+    response_budget: ResponseMemoryBudget,
+    connection_slots: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PcAccessServer {
@@ -353,13 +358,30 @@ impl fmt::Debug for PcAccessServer {
 
 impl PcAccessServer {
     #[must_use]
-    pub fn new(coordinator: PcAccessCoordinator, runtime: CoreRuntime) -> Self {
+    pub fn new(coordinator: PcAccessCoordinator, mut runtime: CoreRuntime) -> Self {
+        for session_id in coordinator.auth().session_ids() {
+            let _ = runtime
+                .sessions_mut()
+                .ensure_session(&session_id, ClientKind::PcWeb);
+        }
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
             runtime: Arc::new(RwLock::new(runtime)),
             ws_hub: Arc::new(WsSessionHub::default()),
             listener: Mutex::new(None),
+            response_budget: ResponseMemoryBudget::default_budget(),
+            connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }
+    }
+
+    #[must_use]
+    pub fn max_inflight_response_bytes(&self) -> usize {
+        self.response_budget.capacity_bytes()
+    }
+
+    #[must_use]
+    pub fn inflight_response_bytes_used(&self) -> usize {
+        self.response_budget.in_use_bytes()
     }
 
     pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Result<Self, ServerError> {
@@ -468,10 +490,23 @@ impl PcAccessServer {
             let before = coordinator.auth().session_ids();
             let result = f(coordinator.auth_mut());
             let after = coordinator.auth().session_ids();
+            let added: Vec<SessionId> = after
+                .iter()
+                .filter(|id| !before.contains(id))
+                .cloned()
+                .collect();
             let removed: Vec<SessionId> = before
                 .into_iter()
                 .filter(|id| !after.contains(id))
                 .collect();
+            if !added.is_empty() {
+                let mut runtime = self.runtime.write().await;
+                for session_id in &added {
+                    let _ = runtime
+                        .sessions_mut()
+                        .ensure_session(session_id, ClientKind::PcWeb);
+                }
+            }
             (result, removed)
         };
         self.cleanup_terminated_sessions(&removed, WsCloseReason::Revoked)
@@ -496,6 +531,8 @@ impl PcAccessServer {
         };
         self.cleanup_terminated_sessions(&revoked, WsCloseReason::Revoked)
             .await;
+        let mut runtime = self.runtime.write().await;
+        let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
         revoked
     }
 
@@ -731,6 +768,10 @@ impl PcAccessServer {
         self.cleanup_terminated_sessions(&remaining_revoked, WsCloseReason::ServerStopped)
             .await;
         self.ws_hub.close_all(WsCloseReason::ServerStopped).await;
+        {
+            let mut runtime = self.runtime.write().await;
+            let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+        }
         if let Some(running) = listener_slot.take() {
             running.stop().await;
         }
@@ -893,6 +934,7 @@ impl PcAccessServer {
             coordinator: Arc::clone(&self.coordinator),
             runtime: Arc::clone(&self.runtime),
             ws_hub: Arc::clone(&self.ws_hub),
+            response_budget: self.response_budget.clone(),
         }
     }
 
@@ -927,8 +969,14 @@ impl PcAccessServer {
             perimeter,
             connections: Arc::new(ConnectionGroup::new()),
         };
-        RunningListener::spawn(tcp_listener, config, router, reaper_task)
-            .map_err(|source| ServerError::Bind { addr, source })
+        RunningListener::spawn(
+            tcp_listener,
+            config,
+            router,
+            Arc::clone(&self.connection_slots),
+            reaper_task,
+        )
+        .map_err(|source| ServerError::Bind { addr, source })
     }
 }
 

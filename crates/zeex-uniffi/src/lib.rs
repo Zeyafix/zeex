@@ -10,12 +10,13 @@ pub use runtime::ZeexCoreRuntime;
 pub use zeex_core::{
     ClipboardMode, ConflictActualState, ConflictOperation, ConflictPolicy, ConflictPrompt,
     ConflictResolution, ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent,
-    LineEndingStyle, MoveReport, OpenedTextDocument, PcAccessTransportSettings,
-    PcPairingCodeSnapshot, PcSessionInfo, ReadOnlyTextDocument, RestoreEntryOutcome,
-    RestoreOutcome, SessionClipboard, SessionId, StorageEntryKind, StorageEntryMetadata, TabId,
-    TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow,
-    TransferEntryOutcome, TransportSecurityMode, TrashItemId, TrashItemMetadata, TrashReason,
-    ZeexError,
+    ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
+    ImageRotationReport, JpegRotationMode, LineEndingStyle, MoveReport, OpenedTextDocument,
+    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, PreviewRequest,
+    ReadOnlyTextDocument, RestoreEntryOutcome, RestoreOutcome, RotationDirection, SessionClipboard,
+    SessionId, StorageEntryKind, StorageEntryMetadata, TabId, TextDocumentSaveMode,
+    TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow, TransferEntryOutcome,
+    TransportSecurityMode, TrashItemId, TrashItemMetadata, TrashReason, ZeexError,
 };
 
 uniffi::setup_scaffolding!();

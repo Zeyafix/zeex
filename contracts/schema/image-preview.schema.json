@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImagePreview",
+  "type": "object",
+  "properties": {
+    "format": {
+      "$ref": "#/$defs/ImageFormat"
+    },
+    "height": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "rgbaBytes": {
+      "type": "string"
+    },
+    "sourceHeight": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "sourceWidth": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "width": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "width",
+    "height",
+    "rgbaBytes",
+    "sourceWidth",
+    "sourceHeight",
+    "format",
+    "revision"
+  ],
+  "$defs": {
+    "ImageFormat": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg"
+      ]
+    }
+  }
+}

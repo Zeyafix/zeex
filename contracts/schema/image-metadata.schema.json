@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImageMetadata",
+  "type": "object",
+  "properties": {
+    "displayHeight": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "displayWidth": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "fileSizeBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "format": {
+      "$ref": "#/$defs/ImageFormat"
+    },
+    "orientation": {
+      "$ref": "#/$defs/ExifOrientation"
+    },
+    "relativePath": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "storedHeight": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "storedWidth": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "relativePath",
+    "format",
+    "storedWidth",
+    "storedHeight",
+    "displayWidth",
+    "displayHeight",
+    "orientation",
+    "fileSizeBytes",
+    "revision"
+  ],
+  "$defs": {
+    "ExifOrientation": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "flip_horizontal",
+        "rotate180",
+        "flip_vertical",
+        "transpose",
+        "rotate90_cw",
+        "transverse",
+        "rotate270_cw"
+      ]
+    },
+    "ImageFormat": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg"
+      ]
+    }
+  }
+}

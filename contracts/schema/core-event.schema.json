@@ -396,6 +396,74 @@
     {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/ImageMetadata"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "image_inspected"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "metadata"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "cacheHit": {
+          "type": "boolean"
+        },
+        "preview": {
+          "$ref": "#/$defs/ImagePreview"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "image_preview_loaded"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "relativePath",
+        "preview",
+        "cacheHit"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "report": {
+          "$ref": "#/$defs/ImageRotationReport"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "image_rotated"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "report"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "outcome": {
           "$ref": "#/$defs/OpenedTextDocument"
         },
@@ -928,6 +996,196 @@
         "bytesCopied"
       ]
     },
+    "ExifOrientation": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "flip_horizontal",
+        "rotate180",
+        "flip_vertical",
+        "transpose",
+        "rotate90_cw",
+        "transverse",
+        "rotate270_cw"
+      ]
+    },
+    "ImageFormat": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg"
+      ]
+    },
+    "ImageMetadata": {
+      "type": "object",
+      "properties": {
+        "displayHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "displayWidth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "fileSizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "format": {
+          "$ref": "#/$defs/ImageFormat"
+        },
+        "orientation": {
+          "$ref": "#/$defs/ExifOrientation"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "storedHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "storedWidth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "relativePath",
+        "format",
+        "storedWidth",
+        "storedHeight",
+        "displayWidth",
+        "displayHeight",
+        "orientation",
+        "fileSizeBytes",
+        "revision"
+      ]
+    },
+    "ImagePreview": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ImageFormat"
+        },
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rgbaBytes": {
+          "type": "string"
+        },
+        "sourceHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sourceWidth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "width",
+        "height",
+        "rgbaBytes",
+        "sourceWidth",
+        "sourceHeight",
+        "format",
+        "revision"
+      ]
+    },
+    "ImageRotationReport": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "$ref": "#/$defs/RotationDirection"
+        },
+        "fileSizeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "format": {
+          "$ref": "#/$defs/ImageFormat"
+        },
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "invalidatedCacheEntries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "jpegRotationMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JpegRotationMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "orientation": {
+          "$ref": "#/$defs/ExifOrientation"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "relativePath",
+        "format",
+        "direction",
+        "width",
+        "height",
+        "orientation",
+        "fileSizeBytes",
+        "revision",
+        "invalidatedCacheEntries"
+      ]
+    },
+    "JpegRotationMode": {
+      "type": "string",
+      "enum": [
+        "lossless_dct",
+        "lossless_exif_orientation"
+      ]
+    },
     "LineEndingStyle": {
       "type": "string",
       "enum": [
@@ -1222,6 +1480,13 @@
             "existingRelativePath"
           ]
         }
+      ]
+    },
+    "RotationDirection": {
+      "type": "string",
+      "enum": [
+        "left90",
+        "right90"
       ]
     },
     "SessionClipboard": {
@@ -1735,6 +2000,74 @@
           "required": [
             "code",
             "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "unsupported_image_format"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "invalid_image_data"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "image_memory_limit_exceeded"
+            },
+            "limitBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "path": {
+              "type": "string"
+            },
+            "requiredBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "requiredBytes",
+            "limitBytes"
           ]
         },
         {

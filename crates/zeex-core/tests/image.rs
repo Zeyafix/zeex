@@ -950,18 +950,18 @@ fn rejects_unsupported_formats_corrupt_files_and_oversized_png_rotation() -> Tes
     root.atomic_write_bytes(&text_path, b"hello world")?;
     assert!(matches!(
         engine.inspect_image(&root, "notes.txt"),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::UnsupportedImageFormat { .. })
     ));
     assert!(matches!(
         engine.rotate_image(&root, "notes.txt", RotationDirection::Right90),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::UnsupportedImageFormat { .. })
     ));
 
     let webp_path = root.resolve_non_root("image.webp")?;
     root.atomic_write_bytes(&webp_path, b"RIFF\x00\x00\x00\x00WEBP")?;
     assert!(matches!(
         engine.decode_preview(&root, "image.webp", PreviewRequest::new(64, 64)),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::UnsupportedImageFormat { .. })
     ));
 
     assert!(matches!(
@@ -983,11 +983,11 @@ fn rejects_unsupported_formats_corrupt_files_and_oversized_png_rotation() -> Tes
     root.atomic_write_bytes(&corrupt_png_path, corrupt_png_bytes)?;
     assert!(matches!(
         engine.inspect_image(&root, "corrupt.png"),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::InvalidImageData { .. })
     ));
     assert!(matches!(
         engine.rotate_image(&root, "corrupt.png", RotationDirection::Left90),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::InvalidImageData { .. })
     ));
     assert_eq!(
         fs::read(corrupt_png_path.resolved_path())?,
@@ -999,11 +999,11 @@ fn rejects_unsupported_formats_corrupt_files_and_oversized_png_rotation() -> Tes
     root.atomic_write_bytes(&corrupt_jpeg_path, corrupt_jpeg_bytes)?;
     assert!(matches!(
         engine.inspect_image(&root, "corrupt.jpg"),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::InvalidImageData { .. })
     ));
     assert!(matches!(
         engine.rotate_image(&root, "corrupt.jpg", RotationDirection::Right90),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::InvalidImageData { .. })
     ));
     assert_eq!(
         fs::read(corrupt_jpeg_path.resolved_path())?,
@@ -1030,7 +1030,10 @@ fn rejects_unsupported_formats_corrupt_files_and_oversized_png_rotation() -> Tes
     );
 
     let rotate_err = engine.rotate_image(&root, "oversized.png", RotationDirection::Right90);
-    assert!(matches!(rotate_err, Err(ZeexError::InvalidPath { .. })));
+    assert!(matches!(
+        rotate_err,
+        Err(ZeexError::ImageMemoryLimitExceeded { .. })
+    ));
     assert_eq!(fs::read(huge_png_path.resolved_path())?, huge_png_bytes);
 
     assert_internal_temp_is_empty(&root)?;

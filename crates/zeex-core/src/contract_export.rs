@@ -13,6 +13,10 @@ use crate::contracts::{
     TabId, TransportSecurityMode, ZeexError,
 };
 use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
+use crate::image::{
+    ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
+    ImageRotationReport, JpegRotationMode, PreviewRequest, RotationDirection,
+};
 use crate::session::{ClipboardMode, SessionClipboard};
 use crate::text::{
     ConflictActualState, LineEndingStyle, OpenedTextDocument, ReadOnlyTextDocument,
@@ -129,6 +133,15 @@ pub fn render_typescript_files() -> Result<BTreeMap<String, String>, ContractExp
     export_ts_type::<TransferEntryOutcome>(&config, "TransferEntryOutcome.ts", &mut files)?;
     export_ts_type::<RestoreEntryOutcome>(&config, "RestoreEntryOutcome.ts", &mut files)?;
     export_ts_type::<RestoreOutcome>(&config, "RestoreOutcome.ts", &mut files)?;
+    export_ts_type::<ImageFormat>(&config, "ImageFormat.ts", &mut files)?;
+    export_ts_type::<RotationDirection>(&config, "RotationDirection.ts", &mut files)?;
+    export_ts_type::<ExifOrientation>(&config, "ExifOrientation.ts", &mut files)?;
+    export_ts_type::<JpegRotationMode>(&config, "JpegRotationMode.ts", &mut files)?;
+    export_ts_type::<PreviewRequest>(&config, "PreviewRequest.ts", &mut files)?;
+    export_ts_type::<ImageMetadata>(&config, "ImageMetadata.ts", &mut files)?;
+    export_ts_type::<ImagePreview>(&config, "ImagePreview.ts", &mut files)?;
+    export_ts_type::<ImageChangeEvent>(&config, "ImageChangeEvent.ts", &mut files)?;
+    export_ts_type::<ImageRotationReport>(&config, "ImageRotationReport.ts", &mut files)?;
     export_ts_type::<LineEndingStyle>(&config, "LineEndingStyle.ts", &mut files)?;
     export_ts_type::<TextRevision>(&config, "TextRevision.ts", &mut files)?;
     export_ts_type::<ConflictActualState>(&config, "ConflictActualState.ts", &mut files)?;
@@ -187,6 +200,15 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<TransferEntryOutcome>("transfer-entry-outcome.schema.json", &mut files)?;
     export_json_schema::<RestoreEntryOutcome>("restore-entry-outcome.schema.json", &mut files)?;
     export_json_schema::<RestoreOutcome>("restore-outcome.schema.json", &mut files)?;
+    export_json_schema::<ImageFormat>("image-format.schema.json", &mut files)?;
+    export_json_schema::<RotationDirection>("rotation-direction.schema.json", &mut files)?;
+    export_json_schema::<ExifOrientation>("exif-orientation.schema.json", &mut files)?;
+    export_json_schema::<JpegRotationMode>("jpeg-rotation-mode.schema.json", &mut files)?;
+    export_json_schema::<PreviewRequest>("preview-request.schema.json", &mut files)?;
+    export_json_schema::<ImageMetadata>("image-metadata.schema.json", &mut files)?;
+    export_json_schema::<ImagePreview>("image-preview.schema.json", &mut files)?;
+    export_json_schema::<ImageChangeEvent>("image-change-event.schema.json", &mut files)?;
+    export_json_schema::<ImageRotationReport>("image-rotation-report.schema.json", &mut files)?;
     export_json_schema::<LineEndingStyle>("line-ending-style.schema.json", &mut files)?;
     export_json_schema::<TextRevision>("text-revision.schema.json", &mut files)?;
     export_json_schema::<ConflictActualState>("conflict-actual-state.schema.json", &mut files)?;
