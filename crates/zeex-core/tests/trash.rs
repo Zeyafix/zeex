@@ -12,8 +12,8 @@ use zeex_core::fs::{
 };
 use zeex_core::trash::{
     BatchTransferOutcome, ConflictActionInput, ConflictOperation, RestoreOutcome,
-    SingleTransferOutcome, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
-    TrashReason, generate_non_conflicting_name,
+    SingleTransferOutcome, TRASH_LOCK_FILE_NAME, TransferEntryOutcome, TransferItem, TrashItemId,
+    TrashItemMetadata, TrashReason, generate_non_conflicting_name,
 };
 use zeex_core::{ConflictPolicy, ConflictResolution, StorageEntryKind, ZeexError};
 
@@ -205,7 +205,12 @@ fn delete_moves_file_and_directory_to_trash_and_restores_reversibly() -> TestRes
             .join(format!("{}.json", trashed_dir.id.as_str()))
             .is_file()
     );
-    assert_eq!(count_entries_in_dir(&root.internal_temp_dir())?, 0);
+    let mut temp_entries = Vec::new();
+    for entry in fs::read_dir(root.internal_temp_dir())? {
+        let entry = entry?;
+        temp_entries.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    assert_eq!(temp_entries, vec![String::from(TRASH_LOCK_FILE_NAME)]);
 
     let listed = root.list_trash()?;
     assert_eq!(listed, vec![trashed_dir.clone(), trashed_file.clone()]);

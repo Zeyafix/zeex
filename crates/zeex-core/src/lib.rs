@@ -49,6 +49,6 @@ pub use text::{
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
     ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, SingleTransferOutcome,
-    TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata, TrashReason,
-    generate_non_conflicting_name,
+    TRASH_LOCK_FILE_NAME, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
+    TrashReason, generate_non_conflicting_name,
 };

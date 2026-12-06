@@ -62,7 +62,7 @@ struct CopyWorkItem {
     dest_relative: String,
 }
 
-fn ensure_target_slot_available(
+pub(crate) fn ensure_target_slot_available(
     parent_dir: &Dir,
     leaf: &str,
     reported_path: &str,
@@ -136,7 +136,7 @@ impl Drop for ScopedForceCrossDeviceMoveGuard {
 }
 
 #[cfg(test)]
-fn is_cross_device_move_forced() -> bool {
+pub(crate) fn is_cross_device_move_forced() -> bool {
     FORCE_CROSS_DEVICE_MOVE.with(std::cell::Cell::get)
 }
 
@@ -410,7 +410,7 @@ impl StorageRoot {
         })
     }
 
-    fn stage_directory_tree(
+    pub(crate) fn stage_directory_tree(
         &self,
         source_segments: Vec<String>,
         source_relative: &str,

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::File as StdFile;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -6,25 +7,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cap_std::fs::{Dir, Metadata as CapMetadata};
+use cap_std::fs::{Dir, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
 
 use crate::contracts::{ConflictPolicy, ConflictResolution, ZeexError};
-use crate::fs::atomic::PublishMode;
+use crate::fs::atomic::{PublishMode, publish_temp_file_into_dir};
 use crate::fs::confined::{
     clone_dir, ensure_regular_subdir, inspect_regular_subdir, is_segment_path_same_or_descendant,
     is_symlink_or_reparse_point, open_confined_dir, open_confined_dir_owned,
-    open_parent_for_segments, open_regular_file_read, open_regular_subdir,
+    open_parent_for_segments, open_regular_file_read, open_regular_subdir, remove_entry_in_dir,
     remove_regular_entry_in_dir, sync_dir_handle,
 };
-use crate::fs::error::map_io_error;
+use crate::fs::error::{is_cross_device_error, map_io_error};
 use crate::fs::metadata::kind_from_cap_metadata;
-use crate::fs::operations::{ConfinedEntryTarget, ConfinedMoveError};
+#[cfg(test)]
+use crate::fs::operations::is_cross_device_move_forced;
+use crate::fs::operations::{ConfinedEntryTarget, ConfinedMoveError, ensure_target_slot_available};
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
-use crate::fs::{INTERNAL_TRASH_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
+use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
 use crate::trash::types::{
     ConflictOperation, ConflictPrompt, RestoreOutcome, TrashItemId, TrashItemMetadata, TrashReason,
 };
 
+pub const TRASH_LOCK_FILE_NAME: &str = "trash.lock";
+const TRASH_LOCK_REPORTED_PATH: &str = ".zeex-temp/trash.lock";
 const TRASH_ITEMS_SUBDIR: &str = "items";
 const TRASH_META_SUBDIR: &str = "meta";
 const MAX_TRASH_ID_ATTEMPTS: usize = 64;
@@ -35,13 +40,8 @@ static TRASH_COORDINATORS: OnceLock<Mutex<HashMap<PathBuf, Weak<TrashStoreCoordi
     OnceLock::new();
 
 #[derive(Debug, Default)]
-pub(crate) struct TrashCoordinatorState {
-    active_transactions: HashSet<String>,
-}
-
-#[derive(Debug, Default)]
 pub(crate) struct TrashStoreCoordinator {
-    state: Mutex<TrashCoordinatorState>,
+    state: Mutex<()>,
 }
 
 impl TrashStoreCoordinator {
@@ -60,7 +60,7 @@ impl TrashStoreCoordinator {
         coordinator
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, TrashCoordinatorState> {
+    fn lock_state(&self) -> MutexGuard<'_, ()> {
         match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -69,75 +69,42 @@ impl TrashStoreCoordinator {
 }
 
 #[derive(Debug)]
-struct ActiveTrashTransaction {
-    coordinator: Arc<TrashStoreCoordinator>,
-    item_id: String,
+struct TrashLockGuard<'a> {
+    os_lock_file: StdFile,
+    _in_process_guard: MutexGuard<'a, ()>,
 }
 
-impl Drop for ActiveTrashTransaction {
+impl Drop for TrashLockGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.coordinator.lock_state();
-        state.active_transactions.remove(&self.item_id);
+        let _ = self.os_lock_file.unlock();
     }
 }
 
 enum TrashPayloadStatus {
     Committed(CapMetadata),
-    InFlight,
     OrphanRemoved,
 }
 
 #[cfg(test)]
-type ReconcileHook = Box<dyn FnMut(&str)>;
-
-#[cfg(test)]
-type SweepHook = Box<dyn FnMut()>;
+type LockHook = Box<dyn FnMut()>;
 
 #[cfg(test)]
 thread_local! {
-    static BEFORE_RECONCILE_LOCK_HOOK: std::cell::RefCell<Option<ReconcileHook>> =
-        std::cell::RefCell::new(None);
-    static BEFORE_EMPTY_TRASH_SWEEP_HOOK: std::cell::RefCell<Option<SweepHook>> =
+    static BEFORE_TRASH_LOCK_HOOK: std::cell::RefCell<Option<LockHook>> =
         std::cell::RefCell::new(None);
 }
 
 #[cfg(test)]
 #[derive(Debug)]
-struct ScopedReconcileHookGuard;
+struct ScopedBeforeTrashLockHookGuard;
 
 #[cfg(test)]
-impl ScopedReconcileHookGuard {
-    fn install<F>(hook: F) -> Self
-    where
-        F: FnMut(&str) + 'static,
-    {
-        BEFORE_RECONCILE_LOCK_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(hook));
-        });
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for ScopedReconcileHookGuard {
-    fn drop(&mut self) {
-        BEFORE_RECONCILE_LOCK_HOOK.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-struct ScopedEmptyTrashSweepHookGuard;
-
-#[cfg(test)]
-impl ScopedEmptyTrashSweepHookGuard {
+impl ScopedBeforeTrashLockHookGuard {
     fn install<F>(hook: F) -> Self
     where
         F: FnMut() + 'static,
     {
-        BEFORE_EMPTY_TRASH_SWEEP_HOOK.with(|slot| {
+        BEFORE_TRASH_LOCK_HOOK.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(hook));
         });
         Self
@@ -145,27 +112,17 @@ impl ScopedEmptyTrashSweepHookGuard {
 }
 
 #[cfg(test)]
-impl Drop for ScopedEmptyTrashSweepHookGuard {
+impl Drop for ScopedBeforeTrashLockHookGuard {
     fn drop(&mut self) {
-        BEFORE_EMPTY_TRASH_SWEEP_HOOK.with(|slot| {
+        BEFORE_TRASH_LOCK_HOOK.with(|slot| {
             *slot.borrow_mut() = None;
         });
     }
 }
 
 #[cfg(test)]
-fn notify_before_reconcile_lock(item_id: &str) {
-    BEFORE_RECONCILE_LOCK_HOOK.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if let Some(hook) = guard.as_mut() {
-            hook(item_id);
-        }
-    });
-}
-
-#[cfg(test)]
-fn notify_before_empty_trash_leftover_sweep() {
-    BEFORE_EMPTY_TRASH_SWEEP_HOOK.with(|slot| {
+fn notify_before_trash_lock() {
+    BEFORE_TRASH_LOCK_HOOK.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(hook) = guard.as_mut() {
             hook();
@@ -173,8 +130,8 @@ fn notify_before_empty_trash_leftover_sweep() {
     });
 }
 
-struct PreparedTrashMove {
-    tx_guard: ActiveTrashTransaction,
+struct PreparedTrashMove<'a> {
+    lock: TrashLockGuard<'a>,
     dirs: TrashDirectories,
     from_parent: Dir,
     from_leaf: String,
@@ -182,6 +139,16 @@ struct PreparedTrashMove {
     from_relative: String,
     meta_file_name: String,
     metadata: TrashItemMetadata,
+}
+
+struct CrossDeviceTrashSource<'a> {
+    from_parent: &'a Dir,
+    from_leaf: &'a str,
+    from_owned: &'a [String],
+    from_relative: &'a str,
+    source_meta: &'a CapMetadata,
+    size_bytes: u64,
+    reason: TrashReason,
 }
 
 fn cleanup_uncommitted_trash_move(
@@ -354,10 +321,42 @@ fn cleanup_created_parents(created_parents: &[CreatedParentDir]) {
     }
 }
 
+fn try_open_existing_regular_parent_dir(
+    root_dir: &Dir,
+    parent_segments: &[&str],
+    reported_path: &str,
+) -> Result<Option<Dir>, ZeexError> {
+    let mut current_dir = clone_dir(root_dir, reported_path)?;
+    for segment in parent_segments {
+        match current_dir.symlink_metadata(segment) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_path.to_owned(),
+                        reason: String::from("path escapes storage root through symlink or mount"),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Ok(None);
+                }
+                current_dir = open_regular_subdir(
+                    &current_dir,
+                    segment,
+                    reported_path,
+                    "parent path component is not a directory",
+                )?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(map_io_error(reported_path, &error)),
+        }
+    }
+    Ok(Some(current_dir))
+}
+
 fn reserve_trash_item_id(
-    coordinator: &Arc<TrashStoreCoordinator>,
+    _lock: &TrashLockGuard<'_>,
     dirs: &TrashDirectories,
-) -> Result<(TrashItemId, u64, ActiveTrashTransaction), ZeexError> {
+) -> Result<(TrashItemId, u64), ZeexError> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -365,14 +364,10 @@ fn reserve_trash_item_id(
     let nanos = duration.subsec_nanos();
     let pid = process::id();
 
-    let mut state = coordinator.lock_state();
     for _ in 0..MAX_TRASH_ID_ATTEMPTS {
         let sequence = TRASH_ITEM_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let raw_id = format!("trash-{secs:016x}-{nanos:08x}-{sequence:016x}-{pid:08x}");
         let id = TrashItemId::new(raw_id)?;
-        if state.active_transactions.contains(id.as_str()) {
-            continue;
-        }
         let item_missing = matches!(
             dirs.items_dir.symlink_metadata(id.as_str()),
             Err(error) if error.kind() == io::ErrorKind::NotFound
@@ -383,12 +378,7 @@ fn reserve_trash_item_id(
             Err(error) if error.kind() == io::ErrorKind::NotFound
         );
         if item_missing && meta_missing {
-            state.active_transactions.insert(id.as_str().to_owned());
-            let tx_guard = ActiveTrashTransaction {
-                coordinator: Arc::clone(coordinator),
-                item_id: id.as_str().to_owned(),
-            };
-            return Ok((id, secs, tx_guard));
+            return Ok((id, secs));
         }
     }
 
@@ -398,6 +388,56 @@ fn reserve_trash_item_id(
 }
 
 impl StorageRoot {
+    fn acquire_trash_lock(&self) -> Result<TrashLockGuard<'_>, ZeexError> {
+        #[cfg(test)]
+        notify_before_trash_lock();
+
+        let in_process_guard = self.trash_coordinator().lock_state();
+        let temp_dir = self.ensure_internal_temp_dir_handle()?;
+        match temp_dir.symlink_metadata(TRASH_LOCK_FILE_NAME) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: TRASH_LOCK_REPORTED_PATH.to_owned(),
+                        reason: String::from(
+                            "internal trash lock path escapes storage root through symlink or mount",
+                        ),
+                    });
+                }
+                if !meta.is_file() {
+                    return Err(ZeexError::InvalidPath {
+                        path: TRASH_LOCK_REPORTED_PATH.to_owned(),
+                        reason: String::from("internal trash lock path is not a regular file"),
+                    });
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(map_io_error(TRASH_LOCK_REPORTED_PATH, &error)),
+        }
+
+        let mut options = CapOpenOptions::new();
+        options.read(true).write(true).create(true);
+        let cap_file = temp_dir
+            .open_with(TRASH_LOCK_FILE_NAME, &options)
+            .map_err(|error| map_io_error(TRASH_LOCK_REPORTED_PATH, &error))?;
+        let meta = cap_file
+            .metadata()
+            .map_err(|error| map_io_error(TRASH_LOCK_REPORTED_PATH, &error))?;
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            return Err(ZeexError::InvalidPath {
+                path: TRASH_LOCK_REPORTED_PATH.to_owned(),
+                reason: String::from("internal trash lock path is not a regular file"),
+            });
+        }
+        let os_lock_file = cap_file.into_std();
+        os_lock_file
+            .lock()
+            .map_err(|error| map_io_error(TRASH_LOCK_REPORTED_PATH, &error))?;
+        Ok(TrashLockGuard {
+            os_lock_file,
+            _in_process_guard: in_process_guard,
+        })
+    }
     fn ensure_trash_directories(&self) -> Result<TrashDirectories, ZeexError> {
         let trash_root = ensure_regular_subdir(
             self.root_dir(),
@@ -487,7 +527,7 @@ impl StorageRoot {
         &self,
         validated: &ValidatedPath,
         reason: TrashReason,
-    ) -> Result<PreparedTrashMove, ZeexError> {
+    ) -> Result<PreparedTrashMove<'_>, ZeexError> {
         let fresh = self.ensure_owned_non_root(validated)?;
         let from_segments = parse_non_root_segments(fresh.relative_path())?;
         let (from_parent, from_leaf) =
@@ -510,9 +550,9 @@ impl StorageRoot {
             fresh.relative_path(),
         )?;
 
+        let lock = self.acquire_trash_lock()?;
         let dirs = self.ensure_trash_directories()?;
-        let (id, deleted_unix_secs, tx_guard) =
-            reserve_trash_item_id(self.trash_coordinator(), &dirs)?;
+        let (id, deleted_unix_secs) = reserve_trash_item_id(&lock, &dirs)?;
         let meta_file_name = TrashDirectories::meta_file_name(&id);
         let from_owned = owned_segments(&from_segments);
 
@@ -535,7 +575,7 @@ impl StorageRoot {
         }
 
         Ok(PreparedTrashMove {
-            tx_guard,
+            lock,
             dirs,
             from_parent,
             from_leaf,
@@ -546,12 +586,211 @@ impl StorageRoot {
         })
     }
 
+    fn commit_trash_move_cross_device_dir(
+        &self,
+        source: &CrossDeviceTrashSource<'_>,
+    ) -> Result<TrashItemMetadata, ZeexError> {
+        let _ = open_regular_subdir(
+            source.from_parent,
+            source.from_leaf,
+            source.from_relative,
+            "source path is not a directory",
+        )?;
+        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+        let stage_dest_segments = vec![
+            INTERNAL_TRASH_DIR_NAME.to_owned(),
+            TRASH_ITEMS_SUBDIR.to_owned(),
+        ];
+        let stage_dest_relative = format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_ITEMS_SUBDIR}");
+        let (mut stage_guard, _) = self.stage_directory_tree(
+            source.from_owned.to_vec(),
+            source.from_relative,
+            stage_dest_segments,
+            &stage_dest_relative,
+            &mut buffer,
+        )?;
+
+        let lock = self.acquire_trash_lock()?;
+        let dirs = self.ensure_trash_directories()?;
+        let (id, deleted_unix_secs) = reserve_trash_item_id(&lock, &dirs)?;
+        let meta_file_name = TrashDirectories::meta_file_name(&id);
+        let metadata = TrashItemMetadata {
+            id: id.clone(),
+            original_relative_path: source.from_relative.to_owned(),
+            original_name: source.from_leaf.to_owned(),
+            kind: kind_from_cap_metadata(source.source_meta),
+            size_bytes: source.size_bytes,
+            deleted_unix_secs,
+            reason: source.reason,
+        };
+
+        if let Err(error) =
+            self.write_trash_metadata_atomically(&dirs.meta_dir, &meta_file_name, &metadata)
+        {
+            let _ = remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, id.as_str());
+            let _ = sync_dir_handle(&dirs.meta_dir, id.as_str());
+            return Err(error);
+        }
+
+        if let Err(error) =
+            ensure_target_slot_available(&dirs.items_dir, id.as_str(), id.as_str(), false)
+        {
+            cleanup_uncommitted_trash_move(
+                &dirs,
+                source.from_parent,
+                source.from_leaf,
+                &id,
+                &meta_file_name,
+            );
+            return Err(error);
+        }
+
+        if let Err(error) =
+            stage_guard
+                .temp_dir()
+                .rename(stage_guard.dir_name(), &dirs.items_dir, id.as_str())
+        {
+            cleanup_uncommitted_trash_move(
+                &dirs,
+                source.from_parent,
+                source.from_leaf,
+                &id,
+                &meta_file_name,
+            );
+            return Err(map_io_error(id.as_str(), &error));
+        }
+        stage_guard.disarm();
+
+        if let Err(error) = sync_dir_handle(&dirs.items_dir, id.as_str())
+            .and_then(|()| sync_dir_handle(stage_guard.temp_dir(), INTERNAL_TEMP_DIR_NAME))
+        {
+            cleanup_uncommitted_trash_move(
+                &dirs,
+                source.from_parent,
+                source.from_leaf,
+                &id,
+                &meta_file_name,
+            );
+            return Err(error);
+        }
+
+        drop(stage_guard);
+        drop(lock);
+
+        remove_entry_in_dir(source.from_parent, source.from_leaf, source.from_relative)?;
+        sync_dir_handle(source.from_parent, source.from_relative)?;
+        Ok(metadata)
+    }
+
+    fn commit_trash_move_cross_device_file(
+        &self,
+        source: &CrossDeviceTrashSource<'_>,
+    ) -> Result<TrashItemMetadata, ZeexError> {
+        let mut source_file =
+            open_regular_file_read(source.from_parent, source.from_leaf, source.from_relative)?;
+        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+        let (mut temp_guard, bytes_copied) =
+            self.stage_file_in_temp(source.from_relative, &mut source_file, &mut buffer)?;
+        drop(source_file);
+
+        let lock = self.acquire_trash_lock()?;
+        let dirs = self.ensure_trash_directories()?;
+        let (id, deleted_unix_secs) = reserve_trash_item_id(&lock, &dirs)?;
+        let meta_file_name = TrashDirectories::meta_file_name(&id);
+        let metadata = TrashItemMetadata {
+            id: id.clone(),
+            original_relative_path: source.from_relative.to_owned(),
+            original_name: source.from_leaf.to_owned(),
+            kind: kind_from_cap_metadata(source.source_meta),
+            size_bytes: source.size_bytes,
+            deleted_unix_secs,
+            reason: source.reason,
+        };
+
+        if let Err(error) =
+            self.write_trash_metadata_atomically(&dirs.meta_dir, &meta_file_name, &metadata)
+        {
+            let _ = remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, id.as_str());
+            let _ = sync_dir_handle(&dirs.meta_dir, id.as_str());
+            return Err(error);
+        }
+
+        if let Err(error) = publish_temp_file_into_dir(
+            &mut temp_guard,
+            &dirs.items_dir,
+            id.as_str(),
+            id.as_str(),
+            PublishMode::CreateNewOnly,
+        ) {
+            cleanup_uncommitted_trash_move(
+                &dirs,
+                source.from_parent,
+                source.from_leaf,
+                &id,
+                &meta_file_name,
+            );
+            return Err(error);
+        }
+
+        let dest_meta = match dirs.items_dir.symlink_metadata(id.as_str()) {
+            Ok(meta) => meta,
+            Err(error) => {
+                cleanup_uncommitted_trash_move(
+                    &dirs,
+                    source.from_parent,
+                    source.from_leaf,
+                    &id,
+                    &meta_file_name,
+                );
+                return Err(map_io_error(id.as_str(), &error));
+            }
+        };
+        if dest_meta.len() != bytes_copied {
+            cleanup_uncommitted_trash_move(
+                &dirs,
+                source.from_parent,
+                source.from_leaf,
+                &id,
+                &meta_file_name,
+            );
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "destination size verification failed after cross-device move to {}",
+                    id.as_str()
+                ),
+            });
+        }
+
+        drop(temp_guard);
+        drop(lock);
+
+        remove_entry_in_dir(source.from_parent, source.from_leaf, source.from_relative)?;
+        sync_dir_handle(source.from_parent, source.from_relative)?;
+        Ok(metadata)
+    }
+
+    fn dispatch_cross_device_trash_move(
+        &self,
+        source: &CrossDeviceTrashSource<'_>,
+    ) -> Result<TrashItemMetadata, ZeexError> {
+        if source.source_meta.is_dir() {
+            return self.commit_trash_move_cross_device_dir(source);
+        }
+        if source.source_meta.is_file() {
+            return self.commit_trash_move_cross_device_file(source);
+        }
+        Err(ZeexError::InvalidPath {
+            path: source.from_relative.to_owned(),
+            reason: String::from("unsupported filesystem entry type for cross-device move"),
+        })
+    }
+
     fn commit_trash_move(
         &self,
-        prepared: PreparedTrashMove,
+        prepared: PreparedTrashMove<'_>,
     ) -> Result<TrashItemMetadata, ZeexError> {
         let PreparedTrashMove {
-            tx_guard,
+            lock,
             dirs,
             from_parent,
             from_leaf,
@@ -561,12 +800,149 @@ impl StorageRoot {
             metadata,
         } = prepared;
 
+        let source_meta = match from_parent.symlink_metadata(&from_leaf) {
+            Ok(meta) => meta,
+            Err(error) => {
+                cleanup_uncommitted_trash_move(
+                    &dirs,
+                    &from_parent,
+                    &from_leaf,
+                    &metadata.id,
+                    &meta_file_name,
+                );
+                drop(lock);
+                return Err(map_io_error(&from_relative, &error));
+            }
+        };
+        if is_symlink_or_reparse_point(&source_meta) {
+            cleanup_uncommitted_trash_move(
+                &dirs,
+                &from_parent,
+                &from_leaf,
+                &metadata.id,
+                &meta_file_name,
+            );
+            drop(lock);
+            return Err(ZeexError::InvalidPath {
+                path: from_relative,
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+        if let Err(error) = ensure_target_slot_available(
+            &dirs.items_dir,
+            metadata.id.as_str(),
+            metadata.id.as_str(),
+            false,
+        ) {
+            cleanup_uncommitted_trash_move(
+                &dirs,
+                &from_parent,
+                &from_leaf,
+                &metadata.id,
+                &meta_file_name,
+            );
+            drop(lock);
+            return Err(error);
+        }
+
+        #[cfg(test)]
+        let force_exdev = is_cross_device_move_forced();
+        #[cfg(not(test))]
+        let force_exdev = false;
+
+        if !force_exdev {
+            match from_parent.rename(&from_leaf, &dirs.items_dir, metadata.id.as_str()) {
+                Ok(()) => {
+                    sync_dir_handle(&dirs.items_dir, metadata.id.as_str())?;
+                    sync_dir_handle(&from_parent, &from_relative)?;
+                    drop(lock);
+                    return Ok(metadata);
+                }
+                Err(error) if is_cross_device_error(&error) => {}
+                Err(error) => {
+                    cleanup_uncommitted_trash_move(
+                        &dirs,
+                        &from_parent,
+                        &from_leaf,
+                        &metadata.id,
+                        &meta_file_name,
+                    );
+                    drop(lock);
+                    return Err(map_io_error(metadata.id.as_str(), &error));
+                }
+            }
+        }
+
+        let _ = remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, metadata.id.as_str());
+        let _ = sync_dir_handle(&dirs.meta_dir, metadata.id.as_str());
+        drop(lock);
+
+        let source = CrossDeviceTrashSource {
+            from_parent: &from_parent,
+            from_leaf: &from_leaf,
+            from_owned: &from_owned,
+            from_relative: &from_relative,
+            source_meta: &source_meta,
+            size_bytes: metadata.size_bytes,
+            reason: metadata.reason,
+        };
+        self.dispatch_cross_device_trash_move(&source)
+    }
+
+    fn move_validated_to_trash_locked(
+        &self,
+        lock: &TrashLockGuard<'_>,
+        validated: &ValidatedPath,
+        reason: TrashReason,
+    ) -> Result<TrashItemMetadata, ZeexError> {
+        let fresh = self.ensure_owned_non_root(validated)?;
+        let from_segments = parse_non_root_segments(fresh.relative_path())?;
+        let (from_parent, from_leaf) =
+            open_parent_for_segments(self.root_dir(), &from_segments, fresh.relative_path())?;
+        let source_meta = from_parent
+            .symlink_metadata(&from_leaf)
+            .map_err(|error| map_io_error(fresh.relative_path(), &error))?;
+        if is_symlink_or_reparse_point(&source_meta) {
+            return Err(ZeexError::InvalidPath {
+                path: fresh.relative_path().to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            });
+        }
+        let size_bytes = compute_entry_size_bytes_confined(
+            &from_parent,
+            &from_leaf,
+            &source_meta,
+            fresh.relative_path(),
+        )?;
+
+        let dirs = self.ensure_trash_directories()?;
+        let (id, deleted_unix_secs) = reserve_trash_item_id(lock, &dirs)?;
+        let meta_file_name = TrashDirectories::meta_file_name(&id);
+        let from_owned = owned_segments(&from_segments);
+        let metadata = TrashItemMetadata {
+            id: id.clone(),
+            original_relative_path: fresh.relative_path().to_owned(),
+            original_name: from_leaf.clone(),
+            kind: kind_from_cap_metadata(&source_meta),
+            size_bytes,
+            deleted_unix_secs,
+            reason,
+        };
+
+        if let Err(error) =
+            self.write_trash_metadata_atomically(&dirs.meta_dir, &meta_file_name, &metadata)
+        {
+            let _ = remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, id.as_str());
+            let _ = sync_dir_handle(&dirs.meta_dir, id.as_str());
+            return Err(error);
+        }
+
         let to_owned = TrashDirectories::item_segments(&metadata.id);
         let from_target = ConfinedEntryTarget {
             parent_dir: &from_parent,
             leaf: &from_leaf,
             segments: &from_owned,
-            reported_path: &from_relative,
+            reported_path: fresh.relative_path(),
         };
         let to_target = ConfinedEntryTarget {
             parent_dir: &dirs.items_dir,
@@ -575,7 +951,7 @@ impl StorageRoot {
             reported_path: metadata.id.as_str(),
         };
 
-        let result = match self.move_entry_between_dirs(&from_target, &to_target) {
+        match self.move_entry_between_dirs(&from_target, &to_target) {
             Ok(()) => Ok(metadata),
             Err(ConfinedMoveError::SourceIntact(move_error)) => {
                 cleanup_uncommitted_trash_move(
@@ -588,9 +964,7 @@ impl StorageRoot {
                 Err(move_error)
             }
             Err(ConfinedMoveError::DestinationPublished(move_error)) => Err(move_error),
-        };
-        drop(tx_guard);
-        result
+        }
     }
 
     fn move_validated_to_trash(
@@ -604,6 +978,20 @@ impl StorageRoot {
 
     pub(crate) fn rollback_trashed_entry(
         &self,
+        trashed: &TrashItemMetadata,
+    ) -> Result<(), ZeexError> {
+        if self.existing_trash_directories()?.is_none() {
+            return Err(ZeexError::NotFound {
+                path: trashed.id.as_str().to_owned(),
+            });
+        }
+        let lock = self.acquire_trash_lock()?;
+        self.rollback_trashed_entry_locked(&lock, trashed)
+    }
+
+    fn rollback_trashed_entry_locked(
+        &self,
+        _lock: &TrashLockGuard<'_>,
         trashed: &TrashItemMetadata,
     ) -> Result<(), ZeexError> {
         let Some(dirs) = self.existing_trash_directories()? else {
@@ -836,21 +1224,35 @@ impl StorageRoot {
         Ok(trashed_items)
     }
 
-    fn inspect_or_reconcile_trash_payload(
+    fn enforce_pre_reconcile_durability_barrier(
         &self,
         dirs: &TrashDirectories,
-        item_id: &str,
+        metadata: &TrashItemMetadata,
+    ) -> Result<(), ZeexError> {
+        sync_dir_handle(&dirs.items_dir, metadata.id.as_str())?;
+        if let Ok(segments) = parse_non_root_segments(&metadata.original_relative_path)
+            && let Some((_, parent_segments)) = segments.split_last()
+            && let Some(parent_dir) = try_open_existing_regular_parent_dir(
+                self.root_dir(),
+                parent_segments,
+                &metadata.original_relative_path,
+            )?
+        {
+            sync_dir_handle(&parent_dir, &metadata.original_relative_path)?;
+        }
+        Ok(())
+    }
+
+    fn inspect_or_reconcile_trash_payload_locked(
+        &self,
+        _lock: &TrashLockGuard<'_>,
+        dirs: &TrashDirectories,
+        metadata: &TrashItemMetadata,
         meta_file_name: &str,
         payload_reported_path: &str,
         propagate_orphan_remove_error: bool,
     ) -> Result<TrashPayloadStatus, ZeexError> {
-        #[cfg(test)]
-        notify_before_reconcile_lock(item_id);
-
-        let state = self.trash_coordinator().lock_state();
-        if state.active_transactions.contains(item_id) {
-            return Ok(TrashPayloadStatus::InFlight);
-        }
+        let item_id = metadata.id.as_str();
         match dirs.items_dir.symlink_metadata(item_id) {
             Ok(payload_meta) => {
                 if is_symlink_or_reparse_point(&payload_meta) {
@@ -864,6 +1266,7 @@ impl StorageRoot {
                 Ok(TrashPayloadStatus::Committed(payload_meta))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.enforce_pre_reconcile_durability_barrier(dirs, metadata)?;
                 let remove_result =
                     remove_regular_entry_in_dir(&dirs.meta_dir, meta_file_name, item_id);
                 if propagate_orphan_remove_error {
@@ -880,6 +1283,12 @@ impl StorageRoot {
 
     pub fn get_trash_item(&self, item_id: &TrashItemId) -> Result<TrashItemMetadata, ZeexError> {
         TrashItemId::validate_str(item_id.as_str())?;
+        if self.existing_trash_directories()?.is_none() {
+            return Err(ZeexError::NotFound {
+                path: item_id.as_str().to_owned(),
+            });
+        }
+        let lock = self.acquire_trash_lock()?;
         let Some(dirs) = self.existing_trash_directories()? else {
             return Err(ZeexError::NotFound {
                 path: item_id.as_str().to_owned(),
@@ -887,27 +1296,26 @@ impl StorageRoot {
         };
         let meta_file_name = TrashDirectories::meta_file_name(item_id);
         let metadata = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
-        match self.inspect_or_reconcile_trash_payload(
+        match self.inspect_or_reconcile_trash_payload_locked(
+            &lock,
             &dirs,
-            item_id.as_str(),
+            &metadata,
             &meta_file_name,
             item_id.as_str(),
             false,
         )? {
             TrashPayloadStatus::Committed(_) => Ok(metadata),
-            TrashPayloadStatus::InFlight | TrashPayloadStatus::OrphanRemoved => {
-                Err(ZeexError::NotFound {
-                    path: item_id.as_str().to_owned(),
-                })
-            }
+            TrashPayloadStatus::OrphanRemoved => Err(ZeexError::NotFound {
+                path: item_id.as_str().to_owned(),
+            }),
         }
     }
 
-    pub fn list_trash(&self) -> Result<Vec<TrashItemMetadata>, ZeexError> {
-        let Some(dirs) = self.existing_trash_directories()? else {
-            return Ok(Vec::new());
-        };
-
+    fn list_trash_locked(
+        &self,
+        lock: &TrashLockGuard<'_>,
+        dirs: &TrashDirectories,
+    ) -> Result<Vec<TrashItemMetadata>, ZeexError> {
         let mut candidate_meta_files: Vec<(String, String)> = Vec::new();
         {
             let meta_entries = dirs
@@ -963,13 +1371,16 @@ impl StorageRoot {
             };
             let payload_reported =
                 format!("{INTERNAL_TRASH_DIR_NAME}/{TRASH_ITEMS_SUBDIR}/{expected_id}");
-            if let TrashPayloadStatus::Committed(_) = self.inspect_or_reconcile_trash_payload(
-                &dirs,
-                &expected_id,
-                &file_name,
-                &payload_reported,
-                false,
-            )? {
+            if let TrashPayloadStatus::Committed(_) = self
+                .inspect_or_reconcile_trash_payload_locked(
+                    lock,
+                    dirs,
+                    &metadata,
+                    &file_name,
+                    &payload_reported,
+                    false,
+                )?
+            {
                 items.push(metadata);
             }
         }
@@ -982,6 +1393,17 @@ impl StorageRoot {
         });
 
         Ok(items)
+    }
+
+    pub fn list_trash(&self) -> Result<Vec<TrashItemMetadata>, ZeexError> {
+        if self.existing_trash_directories()?.is_none() {
+            return Ok(Vec::new());
+        }
+        let lock = self.acquire_trash_lock()?;
+        let Some(dirs) = self.existing_trash_directories()? else {
+            return Ok(Vec::new());
+        };
+        self.list_trash_locked(&lock, &dirs)
     }
 
     fn move_trash_payload_and_delete_meta(
@@ -1048,6 +1470,12 @@ impl StorageRoot {
         resolution: Option<ConflictResolution>,
     ) -> Result<RestoreOutcome, ZeexError> {
         TrashItemId::validate_str(item_id.as_str())?;
+        if self.existing_trash_directories()?.is_none() {
+            return Err(ZeexError::NotFound {
+                path: item_id.as_str().to_owned(),
+            });
+        }
+        let lock = self.acquire_trash_lock()?;
         let Some(dirs) = self.existing_trash_directories()? else {
             return Err(ZeexError::NotFound {
                 path: item_id.as_str().to_owned(),
@@ -1056,15 +1484,16 @@ impl StorageRoot {
 
         let meta_file_name = TrashDirectories::meta_file_name(item_id);
         let item = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
-        let payload_meta = match self.inspect_or_reconcile_trash_payload(
+        let payload_meta = match self.inspect_or_reconcile_trash_payload_locked(
+            &lock,
             &dirs,
-            item_id.as_str(),
+            &item,
             &meta_file_name,
             item_id.as_str(),
             false,
         )? {
             TrashPayloadStatus::Committed(meta) => meta,
-            TrashPayloadStatus::InFlight | TrashPayloadStatus::OrphanRemoved => {
+            TrashPayloadStatus::OrphanRemoved => {
                 return Err(ZeexError::NotFound {
                     path: item_id.as_str().to_owned(),
                 });
@@ -1105,7 +1534,7 @@ impl StorageRoot {
                         target_leaf,
                         existing_meta: &existing_meta,
                     };
-                    self.restore_conflicting_trash_item(item, &context, resolution)
+                    self.restore_conflicting_trash_item(&lock, item, &context, resolution)
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => self
                     .restore_item_into_parent(
@@ -1142,6 +1571,7 @@ impl StorageRoot {
 
     fn restore_conflicting_trash_item(
         &self,
+        lock: &TrashLockGuard<'_>,
         item: TrashItemMetadata,
         context: &RestoreConflictContext<'_>,
         resolution: Option<ConflictResolution>,
@@ -1175,8 +1605,9 @@ impl StorageRoot {
                 existing_relative_path: context.target.relative_path().to_owned(),
             }),
             ConflictPolicy::Overwrite => {
-                let replaced = self.move_to_trash(
-                    context.target.relative_path(),
+                let replaced = self.move_validated_to_trash_locked(
+                    lock,
+                    context.target,
                     TrashReason::OverwrittenByRestore,
                 )?;
                 let fresh_segments = parse_non_root_segments(context.target.relative_path())?;
@@ -1187,7 +1618,7 @@ impl StorageRoot {
                 ) {
                     Ok(opened) => opened,
                     Err(error) => {
-                        let _ = self.rollback_trashed_entry(&replaced);
+                        let _ = self.rollback_trashed_entry_locked(lock, &replaced);
                         return Err(error);
                     }
                 };
@@ -1204,7 +1635,7 @@ impl StorageRoot {
                     context.meta_file_name,
                     &to_target,
                 ) {
-                    let _ = self.rollback_trashed_entry(&replaced);
+                    let _ = self.rollback_trashed_entry_locked(lock, &replaced);
                     return Err(move_error);
                 }
                 Ok(RestoreOutcome::Restored {
@@ -1251,6 +1682,12 @@ impl StorageRoot {
 
     pub fn delete_trash_item_permanently(&self, item_id: &TrashItemId) -> Result<(), ZeexError> {
         TrashItemId::validate_str(item_id.as_str())?;
+        if self.existing_trash_directories()?.is_none() {
+            return Err(ZeexError::NotFound {
+                path: item_id.as_str().to_owned(),
+            });
+        }
+        let lock = self.acquire_trash_lock()?;
         let Some(dirs) = self.existing_trash_directories()? else {
             return Err(ZeexError::NotFound {
                 path: item_id.as_str().to_owned(),
@@ -1258,11 +1695,12 @@ impl StorageRoot {
         };
 
         let meta_file_name = TrashDirectories::meta_file_name(item_id);
-        let _ = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
+        let metadata = read_trash_metadata_file(&dirs.meta_dir, &meta_file_name, item_id.as_str())?;
 
-        match self.inspect_or_reconcile_trash_payload(
+        match self.inspect_or_reconcile_trash_payload_locked(
+            &lock,
             &dirs,
-            item_id.as_str(),
+            &metadata,
             &meta_file_name,
             item_id.as_str(),
             true,
@@ -1274,19 +1712,20 @@ impl StorageRoot {
                 sync_dir_handle(&dirs.meta_dir, item_id.as_str())?;
                 Ok(())
             }
-            TrashPayloadStatus::InFlight => Err(ZeexError::NotFound {
-                path: item_id.as_str().to_owned(),
-            }),
             TrashPayloadStatus::OrphanRemoved => Ok(()),
         }
     }
 
     pub fn empty_trash(&self) -> Result<u64, ZeexError> {
+        if self.existing_trash_directories()?.is_none() {
+            return Ok(0);
+        }
+        let lock = self.acquire_trash_lock()?;
         let Some(dirs) = self.existing_trash_directories()? else {
             return Ok(0);
         };
 
-        let items = self.list_trash()?;
+        let items = self.list_trash_locked(&lock, &dirs)?;
         let mut removed_count: u64 = 0;
 
         for item in items {
@@ -1297,9 +1736,6 @@ impl StorageRoot {
             sync_dir_handle(&dirs.meta_dir, item.id.as_str())?;
             removed_count = removed_count.saturating_add(1);
         }
-
-        #[cfg(test)]
-        notify_before_empty_trash_leftover_sweep();
 
         let mut remaining_payload_names = Vec::new();
         {
@@ -1326,18 +1762,11 @@ impl StorageRoot {
 
         let mut removed_extra_payloads = false;
         for entry_name in remaining_payload_names {
-            let should_remove = {
-                let state = self.trash_coordinator().lock_state();
-                if state.active_transactions.contains(&entry_name) {
-                    false
-                } else {
-                    let meta_file_name = format!("{entry_name}.json");
-                    match dirs.meta_dir.symlink_metadata(&meta_file_name) {
-                        Ok(_) => false,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-                        Err(error) => return Err(map_io_error(&entry_name, &error)),
-                    }
-                }
+            let meta_file_name = format!("{entry_name}.json");
+            let should_remove = match dirs.meta_dir.symlink_metadata(&meta_file_name) {
+                Ok(_) => false,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                Err(error) => return Err(map_io_error(&entry_name, &error)),
             };
             if should_remove {
                 remove_regular_entry_in_dir(&dirs.items_dir, &entry_name, INTERNAL_TRASH_DIR_NAME)?;
@@ -1425,14 +1854,6 @@ mod tests {
         assert_eq!(fs::read(alpha.resolved_path())?, b"write-ahead-payload");
         let parsed_meta: TrashItemMetadata = serde_json::from_slice(&fs::read(&meta_path)?)?;
         assert_eq!(parsed_meta, prepared.metadata);
-
-        assert_eq!(root.list_trash()?, Vec::new());
-        assert!(meta_path.is_file());
-        assert!(matches!(
-            root.get_trash_item(&item_id),
-            Err(ZeexError::NotFound { .. })
-        ));
-        assert!(meta_path.is_file());
 
         let committed = root.commit_trash_move(prepared)?;
         assert_eq!(committed.id, item_id);
@@ -1693,7 +2114,9 @@ mod tests {
         F: FnOnce(&StorageRoot, &TrashItemId) -> Result<T, ZeexError> + Send + 'static,
     {
         use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
         use std::thread;
+        use std::time::Duration;
 
         let writer_root = StorageRoot::new(temp_path)?;
         let reader_root = StorageRoot::new(temp_path)?;
@@ -1703,39 +2126,48 @@ mod tests {
 
         let prepared = writer_root.prepare_trash_metadata(&file_path, TrashReason::Deleted)?;
         let item_id = prepared.metadata.id.clone();
+        let meta_path = writer_root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item_id));
         let payload_path = writer_root
             .internal_trash_dir()
             .join(TRASH_ITEMS_SUBDIR)
             .join(item_id.as_str());
+        assert!(meta_path.is_file());
         assert!(!payload_path.exists());
 
-        let reader_reached_hook = Arc::new(Barrier::new(2));
-        let writer_committed = Arc::new(Barrier::new(2));
+        let reader_at_lock = Arc::new(Barrier::new(2));
+        let reader_finished = Arc::new(AtomicBool::new(false));
 
-        let hook_id = item_id.as_str().to_owned();
+        let hook_meta_path = meta_path.clone();
         let hook_payload_path = payload_path.clone();
-        let hook_reached = Arc::clone(&reader_reached_hook);
-        let hook_committed = Arc::clone(&writer_committed);
+        let hook_at_lock = Arc::clone(&reader_at_lock);
+        let thread_finished = Arc::clone(&reader_finished);
         let reader_item_id = item_id.clone();
 
         let reader_handle = thread::spawn(move || -> Result<T, ZeexError> {
             let mut fired = false;
-            let _guard = ScopedReconcileHookGuard::install(move |candidate_id| {
-                if !fired && candidate_id == hook_id {
+            let _guard = ScopedBeforeTrashLockHookGuard::install(move || {
+                if !fired {
                     fired = true;
+                    assert!(hook_meta_path.is_file());
                     assert!(!hook_payload_path.exists());
-                    let _ = hook_reached.wait();
-                    let _ = hook_committed.wait();
-                    assert!(hook_payload_path.exists());
+                    let _ = hook_at_lock.wait();
                 }
             });
-            reader_op(&reader_root, &reader_item_id)
+            let result = reader_op(&reader_root, &reader_item_id);
+            thread_finished.store(true, Ordering::SeqCst);
+            result
         });
 
-        let _ = reader_reached_hook.wait();
-        let committed = writer_root.commit_trash_move(prepared)?;
-        let _ = writer_committed.wait();
+        let _ = reader_at_lock.wait();
+        thread::sleep(Duration::from_millis(40));
+        assert!(!reader_finished.load(Ordering::SeqCst));
+        assert!(meta_path.is_file());
+        assert!(!payload_path.exists());
 
+        let committed = writer_root.commit_trash_move(prepared)?;
         let reader_output = reader_handle
             .join()
             .map_err(|_| "reader thread panicked during commit interleaving")??;
@@ -1832,57 +2264,12 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_uncommitted_trash_move_is_preserved_across_separate_root_instances() -> TestResult
-    {
-        let temp = TrashUnitTempDir::create("inflight-cross-instance")?;
-        let writer_root = StorageRoot::new(temp.path())?;
-        let reader_root = StorageRoot::new(temp.path())?;
-
-        let target = writer_root.resolve_non_root("inflight.txt")?;
-        writer_root.atomic_write_bytes(&target, b"inflight-bytes")?;
-
-        let prepared = writer_root.prepare_trash_metadata(&target, TrashReason::Deleted)?;
-        let item_id = prepared.metadata.id.clone();
-        let meta_path = writer_root
-            .internal_trash_dir()
-            .join(TRASH_META_SUBDIR)
-            .join(TrashDirectories::meta_file_name(&item_id));
-        assert!(meta_path.is_file());
-
-        assert_eq!(reader_root.list_trash()?, Vec::new());
-        assert!(meta_path.is_file());
-        assert!(matches!(
-            reader_root.get_trash_item(&item_id),
-            Err(ZeexError::NotFound { .. })
-        ));
-        assert!(meta_path.is_file());
-        assert!(matches!(
-            reader_root.restore_from_trash(&item_id, None),
-            Err(ZeexError::NotFound { .. })
-        ));
-        assert!(meta_path.is_file());
-        assert!(matches!(
-            reader_root.delete_trash_item_permanently(&item_id),
-            Err(ZeexError::NotFound { .. })
-        ));
-        assert!(meta_path.is_file());
-        assert_eq!(reader_root.empty_trash()?, 0);
-        assert!(meta_path.is_file());
-
-        let committed = writer_root.commit_trash_move(prepared)?;
-        assert_eq!(reader_root.list_trash()?, vec![committed.clone()]);
-        assert!(matches!(
-            reader_root.restore_from_trash(&committed.id, None)?,
-            RestoreOutcome::Restored { .. }
-        ));
-        assert_eq!(fs::read(target.resolved_path())?, b"inflight-bytes");
-        Ok(())
-    }
-
-    #[test]
     fn empty_trash_leftover_sweep_preserves_concurrently_committed_item() -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
         use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
         use std::thread;
+        use std::time::Duration;
 
         let temp = TrashUnitTempDir::create("empty-trash-sweep-race")?;
         let writer_root = StorageRoot::new(temp.path())?;
@@ -1890,27 +2277,45 @@ mod tests {
 
         let old_file = writer_root.resolve_non_root("old.txt")?;
         writer_root.atomic_write_bytes(&old_file, b"old-bytes")?;
-        let _old_item = writer_root.move_to_trash("old.txt", TrashReason::Deleted)?;
+        let old_item = writer_root.move_to_trash("old.txt", TrashReason::Deleted)?;
 
         let fresh_file = writer_root.resolve_non_root("fresh.txt")?;
         writer_root.atomic_write_bytes(&fresh_file, b"fresh-payload")?;
 
-        let reached_sweep = Arc::new(Barrier::new(2));
-        let fresh_committed = Arc::new(Barrier::new(2));
+        let emptier_in_delete = Arc::new(Barrier::new(2));
+        let writer_at_lock = Arc::new(Barrier::new(2));
+        let writer_finished = Arc::new(AtomicBool::new(false));
 
-        let hook_reached = Arc::clone(&reached_sweep);
-        let hook_committed = Arc::clone(&fresh_committed);
+        let old_id = old_item.id.as_str().to_owned();
+        let emp_reached = Arc::clone(&emptier_in_delete);
+        let emp_wait_writer = Arc::clone(&writer_at_lock);
+        let emp_writer_finished = Arc::clone(&writer_finished);
         let emptier_handle = thread::spawn(move || -> Result<u64, ZeexError> {
-            let _guard = ScopedEmptyTrashSweepHookGuard::install(move || {
-                let _ = hook_reached.wait();
-                let _ = hook_committed.wait();
+            let mut paused = false;
+            let _guard = ScopedDirSyncFaultGuard::install(move |reported_path| {
+                if !paused && reported_path == old_id {
+                    paused = true;
+                    let _ = emp_reached.wait();
+                    let _ = emp_wait_writer.wait();
+                    thread::sleep(Duration::from_millis(40));
+                    assert!(!emp_writer_finished.load(Ordering::SeqCst));
+                }
+                None
             });
             emptier_root.empty_trash()
         });
 
-        let _ = reached_sweep.wait();
+        let _ = emptier_in_delete.wait();
+        let mut hook_fired = false;
+        let main_at_lock = Arc::clone(&writer_at_lock);
+        let _lock_hook = ScopedBeforeTrashLockHookGuard::install(move || {
+            if !hook_fired {
+                hook_fired = true;
+                let _ = main_at_lock.wait();
+            }
+        });
         let fresh_item = writer_root.move_to_trash("fresh.txt", TrashReason::Deleted)?;
-        let _ = fresh_committed.wait();
+        writer_finished.store(true, Ordering::SeqCst);
 
         let emptied = emptier_handle
             .join()
@@ -1922,6 +2327,440 @@ mod tests {
             RestoreOutcome::Restored { .. }
         ));
         assert_eq!(fs::read(fresh_file.resolved_path())?, b"fresh-payload");
+        Ok(())
+    }
+
+    const ENV_TRASH_CHILD_ROOT: &str = "ZEEX_TEST_CROSS_PROC_TRASH_ROOT";
+    const ENV_TRASH_CHILD_ITEM_ID: &str = "ZEEX_TEST_CROSS_PROC_TRASH_ITEM_ID";
+    const ENV_TRASH_CHILD_READY: &str = "ZEEX_TEST_CROSS_PROC_TRASH_READY";
+
+    #[test]
+    fn cross_process_trash_lock_child_helper() -> TestResult {
+        let Some(root_raw) = std::env::var_os(ENV_TRASH_CHILD_ROOT) else {
+            return Ok(());
+        };
+        let raw_item_id =
+            std::env::var(ENV_TRASH_CHILD_ITEM_ID).map_err(|_| "missing trash child item id")?;
+        let ready_path = PathBuf::from(
+            std::env::var_os(ENV_TRASH_CHILD_READY).ok_or("missing trash child ready path")?,
+        );
+
+        let item_id = TrashItemId::new(raw_item_id)?;
+        let root = StorageRoot::new(PathBuf::from(root_raw))?;
+        let meta_path = root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item_id));
+        let payload_path = root
+            .internal_trash_dir()
+            .join(TRASH_ITEMS_SUBDIR)
+            .join(item_id.as_str());
+        assert!(meta_path.is_file());
+        assert!(!payload_path.exists());
+
+        let ready_tmp = ready_path.with_extension("tmp");
+        fs::write(&ready_tmp, b"ready")?;
+        fs::rename(&ready_tmp, &ready_path)?;
+
+        let listed = root.list_trash()?;
+        let fetched = root.get_trash_item(&item_id)?;
+        assert_eq!(listed.len(), 1);
+        let first = listed.first().ok_or("expected committed item in list")?;
+        assert_eq!(first.id, item_id);
+        assert_eq!(fetched.id, item_id);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_process_trash_lock_prevents_orphan_deletion_during_in_flight_move() -> TestResult {
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let temp = TrashUnitTempDir::create("cross-proc-trash-lock")?;
+        let storage_dir = temp.path().join("storage");
+        fs::create_dir_all(&storage_dir)?;
+        let ready_file = temp.path().join("trash-child-ready.txt");
+
+        let root = StorageRoot::new(&storage_dir)?;
+        let target = root.resolve_non_root("cross_proc.txt")?;
+        root.atomic_write_bytes(&target, b"cross-process-trash-bytes")?;
+
+        let prepared = root.prepare_trash_metadata(&target, TrashReason::Deleted)?;
+        let item_id = prepared.metadata.id.clone();
+        let meta_path = root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item_id));
+        let payload_path = root
+            .internal_trash_dir()
+            .join(TRASH_ITEMS_SUBDIR)
+            .join(item_id.as_str());
+        assert!(meta_path.is_file());
+        assert!(!payload_path.exists());
+
+        let current_exe = std::env::current_exe()?;
+        let mut child = Command::new(current_exe)
+            .arg("--exact")
+            .arg("trash::store::tests::cross_process_trash_lock_child_helper")
+            .arg("--nocapture")
+            .env(ENV_TRASH_CHILD_ROOT, &storage_dir)
+            .env(ENV_TRASH_CHILD_ITEM_ID, item_id.as_str())
+            .env(ENV_TRASH_CHILD_READY, &ready_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready_file.is_file() {
+            if let Some(status) = child.try_wait()? {
+                let output = child.wait_with_output()?;
+                return Err(format!(
+                    "trash child exited early with {status}: stdout={}, stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+                .into());
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                return Err("timed out waiting for trash child readiness".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        thread::sleep(Duration::from_millis(200));
+        assert!(child.try_wait()?.is_none());
+        assert!(meta_path.is_file());
+        assert!(!payload_path.exists());
+
+        let committed = root.commit_trash_move(prepared)?;
+        assert_eq!(committed.id, item_id);
+
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "trash child failed with {}: stdout={}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+
+        assert!(matches!(
+            root.restore_from_trash(&committed.id, None)?,
+            RestoreOutcome::Restored { .. }
+        ));
+        assert_eq!(
+            fs::read(target.resolved_path())?,
+            b"cross-process-trash-bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_reader_during_restore_before_dir_sync_cannot_delete_metadata_prematurely()
+    -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+        use std::time::Duration;
+
+        let temp = TrashUnitTempDir::create("restore-before-sync-interleave")?;
+        let restorer_root = StorageRoot::new(temp.path())?;
+        let reader_root = StorageRoot::new(temp.path())?;
+
+        restorer_root.create_directory("docs")?;
+        let target = restorer_root.resolve_non_root("docs/restore_sync.txt")?;
+        restorer_root.atomic_write_bytes(&target, b"restore-sync-data")?;
+        let item = restorer_root.move_to_trash("docs/restore_sync.txt", TrashReason::Deleted)?;
+
+        let meta_path = restorer_root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item.id));
+        let payload_path = restorer_root
+            .internal_trash_dir()
+            .join(TRASH_ITEMS_SUBDIR)
+            .join(item.id.as_str());
+        let restored_path = target.resolved_path().to_path_buf();
+
+        let restore_before_sync = Arc::new(Barrier::new(2));
+        let reader_at_lock = Arc::new(Barrier::new(2));
+        let reader_finished = Arc::new(AtomicBool::new(false));
+
+        let hook_before_sync = Arc::clone(&restore_before_sync);
+        let hook_reader_at_lock = Arc::clone(&reader_at_lock);
+        let hook_reader_finished = Arc::clone(&reader_finished);
+        let hook_meta_path = meta_path.clone();
+        let hook_payload_path = payload_path.clone();
+        let hook_restored_path = restored_path.clone();
+        let restore_item_id = item.id.clone();
+
+        let restore_handle = thread::spawn(move || -> Result<RestoreOutcome, ZeexError> {
+            let mut paused = false;
+            let _sync_guard = ScopedDirSyncFaultGuard::install(move |reported_path| {
+                if !paused && reported_path == "docs/restore_sync.txt" {
+                    paused = true;
+                    assert!(!hook_payload_path.exists());
+                    assert!(hook_meta_path.is_file());
+                    assert!(hook_restored_path.is_file());
+                    let _ = hook_before_sync.wait();
+                    let _ = hook_reader_at_lock.wait();
+                    thread::sleep(Duration::from_millis(40));
+                    assert!(!hook_reader_finished.load(Ordering::SeqCst));
+                    assert!(hook_meta_path.is_file());
+                }
+                None
+            });
+            restorer_root.restore_from_trash(&restore_item_id, None)
+        });
+
+        let _ = restore_before_sync.wait();
+        let mut reader_hook_fired = false;
+        let main_reader_at_lock = Arc::clone(&reader_at_lock);
+        let main_meta_path = meta_path.clone();
+        let main_payload_path = payload_path.clone();
+        let _lock_hook = ScopedBeforeTrashLockHookGuard::install(move || {
+            if !reader_hook_fired {
+                reader_hook_fired = true;
+                assert!(!main_payload_path.exists());
+                assert!(main_meta_path.is_file());
+                let _ = main_reader_at_lock.wait();
+            }
+        });
+        let listed = reader_root.list_trash()?;
+        reader_finished.store(true, Ordering::SeqCst);
+
+        let outcome = restore_handle
+            .join()
+            .map_err(|_| "restore thread panicked during sync interleaving")??;
+        assert!(matches!(outcome, RestoreOutcome::Restored { .. }));
+        assert_eq!(listed, Vec::new());
+        assert!(!meta_path.exists());
+        assert_eq!(fs::read(&restored_path)?, b"restore-sync-data");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_reader_during_permanent_delete_before_dir_sync_cannot_delete_metadata_prematurely()
+    -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+        use std::time::Duration;
+
+        let temp = TrashUnitTempDir::create("perm-delete-before-sync-interleave")?;
+        let deleter_root = StorageRoot::new(temp.path())?;
+        let reader_root = StorageRoot::new(temp.path())?;
+
+        let target = deleter_root.resolve_non_root("perm_sync.txt")?;
+        deleter_root.atomic_write_bytes(&target, b"perm-sync-data")?;
+        let item = deleter_root.move_to_trash("perm_sync.txt", TrashReason::Deleted)?;
+
+        let meta_path = deleter_root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item.id));
+        let payload_path = deleter_root
+            .internal_trash_dir()
+            .join(TRASH_ITEMS_SUBDIR)
+            .join(item.id.as_str());
+
+        let delete_before_sync = Arc::new(Barrier::new(2));
+        let reader_at_lock = Arc::new(Barrier::new(2));
+        let reader_finished = Arc::new(AtomicBool::new(false));
+
+        let hook_before_sync = Arc::clone(&delete_before_sync);
+        let hook_reader_at_lock = Arc::clone(&reader_at_lock);
+        let hook_reader_finished = Arc::clone(&reader_finished);
+        let hook_meta_path = meta_path.clone();
+        let hook_payload_path = payload_path.clone();
+        let expected_id = item.id.as_str().to_owned();
+        let delete_item_id = item.id.clone();
+
+        let delete_handle = thread::spawn(move || -> Result<(), ZeexError> {
+            let mut paused = false;
+            let _sync_guard = ScopedDirSyncFaultGuard::install(move |reported_path| {
+                if !paused && reported_path == expected_id {
+                    paused = true;
+                    assert!(!hook_payload_path.exists());
+                    assert!(hook_meta_path.is_file());
+                    let _ = hook_before_sync.wait();
+                    let _ = hook_reader_at_lock.wait();
+                    thread::sleep(Duration::from_millis(40));
+                    assert!(!hook_reader_finished.load(Ordering::SeqCst));
+                    assert!(hook_meta_path.is_file());
+                }
+                None
+            });
+            deleter_root.delete_trash_item_permanently(&delete_item_id)
+        });
+
+        let _ = delete_before_sync.wait();
+        let mut reader_hook_fired = false;
+        let main_reader_at_lock = Arc::clone(&reader_at_lock);
+        let main_meta_path = meta_path.clone();
+        let main_payload_path = payload_path.clone();
+        let _lock_hook = ScopedBeforeTrashLockHookGuard::install(move || {
+            if !reader_hook_fired {
+                reader_hook_fired = true;
+                assert!(!main_payload_path.exists());
+                assert!(main_meta_path.is_file());
+                let _ = main_reader_at_lock.wait();
+            }
+        });
+        let listed = reader_root.list_trash()?;
+        reader_finished.store(true, Ordering::SeqCst);
+
+        delete_handle
+            .join()
+            .map_err(|_| "delete thread panicked during sync interleaving")??;
+        assert_eq!(listed, Vec::new());
+        assert!(!meta_path.exists());
+        assert!(!payload_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_dir_sync_during_restore_preserves_metadata_and_reconciliation_enforces_durability_barrier()
+    -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+
+        let temp = TrashUnitTempDir::create("restore-sync-failure-reconcile-barrier")?;
+        let root = StorageRoot::new(temp.path())?;
+
+        root.create_directory("nested")?;
+        let file_a = root.resolve_non_root("nested/recover_parent.txt")?;
+        root.atomic_write_bytes(&file_a, b"parent-sync-data")?;
+        let item_a = root.move_to_trash("nested/recover_parent.txt", TrashReason::Deleted)?;
+        let meta_a = root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item_a.id));
+
+        let parent_sync_fault = ScopedDirSyncFaultGuard::install(|reported_path| {
+            if reported_path == "nested/recover_parent.txt" {
+                Some(io::Error::other("simulated parent dir sync failure"))
+            } else {
+                None
+            }
+        });
+        assert!(matches!(
+            root.restore_from_trash(&item_a.id, None),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(meta_a.is_file());
+        assert_eq!(fs::read(file_a.resolved_path())?, b"parent-sync-data");
+
+        assert!(matches!(root.list_trash(), Err(ZeexError::Internal { .. })));
+        assert!(meta_a.is_file());
+        drop(parent_sync_fault);
+
+        let id_a = item_a.id.as_str().to_owned();
+        let items_sync_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == id_a {
+                Some(io::Error::other("simulated items dir sync failure"))
+            } else {
+                None
+            }
+        });
+        assert!(matches!(
+            root.get_trash_item(&item_a.id),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(meta_a.is_file());
+        drop(items_sync_fault);
+
+        assert_eq!(root.list_trash()?, Vec::new());
+        assert!(!meta_a.exists());
+
+        let file_b = root.resolve_non_root("nested/recover_items.txt")?;
+        root.atomic_write_bytes(&file_b, b"items-sync-data")?;
+        let item_b = root.move_to_trash("nested/recover_items.txt", TrashReason::Deleted)?;
+        let meta_b = root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item_b.id));
+        let id_b = item_b.id.as_str().to_owned();
+        let restore_items_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == id_b {
+                Some(io::Error::other("simulated restore items dir sync failure"))
+            } else {
+                None
+            }
+        });
+        assert!(matches!(
+            root.restore_from_trash(&item_b.id, None),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(meta_b.is_file());
+        assert_eq!(fs::read(file_b.resolved_path())?, b"items-sync-data");
+        assert!(matches!(root.list_trash(), Err(ZeexError::Internal { .. })));
+        assert!(meta_b.is_file());
+        drop(restore_items_fault);
+
+        assert_eq!(root.list_trash()?, Vec::new());
+        assert!(!meta_b.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_items_dir_sync_during_permanent_delete_enforces_barrier_on_reconciliation()
+    -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+
+        let temp = TrashUnitTempDir::create("perm-delete-reconcile-barrier")?;
+        let root = StorageRoot::new(temp.path())?;
+
+        root.create_directory("sub")?;
+        let target = root.resolve_non_root("sub/perm_barrier.txt")?;
+        root.atomic_write_bytes(&target, b"perm-barrier-data")?;
+        let item = root.move_to_trash("sub/perm_barrier.txt", TrashReason::Deleted)?;
+        let meta_path = root
+            .internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&item.id));
+        let payload_path = root
+            .internal_trash_dir()
+            .join(TRASH_ITEMS_SUBDIR)
+            .join(item.id.as_str());
+
+        let expected_id = item.id.as_str().to_owned();
+        let sync_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == expected_id {
+                Some(io::Error::other("simulated items dir sync failure"))
+            } else {
+                None
+            }
+        });
+        assert!(matches!(
+            root.delete_trash_item_permanently(&item.id),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(!payload_path.exists());
+        assert!(meta_path.is_file());
+
+        assert!(matches!(root.list_trash(), Err(ZeexError::Internal { .. })));
+        assert!(meta_path.is_file());
+        assert!(matches!(
+            root.get_trash_item(&item.id),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(meta_path.is_file());
+        assert!(matches!(
+            root.delete_trash_item_permanently(&item.id),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(meta_path.is_file());
+        drop(sync_fault);
+
+        root.delete_trash_item_permanently(&item.id)?;
+        assert!(!meta_path.exists());
+        assert_eq!(root.list_trash()?, Vec::new());
         Ok(())
     }
 }

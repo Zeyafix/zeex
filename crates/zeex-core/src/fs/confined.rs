@@ -750,9 +750,10 @@ fn check_injected_remove_entry_fault(
 
 #[cfg(unix)]
 fn sync_dir_handle_os(dir: &Dir, reported_path: &str) -> Result<(), ZeexError> {
-    let cloned = clone_dir(dir, reported_path)?;
-    let std_file = cloned.into_std_file();
-    std_file
+    let syncable_dir = dir
+        .open(".")
+        .map_err(|error| map_io_error(reported_path, &error))?;
+    syncable_dir
         .sync_all()
         .map_err(|error| map_io_error(reported_path, &error))
 }
@@ -831,6 +832,13 @@ mod tests {
         let dir = open_root_dir(temp.path(), "root")?;
 
         sync_dir_handle(&dir, "root")?;
+        let sub_dir = ensure_regular_subdir(
+            &dir,
+            "nested",
+            "nested",
+            "nested path is not a regular directory",
+        )?;
+        sync_dir_handle(&sub_dir, "nested")?;
 
         let _fault = ScopedDirSyncFaultGuard::install(|reported_path| {
             if reported_path == "barrier" {

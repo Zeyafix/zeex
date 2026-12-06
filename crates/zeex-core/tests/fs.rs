@@ -1295,9 +1295,17 @@ fn cleanup_stale_staging_removes_leftover_stage_dirs_preserving_runtime_state_an
     let active_temp_file = temp_dir.join("atomic-999999-333-0.tmp");
     fs::write(&active_temp_file, b"in-flight-file")?;
 
+    let trash_lock_file = temp_dir.join(zeex_core::TRASH_LOCK_FILE_NAME);
+    fs::write(&trash_lock_file, b"")?;
+
+    let orphan_stage_lock = temp_dir.join("stage-999999-555-9.lock");
+    fs::write(&orphan_stage_lock, b"")?;
+
     let root = StorageRoot::new(&storage_dir)?;
     assert!(!temp_dir.join("stage-999999-111-0").exists());
     assert!(!temp_dir.join("stage-999999-222-1").exists());
+    assert!(!orphan_stage_lock.exists());
+    assert!(trash_lock_file.is_file());
     assert_eq!(fs::read(&runtime_state_path)?, runtime_state_bytes);
     assert_eq!(fs::read(&active_temp_file)?, b"in-flight-file");
     assert_eq!(
