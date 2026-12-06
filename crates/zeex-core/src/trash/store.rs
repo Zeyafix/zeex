@@ -15,7 +15,7 @@ use crate::fs::confined::{
     clone_dir, ensure_regular_subdir, inspect_regular_subdir, is_segment_path_same_or_descendant,
     is_symlink_or_reparse_point, open_confined_dir, open_confined_dir_owned,
     open_parent_for_segments, open_regular_file_read, open_regular_subdir, remove_entry_in_dir,
-    remove_regular_entry_in_dir, sync_dir_handle,
+    remove_regular_entry_in_dir, sync_confined_ancestor_dirs, sync_dir_handle,
 };
 use crate::fs::error::{is_cross_device_error, map_io_error};
 use crate::fs::metadata::kind_from_cap_metadata;
@@ -1043,6 +1043,78 @@ impl StorageRoot {
         Ok(())
     }
 
+    fn ensure_single_restore_parent_dir(
+        current_dir: &Dir,
+        segment: &str,
+        ancestor_path: &str,
+        reported_target: &str,
+    ) -> Result<(Dir, Option<CreatedParentDir>), ZeexError> {
+        let created = match current_dir.symlink_metadata(segment) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_target.to_owned(),
+                        reason: String::from("path escapes storage root through symlink or mount"),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(ZeexError::InvalidPath {
+                        path: reported_target.to_owned(),
+                        reason: String::from("parent path component is not a directory"),
+                    });
+                }
+                false
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match current_dir.create_dir(segment) {
+                    Ok(()) => true,
+                    Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
+                        false
+                    }
+                    Err(create_error) => return Err(map_io_error(reported_target, &create_error)),
+                }
+            }
+            Err(error) => return Err(map_io_error(reported_target, &error)),
+        };
+
+        let next_dir = match open_regular_subdir(
+            current_dir,
+            segment,
+            reported_target,
+            "parent path component is not a directory",
+        ) {
+            Ok(dir) => dir,
+            Err(open_error) => {
+                if created {
+                    let _ = current_dir.remove_dir(segment);
+                }
+                return Err(open_error);
+            }
+        };
+        if let Err(sync_error) = sync_dir_handle(current_dir, ancestor_path) {
+            if created {
+                let _ = current_dir.remove_dir(segment);
+            }
+            return Err(sync_error);
+        }
+        let created_entry = if created {
+            let cleanup_parent = match clone_dir(current_dir, reported_target) {
+                Ok(dir) => dir,
+                Err(clone_error) => {
+                    let _ = current_dir.remove_dir(segment);
+                    return Err(clone_error);
+                }
+            };
+            Some(CreatedParentDir {
+                parent_dir: cleanup_parent,
+                name: segment.to_owned(),
+            })
+        } else {
+            None
+        };
+        Ok((next_dir, created_entry))
+    }
+
     fn ensure_missing_parents_for_restore(
         &self,
         parent_segments: &[&str],
@@ -1050,81 +1122,29 @@ impl StorageRoot {
     ) -> Result<(Dir, Vec<CreatedParentDir>), ZeexError> {
         let mut current_dir = clone_dir(self.root_dir(), reported_target)?;
         let mut created_parents = Vec::new();
+        let mut ancestor_path = String::new();
 
         for segment in parent_segments {
-            match current_dir.symlink_metadata(segment) {
-                Ok(meta) => {
-                    if is_symlink_or_reparse_point(&meta) {
-                        cleanup_created_parents(&created_parents);
-                        return Err(ZeexError::InvalidPath {
-                            path: reported_target.to_owned(),
-                            reason: String::from(
-                                "path escapes storage root through symlink or mount",
-                            ),
-                        });
-                    }
-                    if !meta.is_dir() {
-                        cleanup_created_parents(&created_parents);
-                        return Err(ZeexError::InvalidPath {
-                            path: reported_target.to_owned(),
-                            reason: String::from("parent path component is not a directory"),
-                        });
-                    }
-                    current_dir = match open_regular_subdir(
-                        &current_dir,
-                        segment,
-                        reported_target,
-                        "parent path component is not a directory",
-                    ) {
-                        Ok(dir) => dir,
-                        Err(error) => {
-                            cleanup_created_parents(&created_parents);
-                            return Err(error);
-                        }
-                    };
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if let Err(create_error) = current_dir.create_dir(segment) {
-                        cleanup_created_parents(&created_parents);
-                        return Err(map_io_error(reported_target, &create_error));
-                    }
-                    if let Err(sync_error) = sync_dir_handle(&current_dir, reported_target) {
-                        let _ = current_dir.remove_dir(segment);
-                        cleanup_created_parents(&created_parents);
-                        return Err(sync_error);
-                    }
-                    let cleanup_parent = match clone_dir(&current_dir, reported_target) {
-                        Ok(dir) => dir,
-                        Err(clone_error) => {
-                            let _ = current_dir.remove_dir(segment);
-                            cleanup_created_parents(&created_parents);
-                            return Err(clone_error);
-                        }
-                    };
-                    let next_dir = match open_regular_subdir(
-                        &current_dir,
-                        segment,
-                        reported_target,
-                        "parent path component is not a directory",
-                    ) {
-                        Ok(dir) => dir,
-                        Err(open_error) => {
-                            let _ = current_dir.remove_dir(segment);
-                            cleanup_created_parents(&created_parents);
-                            return Err(open_error);
-                        }
-                    };
-                    created_parents.push(CreatedParentDir {
-                        parent_dir: cleanup_parent,
-                        name: (*segment).to_owned(),
-                    });
-                    current_dir = next_dir;
-                }
+            if !ancestor_path.is_empty() {
+                ancestor_path.push('/');
+            }
+            ancestor_path.push_str(segment);
+            let (next_dir, created_entry) = match Self::ensure_single_restore_parent_dir(
+                &current_dir,
+                segment,
+                &ancestor_path,
+                reported_target,
+            ) {
+                Ok(result) => result,
                 Err(error) => {
                     cleanup_created_parents(&created_parents);
-                    return Err(map_io_error(reported_target, &error));
+                    return Err(error);
                 }
+            };
+            if let Some(entry) = created_entry {
+                created_parents.push(entry);
             }
+            current_dir = next_dir;
         }
 
         Ok((current_dir, created_parents))
@@ -1413,6 +1433,9 @@ impl StorageRoot {
         meta_file_name: &str,
         to_target: &ConfinedEntryTarget<'_>,
     ) -> Result<(), ZeexError> {
+        if let Some((_, parent_segments)) = to_target.segments.split_last() {
+            sync_confined_ancestor_dirs(self.root_dir(), parent_segments, to_target.reported_path)?;
+        }
         let from_owned = TrashDirectories::item_segments(item_id);
         let from_target = ConfinedEntryTarget {
             parent_dir: &dirs.items_dir,
@@ -2761,6 +2784,173 @@ mod tests {
         root.delete_trash_item_permanently(&item.id)?;
         assert!(!meta_path.exists());
         assert_eq!(root.list_trash()?, Vec::new());
+        Ok(())
+    }
+
+    fn assert_service_dir_sync_retry_barrier(
+        label: &str,
+        fault_reported_path: &'static str,
+        precreate_temp_dir: bool,
+    ) -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = TrashUnitTempDir::create(label)?;
+        let root = StorageRoot::new(temp.path())?;
+        root.create_directory("docs")?;
+        let precious = root.resolve_non_root("docs/precious.txt")?;
+        if precreate_temp_dir {
+            root.atomic_write_bytes(&precious, b"must-survive-retry")?;
+            assert!(root.internal_temp_dir().is_dir());
+        } else {
+            fs::write(precious.resolved_path(), b"must-survive-retry")?;
+            assert!(!root.internal_temp_dir().exists());
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hook_attempts = Arc::clone(&attempts);
+        let sync_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == fault_reported_path {
+                hook_attempts.fetch_add(1, Ordering::SeqCst);
+                Some(io::Error::other(
+                    "simulated service dir parent sync failure",
+                ))
+            } else {
+                None
+            }
+        });
+
+        assert!(matches!(
+            root.move_to_trash("docs/precious.txt", TrashReason::Deleted),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert_eq!(fs::read(precious.resolved_path())?, b"must-survive-retry");
+        assert!(temp.path().join(fault_reported_path).is_dir());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            root.move_to_trash("docs/precious.txt", TrashReason::Deleted),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert_eq!(fs::read(precious.resolved_path())?, b"must-survive-retry");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let reopened_root = StorageRoot::new(temp.path())?;
+        assert!(matches!(
+            reopened_root.move_to_trash("docs/precious.txt", TrashReason::Deleted),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert_eq!(fs::read(precious.resolved_path())?, b"must-survive-retry");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        drop(sync_fault);
+        assert_eq!(reopened_root.list_trash()?, Vec::new());
+
+        let trashed = reopened_root.move_to_trash("docs/precious.txt", TrashReason::Deleted)?;
+        assert!(!precious.resolved_path().exists());
+        assert_eq!(reopened_root.list_trash()?, vec![trashed.clone()]);
+        let restored = reopened_root.restore_from_trash(&trashed.id, None)?;
+        assert!(matches!(restored, RestoreOutcome::Restored { .. }));
+        assert_eq!(fs::read(precious.resolved_path())?, b"must-survive-retry");
+        assert_eq!(reopened_root.list_trash()?, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn trash_service_dir_sync_failures_block_retries_and_restarts_until_barrier_succeeds()
+    -> TestResult {
+        assert_service_dir_sync_retry_barrier("retry-trash-root", INTERNAL_TRASH_DIR_NAME, true)?;
+        assert_service_dir_sync_retry_barrier("retry-trash-items", ".zeex-trash/items", true)?;
+        assert_service_dir_sync_retry_barrier("retry-trash-meta", ".zeex-trash/meta", true)?;
+        assert_service_dir_sync_retry_barrier("retry-temp-dir", INTERNAL_TEMP_DIR_NAME, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_parent_dir_sync_failure_blocks_retries_and_restarts_until_barrier_succeeds()
+    -> TestResult {
+        use crate::fs::confined::ScopedDirSyncFaultGuard;
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = TrashUnitTempDir::create("retry-restore-parent-sync")?;
+        let root = StorageRoot::new(temp.path())?;
+
+        root.create_directory("restored_parent")?;
+        root.create_directory("restored_parent/nested")?;
+        let doc = root.resolve_non_root("restored_parent/nested/doc.txt")?;
+        root.atomic_write_bytes(&doc, b"restore-parent-barrier")?;
+        let item = root.move_to_trash("restored_parent/nested/doc.txt", TrashReason::Deleted)?;
+
+        fs::remove_dir_all(temp.path().join("restored_parent"))?;
+        fs::create_dir(temp.path().join("restored_parent"))?;
+
+        let partial_attempts = Arc::new(AtomicUsize::new(0));
+        let hook_partial = Arc::clone(&partial_attempts);
+        let partial_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == "restored_parent" {
+                hook_partial.fetch_add(1, Ordering::SeqCst);
+                Some(io::Error::other("simulated restore parent sync failure"))
+            } else {
+                None
+            }
+        });
+
+        assert!(matches!(
+            root.restore_from_trash(&item.id, None),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(!temp.path().join("restored_parent/nested").exists());
+        assert_eq!(partial_attempts.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            root.restore_from_trash(&item.id, None),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert_eq!(partial_attempts.load(Ordering::SeqCst), 2);
+
+        let reopened_root = StorageRoot::new(temp.path())?;
+        assert!(matches!(
+            reopened_root.restore_from_trash(&item.id, None),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert_eq!(partial_attempts.load(Ordering::SeqCst), 3);
+        drop(partial_fault);
+        assert_eq!(reopened_root.list_trash()?, vec![item.clone()]);
+
+        fs::create_dir(temp.path().join("restored_parent/nested"))?;
+        let existing_attempts = Arc::new(AtomicUsize::new(0));
+        let hook_existing = Arc::clone(&existing_attempts);
+        let existing_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == "restored_parent/nested" {
+                hook_existing.fetch_add(1, Ordering::SeqCst);
+                Some(io::Error::other("simulated existing ancestor sync failure"))
+            } else {
+                None
+            }
+        });
+
+        assert!(matches!(
+            reopened_root.restore_from_trash(&item.id, None),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(!doc.resolved_path().exists());
+        assert_eq!(existing_attempts.load(Ordering::SeqCst), 1);
+
+        let reopened_again = StorageRoot::new(temp.path())?;
+        assert!(matches!(
+            reopened_again.restore_from_trash(&item.id, None),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(!doc.resolved_path().exists());
+        assert_eq!(existing_attempts.load(Ordering::SeqCst), 2);
+        drop(existing_fault);
+
+        assert!(matches!(
+            reopened_again.restore_from_trash(&item.id, None)?,
+            RestoreOutcome::Restored { .. }
+        ));
+        assert_eq!(fs::read(doc.resolved_path())?, b"restore-parent-barrier");
+        assert_eq!(reopened_again.list_trash()?, Vec::new());
         Ok(())
     }
 }

@@ -224,16 +224,43 @@ pub(crate) fn ensure_regular_subdir(
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => match parent.create_dir(segment) {
-            Ok(()) => {
-                sync_dir_handle(parent, reported_path)?;
-            }
+            Ok(()) => {}
             Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(create_error) => return Err(map_io_error(reported_path, &create_error)),
         },
         Err(error) => return Err(map_io_error(reported_path, &error)),
     }
 
-    open_regular_subdir(parent, segment, reported_path, invalid_reason)
+    let dir = open_regular_subdir(parent, segment, reported_path, invalid_reason)?;
+    sync_dir_handle(parent, reported_path)?;
+    Ok(dir)
+}
+
+pub(crate) fn sync_confined_ancestor_dirs(
+    root: &Dir,
+    segments: &[String],
+    reported_path: &str,
+) -> Result<(), ZeexError> {
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let mut current = clone_dir(root, reported_path)?;
+    let mut ancestor_path = String::new();
+    for segment in segments {
+        if !ancestor_path.is_empty() {
+            ancestor_path.push('/');
+        }
+        ancestor_path.push_str(segment);
+        let next = open_regular_subdir(
+            &current,
+            segment,
+            &ancestor_path,
+            "parent path component is not a directory",
+        )?;
+        sync_dir_handle(&current, &ancestor_path)?;
+        current = next;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -852,6 +879,62 @@ mod tests {
             Err(ZeexError::Internal { .. })
         ));
         sync_dir_handle(&dir, "other")?;
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_regular_subdir_retries_parent_sync_barrier_when_directory_already_exists()
+    -> TestResult {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = ConfinedUnitTempDir::create("ensure-subdir-retry-sync")?;
+        let dir = open_root_dir(temp.path(), "root")?;
+
+        let sync_attempts = Arc::new(AtomicUsize::new(0));
+        let hook_attempts = Arc::clone(&sync_attempts);
+        let fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
+            if reported_path == "service" {
+                hook_attempts.fetch_add(1, Ordering::SeqCst);
+                Some(io::Error::other("simulated parent dir sync failure"))
+            } else {
+                None
+            }
+        });
+
+        assert!(matches!(
+            ensure_regular_subdir(&dir, "service", "service", "service is not a directory"),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert!(temp.path().join("service").is_dir());
+        assert_eq!(sync_attempts.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            ensure_regular_subdir(&dir, "service", "service", "service is not a directory"),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert_eq!(sync_attempts.load(Ordering::SeqCst), 2);
+
+        let reopened_root = open_root_dir(temp.path(), "root")?;
+        assert!(matches!(
+            ensure_regular_subdir(
+                &reopened_root,
+                "service",
+                "service",
+                "service is not a directory",
+            ),
+            Err(ZeexError::Internal { .. })
+        ));
+        assert_eq!(sync_attempts.load(Ordering::SeqCst), 3);
+
+        drop(fault);
+        let ensured = ensure_regular_subdir(
+            &reopened_root,
+            "service",
+            "service",
+            "service is not a directory",
+        )?;
+        sync_dir_handle(&ensured, "service")?;
         Ok(())
     }
 }
