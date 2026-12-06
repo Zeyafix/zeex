@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::response::Response;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -144,7 +144,7 @@ pub(crate) fn budgeted_json_envelope_response<T: Serialize>(
         };
         acquired
     };
-    let budgeted_body = BudgetedBody::new(Bytes::from(serialized), permit);
+    let budgeted_body = BudgetedBody::new(serialized, permit);
     let mut response = Response::new(Body::new(budgeted_body));
     *response.status_mut() = status;
     response

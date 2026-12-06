@@ -34,7 +34,7 @@ use crate::transport::{
     TransportTransition, validate_bind_host,
 };
 
-pub use budget::{MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
+pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
 pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
 pub use router::{
     ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,

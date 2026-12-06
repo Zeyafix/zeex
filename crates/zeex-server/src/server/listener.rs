@@ -20,6 +20,7 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use zeex_core::TransportSecurityMode;
 
+use crate::server::budget::HTTP1_MAX_BUF_BYTES;
 use crate::server::guard::{ConnectionContext, json_error_response, validate_request_perimeter};
 use crate::transport::PerimeterPolicy;
 
@@ -308,6 +309,12 @@ async fn serve_connection(
     }
 }
 
+pub(crate) fn build_http1_server() -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(true).max_buf_size(HTTP1_MAX_BUF_BYTES);
+    builder
+}
+
 async fn serve_http1_stream<S>(
     stream: S,
     peer_addr: SocketAddr,
@@ -356,8 +363,7 @@ async fn serve_http1_stream<S>(
         }
     });
 
-    let connection = http1::Builder::new()
-        .keep_alive(true)
+    let connection = build_http1_server()
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
     tokio::pin!(connection);
