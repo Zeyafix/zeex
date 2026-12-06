@@ -7,11 +7,15 @@ use crate::fs::StorageRoot;
 use crate::runtime::{CoreRuntime, collect_parent_directories, count_as_u64};
 use crate::session::{FsChangeKind, ValidatedSessionManagerState};
 use crate::text::{
-    DEFAULT_MAX_EDITABLE_TEXT_BYTES, DEFAULT_TEXT_WINDOW_BYTES, MAX_TEXT_WINDOW_BYTES,
-    OpenedTextDocument, PersistedTextEditorBuffer, TextDocumentSaveMode, TextEditorBuffer,
-    TextError, TextOpenOptions, TextOpenOutcome, check_control_byte_ratio, check_no_nul_bytes,
-    open_text_document_with_options, read_text_window, save_text_document,
+    DEFAULT_MAX_EDITABLE_TEXT_BYTES, DEFAULT_TEXT_WINDOW_BYTES, MAX_EDITABLE_TEXT_BYTES_LIMIT,
+    MAX_TEXT_WINDOW_BYTES, OpenedTextDocument, PersistedTextEditorBuffer, TextDocumentSaveMode,
+    TextEditorBuffer, TextError, TextOpenOptions, TextOpenOutcome, check_control_byte_ratio,
+    check_no_nul_bytes, normalize_line_endings_to_lf, open_text_document_with_options,
+    read_text_window, save_text_document,
 };
+
+pub const MAX_OPEN_TEXT_MEMORY_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_OPEN_TEXT_DOCUMENTS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub(crate) struct OpenTextDocumentEntry {
@@ -55,6 +59,16 @@ pub(crate) fn validate_open_text_documents(
 ) -> Result<(BTreeMap<String, OpenTextDocumentEntry>, u64), ZeexError> {
     let mut max_sequence = initial_sequence;
     let mut validated = BTreeMap::new();
+    let mut total_memory_bytes: usize = 0;
+
+    if raw_documents.len() > MAX_OPEN_TEXT_DOCUMENTS {
+        return Err(ZeexError::Internal {
+            detail: format!(
+                "persisted open text documents ({}) exceed maximum allowed count of {MAX_OPEN_TEXT_DOCUMENTS}",
+                raw_documents.len()
+            ),
+        });
+    }
 
     for (document_id, persisted) in raw_documents {
         if document_id.trim().is_empty() {
@@ -76,6 +90,14 @@ pub(crate) fn validate_open_text_documents(
         }
 
         let buffer = TextEditorBuffer::from_persisted(root, persisted.buffer)?;
+        total_memory_bytes = total_memory_bytes.saturating_add(buffer.memory_bytes());
+        if total_memory_bytes > MAX_OPEN_TEXT_MEMORY_BYTES {
+            return Err(ZeexError::Internal {
+                detail: format!(
+                    "persisted open text documents exceed maximum memory budget of {MAX_OPEN_TEXT_MEMORY_BYTES} bytes"
+                ),
+            });
+        }
         validated.insert(
             document_id,
             OpenTextDocumentEntry {
@@ -100,9 +122,37 @@ fn map_text_error(error: TextError) -> ZeexError {
         TextError::InvalidWindowRequest { path, reason } => {
             ZeexError::InvalidTextWindow { path, reason }
         }
+        TextError::LimitExceeded {
+            path,
+            limit_bytes,
+            reason,
+        } => ZeexError::ResourceLimitExceeded {
+            resource: path,
+            limit_bytes: count_as_u64(limit_bytes),
+            reason,
+        },
         TextError::RevisionConflict { path, .. } => ZeexError::Internal {
             detail: format!("unexpected revision conflict for {path}"),
         },
+    }
+}
+
+fn resolve_max_editable_bytes(requested: Option<u64>) -> Result<usize, ZeexError> {
+    match requested {
+        None => Ok(DEFAULT_MAX_EDITABLE_TEXT_BYTES),
+        Some(value) => {
+            let hard_limit = count_as_u64(MAX_EDITABLE_TEXT_BYTES_LIMIT);
+            if value > hard_limit {
+                return Err(ZeexError::ResourceLimitExceeded {
+                    resource: String::from("maxEditableBytes"),
+                    limit_bytes: hard_limit,
+                    reason: format!(
+                        "max_editable_bytes ({value}) exceeds maximum allowed size of {MAX_EDITABLE_TEXT_BYTES_LIMIT} bytes"
+                    ),
+                });
+            }
+            Ok(usize::try_from(value).unwrap_or(MAX_EDITABLE_TEXT_BYTES_LIMIT))
+        }
     }
 }
 
@@ -117,9 +167,18 @@ fn resolve_window_bytes(
             path: path.to_owned(),
             reason: format!("{field_name} must be greater than zero"),
         }),
-        Some(value) => Ok(usize::try_from(value)
-            .unwrap_or(MAX_TEXT_WINDOW_BYTES)
-            .min(MAX_TEXT_WINDOW_BYTES)),
+        Some(value) => {
+            let hard_limit = count_as_u64(MAX_TEXT_WINDOW_BYTES);
+            if value > hard_limit {
+                return Err(ZeexError::InvalidTextWindow {
+                    path: path.to_owned(),
+                    reason: format!(
+                        "{field_name} ({value}) exceeds maximum allowed window size of {MAX_TEXT_WINDOW_BYTES} bytes"
+                    ),
+                });
+            }
+            Ok(usize::try_from(value).unwrap_or(MAX_TEXT_WINDOW_BYTES))
+        }
     }
 }
 
@@ -243,6 +302,15 @@ impl CoreRuntime {
             })
     }
 
+    pub(super) fn open_text_memory_bytes_excluding(&self, excluded_document_id: &str) -> usize {
+        self.open_text_documents
+            .iter()
+            .filter(|(id, _)| id.as_str() != excluded_document_id)
+            .fold(0_usize, |acc, (_, entry)| {
+                acc.saturating_add(entry.buffer.memory_bytes())
+            })
+    }
+
     pub(super) fn handle_open_text_document(
         &mut self,
         session_id: SessionId,
@@ -252,17 +320,37 @@ impl CoreRuntime {
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
         let effective_window_bytes = resolve_window_bytes(path, window_bytes, "window_bytes")?;
+        let effective_max_editable_bytes = resolve_max_editable_bytes(max_editable_bytes)?;
         let options = TextOpenOptions {
-            max_editable_bytes: max_editable_bytes
-                .map_or(DEFAULT_MAX_EDITABLE_TEXT_BYTES, |limit| {
-                    usize::try_from(limit).unwrap_or(usize::MAX)
-                }),
+            max_editable_bytes: effective_max_editable_bytes,
         };
 
         let outcome = match open_text_document_with_options(self.sessions.root(), path, options)
             .map_err(map_text_error)?
         {
             TextOpenOutcome::Editable(document) => {
+                if self.open_text_documents.len() >= MAX_OPEN_TEXT_DOCUMENTS {
+                    return Err(ZeexError::ResourceLimitExceeded {
+                        resource: String::from("openTextDocuments"),
+                        limit_bytes: count_as_u64(MAX_OPEN_TEXT_MEMORY_BYTES),
+                        reason: format!(
+                            "maximum open text document count ({MAX_OPEN_TEXT_DOCUMENTS}) reached; close an open document first"
+                        ),
+                    });
+                }
+                let projected_memory = self
+                    .open_text_memory_bytes()
+                    .saturating_add(document.content.len());
+                if projected_memory > MAX_OPEN_TEXT_MEMORY_BYTES {
+                    return Err(ZeexError::ResourceLimitExceeded {
+                        resource: String::from("openTextDocuments"),
+                        limit_bytes: count_as_u64(MAX_OPEN_TEXT_MEMORY_BYTES),
+                        reason: format!(
+                            "opening {} would use {projected_memory} bytes, exceeding the open text document memory budget of {MAX_OPEN_TEXT_MEMORY_BYTES} bytes; close an open document first",
+                            document.relative_path
+                        ),
+                    });
+                }
                 let buffer = TextEditorBuffer::from_document(document);
                 let snapshot = buffer.snapshot();
                 let document_id = self.allocate_text_document_id();
@@ -325,11 +413,34 @@ impl CoreRuntime {
         content: &str,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
+        if content.len() > MAX_EDITABLE_TEXT_BYTES_LIMIT {
+            return Err(ZeexError::ResourceLimitExceeded {
+                resource: String::from("textContent"),
+                limit_bytes: count_as_u64(MAX_EDITABLE_TEXT_BYTES_LIMIT),
+                reason: format!(
+                    "text content ({} bytes) exceeds maximum editable size of {MAX_EDITABLE_TEXT_BYTES_LIMIT} bytes",
+                    content.len()
+                ),
+            });
+        }
+        let other_docs_bytes = self.open_text_memory_bytes_excluding(&document_id);
         let entry = self.owned_text_document_mut(&session_id, &document_id)?;
         let reported_path = entry.buffer.relative_path().to_owned();
         check_no_nul_bytes(&reported_path, content.as_bytes()).map_err(map_text_error)?;
         check_control_byte_ratio(&reported_path, content.as_bytes()).map_err(map_text_error)?;
-        let _ = entry.buffer.apply_edit(content);
+        let normalized = normalize_line_endings_to_lf(content);
+        let available_budget = MAX_OPEN_TEXT_MEMORY_BYTES.saturating_sub(other_docs_bytes);
+        if normalized.len() > available_budget {
+            return Err(ZeexError::ResourceLimitExceeded {
+                resource: String::from("openTextDocuments"),
+                limit_bytes: count_as_u64(MAX_OPEN_TEXT_MEMORY_BYTES),
+                reason: format!(
+                    "updating {reported_path} would exceed the open text document memory budget of {MAX_OPEN_TEXT_MEMORY_BYTES} bytes; close an open document first"
+                ),
+            });
+        }
+        let _ = entry.buffer.apply_edit(&normalized);
+        entry.buffer.trim_history_to_total_budget(available_budget);
         let snapshot = entry.buffer.snapshot();
         Ok(CoreEvent::TextDocumentUpdated {
             session_id,

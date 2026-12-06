@@ -25,7 +25,7 @@ use crate::trash::{
 
 pub const LOCAL_RUNTIME_STATE_FILE_NAME: &str = "local-runtime-state.json";
 const RUNTIME_STATE_SCHEMA_VERSION: u32 = 1;
-const MAX_RUNTIME_STATE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_RUNTIME_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const LOCAL_RUNTIME_STATE_REPORTED_PATH: &str = ".zeex-temp/local-runtime-state.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +376,16 @@ impl CoreRuntime {
         let encoded = serde_json::to_vec_pretty(&state).map_err(|error| ZeexError::Internal {
             detail: format!("failed to serialize persisted runtime state: {error}"),
         })?;
+        if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > MAX_RUNTIME_STATE_BYTES {
+            return Err(ZeexError::ResourceLimitExceeded {
+                resource: String::from("persistedRuntimeState"),
+                limit_bytes: MAX_RUNTIME_STATE_BYTES,
+                reason: format!(
+                    "persisted runtime state size ({} bytes) exceeds maximum allowed size of {MAX_RUNTIME_STATE_BYTES} bytes; close open text documents first",
+                    encoded.len()
+                ),
+            });
+        }
         write_persisted_state_bytes(self.root(), &encoded)
     }
 

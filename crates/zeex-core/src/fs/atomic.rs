@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::File as StdFile;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::{Dir, File as CapFile, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
@@ -15,13 +17,30 @@ use crate::fs::confined::{
 };
 use crate::fs::error::map_io_error;
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
-use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
+use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, TEXT_SAVE_LOCK_FILE_NAME};
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static STAGE_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_STAGING_DIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static TEXT_SAVE_MUTEXES: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
 pub(crate) const STAGING_DIR_PREFIX: &str = "stage-";
+const TEXT_SAVE_LOCK_REPORTED_PATH: &str = ".zeex-temp/text-save.lock";
+
+fn text_save_mutex_for_root(root_path: &Path) -> Arc<Mutex<()>> {
+    let table = TEXT_SAVE_MUTEXES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match table.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(root_path).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    guard.insert(root_path.to_path_buf(), Arc::downgrade(&created));
+    created
+}
 
 fn active_staging_dirs() -> &'static Mutex<HashSet<String>> {
     ACTIVE_STAGING_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -559,5 +578,61 @@ impl StorageRoot {
             INTERNAL_TEMP_DIR_NAME,
             "internal temp path is not a regular directory",
         )
+    }
+
+    fn open_and_lock_text_save_file(&self) -> Result<StdFile, ZeexError> {
+        let temp_dir = self.ensure_internal_temp_dir_handle()?;
+        match temp_dir.symlink_metadata(TEXT_SAVE_LOCK_FILE_NAME) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                    return Err(ZeexError::InvalidPath {
+                        path: TEXT_SAVE_LOCK_REPORTED_PATH.to_owned(),
+                        reason: String::from("internal text save lock path is not a regular file"),
+                    });
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error)),
+        }
+
+        let mut options = CapOpenOptions::new();
+        options.read(true).write(true).create(true);
+        let cap_file = temp_dir
+            .open_with(TEXT_SAVE_LOCK_FILE_NAME, &options)
+            .map_err(|error| map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error))?;
+        let opened_meta = cap_file
+            .metadata()
+            .map_err(|error| map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error))?;
+        if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.is_file() {
+            return Err(ZeexError::InvalidPath {
+                path: TEXT_SAVE_LOCK_REPORTED_PATH.to_owned(),
+                reason: String::from("internal text save lock path is not a regular file"),
+            });
+        }
+
+        let std_file = cap_file.into_std();
+        std_file
+            .lock()
+            .map_err(|error| map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error))?;
+        Ok(std_file)
+    }
+
+    pub(crate) fn with_text_save_lock<T, E>(
+        &self,
+        operation: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<ZeexError>,
+    {
+        let root_mutex = text_save_mutex_for_root(self.root_path());
+        let _in_process_guard = match root_mutex.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let lock_file = self.open_and_lock_text_save_file()?;
+        let result = operation();
+        let _ = lock_file.unlock();
+        drop(lock_file);
+        result
     }
 }

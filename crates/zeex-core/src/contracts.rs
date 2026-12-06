@@ -273,6 +273,15 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     InvalidTextWindow { path: String, reason: String },
 
+    #[error("resource limit exceeded for {resource}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    ResourceLimitExceeded {
+        resource: String,
+        #[ts(type = "number")]
+        limit_bytes: u64,
+        reason: String,
+    },
+
     #[error("transport security violation for {mode:?}: {reason}")]
     #[serde(rename_all = "camelCase")]
     TransportSecurityViolation {
@@ -468,6 +477,42 @@ pub enum CoreCommand {
     ResetPcAccessTransport {
         session_id: SessionId,
     },
+}
+
+impl CoreCommand {
+    #[must_use]
+    pub const fn session_id(&self) -> Option<&SessionId> {
+        match self {
+            Self::GetContractVersion => None,
+            Self::OpenTab { session_id, .. }
+            | Self::CloseTab { session_id, .. }
+            | Self::ListDirectory { session_id, .. }
+            | Self::CreateFile { session_id, .. }
+            | Self::CreateDirectory { session_id, .. }
+            | Self::RenameEntry { session_id, .. }
+            | Self::SetClipboard { session_id, .. }
+            | Self::ClearClipboard { session_id }
+            | Self::CopyEntries { session_id, .. }
+            | Self::MoveEntries { session_id, .. }
+            | Self::PasteClipboard { session_id, .. }
+            | Self::MoveToTrash { session_id, .. }
+            | Self::ListTrash { session_id }
+            | Self::RestoreFromTrash { session_id, .. }
+            | Self::DeleteTrashItemPermanently { session_id, .. }
+            | Self::EmptyTrash { session_id }
+            | Self::ResolveConflict { session_id, .. }
+            | Self::CancelConflict { session_id, .. }
+            | Self::OpenTextDocument { session_id, .. }
+            | Self::ReadTextWindow { session_id, .. }
+            | Self::UpdateTextDocument { session_id, .. }
+            | Self::UndoTextDocument { session_id, .. }
+            | Self::RedoTextDocument { session_id, .. }
+            | Self::SaveTextDocument { session_id, .. }
+            | Self::CloseTextDocument { session_id, .. }
+            | Self::UpdatePcAccessTransport { session_id, .. }
+            | Self::ResetPcAccessTransport { session_id } => Some(session_id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]

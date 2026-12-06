@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
@@ -17,6 +17,8 @@ use crate::server::guard::{
     json_error_response,
 };
 
+pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) coordinator: Arc<RwLock<PcAccessCoordinator>>,
@@ -27,7 +29,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(handle_health))
         .route("/api/session/status", get(handle_session_status))
-        .route("/api/commands", post(handle_commands))
+        .route(
+            "/api/commands",
+            post(handle_commands).layer(DefaultBodyLimit::max(MAX_COMMANDS_BODY_BYTES)),
+        )
         .fallback(handle_not_found)
         .with_state(state)
 }
@@ -88,9 +93,18 @@ async fn handle_commands(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = authenticate_request(&state, &headers, context).await {
-        return *response;
-    }
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized_session",
+            String::from("missing or malformed Bearer authorization header"),
+        );
+    };
+
+    let session = match authenticate_request(&state, &headers, context).await {
+        Ok(session) => session,
+        Err(response) => return *response,
+    };
 
     let command: CoreCommand = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -103,7 +117,43 @@ async fn handle_commands(
         }
     };
 
+    if let Some(command_session_id) = command.session_id()
+        && *command_session_id != session.session_id
+    {
+        return json_envelope_response(
+            StatusCode::FORBIDDEN,
+            ZeexError::PermissionDenied {
+                path: command_session_id.as_str().to_owned(),
+            },
+        );
+    }
+
     let result = {
+        let coordinator = state.coordinator.read().await;
+        let verified = match coordinator.authenticate_for_transport(
+            token,
+            context.transport_mode,
+            current_unix_secs(),
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                return json_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized_session",
+                    error.to_string(),
+                );
+            }
+        };
+        if let Some(command_session_id) = command.session_id()
+            && *command_session_id != verified.session_id
+        {
+            return json_envelope_response(
+                StatusCode::FORBIDDEN,
+                ZeexError::PermissionDenied {
+                    path: command_session_id.as_str().to_owned(),
+                },
+            );
+        }
         let mut runtime = state.runtime.write().await;
         dispatch_runtime_command(&mut runtime, command)
     };
@@ -134,6 +184,7 @@ const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
         ZeexError::UnsupportedTextExtension { .. }
         | ZeexError::BinaryTextFile { .. }
         | ZeexError::InvalidTextEncoding { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        ZeexError::ResourceLimitExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         ZeexError::NotFound { .. } => StatusCode::NOT_FOUND,
         ZeexError::AlreadyExists { .. } | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
         ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {

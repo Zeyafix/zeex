@@ -3862,6 +3862,18 @@ sealed class ZeexException: kotlin.Exception() {
             get() = "path=${ `path` }, reason=${ `reason` }"
     }
 
+    class ResourceLimitExceeded(
+
+        val `resource`: kotlin.String,
+
+        val `limitBytes`: kotlin.ULong,
+
+        val `reason`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "resource=${ `resource` }, limitBytes=${ `limitBytes` }, reason=${ `reason` }"
+    }
+
     class TransportSecurityViolation(
 
         val `mode`: TransportSecurityMode,
@@ -3929,11 +3941,16 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            12 -> ZeexException.TransportSecurityViolation(
+            12 -> ZeexException.ResourceLimitExceeded(
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                )
+            13 -> ZeexException.TransportSecurityViolation(
                 FfiConverterTypeTransportSecurityMode.read(buf),
                 FfiConverterString.read(buf),
                 )
-            13 -> ZeexException.Internal(
+            14 -> ZeexException.Internal(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -4001,6 +4018,13 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
 
                 4UL
                 + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is ZeexException.ResourceLimitExceeded -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`resource`)
+                + FfiConverterULong.allocationSize(value.`limitBytes`)
                 + FfiConverterString.allocationSize(value.`reason`)
             )
             is ZeexException.TransportSecurityViolation -> (
@@ -4080,14 +4104,21 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is ZeexException.TransportSecurityViolation -> {
+            is ZeexException.ResourceLimitExceeded -> {
                 buf.putInt(12)
+                FfiConverterString.write(value.`resource`, buf)
+                FfiConverterULong.write(value.`limitBytes`, buf)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is ZeexException.TransportSecurityViolation -> {
+                buf.putInt(13)
                 FfiConverterTypeTransportSecurityMode.write(value.`mode`, buf)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
             is ZeexException.Internal -> {
-                buf.putInt(13)
+                buf.putInt(14)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }

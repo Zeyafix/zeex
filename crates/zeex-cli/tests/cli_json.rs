@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand,
-    INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME, SessionId, TabId, UTF8_BOM,
+    DEFAULT_MAX_EDITABLE_TEXT_BYTES, INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME,
+    MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_RUNTIME_STATE_BYTES, MAX_TEXT_WINDOW_BYTES, SessionId,
+    TabId, UTF8_BOM,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1082,5 +1084,125 @@ fn cli_text_rejects_binary_files_and_paginates_oversized_windows() -> TestResult
     }
 
     assert_eq!(reconstructed, large_text.replace("\r\n", "\n"));
+    Ok(())
+}
+
+fn assert_cli_rejects_excessive_text_limits(root_arg: &str) -> TestResult {
+    let huge_editable_arg = MAX_EDITABLE_TEXT_BYTES_LIMIT.saturating_add(1).to_string();
+    let huge_editable_err = run_cli_json_err(&[
+        "--json",
+        "text-open",
+        "--root",
+        root_arg,
+        "--path",
+        "big-0.txt",
+        "--max-editable-bytes",
+        &huge_editable_arg,
+    ])?;
+    assert_eq!(
+        data_str(&huge_editable_err, "code"),
+        Some("resource_limit_exceeded")
+    );
+
+    let huge_window_arg = MAX_TEXT_WINDOW_BYTES.saturating_add(1).to_string();
+    let huge_window_err = run_cli_json_err(&[
+        "--json",
+        "text-window",
+        "--root",
+        root_arg,
+        "--path",
+        "big-0.txt",
+        "--max-bytes",
+        &huge_window_arg,
+    ])?;
+    assert_eq!(
+        data_str(&huge_window_err, "code"),
+        Some("invalid_text_window")
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_text_memory_budget_prevents_persisted_state_lockout_and_allows_reversible_close()
+-> TestResult {
+    let temp = TempTestDir::create("text-budget-recovery")?;
+    let two_mib = "x".repeat(DEFAULT_MAX_EDITABLE_TEXT_BYTES);
+    for index in 0_usize..4 {
+        fs::write(temp.path().join(format!("big-{index}.txt")), &two_mib)?;
+    }
+    let root_arg = temp.path().to_string_lossy().into_owned();
+
+    assert_cli_rejects_excessive_text_limits(&root_arg)?;
+
+    let mut opened_ids = Vec::new();
+    for index in 0_usize..3 {
+        let path_arg = format!("big-{index}.txt");
+        let opened = run_cli_json_ok(&[
+            "--json",
+            "text-open",
+            "--root",
+            &root_arg,
+            "--session-id",
+            "cli-budget",
+            "--path",
+            &path_arg,
+        ])?;
+        let doc_id = opened
+            .get("data")
+            .and_then(|value| value.get("outcome"))
+            .and_then(|value| value.get("documentId"))
+            .and_then(Value::as_str)
+            .ok_or("missing documentId from text-open")?
+            .to_owned();
+        opened_ids.push(doc_id);
+    }
+
+    let fourth_err = run_cli_json_err(&[
+        "--json",
+        "text-open",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-budget",
+        "--path",
+        "big-3.txt",
+    ])?;
+    assert_eq!(
+        data_str(&fourth_err, "code"),
+        Some("resource_limit_exceeded")
+    );
+
+    let state_file = temp
+        .path()
+        .join(INTERNAL_TEMP_DIR_NAME)
+        .join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    assert!(fs::metadata(&state_file)?.len() <= MAX_RUNTIME_STATE_BYTES);
+
+    let first_id = opened_ids
+        .first()
+        .ok_or("missing first opened document id")?;
+    let closed = run_cli_json_ok(&[
+        "--json",
+        "text-close",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-budget",
+        "--document-id",
+        first_id,
+    ])?;
+    assert_eq!(data_str(&closed, "type"), Some("text_document_closed"));
+
+    let fourth_ok = run_cli_json_ok(&[
+        "--json",
+        "text-open",
+        "--root",
+        &root_arg,
+        "--session-id",
+        "cli-budget",
+        "--path",
+        "big-3.txt",
+    ])?;
+    assert_eq!(data_str(&fourth_ok, "type"), Some("text_document_opened"));
     Ok(())
 }

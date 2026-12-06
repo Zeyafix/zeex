@@ -6,7 +6,9 @@ use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::StorageRoot;
-use crate::text::document::{TextDocument, TextSaveMode, TextSaveRequest};
+use crate::text::document::{
+    MAX_EDITABLE_TEXT_BYTES_LIMIT, TextDocument, TextSaveMode, TextSaveRequest,
+};
 use crate::text::error::TextError;
 use crate::text::format::{
     LineEndingStyle, check_control_byte_ratio, check_no_nul_bytes, is_txt_file_name,
@@ -15,7 +17,7 @@ use crate::text::format::{
 use crate::text::revision::TextRevision;
 
 pub const MAX_UNDO_HISTORY: usize = 64;
-pub const DEFAULT_MAX_UNDO_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_UNDO_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,6 +188,27 @@ impl TextEditorBuffer {
     #[must_use]
     pub const fn history_bytes(&self) -> usize {
         self.history_bytes
+    }
+
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.content.len().saturating_add(self.history_bytes)
+    }
+
+    pub(crate) fn trim_history_to_total_budget(&mut self, max_total_bytes: usize) {
+        let allowed_history = max_total_bytes.saturating_sub(self.content.len());
+        while self.history_bytes > allowed_history {
+            let removed = self
+                .undo_stack
+                .pop_front()
+                .or_else(|| self.redo_stack.pop_front());
+            if let Some(entry) = removed {
+                self.history_bytes = self.history_bytes.saturating_sub(entry.content.len());
+            } else {
+                self.history_bytes = 0;
+                break;
+            }
+        }
     }
 
     #[must_use]
@@ -388,6 +411,13 @@ impl TextEditorBuffer {
             });
         }
 
+        let clamped_limits = TextBufferLimits {
+            max_history_entries: persisted.limits.max_history_entries.min(MAX_UNDO_HISTORY),
+            max_history_bytes: persisted
+                .limits
+                .max_history_bytes
+                .min(DEFAULT_MAX_UNDO_MEMORY_BYTES),
+        };
         let mut buffer = Self {
             relative_path: normalized_path,
             content: normalized_content,
@@ -397,7 +427,7 @@ impl TextEditorBuffer {
             version_id: persisted.version_id,
             next_version_id: persisted.next_version_id,
             saved_version_id: persisted.saved_version_id,
-            limits: persisted.limits,
+            limits: clamped_limits,
             undo_stack,
             redo_stack,
             history_bytes,
@@ -468,6 +498,13 @@ impl TextEditorBuffer {
 }
 
 fn validate_persisted_text_content(path: &str, content: &str) -> Result<(), ZeexError> {
+    if content.len() > MAX_EDITABLE_TEXT_BYTES_LIMIT {
+        return Err(ZeexError::Internal {
+            detail: format!(
+                "persisted text document {path} exceeds maximum editable size of {MAX_EDITABLE_TEXT_BYTES_LIMIT} bytes"
+            ),
+        });
+    }
     check_no_nul_bytes(path, content.as_bytes())
         .and_then(|()| check_control_byte_ratio(path, content.as_bytes()))
         .map_err(|error| match error {

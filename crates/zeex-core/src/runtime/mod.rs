@@ -2,7 +2,8 @@ mod pending;
 mod persistence;
 mod text;
 
-pub use persistence::LOCAL_RUNTIME_STATE_FILE_NAME;
+pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
+pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -78,6 +79,15 @@ impl CoreRuntime {
     #[must_use]
     pub fn open_text_document_count(&self) -> usize {
         self.open_text_documents.len()
+    }
+
+    #[must_use]
+    pub fn open_text_memory_bytes(&self) -> usize {
+        self.open_text_documents
+            .values()
+            .fold(0_usize, |acc, entry| {
+                acc.saturating_add(entry.buffer.memory_bytes())
+            })
     }
 
     pub fn close_session(&mut self, session_id: &SessionId) -> Result<(), ZeexError> {

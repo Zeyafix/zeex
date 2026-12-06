@@ -5,14 +5,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::{
     ClientKind, ClipboardMode, ConflictActualState, ConflictOperation, ConflictPolicy,
-    ConflictResolution, CoreCommand, CoreEvent, CoreRuntime, FsChangeKind, INTERNAL_TEMP_DIR_NAME,
-    LOCAL_RUNTIME_STATE_FILE_NAME, LineEndingStyle, OpenedTextDocument, PcAccessTransportSettings,
-    RestoreEntryOutcome, SessionEvent, SessionId, StorageEntryKind, TextDocumentSaveMode,
-    TransferEntryOutcome, TransportSecurityMode, TrashReason, UTF8_BOM, ZeexError,
+    ConflictResolution, CoreCommand, CoreEvent, CoreRuntime, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
+    FsChangeKind, INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME, LineEndingStyle,
+    MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES,
+    MAX_TEXT_WINDOW_BYTES, OpenedTextDocument, PcAccessTransportSettings, RestoreEntryOutcome,
+    SessionEvent, SessionId, StorageEntryKind, TextDocumentSaveMode, TransferEntryOutcome,
+    TransportSecurityMode, TrashReason, UTF8_BOM, ZeexError,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1343,5 +1347,227 @@ fn persisted_runtime_state_preserves_open_text_documents_and_undo_redo_across_re
         }),
         Err(ZeexError::NotFound { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn concurrent_strict_saves_across_two_core_runtimes_never_double_succeed() -> TestResult {
+    let temp = TempTestDir::create("runtime-concurrent-strict-save")?;
+    let setup = CoreRuntime::open(temp.path())?;
+
+    for round in 0_u32..12 {
+        let initial = format!("runtime-round-{round}-initial\n");
+        write_file(&setup, "shared.txt", initial.as_bytes())?;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let path_a = temp.path().to_path_buf();
+        let path_b = temp.path().to_path_buf();
+        let barrier_a = Arc::clone(&barrier);
+        let barrier_b = Arc::clone(&barrier);
+        let content_a = format!("runtime-round-{round}-session-a\n");
+        let content_b = format!("runtime-round-{round}-session-b\n");
+        let expected_a = content_a.clone();
+        let expected_b = content_b.clone();
+
+        let run_worker = |storage_path: PathBuf,
+                          session_name: &'static str,
+                          new_content: String,
+                          sync_barrier: Arc<Barrier>| {
+            thread::spawn(move || -> Result<bool, String> {
+                let mut runtime =
+                    CoreRuntime::open(&storage_path).map_err(|error| error.to_string())?;
+                let session_id = SessionId::new(session_name).map_err(|error| error.to_string())?;
+                let CoreEvent::TextDocumentOpened {
+                    outcome: OpenedTextDocument::Editable { document_id, .. },
+                    ..
+                } = runtime
+                    .execute(CoreCommand::OpenTextDocument {
+                        session_id: session_id.clone(),
+                        path: String::from("shared.txt"),
+                        max_editable_bytes: None,
+                        window_bytes: None,
+                    })
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Err(String::from("expected editable shared.txt"));
+                };
+                let _ = runtime
+                    .execute(CoreCommand::UpdateTextDocument {
+                        session_id: session_id.clone(),
+                        document_id: document_id.clone(),
+                        content: new_content,
+                    })
+                    .map_err(|error| error.to_string())?;
+                let _ = sync_barrier.wait();
+                let save_event = runtime
+                    .execute(CoreCommand::SaveTextDocument {
+                        session_id,
+                        document_id,
+                        mode: TextDocumentSaveMode::StrictRevision,
+                    })
+                    .map_err(|error| error.to_string())?;
+                match save_event {
+                    CoreEvent::TextDocumentSaved { .. } => Ok(true),
+                    CoreEvent::TextDocumentExternalConflict {
+                        actual_state: ConflictActualState::Modified { .. },
+                        ..
+                    } => Ok(false),
+                    other => Err(format!("unexpected save event: {other:?}")),
+                }
+            })
+        };
+
+        let worker_a = run_worker(path_a, "runtime-a", content_a, barrier_a);
+        let worker_b = run_worker(path_b, "runtime-b", content_b, barrier_b);
+
+        let a_saved = worker_a
+            .join()
+            .map_err(|_| "runtime worker A panicked")?
+            .map_err(|error| -> Box<dyn Error> { error.into() })?;
+        let b_saved = worker_b
+            .join()
+            .map_err(|_| "runtime worker B panicked")?
+            .map_err(|error| -> Box<dyn Error> { error.into() })?;
+
+        assert_ne!(a_saved, b_saved);
+        let final_bytes = read_file(&setup, "shared.txt")?;
+        if a_saved {
+            assert_eq!(final_bytes, expected_a.as_bytes());
+        } else {
+            assert_eq!(final_bytes, expected_b.as_bytes());
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_text_command_hard_ceilings(runtime: &mut CoreRuntime, session: &SessionId) -> TestResult {
+    let huge_editable = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session.clone(),
+        path: String::from("doc-0.txt"),
+        max_editable_bytes: Some(u64::try_from(MAX_EDITABLE_TEXT_BYTES_LIMIT)?.saturating_add(1)),
+        window_bytes: None,
+    });
+    assert!(matches!(
+        huge_editable,
+        Err(ZeexError::ResourceLimitExceeded { .. })
+    ));
+
+    let huge_open_window = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session.clone(),
+        path: String::from("doc-0.txt"),
+        max_editable_bytes: Some(16),
+        window_bytes: Some(u64::try_from(MAX_TEXT_WINDOW_BYTES)?.saturating_add(1)),
+    });
+    assert!(matches!(
+        huge_open_window,
+        Err(ZeexError::InvalidTextWindow { .. })
+    ));
+
+    let huge_read_window = runtime.execute(CoreCommand::ReadTextWindow {
+        session_id: session.clone(),
+        path: String::from("doc-0.txt"),
+        offset_bytes: 0,
+        max_bytes: Some(u64::try_from(MAX_TEXT_WINDOW_BYTES)?.saturating_add(1)),
+    });
+    assert!(matches!(
+        huge_read_window,
+        Err(ZeexError::InvalidTextWindow { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn text_commands_enforce_hard_ceilings_and_reversible_aggregate_memory_budget() -> TestResult {
+    let temp = TempTestDir::create("runtime-text-budgets")?;
+    let mut runtime = CoreRuntime::open(temp.path())?;
+    let session = SessionId::new("budget-owner")?;
+
+    let two_mib_bytes = "a".repeat(DEFAULT_MAX_EDITABLE_TEXT_BYTES);
+    for index in 0_usize..4 {
+        let name = format!("doc-{index}.txt");
+        write_file(&runtime, &name, two_mib_bytes.as_bytes())?;
+    }
+
+    assert_text_command_hard_ceilings(&mut runtime, &session)?;
+
+    let mut opened_ids = Vec::new();
+    for index in 0_usize..3 {
+        let CoreEvent::TextDocumentOpened {
+            outcome: OpenedTextDocument::Editable { document_id, .. },
+            ..
+        } = runtime.execute(CoreCommand::OpenTextDocument {
+            session_id: session.clone(),
+            path: format!("doc-{index}.txt"),
+            max_editable_bytes: None,
+            window_bytes: None,
+        })?
+        else {
+            return Err("expected editable document within budget".into());
+        };
+        opened_ids.push(document_id);
+    }
+    assert_eq!(runtime.open_text_document_count(), 3);
+    assert_eq!(runtime.open_text_memory_bytes(), MAX_OPEN_TEXT_MEMORY_BYTES);
+
+    let oversized_edit = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session.clone(),
+        document_id: opened_ids
+            .first()
+            .ok_or("missing first document id")?
+            .clone(),
+        content: "b".repeat(MAX_EDITABLE_TEXT_BYTES_LIMIT.saturating_add(1)),
+    });
+    assert!(matches!(
+        oversized_edit,
+        Err(ZeexError::ResourceLimitExceeded { .. })
+    ));
+
+    let fourth_rejected = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session.clone(),
+        path: String::from("doc-3.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    });
+    assert!(matches!(
+        fourth_rejected,
+        Err(ZeexError::ResourceLimitExceeded { .. })
+    ));
+    assert_eq!(runtime.open_text_document_count(), 3);
+
+    runtime.save_persisted_state()?;
+    let state_file = temp
+        .path()
+        .join(INTERNAL_TEMP_DIR_NAME)
+        .join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    assert!(fs::metadata(&state_file)?.len() <= MAX_RUNTIME_STATE_BYTES);
+
+    let first_id = opened_ids
+        .first()
+        .ok_or("missing first document id")?
+        .clone();
+    let _ = runtime.execute(CoreCommand::CloseTextDocument {
+        session_id: session.clone(),
+        document_id: first_id,
+    })?;
+    assert_eq!(runtime.open_text_document_count(), 2);
+
+    let CoreEvent::TextDocumentOpened {
+        outcome: OpenedTextDocument::Editable { .. },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session,
+        path: String::from("doc-3.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected doc-3.txt to open after closing doc-0.txt".into());
+    };
+    assert_eq!(runtime.open_text_document_count(), 3);
+    runtime.save_persisted_state()?;
+
+    let reloaded = CoreRuntime::open_persisted(temp.path())?;
+    assert_eq!(reloaded.open_text_document_count(), 3);
     Ok(())
 }

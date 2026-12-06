@@ -1624,6 +1624,32 @@
           "properties": {
             "code": {
               "type": "string",
+              "const": "resource_limit_exceeded"
+            },
+            "limitBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "reason": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "resource",
+            "limitBytes",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
               "const": "transport_security_violation"
             },
             "mode": {

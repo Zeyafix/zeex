@@ -62,6 +62,14 @@ pub enum TextError {
     #[error("invalid text window request for {path}: {reason}")]
     #[serde(rename_all = "camelCase")]
     InvalidWindowRequest { path: String, reason: String },
+
+    #[error("text limit exceeded for {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    LimitExceeded {
+        path: String,
+        limit_bytes: usize,
+        reason: String,
+    },
 }
 
 pub(crate) fn map_io_error(path: &str, error: &io::Error) -> ZeexError {

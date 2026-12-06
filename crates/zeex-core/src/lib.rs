@@ -19,8 +19,8 @@ pub use contracts::{
 };
 pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
-    STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, ValidatedPath,
-    validate_entry_name,
+    STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, TEXT_SAVE_LOCK_FILE_NAME,
+    ValidatedPath, validate_entry_name,
 };
 pub use image::{
     DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation, ImageChangeEvent, ImageEngine,
@@ -30,7 +30,10 @@ pub use image::{
     MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
     PreviewRequest, RotationDirection,
 };
-pub use runtime::{CoreRuntime, LOCAL_RUNTIME_STATE_FILE_NAME};
+pub use runtime::{
+    CoreRuntime, LOCAL_RUNTIME_STATE_FILE_NAME, MAX_OPEN_TEXT_DOCUMENTS,
+    MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES,
+};
 pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
     FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,
@@ -40,10 +43,10 @@ pub use session::{
 pub use text::{
     BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
     DEFAULT_MAX_UNDO_MEMORY_BYTES, DEFAULT_TEXT_WINDOW_BYTES, LineEndingStyle,
-    MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, OpenedTextDocument, ReadOnlyTextDocument,
-    TextBufferLimits, TextDocument, TextDocumentSaveMode, TextEditorBuffer, TextEditorSnapshot,
-    TextError, TextOpenOptions, TextOpenOutcome, TextRevision, TextSaveMode, TextSaveReport,
-    TextSaveRequest, TextWindow, UTF8_BOM, is_txt_file_name, open_text_document,
+    MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, OpenedTextDocument,
+    ReadOnlyTextDocument, TextBufferLimits, TextDocument, TextDocumentSaveMode, TextEditorBuffer,
+    TextEditorSnapshot, TextError, TextOpenOptions, TextOpenOutcome, TextRevision, TextSaveMode,
+    TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM, is_txt_file_name, open_text_document,
     open_text_document_with_options, read_text_window, save_text_document,
 };
 pub use trash::{

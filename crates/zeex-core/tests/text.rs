@@ -5,15 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::ZeexError;
-use zeex_core::fs::{INTERNAL_TEMP_DIR_NAME, StorageRoot};
+use zeex_core::fs::{INTERNAL_TEMP_DIR_NAME, StorageRoot, TEXT_SAVE_LOCK_FILE_NAME};
 use zeex_core::text::{
-    ConflictActualState, LineEndingStyle, MAX_UNDO_HISTORY, TextBufferLimits, TextDocument,
-    TextEditorBuffer, TextError, TextOpenOptions, TextOpenOutcome, TextSaveMode, TextSaveRequest,
-    UTF8_BOM, is_txt_file_name, open_text_document, open_text_document_with_options,
-    read_text_window, save_text_document,
+    ConflictActualState, LineEndingStyle, MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_TEXT_WINDOW_BYTES,
+    MAX_UNDO_HISTORY, TextBufferLimits, TextDocument, TextEditorBuffer, TextError, TextOpenOptions,
+    TextOpenOutcome, TextSaveMode, TextSaveRequest, UTF8_BOM, is_txt_file_name, open_text_document,
+    open_text_document_with_options, read_text_window, save_text_document,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -69,13 +71,16 @@ fn expect_editable(outcome: TextOpenOutcome) -> Result<TextDocument, Box<dyn Err
     }
 }
 
-fn count_entries_in_dir(dir: &Path) -> Result<usize, Box<dyn Error>> {
+fn count_non_lock_entries_in_dir(dir: &Path) -> Result<usize, Box<dyn Error>> {
     if !dir.exists() {
         return Ok(0);
     }
     let mut count = 0;
     for entry in fs::read_dir(dir)? {
-        let _ = entry?;
+        let entry = entry?;
+        if entry.file_name() == TEXT_SAVE_LOCK_FILE_NAME {
+            continue;
+        }
         count += 1;
     }
     Ok(count)
@@ -191,7 +196,7 @@ fn opens_edits_and_atomically_saves_utf8_txt_preserving_lf_and_crlf() -> TestRes
         u64::try_from("Финал\r\nЛиния 2\r\n".len())?
     );
     assert_eq!(
-        count_entries_in_dir(&temp.path().join(INTERNAL_TEMP_DIR_NAME))?,
+        count_non_lock_entries_in_dir(&temp.path().join(INTERNAL_TEMP_DIR_NAME))?,
         0
     );
     Ok(())
@@ -1030,5 +1035,150 @@ fn text_open_window_and_save_reject_symlink_and_junction_escapes() -> TestResult
 
     assert_eq!(fs::read(outside_dir.join("note.txt"))?, b"outside-secret\n");
     assert!(!outside_dir.join("injected.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn rejects_excessive_max_editable_bytes_window_bytes_and_save_content() -> TestResult {
+    let temp = TempTestDir::create("hard-ceilings")?;
+    let root = StorageRoot::new(temp.path())?;
+    let note_path = root.resolve_non_root("note.txt")?;
+    root.atomic_write_bytes(&note_path, b"hello\n")?;
+
+    let huge_editable = open_text_document_with_options(
+        &root,
+        "note.txt",
+        TextOpenOptions {
+            max_editable_bytes: MAX_EDITABLE_TEXT_BYTES_LIMIT.saturating_add(1),
+        },
+    );
+    assert!(matches!(
+        huge_editable,
+        Err(TextError::LimitExceeded {
+            limit_bytes,
+            ..
+        }) if limit_bytes == MAX_EDITABLE_TEXT_BYTES_LIMIT
+    ));
+
+    let huge_window = read_text_window(
+        &root,
+        "note.txt",
+        0,
+        MAX_TEXT_WINDOW_BYTES.saturating_add(1),
+    );
+    assert!(matches!(
+        huge_window,
+        Err(TextError::InvalidWindowRequest { .. })
+    ));
+
+    let oversized_content = "a".repeat(MAX_EDITABLE_TEXT_BYTES_LIMIT.saturating_add(1));
+    let huge_save = save_text_document(
+        &root,
+        &TextSaveRequest {
+            relative_path: String::from("note.txt"),
+            content: oversized_content,
+            line_ending: LineEndingStyle::Lf,
+            has_utf8_bom: false,
+            mode: TextSaveMode::ForceOverwrite,
+        },
+    );
+    assert!(matches!(
+        huge_save,
+        Err(TextError::LimitExceeded {
+            limit_bytes,
+            ..
+        }) if limit_bytes == MAX_EDITABLE_TEXT_BYTES_LIMIT
+    ));
+    Ok(())
+}
+
+#[test]
+fn concurrent_strict_saves_across_storage_roots_yield_single_winner_and_conflict() -> TestResult {
+    let temp = TempTestDir::create("concurrent-strict-save")?;
+    let setup_root = StorageRoot::new(temp.path())?;
+    let target = setup_root.resolve_non_root("race.txt")?;
+
+    for round in 0_u32..12 {
+        let initial = format!("round-{round}-base\n");
+        setup_root.atomic_write_bytes(&target, initial.as_bytes())?;
+        let base_doc = expect_editable(open_text_document(&setup_root, "race.txt")?)?;
+        let expected_revision = base_doc.revision;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let path_a = temp.path().to_path_buf();
+        let path_b = temp.path().to_path_buf();
+        let barrier_a = Arc::clone(&barrier);
+        let barrier_b = Arc::clone(&barrier);
+        let rev_a = expected_revision.clone();
+        let rev_b = expected_revision;
+        let payload_a = format!("round-{round}-writer-alpha\n");
+        let payload_b = format!("round-{round}-writer-beta\n");
+        let expected_a = payload_a.clone();
+        let expected_b = payload_b.clone();
+
+        let thread_a = thread::spawn(move || -> Result<bool, String> {
+            let root = StorageRoot::new(&path_a).map_err(|error| error.to_string())?;
+            let _ = barrier_a.wait();
+            match save_text_document(
+                &root,
+                &TextSaveRequest {
+                    relative_path: String::from("race.txt"),
+                    content: payload_a,
+                    line_ending: LineEndingStyle::Lf,
+                    has_utf8_bom: false,
+                    mode: TextSaveMode::IfUnmodified {
+                        expected_revision: rev_a,
+                    },
+                },
+            ) {
+                Ok(_) => Ok(true),
+                Err(TextError::RevisionConflict { .. }) => Ok(false),
+                Err(error) => Err(error.to_string()),
+            }
+        });
+
+        let thread_b = thread::spawn(move || -> Result<bool, String> {
+            let root = StorageRoot::new(&path_b).map_err(|error| error.to_string())?;
+            let _ = barrier_b.wait();
+            match save_text_document(
+                &root,
+                &TextSaveRequest {
+                    relative_path: String::from("race.txt"),
+                    content: payload_b,
+                    line_ending: LineEndingStyle::Lf,
+                    has_utf8_bom: false,
+                    mode: TextSaveMode::IfUnmodified {
+                        expected_revision: rev_b,
+                    },
+                },
+            ) {
+                Ok(_) => Ok(true),
+                Err(TextError::RevisionConflict { .. }) => Ok(false),
+                Err(error) => Err(error.to_string()),
+            }
+        });
+
+        let a_won = thread_a
+            .join()
+            .map_err(|_| "writer A panicked")?
+            .map_err(|error| -> Box<dyn Error> { error.into() })?;
+        let b_won = thread_b
+            .join()
+            .map_err(|_| "writer B panicked")?
+            .map_err(|error| -> Box<dyn Error> { error.into() })?;
+        assert_ne!(a_won, b_won);
+
+        let disk_bytes = fs::read(target.resolved_path())?;
+        if a_won {
+            assert_eq!(disk_bytes, expected_a.as_bytes());
+        } else {
+            assert_eq!(disk_bytes, expected_b.as_bytes());
+        }
+    }
+
+    assert_eq!(
+        count_non_lock_entries_in_dir(&temp.path().join(INTERNAL_TEMP_DIR_NAME))?,
+        0
+    );
     Ok(())
 }
