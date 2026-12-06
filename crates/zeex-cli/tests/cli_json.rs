@@ -7,10 +7,14 @@ use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
+use png::{BitDepth, ColorType as PngColorType, Compression, Encoder as PngEncoder};
 use serde_json::Value;
 use zeex_core::{
-    ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand,
-    INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME, SessionId, TabId,
+    ClientKind, ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand,
+    CoreEvent, CoreRuntime, FsChangeKind, INTERNAL_TEMP_DIR_NAME, ImageFormat, JpegRotationMode,
+    LOCAL_RUNTIME_STATE_FILE_NAME, PreviewRequest, RotationDirection, SessionEvent, SessionId,
+    TabId,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -808,4 +812,291 @@ fn cli_clipboard_cut_paste_conflict_cancel_and_overwrite_across_processes() -> T
     assert_eq!(fs::read(temp.path().join("dst").join("a.txt"))?, b"dst-a");
     assert_eq!(fs::read(temp.path().join("dst").join("b.txt"))?, b"dst-b");
     Ok(())
+}
+
+fn encode_cli_test_jpeg(width: u16, height: u16) -> Result<Vec<u8>, Box<dyn Error>> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mut pixels = Vec::with_capacity(w * h * 3);
+    for row in 0..h {
+        for col in 0..w {
+            let color = match (row < h / 2, col < w / 2) {
+                (true, true) => [215_u8, 35, 35],
+                (true, false) => [35_u8, 215, 35],
+                (false, true) => [35_u8, 35, 215],
+                (false, false) => [225_u8, 215, 40],
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut out, 88);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.encode(&pixels, width, height, JpegColorType::Rgb)?;
+    Ok(out)
+}
+
+fn encode_cli_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn Error>> {
+    let pixel_width = usize::try_from(width)?;
+    let pixel_height = usize::try_from(height)?;
+    let mut pixels = Vec::with_capacity(pixel_width * pixel_height * 4);
+    for row in 0..pixel_height {
+        for col in 0..pixel_width {
+            let red = u8::try_from((col * 13 + row * 5) % 256)?;
+            let green = u8::try_from((row * 7 + col * 11 + 19) % 256)?;
+            let blue = u8::try_from((col * 5 + row * 9 + 53) % 256)?;
+            pixels.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = PngEncoder::new(&mut out, width, height);
+        encoder.set_color(PngColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&pixels)?;
+    }
+    Ok(out)
+}
+
+fn verify_cli_image_dispatch_png_and_errors(
+    root_arg: &str,
+    initial_rgba_bytes: &[u8],
+) -> TestResult {
+    let rotate_left_cmd = serde_json::to_string(&CoreCommand::RotateImage {
+        session_id: SessionId::new("cli-agent")?,
+        path: String::from("photos/camera.jpg"),
+        direction: RotationDirection::Left90,
+    })?;
+    let dispatched_left = run_cli_json_ok(&[
+        "--json",
+        "dispatch",
+        "--root",
+        root_arg,
+        "--command-json",
+        &rotate_left_cmd,
+    ])?;
+    assert_eq!(data_str(&dispatched_left, "type"), Some("image_rotated"));
+
+    let preview_cmd = serde_json::to_string(&CoreCommand::LoadImagePreview {
+        session_id: SessionId::new("cli-agent")?,
+        path: String::from("photos/camera.jpg"),
+        request: PreviewRequest::new(32, 32),
+    })?;
+    let restored_payload = run_cli_json_ok(&[
+        "--json",
+        "dispatch",
+        "--root",
+        root_arg,
+        "--command-json",
+        &preview_cmd,
+    ])?;
+    let restored_event: CoreEvent = serde_json::from_value(
+        restored_payload
+            .get("data")
+            .cloned()
+            .ok_or("missing data in dispatch preview response")?,
+    )?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: restored_preview,
+        ..
+    } = restored_event
+    else {
+        return Err("expected restored ImagePreviewLoaded event".into());
+    };
+    assert_eq!(restored_preview.rgba_bytes, initial_rgba_bytes);
+
+    let png_rotated = run_cli_json_ok(&[
+        "--json",
+        "image-rotate",
+        "--local",
+        root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/sprite.png",
+        "--direction",
+        "left",
+    ])?;
+    let CoreEvent::ImageRotated {
+        report: png_report, ..
+    } = serde_json::from_value(
+        png_rotated
+            .get("data")
+            .cloned()
+            .ok_or("missing data in PNG image-rotate response")?,
+    )?
+    else {
+        return Err("expected PNG ImageRotated event".into());
+    };
+    assert_eq!(png_report.format, ImageFormat::Png);
+    assert_eq!((png_report.width, png_report.height), (16, 32));
+
+    let unsupported = run_cli_json_err(&[
+        "--json",
+        "image-inspect",
+        "--local",
+        root_arg,
+        "--path",
+        "photos/notes.txt",
+    ])?;
+    assert_eq!(
+        data_str(&unsupported, "code"),
+        Some("unsupported_image_format")
+    );
+
+    let corrupt = run_cli_json_err(&[
+        "--json",
+        "image-preview",
+        "--local",
+        root_arg,
+        "--path",
+        "photos/corrupt.png",
+    ])?;
+    assert_eq!(data_str(&corrupt, "code"), Some("invalid_image_data"));
+    Ok(())
+}
+
+fn verify_cli_inspect_and_preview(root_arg: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let inspected = run_cli_json_ok(&[
+        "--json",
+        "image-inspect",
+        "--local",
+        root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/camera.jpg",
+    ])?;
+    assert_eq!(data_str(&inspected, "type"), Some("image_inspected"));
+    let inspect_event: CoreEvent = serde_json::from_value(
+        inspected
+            .get("data")
+            .cloned()
+            .ok_or("missing data in image-inspect response")?,
+    )?;
+    let CoreEvent::ImageInspected { metadata, .. } = inspect_event else {
+        return Err("expected ImageInspected event".into());
+    };
+    assert_eq!(metadata.format, ImageFormat::Jpeg);
+    assert_eq!((metadata.display_width, metadata.display_height), (64, 32));
+
+    let preview_payload = run_cli_json_ok(&[
+        "--json",
+        "image-preview",
+        "--local",
+        root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/camera.jpg",
+        "--max-width",
+        "32",
+        "--max-height",
+        "32",
+    ])?;
+    assert_eq!(
+        data_str(&preview_payload, "type"),
+        Some("image_preview_loaded")
+    );
+    assert!(
+        preview_payload
+            .get("data")
+            .and_then(|value| value.get("preview"))
+            .and_then(|value| value.get("rgbaBytes"))
+            .and_then(Value::as_str)
+            .is_some()
+    );
+    let initial_preview_event: CoreEvent = serde_json::from_value(
+        preview_payload
+            .get("data")
+            .cloned()
+            .ok_or("missing data in image-preview response")?,
+    )?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: initial_preview,
+        ..
+    } = initial_preview_event
+    else {
+        return Err("expected ImagePreviewLoaded event".into());
+    };
+    assert_eq!((initial_preview.width, initial_preview.height), (32, 16));
+    assert_eq!(initial_preview.rgba_bytes.len(), 32 * 16 * 4);
+    Ok(initial_preview.rgba_bytes)
+}
+
+#[test]
+fn cli_image_inspect_preview_rotate_and_dispatch_match_core_contracts() -> TestResult {
+    let temp = TempTestDir::create("image-commands")?;
+    fs::create_dir_all(temp.path().join("photos"))?;
+    fs::write(
+        temp.path().join("photos").join("camera.jpg"),
+        encode_cli_test_jpeg(64, 32)?,
+    )?;
+    fs::write(
+        temp.path().join("photos").join("sprite.png"),
+        encode_cli_test_png(32, 16)?,
+    )?;
+    fs::write(temp.path().join("photos").join("notes.txt"), b"hello")?;
+    fs::write(
+        temp.path().join("photos").join("corrupt.png"),
+        b"\x89PNG\r\n\x1a\nbroken",
+    )?;
+    let root_arg = temp.path().to_string_lossy().into_owned();
+
+    let observer_id = SessionId::new("android-observer")?;
+    {
+        let mut runtime = CoreRuntime::open_persisted(temp.path())?;
+        let _ = runtime
+            .sessions_mut()
+            .create_session(observer_id.clone(), ClientKind::Android)?;
+        runtime.save_persisted_state()?;
+    }
+
+    let initial_rgba_bytes = verify_cli_inspect_and_preview(&root_arg)?;
+
+    let rotated_right = run_cli_json_ok(&[
+        "--json",
+        "image-rotate",
+        "--local",
+        &root_arg,
+        "--session-id",
+        "cli-agent",
+        "--path",
+        "photos/camera.jpg",
+        "--direction",
+        "right",
+    ])?;
+    let right_event: CoreEvent = serde_json::from_value(
+        rotated_right
+            .get("data")
+            .cloned()
+            .ok_or("missing data in image-rotate response")?,
+    )?;
+    let CoreEvent::ImageRotated { report, .. } = right_event else {
+        return Err("expected ImageRotated event".into());
+    };
+    assert_eq!(
+        report.jpeg_rotation_mode,
+        Some(JpegRotationMode::LosslessDct)
+    );
+    assert_eq!((report.width, report.height), (32, 64));
+
+    {
+        let mut persisted_runtime = CoreRuntime::open_persisted(temp.path())?;
+        let observer_events = persisted_runtime
+            .sessions_mut()
+            .drain_events(&observer_id)?;
+        assert!(observer_events.iter().any(|event| matches!(
+            event,
+            SessionEvent::FsChanged(change)
+                if change.kind == FsChangeKind::Modified
+                    && change.origin_session_id.as_str() == "cli-agent"
+                    && change.affected_paths == vec![String::from("photos/camera.jpg")]
+                    && change.parent_directories == vec![String::from("photos")]
+        )));
+    }
+
+    verify_cli_image_dispatch_png_and_errors(&root_arg, &initial_rgba_bytes)
 }

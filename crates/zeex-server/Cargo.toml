@@ -26,5 +26,9 @@ tokio-rustls = { workspace = true }
 tower = { workspace = true }
 zeex-core = { workspace = true }
 
+[dev-dependencies]
+jpeg-encoder = "0.7.1"
+png = "0.18.1"
+
 [lints]
 workspace = true

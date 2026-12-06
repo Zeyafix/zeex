@@ -12,5 +12,9 @@ serde_json = { workspace = true }
 zeex-core = { workspace = true }
 zeex-server = { workspace = true }
 
+[dev-dependencies]
+jpeg-encoder = "0.7.1"
+png = "0.18.1"
+
 [lints]
 workspace = true

@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImageRotationReport",
+  "type": "object",
+  "properties": {
+    "direction": {
+      "$ref": "#/$defs/RotationDirection"
+    },
+    "fileSizeBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "format": {
+      "$ref": "#/$defs/ImageFormat"
+    },
+    "height": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "invalidatedCacheEntries": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "jpegRotationMode": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JpegRotationMode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "orientation": {
+      "$ref": "#/$defs/ExifOrientation"
+    },
+    "relativePath": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "width": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "relativePath",
+    "format",
+    "direction",
+    "width",
+    "height",
+    "orientation",
+    "fileSizeBytes",
+    "revision",
+    "invalidatedCacheEntries"
+  ],
+  "$defs": {
+    "ExifOrientation": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "flip_horizontal",
+        "rotate180",
+        "flip_vertical",
+        "transpose",
+        "rotate90_cw",
+        "transverse",
+        "rotate270_cw"
+      ]
+    },
+    "ImageFormat": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg"
+      ]
+    },
+    "JpegRotationMode": {
+      "type": "string",
+      "enum": [
+        "lossless_dct",
+        "lossless_exif_orientation"
+      ]
+    },
+    "RotationDirection": {
+      "type": "string",
+      "enum": [
+        "left90",
+        "right90"
+      ]
+    }
+  }
+}

@@ -893,6 +893,22 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 data class ConflictPrompt (
     var `operation`: ConflictOperation
     ,
@@ -1054,6 +1070,242 @@ public object FfiConverterTypeCopyReport: FfiConverterRustBuffer<CopyReport> {
     }
 }
 
+data class ImageChangeEvent (
+    var `relativePath`: kotlin.String
+    ,
+    var `format`: ImageFormat
+    ,
+    var `width`: kotlin.UInt
+    ,
+    var `height`: kotlin.UInt
+    ,
+    var `fileSizeBytes`: kotlin.ULong
+    ,
+    var `revision`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeImageChangeEvent: FfiConverterRustBuffer<ImageChangeEvent> {
+    override fun read(buf: ByteBuffer): ImageChangeEvent {
+        return ImageChangeEvent(
+            FfiConverterString.read(buf),
+            FfiConverterTypeImageFormat.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ImageChangeEvent) = (
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterTypeImageFormat.allocationSize(value.`format`) +
+            FfiConverterUInt.allocationSize(value.`width`) +
+            FfiConverterUInt.allocationSize(value.`height`) +
+            FfiConverterULong.allocationSize(value.`fileSizeBytes`) +
+            FfiConverterULong.allocationSize(value.`revision`)
+    )
+
+    override fun write(value: ImageChangeEvent, buf: ByteBuffer) {
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterTypeImageFormat.write(value.`format`, buf)
+            FfiConverterUInt.write(value.`width`, buf)
+            FfiConverterUInt.write(value.`height`, buf)
+            FfiConverterULong.write(value.`fileSizeBytes`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
+    }
+}
+
+data class ImageMetadata (
+    var `relativePath`: kotlin.String
+    ,
+    var `format`: ImageFormat
+    ,
+    var `storedWidth`: kotlin.UInt
+    ,
+    var `storedHeight`: kotlin.UInt
+    ,
+    var `displayWidth`: kotlin.UInt
+    ,
+    var `displayHeight`: kotlin.UInt
+    ,
+    var `orientation`: ExifOrientation
+    ,
+    var `fileSizeBytes`: kotlin.ULong
+    ,
+    var `revision`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeImageMetadata: FfiConverterRustBuffer<ImageMetadata> {
+    override fun read(buf: ByteBuffer): ImageMetadata {
+        return ImageMetadata(
+            FfiConverterString.read(buf),
+            FfiConverterTypeImageFormat.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterTypeExifOrientation.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ImageMetadata) = (
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterTypeImageFormat.allocationSize(value.`format`) +
+            FfiConverterUInt.allocationSize(value.`storedWidth`) +
+            FfiConverterUInt.allocationSize(value.`storedHeight`) +
+            FfiConverterUInt.allocationSize(value.`displayWidth`) +
+            FfiConverterUInt.allocationSize(value.`displayHeight`) +
+            FfiConverterTypeExifOrientation.allocationSize(value.`orientation`) +
+            FfiConverterULong.allocationSize(value.`fileSizeBytes`) +
+            FfiConverterULong.allocationSize(value.`revision`)
+    )
+
+    override fun write(value: ImageMetadata, buf: ByteBuffer) {
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterTypeImageFormat.write(value.`format`, buf)
+            FfiConverterUInt.write(value.`storedWidth`, buf)
+            FfiConverterUInt.write(value.`storedHeight`, buf)
+            FfiConverterUInt.write(value.`displayWidth`, buf)
+            FfiConverterUInt.write(value.`displayHeight`, buf)
+            FfiConverterTypeExifOrientation.write(value.`orientation`, buf)
+            FfiConverterULong.write(value.`fileSizeBytes`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
+    }
+}
+
+data class ImagePreview (
+    var `width`: kotlin.UInt
+    ,
+    var `height`: kotlin.UInt
+    ,
+    var `rgbaBytes`: kotlin.ByteArray
+    ,
+    var `sourceWidth`: kotlin.UInt
+    ,
+    var `sourceHeight`: kotlin.UInt
+    ,
+    var `format`: ImageFormat
+    ,
+    var `revision`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeImagePreview: FfiConverterRustBuffer<ImagePreview> {
+    override fun read(buf: ByteBuffer): ImagePreview {
+        return ImagePreview(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterTypeImageFormat.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ImagePreview) = (
+            FfiConverterUInt.allocationSize(value.`width`) +
+            FfiConverterUInt.allocationSize(value.`height`) +
+            FfiConverterByteArray.allocationSize(value.`rgbaBytes`) +
+            FfiConverterUInt.allocationSize(value.`sourceWidth`) +
+            FfiConverterUInt.allocationSize(value.`sourceHeight`) +
+            FfiConverterTypeImageFormat.allocationSize(value.`format`) +
+            FfiConverterULong.allocationSize(value.`revision`)
+    )
+
+    override fun write(value: ImagePreview, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`width`, buf)
+            FfiConverterUInt.write(value.`height`, buf)
+            FfiConverterByteArray.write(value.`rgbaBytes`, buf)
+            FfiConverterUInt.write(value.`sourceWidth`, buf)
+            FfiConverterUInt.write(value.`sourceHeight`, buf)
+            FfiConverterTypeImageFormat.write(value.`format`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
+    }
+}
+
+data class ImageRotationReport (
+    var `relativePath`: kotlin.String
+    ,
+    var `format`: ImageFormat
+    ,
+    var `direction`: RotationDirection
+    ,
+    var `jpegRotationMode`: JpegRotationMode?
+    ,
+    var `width`: kotlin.UInt
+    ,
+    var `height`: kotlin.UInt
+    ,
+    var `orientation`: ExifOrientation
+    ,
+    var `fileSizeBytes`: kotlin.ULong
+    ,
+    var `revision`: kotlin.ULong
+    ,
+    var `invalidatedCacheEntries`: kotlin.ULong
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeImageRotationReport: FfiConverterRustBuffer<ImageRotationReport> {
+    override fun read(buf: ByteBuffer): ImageRotationReport {
+        return ImageRotationReport(
+            FfiConverterString.read(buf),
+            FfiConverterTypeImageFormat.read(buf),
+            FfiConverterTypeRotationDirection.read(buf),
+            FfiConverterOptionalTypeJpegRotationMode.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterTypeExifOrientation.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ImageRotationReport) = (
+            FfiConverterString.allocationSize(value.`relativePath`) +
+            FfiConverterTypeImageFormat.allocationSize(value.`format`) +
+            FfiConverterTypeRotationDirection.allocationSize(value.`direction`) +
+            FfiConverterOptionalTypeJpegRotationMode.allocationSize(value.`jpegRotationMode`) +
+            FfiConverterUInt.allocationSize(value.`width`) +
+            FfiConverterUInt.allocationSize(value.`height`) +
+            FfiConverterTypeExifOrientation.allocationSize(value.`orientation`) +
+            FfiConverterULong.allocationSize(value.`fileSizeBytes`) +
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterULong.allocationSize(value.`invalidatedCacheEntries`)
+    )
+
+    override fun write(value: ImageRotationReport, buf: ByteBuffer) {
+            FfiConverterString.write(value.`relativePath`, buf)
+            FfiConverterTypeImageFormat.write(value.`format`, buf)
+            FfiConverterTypeRotationDirection.write(value.`direction`, buf)
+            FfiConverterOptionalTypeJpegRotationMode.write(value.`jpegRotationMode`, buf)
+            FfiConverterUInt.write(value.`width`, buf)
+            FfiConverterUInt.write(value.`height`, buf)
+            FfiConverterTypeExifOrientation.write(value.`orientation`, buf)
+            FfiConverterULong.write(value.`fileSizeBytes`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterULong.write(value.`invalidatedCacheEntries`, buf)
+    }
+}
+
 data class MoveReport (
     var `sourceRelativePath`: kotlin.String
     ,
@@ -1149,6 +1401,35 @@ public object FfiConverterTypePcAccessTransportSettings: FfiConverterRustBuffer<
             FfiConverterBoolean.write(value.`allowHttpOverrideAcknowledged`, buf)
             FfiConverterBoolean.write(value.`autoResetHttpToTlsOnDisable`, buf)
             FfiConverterBoolean.write(value.`autoResetHttpToTlsOnNetworkChange`, buf)
+    }
+}
+
+data class PreviewRequest (
+    var `maxWidth`: kotlin.UInt
+    ,
+    var `maxHeight`: kotlin.UInt
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypePreviewRequest: FfiConverterRustBuffer<PreviewRequest> {
+    override fun read(buf: ByteBuffer): PreviewRequest {
+        return PreviewRequest(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PreviewRequest) = (
+            FfiConverterUInt.allocationSize(value.`maxWidth`) +
+            FfiConverterUInt.allocationSize(value.`maxHeight`)
+    )
+
+    override fun write(value: PreviewRequest, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`maxWidth`, buf)
+            FfiConverterUInt.write(value.`maxHeight`, buf)
     }
 }
 
@@ -1557,6 +1838,35 @@ sealed class CoreCommand {
         companion object
     }
 
+    data class InspectImage(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `path`: kotlin.String) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class LoadImagePreview(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `path`: kotlin.String,
+        val `request`: com.zeex.core.uniffi.contracts.PreviewRequest) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class RotateImage(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `path`: kotlin.String,
+        val `direction`: com.zeex.core.uniffi.contracts.RotationDirection) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
     data class UpdatePcAccessTransport(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
         val `settings`: com.zeex.core.uniffi.contracts.PcAccessTransportSettings) : CoreCommand()
@@ -1660,11 +1970,25 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterString.read(buf),
                 )
-            20 -> CoreCommand.UpdatePcAccessTransport(
+            20 -> CoreCommand.InspectImage(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                )
+            21 -> CoreCommand.LoadImagePreview(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypePreviewRequest.read(buf),
+                )
+            22 -> CoreCommand.RotateImage(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeRotationDirection.read(buf),
+                )
+            23 -> CoreCommand.UpdatePcAccessTransport(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypePcAccessTransportSettings.read(buf),
                 )
-            21 -> CoreCommand.ResetPcAccessTransport(
+            24 -> CoreCommand.ResetPcAccessTransport(
                 FfiConverterTypeSessionId.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -1829,6 +2153,32 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 + FfiConverterString.allocationSize(value.`conflictId`)
             )
         }
+        is CoreCommand.InspectImage -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is CoreCommand.LoadImagePreview -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterTypePreviewRequest.allocationSize(value.`request`)
+            )
+        }
+        is CoreCommand.RotateImage -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterTypeRotationDirection.allocationSize(value.`direction`)
+            )
+        }
         is CoreCommand.UpdatePcAccessTransport -> {
 
             (
@@ -1967,14 +2317,34 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterString.write(value.`conflictId`, buf)
                 Unit
             }
-            is CoreCommand.UpdatePcAccessTransport -> {
+            is CoreCommand.InspectImage -> {
                 buf.putInt(20)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is CoreCommand.LoadImagePreview -> {
+                buf.putInt(21)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterTypePreviewRequest.write(value.`request`, buf)
+                Unit
+            }
+            is CoreCommand.RotateImage -> {
+                buf.putInt(22)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterTypeRotationDirection.write(value.`direction`, buf)
+                Unit
+            }
+            is CoreCommand.UpdatePcAccessTransport -> {
+                buf.putInt(23)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypePcAccessTransportSettings.write(value.`settings`, buf)
                 Unit
             }
             is CoreCommand.ResetPcAccessTransport -> {
-                buf.putInt(21)
+                buf.putInt(24)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 Unit
             }
@@ -2131,6 +2501,35 @@ sealed class CoreEvent {
         companion object
     }
 
+    data class ImageInspected(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `metadata`: com.zeex.core.uniffi.contracts.ImageMetadata) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class ImagePreviewLoaded(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `relativePath`: kotlin.String,
+        val `preview`: com.zeex.core.uniffi.contracts.ImagePreview,
+        val `cacheHit`: kotlin.Boolean) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class ImageRotated(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `report`: com.zeex.core.uniffi.contracts.ImageRotationReport) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
     data class PcAccessTransportUpdated(
         val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
         val `settings`: com.zeex.core.uniffi.contracts.PcAccessTransportSettings) : CoreEvent()
@@ -2227,11 +2626,25 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            16 -> CoreEvent.PcAccessTransportUpdated(
+            16 -> CoreEvent.ImageInspected(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeImageMetadata.read(buf),
+                )
+            17 -> CoreEvent.ImagePreviewLoaded(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeImagePreview.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            18 -> CoreEvent.ImageRotated(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeImageRotationReport.read(buf),
+                )
+            19 -> CoreEvent.PcAccessTransportUpdated(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterTypePcAccessTransportSettings.read(buf),
                 )
-            17 -> CoreEvent.CommandFailed(
+            20 -> CoreEvent.CommandFailed(
                 FfiConverterOptionalTypeSessionId.read(buf),
                 FfiConverterTypeZeexError.read(buf),
                 )
@@ -2372,6 +2785,32 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterULong.allocationSize(value.`cancelledItems`)
             )
         }
+        is CoreEvent.ImageInspected -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeImageMetadata.allocationSize(value.`metadata`)
+            )
+        }
+        is CoreEvent.ImagePreviewLoaded -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterString.allocationSize(value.`relativePath`)
+                + FfiConverterTypeImagePreview.allocationSize(value.`preview`)
+                + FfiConverterBoolean.allocationSize(value.`cacheHit`)
+            )
+        }
+        is CoreEvent.ImageRotated -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeImageRotationReport.allocationSize(value.`report`)
+            )
+        }
         is CoreEvent.PcAccessTransportUpdated -> {
 
             (
@@ -2494,19 +2933,111 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterULong.write(value.`cancelledItems`, buf)
                 Unit
             }
-            is CoreEvent.PcAccessTransportUpdated -> {
+            is CoreEvent.ImageInspected -> {
                 buf.putInt(16)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeImageMetadata.write(value.`metadata`, buf)
+                Unit
+            }
+            is CoreEvent.ImagePreviewLoaded -> {
+                buf.putInt(17)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterString.write(value.`relativePath`, buf)
+                FfiConverterTypeImagePreview.write(value.`preview`, buf)
+                FfiConverterBoolean.write(value.`cacheHit`, buf)
+                Unit
+            }
+            is CoreEvent.ImageRotated -> {
+                buf.putInt(18)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeImageRotationReport.write(value.`report`, buf)
+                Unit
+            }
+            is CoreEvent.PcAccessTransportUpdated -> {
+                buf.putInt(19)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypePcAccessTransportSettings.write(value.`settings`, buf)
                 Unit
             }
             is CoreEvent.CommandFailed -> {
-                buf.putInt(17)
+                buf.putInt(20)
                 FfiConverterOptionalTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterTypeZeexError.write(value.`error`, buf)
                 Unit
             }
         }.let {  }
+    }
+}
+
+enum class ExifOrientation {
+
+    NORMAL,
+    FLIP_HORIZONTAL,
+    ROTATE180,
+    FLIP_VERTICAL,
+    TRANSPOSE,
+    ROTATE90_CW,
+    TRANSVERSE,
+    ROTATE270_CW;
+
+    companion object
+}
+
+public object FfiConverterTypeExifOrientation: FfiConverterRustBuffer<ExifOrientation> {
+    override fun read(buf: ByteBuffer) = try {
+        ExifOrientation.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: ExifOrientation) = 4UL
+
+    override fun write(value: ExifOrientation, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class ImageFormat {
+
+    PNG,
+    JPEG;
+
+    companion object
+}
+
+public object FfiConverterTypeImageFormat: FfiConverterRustBuffer<ImageFormat> {
+    override fun read(buf: ByteBuffer) = try {
+        ImageFormat.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: ImageFormat) = 4UL
+
+    override fun write(value: ImageFormat, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class JpegRotationMode {
+
+    LOSSLESS_DCT,
+    LOSSLESS_EXIF_ORIENTATION;
+
+    companion object
+}
+
+public object FfiConverterTypeJpegRotationMode: FfiConverterRustBuffer<JpegRotationMode> {
+    override fun read(buf: ByteBuffer) = try {
+        JpegRotationMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: JpegRotationMode) = 4UL
+
+    override fun write(value: JpegRotationMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -2696,6 +3227,28 @@ public object FfiConverterTypeRestoreOutcome : FfiConverterRustBuffer<RestoreOut
                 Unit
             }
         }.let {  }
+    }
+}
+
+enum class RotationDirection {
+
+    LEFT90,
+    RIGHT90;
+
+    companion object
+}
+
+public object FfiConverterTypeRotationDirection: FfiConverterRustBuffer<RotationDirection> {
+    override fun read(buf: ByteBuffer) = try {
+        RotationDirection.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: RotationDirection) = 4UL
+
+    override fun write(value: RotationDirection, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -2942,6 +3495,38 @@ sealed class ZeexException: kotlin.Exception() {
             get() = "action=${ `action` }"
     }
 
+    class UnsupportedImageFormat(
+
+        val `path`: kotlin.String,
+
+        val `reason`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }, reason=${ `reason` }"
+    }
+
+    class InvalidImageData(
+
+        val `path`: kotlin.String,
+
+        val `reason`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }, reason=${ `reason` }"
+    }
+
+    class ImageMemoryLimitExceeded(
+
+        val `path`: kotlin.String,
+
+        val `requiredBytes`: kotlin.ULong,
+
+        val `limitBytes`: kotlin.ULong
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }, requiredBytes=${ `requiredBytes` }, limitBytes=${ `limitBytes` }"
+    }
+
     class TransportSecurityViolation(
 
         val `mode`: TransportSecurityMode,
@@ -2994,11 +3579,24 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
             7 -> ZeexException.UnsupportedAction(
                 FfiConverterTypeContextAction.read(buf),
                 )
-            8 -> ZeexException.TransportSecurityViolation(
+            8 -> ZeexException.UnsupportedImageFormat(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            9 -> ZeexException.InvalidImageData(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            10 -> ZeexException.ImageMemoryLimitExceeded(
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            11 -> ZeexException.TransportSecurityViolation(
                 FfiConverterTypeTransportSecurityMode.read(buf),
                 FfiConverterString.read(buf),
                 )
-            9 -> ZeexException.Internal(
+            12 -> ZeexException.Internal(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -3044,6 +3642,25 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
 
                 4UL
                 + FfiConverterTypeContextAction.allocationSize(value.`action`)
+            )
+            is ZeexException.UnsupportedImageFormat -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is ZeexException.InvalidImageData -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is ZeexException.ImageMemoryLimitExceeded -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterULong.allocationSize(value.`requiredBytes`)
+                + FfiConverterULong.allocationSize(value.`limitBytes`)
             )
             is ZeexException.TransportSecurityViolation -> (
 
@@ -3099,14 +3716,33 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 FfiConverterTypeContextAction.write(value.`action`, buf)
                 Unit
             }
-            is ZeexException.TransportSecurityViolation -> {
+            is ZeexException.UnsupportedImageFormat -> {
                 buf.putInt(8)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is ZeexException.InvalidImageData -> {
+                buf.putInt(9)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is ZeexException.ImageMemoryLimitExceeded -> {
+                buf.putInt(10)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterULong.write(value.`requiredBytes`, buf)
+                FfiConverterULong.write(value.`limitBytes`, buf)
+                Unit
+            }
+            is ZeexException.TransportSecurityViolation -> {
+                buf.putInt(11)
                 FfiConverterTypeTransportSecurityMode.write(value.`mode`, buf)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
             is ZeexException.Internal -> {
-                buf.putInt(9)
+                buf.putInt(12)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
@@ -3215,6 +3851,32 @@ public object FfiConverterOptionalTypeConflictPolicy: FfiConverterRustBuffer<Con
         } else {
             buf.put(1)
             FfiConverterTypeConflictPolicy.write(value, buf)
+        }
+    }
+}
+
+public object FfiConverterOptionalTypeJpegRotationMode: FfiConverterRustBuffer<JpegRotationMode?> {
+    override fun read(buf: ByteBuffer): JpegRotationMode? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeJpegRotationMode.read(buf)
+    }
+
+    override fun allocationSize(value: JpegRotationMode?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeJpegRotationMode.allocationSize(value)
+        }
+    }
+
+    override fun write(value: JpegRotationMode?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeJpegRotationMode.write(value, buf)
         }
     }
 }

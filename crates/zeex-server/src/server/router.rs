@@ -130,6 +130,10 @@ const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
         ZeexError::InvalidIdentifier { .. }
         | ZeexError::InvalidPath { .. }
         | ZeexError::UnsupportedAction { .. } => StatusCode::BAD_REQUEST,
+        ZeexError::UnsupportedImageFormat { .. } | ZeexError::InvalidImageData { .. } => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        ZeexError::ImageMemoryLimitExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         ZeexError::NotFound { .. } => StatusCode::NOT_FOUND,
         ZeexError::AlreadyExists { .. } | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
         ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {

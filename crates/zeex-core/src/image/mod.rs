@@ -1,3 +1,4 @@
+mod base64_serde;
 mod cache;
 mod exif;
 mod jpeg_codec;
@@ -12,7 +13,9 @@ use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use cap_std::fs::Metadata as CapMetadata;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::StorageRoot;
@@ -33,14 +36,16 @@ pub const MAX_PNG_ROTATION_RGBA_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_JPEG_PREVIEW_DECODE_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_JPEG_DCT_ROTATION_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFormat {
     Png,
     Jpeg,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum RotationDirection {
     Left90,
@@ -57,7 +62,8 @@ impl RotationDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ExifOrientation {
     Normal,
@@ -140,14 +146,16 @@ impl ExifOrientation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum JpegRotationMode {
     LosslessDct,
     LosslessExifOrientation,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImageMetadata {
     pub relative_path: String,
@@ -157,11 +165,14 @@ pub struct ImageMetadata {
     pub display_width: u32,
     pub display_height: u32,
     pub orientation: ExifOrientation,
+    #[ts(type = "number")]
     pub file_size_bytes: u64,
+    #[ts(type = "number")]
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewRequest {
     pub max_width: u32,
@@ -197,30 +208,39 @@ const fn clamp_dimension(value: u32) -> u32 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImagePreview {
     pub width: u32,
     pub height: u32,
+    #[serde(with = "crate::image::base64_serde")]
+    #[schemars(with = "String")]
+    #[ts(type = "string")]
     pub rgba_bytes: Vec<u8>,
     pub source_width: u32,
     pub source_height: u32,
     pub format: ImageFormat,
+    #[ts(type = "number")]
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImageChangeEvent {
     pub relative_path: String,
     pub format: ImageFormat,
     pub width: u32,
     pub height: u32,
+    #[ts(type = "number")]
     pub file_size_bytes: u64,
+    #[ts(type = "number")]
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImageRotationReport {
     pub relative_path: String,
@@ -230,9 +250,12 @@ pub struct ImageRotationReport {
     pub width: u32,
     pub height: u32,
     pub orientation: ExifOrientation,
+    #[ts(type = "number")]
     pub file_size_bytes: u64,
+    #[ts(type = "number")]
     pub revision: u64,
-    pub invalidated_cache_entries: usize,
+    #[ts(type = "number")]
+    pub invalidated_cache_entries: u64,
 }
 
 impl ImageRotationReport {
@@ -325,7 +348,44 @@ impl ImageEngine {
 
     pub fn invalidate_path(&self, relative_path: &str) -> Result<usize, ZeexError> {
         let mut guard = self.lock_state()?;
-        Ok(guard.cache.invalidate_path(relative_path))
+        let removed = guard.cache.invalidate_path(relative_path);
+        let counter = guard
+            .generations
+            .entry(relative_path.to_owned())
+            .or_insert(0);
+        *counter = counter.saturating_add(1);
+        Ok(removed)
+    }
+
+    pub fn invalidate_path_or_prefix(&self, relative_path: &str) -> Result<usize, ZeexError> {
+        let mut guard = self.lock_state()?;
+        let removed = guard.cache.invalidate_path_or_prefix(relative_path);
+        if relative_path.is_empty() {
+            for counter in guard.generations.values_mut() {
+                *counter = counter.saturating_add(1);
+            }
+            return Ok(removed);
+        }
+        let prefix = format!("{relative_path}/");
+        let matching_keys: Vec<String> = guard
+            .generations
+            .keys()
+            .filter(|key| key.as_str() == relative_path || key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            if let Some(counter) = guard.generations.get_mut(&key) {
+                *counter = counter.saturating_add(1);
+            }
+        }
+        let entry = guard
+            .generations
+            .entry(relative_path.to_owned())
+            .or_insert(0);
+        if *entry == 0 {
+            *entry = 1;
+        }
+        Ok(removed)
     }
 
     pub fn clear_cache(&self) -> Result<(), ZeexError> {
@@ -393,6 +453,16 @@ impl ImageEngine {
         relative_path: &str,
         request: PreviewRequest,
     ) -> Result<ImagePreview, ZeexError> {
+        let (preview, _) = self.decode_preview_with_cache_status(root, relative_path, request)?;
+        Ok(preview)
+    }
+
+    pub fn decode_preview_with_cache_status(
+        &self,
+        root: &StorageRoot,
+        relative_path: &str,
+        request: PreviewRequest,
+    ) -> Result<(ImagePreview, bool), ZeexError> {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
         let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
@@ -411,7 +481,7 @@ impl ImageEngine {
         {
             let mut guard = self.lock_state()?;
             if let Some(cached) = guard.cache.get(&cache_key) {
-                return Ok(cached);
+                return Ok((cached, true));
             }
         }
 
@@ -475,10 +545,17 @@ impl ImageEngine {
 
         {
             let mut guard = self.lock_state()?;
-            let _ = guard.cache.insert(cache_key, preview.clone());
+            let current_generation = guard
+                .generations
+                .get(canonical_relative)
+                .copied()
+                .unwrap_or(0);
+            if current_generation == generation {
+                let _ = guard.cache.insert(cache_key, preview.clone());
+            }
         }
 
-        Ok(preview)
+        Ok((preview, false))
     }
 
     pub fn rotate_image(
@@ -559,7 +636,7 @@ impl ImageEngine {
             orientation,
             file_size_bytes: updated_meta.len(),
             revision,
-            invalidated_cache_entries,
+            invalidated_cache_entries: u64::try_from(invalidated_cache_entries).unwrap_or(u64::MAX),
         })
     }
 
@@ -579,13 +656,14 @@ fn detect_supported_format<R: Read>(
     reader: &mut R,
     reported_path: &str,
 ) -> Result<ImageFormat, ZeexError> {
-    let expected_format =
-        format_from_extension(Path::new(reported_path)).ok_or_else(|| ZeexError::InvalidPath {
+    let expected_format = format_from_extension(Path::new(reported_path)).ok_or_else(|| {
+        ZeexError::UnsupportedImageFormat {
             path: reported_path.to_owned(),
             reason: String::from(
                 "unsupported image format: only .png, .jpeg, and .jpg are supported",
             ),
-        })?;
+        }
+    })?;
 
     let mut header_bytes = [0_u8; 8];
     let bytes_read = read_up_to(reader, &mut header_bytes)
@@ -599,7 +677,7 @@ fn detect_supported_format<R: Read>(
     match expected_format {
         ImageFormat::Png => {
             if magic != PNG_SIGNATURE {
-                return Err(ZeexError::InvalidPath {
+                return Err(ZeexError::InvalidImageData {
                     path: reported_path.to_owned(),
                     reason: String::from("file content does not match PNG signature"),
                 });
@@ -608,7 +686,7 @@ fn detect_supported_format<R: Read>(
         }
         ImageFormat::Jpeg => {
             if magic.get(..2) != Some(&JPEG_SOI_SIGNATURE) {
-                return Err(ZeexError::InvalidPath {
+                return Err(ZeexError::InvalidImageData {
                     path: reported_path.to_owned(),
                     reason: String::from("file content does not match JPEG signature"),
                 });

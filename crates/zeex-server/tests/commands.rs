@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
+use png::{BitDepth, ColorType as PngColorType, Compression, Encoder as PngEncoder};
 use rustls::version::TLS13;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -16,8 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeex_core::{
-    ClipboardMode, ConflictOperation, ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent,
-    SessionId, TransferEntryOutcome, TransportSecurityMode,
+    ClientKind, ClipboardMode, ConflictOperation, ConflictPolicy, ConflictResolution, CoreCommand,
+    CoreEvent, FsChangeKind, ImageFormat, JpegRotationMode, PreviewRequest, RotationDirection,
+    SessionEvent, SessionId, TransferEntryOutcome, TransportSecurityMode, ZeexError,
 };
 use zeex_server::api::ApiEnvelope;
 use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
@@ -158,6 +161,23 @@ impl LiveCommandClient {
         let envelope: ApiEnvelope<CoreEvent> = serde_json::from_str(&body)?;
         Ok(envelope.data)
     }
+
+    async fn execute_error(
+        &self,
+        command: &CoreCommand,
+        expected_status: u16,
+    ) -> Result<ZeexError, Box<dyn Error>> {
+        let (status, body) = post_command_https(
+            self.addr,
+            Arc::clone(&self.client_config),
+            Some(&self.bearer_token),
+            command,
+        )
+        .await?;
+        assert_eq!(status, expected_status);
+        let envelope: ApiEnvelope<ZeexError> = serde_json::from_str(&body)?;
+        Ok(envelope.data)
+    }
 }
 
 async fn setup_live_server(
@@ -293,6 +313,285 @@ async fn live_https_commands_endpoint_executes_conflict_aware_copy_paste_trash_a
         b"v1-disk"
     );
 
+    let _ = server.disable().await;
+    Ok(())
+}
+
+fn encode_server_test_jpeg(width: u16, height: u16) -> Result<Vec<u8>, Box<dyn Error>> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mut pixels = Vec::with_capacity(w * h * 3);
+    for row in 0..h {
+        for col in 0..w {
+            let color = match (row < h / 2, col < w / 2) {
+                (true, true) => [220_u8, 25, 25],
+                (true, false) => [25_u8, 220, 25],
+                (false, true) => [25_u8, 25, 220],
+                (false, false) => [225_u8, 215, 35],
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut out, 88);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.encode(&pixels, width, height, JpegColorType::Rgb)?;
+    Ok(out)
+}
+
+fn encode_server_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn Error>> {
+    let pixel_width = usize::try_from(width)?;
+    let pixel_height = usize::try_from(height)?;
+    let mut pixels = Vec::with_capacity(pixel_width * pixel_height * 4);
+    for row in 0..pixel_height {
+        for col in 0..pixel_width {
+            let red = u8::try_from((col * 7 + row * 11) % 256)?;
+            let green = u8::try_from((row * 5 + col * 13 + 17) % 256)?;
+            let blue = u8::try_from((col * 9 + row * 3 + 41) % 256)?;
+            pixels.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = PngEncoder::new(&mut out, width, height);
+        encoder.set_color(PngColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&pixels)?;
+    }
+    Ok(out)
+}
+
+async fn verify_https_image_errors_and_png_rotation(
+    client: &LiveCommandClient,
+    pc_session: SessionId,
+) -> TestResult {
+    let CoreEvent::ImageRotated {
+        report: png_report, ..
+    } = client
+        .execute(&CoreCommand::RotateImage {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/badge.png"),
+            direction: RotationDirection::Left90,
+        })
+        .await?
+    else {
+        return Err("expected PNG ImageRotated over HTTPS".into());
+    };
+    assert_eq!(png_report.format, ImageFormat::Png);
+    assert_eq!((png_report.width, png_report.height), (16, 32));
+
+    let unsupported = client
+        .execute_error(
+            &CoreCommand::InspectImage {
+                session_id: pc_session.clone(),
+                path: String::from("gallery/readme.txt"),
+            },
+            422,
+        )
+        .await?;
+    assert!(matches!(
+        unsupported,
+        ZeexError::UnsupportedImageFormat { .. }
+    ));
+
+    let invalid_data = client
+        .execute_error(
+            &CoreCommand::LoadImagePreview {
+                session_id: pc_session.clone(),
+                path: String::from("gallery/corrupt.png"),
+                request: PreviewRequest::new(32, 32),
+            },
+            422,
+        )
+        .await?;
+    assert!(matches!(invalid_data, ZeexError::InvalidImageData { .. }));
+
+    let missing = client
+        .execute_error(
+            &CoreCommand::InspectImage {
+                session_id: pc_session.clone(),
+                path: String::from("gallery/missing.jpg"),
+            },
+            404,
+        )
+        .await?;
+    assert!(matches!(missing, ZeexError::NotFound { .. }));
+
+    let escape = client
+        .execute_error(
+            &CoreCommand::InspectImage {
+                session_id: pc_session,
+                path: String::from("../escape.jpg"),
+            },
+            400,
+        )
+        .await?;
+    assert!(matches!(escape, ZeexError::InvalidPath { .. }));
+    Ok(())
+}
+
+async fn verify_https_initial_inspect_and_cached_preview(
+    client: &LiveCommandClient,
+    pc_session: &SessionId,
+) -> Result<zeex_core::ImagePreview, Box<dyn Error>> {
+    let CoreEvent::ImageInspected { metadata, .. } = client
+        .execute(&CoreCommand::InspectImage {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/shot.jpg"),
+        })
+        .await?
+    else {
+        return Err("expected ImageInspected over HTTPS".into());
+    };
+    assert_eq!(metadata.format, ImageFormat::Jpeg);
+    assert_eq!((metadata.display_width, metadata.display_height), (64, 32));
+
+    let CoreEvent::ImagePreviewLoaded {
+        preview: first_preview,
+        cache_hit: first_hit,
+        ..
+    } = client
+        .execute(&CoreCommand::LoadImagePreview {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/shot.jpg"),
+            request: PreviewRequest::new(32, 32),
+        })
+        .await?
+    else {
+        return Err("expected ImagePreviewLoaded over HTTPS".into());
+    };
+    assert!(!first_hit);
+    assert_eq!((first_preview.width, first_preview.height), (32, 16));
+
+    let CoreEvent::ImagePreviewLoaded {
+        preview: cached_preview,
+        cache_hit: second_hit,
+        ..
+    } = client
+        .execute(&CoreCommand::LoadImagePreview {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/shot.jpg"),
+            request: PreviewRequest::new(32, 32),
+        })
+        .await?
+    else {
+        return Err("expected cached ImagePreviewLoaded over HTTPS".into());
+    };
+    assert!(second_hit);
+    assert_eq!(cached_preview, first_preview);
+    Ok(first_preview)
+}
+
+#[tokio::test]
+async fn live_https_commands_endpoint_handles_image_preview_rotation_broadcast_and_errors()
+-> TestResult {
+    let state_dir = TempTestDir::create("image-state")?;
+    let storage_dir = TempTestDir::create("image-storage")?;
+    fs::create_dir_all(storage_dir.path().join("gallery"))?;
+    fs::write(
+        storage_dir.path().join("gallery").join("shot.jpg"),
+        encode_server_test_jpeg(64, 32)?,
+    )?;
+    fs::write(
+        storage_dir.path().join("gallery").join("badge.png"),
+        encode_server_test_png(32, 16)?,
+    )?;
+    fs::write(
+        storage_dir.path().join("gallery").join("readme.txt"),
+        b"plain text",
+    )?;
+    fs::write(
+        storage_dir.path().join("gallery").join("corrupt.png"),
+        b"\x89PNG\r\n\x1a\ncorrupt-payload",
+    )?;
+
+    let (server, client) = setup_live_server(state_dir.path(), storage_dir.path()).await?;
+    let pc_session = SessionId::new("pc-image-tab")?;
+    let android_observer = SessionId::new("android-gallery-observer")?;
+    server
+        .with_runtime_mut(|rt| {
+            rt.sessions_mut()
+                .create_session(android_observer.clone(), ClientKind::Android)
+        })
+        .await?;
+
+    let first_preview =
+        verify_https_initial_inspect_and_cached_preview(&client, &pc_session).await?;
+
+    let CoreEvent::ImageRotated { report, .. } = client
+        .execute(&CoreCommand::RotateImage {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/shot.jpg"),
+            direction: RotationDirection::Right90,
+        })
+        .await?
+    else {
+        return Err("expected ImageRotated over HTTPS".into());
+    };
+    assert_eq!(
+        report.jpeg_rotation_mode,
+        Some(JpegRotationMode::LosslessDct)
+    );
+    assert_eq!((report.width, report.height), (32, 64));
+    assert_eq!(report.invalidated_cache_entries, 1);
+
+    let observer_events = server
+        .with_runtime_mut(|rt| rt.sessions_mut().drain_events(&android_observer))
+        .await?;
+    assert!(observer_events.iter().any(|event| matches!(
+        event,
+        SessionEvent::FsChanged(change)
+            if change.kind == FsChangeKind::Modified
+                && change.origin_session_id == pc_session
+                && change.affected_paths == vec![String::from("gallery/shot.jpg")]
+                && change.parent_directories == vec![String::from("gallery")]
+    )));
+
+    let CoreEvent::ImagePreviewLoaded {
+        preview: after_rotate_preview,
+        cache_hit: after_rotate_hit,
+        ..
+    } = client
+        .execute(&CoreCommand::LoadImagePreview {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/shot.jpg"),
+            request: PreviewRequest::new(32, 32),
+        })
+        .await?
+    else {
+        return Err("expected refreshed ImagePreviewLoaded after rotation".into());
+    };
+    assert!(!after_rotate_hit);
+    assert_eq!(
+        (after_rotate_preview.width, after_rotate_preview.height),
+        (16, 32)
+    );
+
+    let _ = client
+        .execute(&CoreCommand::RotateImage {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/shot.jpg"),
+            direction: RotationDirection::Left90,
+        })
+        .await?;
+    let CoreEvent::ImagePreviewLoaded {
+        preview: restored_preview,
+        ..
+    } = client
+        .execute(&CoreCommand::LoadImagePreview {
+            session_id: pc_session.clone(),
+            path: String::from("gallery/shot.jpg"),
+            request: PreviewRequest::new(32, 32),
+        })
+        .await?
+    else {
+        return Err("expected restored ImagePreviewLoaded over HTTPS".into());
+    };
+    assert_eq!(restored_preview.rgba_bytes, first_preview.rgba_bytes);
+
+    verify_https_image_errors_and_png_rotation(&client, pc_session).await?;
     let _ = server.disable().await;
     Ok(())
 }

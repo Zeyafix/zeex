@@ -2369,6 +2369,8 @@ name = "zeex-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "jpeg-encoder",
+ "png",
  "serde",
  "serde_json",
  "zeex-core",
@@ -2410,7 +2412,9 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "jpeg-encoder",
  "p256",
+ "png",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -2431,6 +2435,8 @@ name = "zeex-uniffi"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "jpeg-encoder",
+ "png",
  "thiserror",
  "uniffi",
  "zeex-core",

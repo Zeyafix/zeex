@@ -7,10 +7,12 @@ mod runtime;
 pub use runtime::ZeexCoreRuntime;
 pub use zeex_core::{
     ClipboardMode, ConflictOperation, ConflictPolicy, ConflictPrompt, ConflictResolution,
-    ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent, MoveReport,
-    PcAccessTransportSettings, RestoreEntryOutcome, RestoreOutcome, SessionClipboard, SessionId,
-    StorageEntryKind, StorageEntryMetadata, TabId, TransferEntryOutcome, TransportSecurityMode,
-    TrashItemId, TrashItemMetadata, TrashReason, ZeexError,
+    ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent, ExifOrientation,
+    ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview, ImageRotationReport,
+    JpegRotationMode, MoveReport, PcAccessTransportSettings, PreviewRequest, RestoreEntryOutcome,
+    RestoreOutcome, RotationDirection, SessionClipboard, SessionId, StorageEntryKind,
+    StorageEntryMetadata, TabId, TransferEntryOutcome, TransportSecurityMode, TrashItemId,
+    TrashItemMetadata, TrashReason, ZeexError,
 };
 
 uniffi::setup_scaffolding!();

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::SystemTime;
 
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
+use png::{BitDepth, ColorType as PngColorType, Compression, Encoder as PngEncoder};
 use zeex_uniffi::bindgen::{
     BindgenError, KOTLIN_BINDINGS_FILE_NAME, KOTLIN_CORE_CONTRACTS_REL_PATH,
     KOTLIN_PACKAGE_REL_DIR, check_kotlin_bindings, default_repo_root, discover_library_path,
@@ -14,8 +16,10 @@ use zeex_uniffi::bindgen::{
 };
 use zeex_uniffi::{
     ConflictOperation, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
-    CoreCommand, CoreEvent, PcAccessTransportSettings, SessionId, StorageEntryKind, TabId,
-    TransferEntryOutcome, TransportSecurityMode, ZeexCoreRuntime, ZeexError, contract_version,
+    CoreCommand, CoreEvent, ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata,
+    ImagePreview, ImageRotationReport, JpegRotationMode, PcAccessTransportSettings, PreviewRequest,
+    RotationDirection, SessionId, StorageEntryKind, TabId, TransferEntryOutcome,
+    TransportSecurityMode, ZeexCoreRuntime, ZeexError, contract_version,
     default_pc_access_transport_settings, dispatch_core_command,
     validate_pc_access_transport_settings,
 };
@@ -95,6 +99,42 @@ fn uniffi_reexports_authoritative_core_types_without_duplication() -> TestResult
     assert_eq!(
         TypeId::of::<CoreEvent>(),
         TypeId::of::<zeex_core::CoreEvent>()
+    );
+    assert_eq!(
+        TypeId::of::<ImageFormat>(),
+        TypeId::of::<zeex_core::ImageFormat>()
+    );
+    assert_eq!(
+        TypeId::of::<RotationDirection>(),
+        TypeId::of::<zeex_core::RotationDirection>()
+    );
+    assert_eq!(
+        TypeId::of::<ExifOrientation>(),
+        TypeId::of::<zeex_core::ExifOrientation>()
+    );
+    assert_eq!(
+        TypeId::of::<JpegRotationMode>(),
+        TypeId::of::<zeex_core::JpegRotationMode>()
+    );
+    assert_eq!(
+        TypeId::of::<PreviewRequest>(),
+        TypeId::of::<zeex_core::PreviewRequest>()
+    );
+    assert_eq!(
+        TypeId::of::<ImageMetadata>(),
+        TypeId::of::<zeex_core::ImageMetadata>()
+    );
+    assert_eq!(
+        TypeId::of::<ImagePreview>(),
+        TypeId::of::<zeex_core::ImagePreview>()
+    );
+    assert_eq!(
+        TypeId::of::<ImageChangeEvent>(),
+        TypeId::of::<zeex_core::ImageChangeEvent>()
+    );
+    assert_eq!(
+        TypeId::of::<ImageRotationReport>(),
+        TypeId::of::<zeex_core::ImageRotationReport>()
     );
 
     let uniffi_lib_rs = fs::read_to_string(
@@ -265,6 +305,14 @@ fn generated_kotlin_bindings_reflect_authoritative_core_contracts() -> TestResul
     assert!(core_kt.contains("sealed class CoreCommand"));
     assert!(core_kt.contains("sealed class CoreEvent"));
     assert!(core_kt.contains("sealed class ZeexException"));
+    assert!(core_kt.contains("enum class ImageFormat"));
+    assert!(core_kt.contains("enum class RotationDirection"));
+    assert!(core_kt.contains("data class ImagePreview"));
+    assert!(core_kt.contains("data class ImageRotationReport"));
+    assert!(core_kt.contains("data class LoadImagePreview"));
+    assert!(core_kt.contains("data class RotateImage"));
+    assert!(core_kt.contains("data class ImagePreviewLoaded"));
+    assert!(core_kt.contains("data class ImageRotated"));
     assert!(core_kt.contains("public typealias SessionId = kotlin.String"));
     assert!(core_kt.contains("public typealias TabId = kotlin.String"));
 
@@ -333,4 +381,205 @@ fn kotlin_drift_check_fails_when_core_or_uniffi_bindings_are_modified() -> TestR
         Err(BindgenError::DriftDetected { .. })
     ));
     Ok(())
+}
+
+fn build_uniffi_test_jpeg(width: u16, height: u16) -> Result<Vec<u8>, Box<dyn Error>> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mut pixels = Vec::with_capacity(w * h * 3);
+    for row in 0..h {
+        for col in 0..w {
+            let color = match (row < h / 2, col < w / 2) {
+                (true, true) => [210_u8, 40, 40],
+                (true, false) => [40_u8, 210, 40],
+                (false, true) => [40_u8, 40, 210],
+                (false, false) => [220_u8, 210, 50],
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut out, 88);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.encode(&pixels, width, height, JpegColorType::Rgb)?;
+    Ok(out)
+}
+
+fn build_uniffi_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn Error>> {
+    let pixel_width = usize::try_from(width)?;
+    let pixel_height = usize::try_from(height)?;
+    let mut pixels = Vec::with_capacity(pixel_width * pixel_height * 4);
+    for row in 0..pixel_height {
+        for col in 0..pixel_width {
+            let red = u8::try_from((col * 11 + row * 7) % 256)?;
+            let green = u8::try_from((row * 9 + col * 5 + 31) % 256)?;
+            let blue = u8::try_from((col * 3 + row * 13 + 73) % 256)?;
+            pixels.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = PngEncoder::new(&mut out, width, height);
+        encoder.set_color(PngColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&pixels)?;
+    }
+    Ok(out)
+}
+
+fn verify_uniffi_png_and_image_errors(runtime: &ZeexCoreRuntime, viewer: SessionId) -> TestResult {
+    let CoreEvent::ImageRotated {
+        report: png_report, ..
+    } = runtime.execute(CoreCommand::RotateImage {
+        session_id: viewer.clone(),
+        path: String::from("icon.png"),
+        direction: RotationDirection::Left90,
+    })?
+    else {
+        return Err("expected PNG ImageRotated".into());
+    };
+    assert_eq!(png_report.format, ImageFormat::Png);
+    assert_eq!((png_report.width, png_report.height), (16, 32));
+
+    assert!(matches!(
+        runtime.execute(CoreCommand::InspectImage {
+            session_id: viewer.clone(),
+            path: String::from("notes.txt"),
+        }),
+        Err(ZeexError::UnsupportedImageFormat { .. })
+    ));
+    assert!(matches!(
+        runtime.execute(CoreCommand::LoadImagePreview {
+            session_id: viewer,
+            path: String::from("broken.png"),
+            request: PreviewRequest::new(32, 32),
+        }),
+        Err(ZeexError::InvalidImageData { .. })
+    ));
+    Ok(())
+}
+
+fn verify_uniffi_reverse_jpeg_png_and_errors(
+    runtime: &ZeexCoreRuntime,
+    viewer: SessionId,
+    initial_rgba_bytes: &[u8],
+) -> TestResult {
+    let CoreEvent::ImageRotated {
+        report: back_report,
+        ..
+    } = runtime.execute(CoreCommand::RotateImage {
+        session_id: viewer.clone(),
+        path: String::from("photo.jpg"),
+        direction: RotationDirection::Left90,
+    })?
+    else {
+        return Err("expected reverse ImageRotated".into());
+    };
+    assert_eq!((back_report.width, back_report.height), (64, 32));
+
+    let CoreEvent::ImagePreviewLoaded {
+        preview: restored_preview,
+        ..
+    } = runtime.execute(CoreCommand::LoadImagePreview {
+        session_id: viewer.clone(),
+        path: String::from("photo.jpg"),
+        request: PreviewRequest::new(32, 32),
+    })?
+    else {
+        return Err("expected restored ImagePreviewLoaded".into());
+    };
+    assert_eq!(restored_preview.rgba_bytes, initial_rgba_bytes);
+    verify_uniffi_png_and_image_errors(runtime, viewer)
+}
+
+#[test]
+fn uniffi_core_runtime_executes_image_preview_cache_and_reversible_rotation() -> TestResult {
+    let root = default_repo_root();
+    let temp = TempTestDir::create(&root, "zeex-uniffi-image")?;
+    let storage_root = temp.path().to_string_lossy().into_owned();
+    let runtime = ZeexCoreRuntime::open(storage_root)?;
+    let viewer = SessionId::new("android-viewer")?;
+    let secondary = SessionId::new("android-secondary")?;
+
+    fs::write(
+        temp.path().join("photo.jpg"),
+        build_uniffi_test_jpeg(64, 32)?,
+    )?;
+    fs::write(temp.path().join("icon.png"), build_uniffi_test_png(32, 16)?)?;
+    fs::write(temp.path().join("notes.txt"), b"not an image")?;
+    fs::write(temp.path().join("broken.png"), b"\x89PNG\r\n\x1a\nbroken")?;
+
+    let CoreEvent::ImageInspected { metadata, .. } =
+        runtime.execute(CoreCommand::InspectImage {
+            session_id: viewer.clone(),
+            path: String::from("photo.jpg"),
+        })?
+    else {
+        return Err("expected ImageInspected from ZeexCoreRuntime".into());
+    };
+    assert_eq!(metadata.format, ImageFormat::Jpeg);
+    assert_eq!((metadata.display_width, metadata.display_height), (64, 32));
+
+    let CoreEvent::ImagePreviewLoaded {
+        preview: initial_preview,
+        cache_hit: first_hit,
+        ..
+    } = runtime.execute(CoreCommand::LoadImagePreview {
+        session_id: viewer.clone(),
+        path: String::from("photo.jpg"),
+        request: PreviewRequest::new(32, 32),
+    })?
+    else {
+        return Err("expected ImagePreviewLoaded".into());
+    };
+    assert!(!first_hit);
+    assert_eq!((initial_preview.width, initial_preview.height), (32, 16));
+
+    let CoreEvent::ImagePreviewLoaded {
+        preview: cached_preview,
+        cache_hit: second_hit,
+        ..
+    } = runtime.execute(CoreCommand::LoadImagePreview {
+        session_id: secondary.clone(),
+        path: String::from("photo.jpg"),
+        request: PreviewRequest::new(32, 32),
+    })?
+    else {
+        return Err("expected cached ImagePreviewLoaded".into());
+    };
+    assert!(second_hit);
+    assert_eq!(cached_preview, initial_preview);
+
+    let CoreEvent::ImageRotated { report, .. } = runtime.execute(CoreCommand::RotateImage {
+        session_id: viewer.clone(),
+        path: String::from("photo.jpg"),
+        direction: RotationDirection::Right90,
+    })?
+    else {
+        return Err("expected ImageRotated".into());
+    };
+    assert_eq!(
+        report.jpeg_rotation_mode,
+        Some(JpegRotationMode::LosslessDct)
+    );
+    assert_eq!((report.width, report.height), (32, 64));
+    assert_eq!(report.invalidated_cache_entries, 1);
+
+    let CoreEvent::ImagePreviewLoaded {
+        preview: rotated_preview,
+        cache_hit: after_rotate_hit,
+        ..
+    } = runtime.execute(CoreCommand::LoadImagePreview {
+        session_id: secondary,
+        path: String::from("photo.jpg"),
+        request: PreviewRequest::new(32, 32),
+    })?
+    else {
+        return Err("expected refreshed ImagePreviewLoaded".into());
+    };
+    assert!(!after_rotate_hit);
+    assert_eq!((rotated_preview.width, rotated_preview.height), (16, 32));
+    verify_uniffi_reverse_jpeg_png_and_errors(&runtime, viewer, &initial_preview.rgba_bytes)
 }

@@ -185,6 +185,32 @@ impl ImagePreviewCache {
         removed_count
     }
 
+    pub fn invalidate_path_or_prefix(&mut self, relative_path: &str) -> usize {
+        if relative_path.is_empty() {
+            let removed = self.entries.len();
+            self.clear();
+            return removed;
+        }
+        let prefix = format!("{relative_path}/");
+        let matching_keys: Vec<PreviewCacheKey> = self
+            .entries
+            .keys()
+            .filter(|key| {
+                key.relative_path == relative_path || key.relative_path.starts_with(&prefix)
+            })
+            .cloned()
+            .collect();
+
+        let removed_count = matching_keys.len();
+        for key in matching_keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.usage_by_tick.remove(&removed.last_used_tick);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.byte_size);
+            }
+        }
+        removed_count
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.usage_by_tick.clear();

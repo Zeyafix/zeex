@@ -6,6 +6,9 @@ use thiserror::Error;
 use ts_rs::TS;
 
 use crate::fs::StorageEntryMetadata;
+use crate::image::{
+    ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
+};
 use crate::session::{ClipboardMode, SessionClipboard};
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, TransferEntryOutcome, TrashItemId,
@@ -249,6 +252,26 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     UnsupportedAction { action: ContextAction },
 
+    #[error("unsupported image format at {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    UnsupportedImageFormat { path: String, reason: String },
+
+    #[error("invalid image data at {path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    InvalidImageData { path: String, reason: String },
+
+    #[error(
+        "image memory limit exceeded at {path}: required {required_bytes} bytes, limit {limit_bytes} bytes"
+    )]
+    #[serde(rename_all = "camelCase")]
+    ImageMemoryLimitExceeded {
+        path: String,
+        #[ts(type = "number")]
+        required_bytes: u64,
+        #[ts(type = "number")]
+        limit_bytes: u64,
+    },
+
     #[error("transport security violation for {mode:?}: {reason}")]
     #[serde(rename_all = "camelCase")]
     TransportSecurityViolation {
@@ -383,6 +406,26 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    InspectImage {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    LoadImagePreview {
+        session_id: SessionId,
+        path: String,
+        request: PreviewRequest,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RotateImage {
+        session_id: SessionId,
+        path: String,
+        direction: RotationDirection,
+    },
+
+    #[serde(rename_all = "camelCase")]
     UpdatePcAccessTransport {
         session_id: SessionId,
         settings: PcAccessTransportSettings,
@@ -504,6 +547,26 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
+    ImageInspected {
+        session_id: SessionId,
+        metadata: ImageMetadata,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImagePreviewLoaded {
+        session_id: SessionId,
+        relative_path: String,
+        preview: ImagePreview,
+        cache_hit: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImageRotated {
+        session_id: SessionId,
+        report: ImageRotationReport,
+    },
+
+    #[serde(rename_all = "camelCase")]
     PcAccessTransportUpdated {
         session_id: SessionId,
         settings: PcAccessTransportSettings,
@@ -593,7 +656,10 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::DeleteTrashItemPermanently { .. }
         | CoreCommand::EmptyTrash { .. }
         | CoreCommand::ResolveConflict { .. }
-        | CoreCommand::CancelConflict { .. } => Err(ZeexError::Internal {
+        | CoreCommand::CancelConflict { .. }
+        | CoreCommand::InspectImage { .. }
+        | CoreCommand::LoadImagePreview { .. }
+        | CoreCommand::RotateImage { .. } => Err(ZeexError::Internal {
             detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
         }),
     }

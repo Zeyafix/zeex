@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExifOrientation",
+  "type": "string",
+  "enum": [
+    "normal",
+    "flip_horizontal",
+    "rotate180",
+    "flip_vertical",
+    "transpose",
+    "rotate90_cw",
+    "transverse",
+    "rotate270_cw"
+  ]
+}

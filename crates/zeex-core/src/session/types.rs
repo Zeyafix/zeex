@@ -168,6 +168,7 @@ pub enum BackActionOutcome {
 #[serde(rename_all = "snake_case")]
 pub enum FsChangeKind {
     Created,
+    Modified,
     Renamed,
     Copied,
     Moved,

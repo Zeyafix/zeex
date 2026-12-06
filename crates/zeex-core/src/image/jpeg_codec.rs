@@ -36,9 +36,21 @@ pub(crate) struct JpegRotationBytes {
 }
 
 fn jpeg_error(reported_path: &str, detail: impl Into<String>) -> ZeexError {
-    ZeexError::InvalidPath {
+    ZeexError::InvalidImageData {
         path: reported_path.to_owned(),
         reason: detail.into(),
+    }
+}
+
+fn jpeg_memory_limit_error(
+    reported_path: &str,
+    required_bytes: u64,
+    limit_bytes: u64,
+) -> ZeexError {
+    ZeexError::ImageMemoryLimitExceeded {
+        path: reported_path.to_owned(),
+        required_bytes,
+        limit_bytes,
     }
 }
 
@@ -284,12 +296,10 @@ pub(crate) fn decode_jpeg_preview<R: Read>(
 
     let max_decode_u64 = u64::try_from(max_decode_bytes).unwrap_or(u64::MAX);
     if header.is_progressive && header.estimated_progressive_coeff_bytes > max_decode_u64 {
-        return Err(jpeg_error(
+        return Err(jpeg_memory_limit_error(
             reported_path,
-            format!(
-                "progressive JPEG exceeds preview memory budget ({} bytes > {max_decode_u64} bytes)",
-                header.estimated_progressive_coeff_bytes
-            ),
+            header.estimated_progressive_coeff_bytes,
+            max_decode_u64,
         ));
     }
 
@@ -314,11 +324,10 @@ pub(crate) fn decode_jpeg_preview<R: Read>(
             .saturating_mul(u64::from(min_h))
             .saturating_mul(comp_bytes);
         if min_bytes > max_decode_u64 {
-            return Err(jpeg_error(
+            return Err(jpeg_memory_limit_error(
                 reported_path,
-                format!(
-                    "JPEG image exceeds preview decode memory budget ({min_bytes} bytes > {max_decode_u64} bytes)"
-                ),
+                min_bytes,
+                max_decode_u64,
             ));
         }
         scaled_w = min_w;
@@ -432,11 +441,10 @@ pub(crate) fn rotate_jpeg_bytes<R: Read>(
     max_dct_memory_bytes: usize,
 ) -> Result<JpegRotationBytes, ZeexError> {
     if file_size_bytes > MAX_JPEG_ROTATION_FILE_BYTES {
-        return Err(jpeg_error(
+        return Err(jpeg_memory_limit_error(
             reported_path,
-            format!(
-                "JPEG file exceeds rotation file size budget ({file_size_bytes} bytes > {MAX_JPEG_ROTATION_FILE_BYTES} bytes)"
-            ),
+            file_size_bytes,
+            MAX_JPEG_ROTATION_FILE_BYTES,
         ));
     }
 
@@ -446,12 +454,10 @@ pub(crate) fn rotate_jpeg_bytes<R: Read>(
         .read_to_end(&mut raw_bytes)
         .map_err(|error| map_io_open_error(reported_path, &error))?;
     if u64::try_from(raw_bytes.len()).is_ok_and(|len| len > MAX_JPEG_ROTATION_FILE_BYTES) {
-        return Err(jpeg_error(
+        return Err(jpeg_memory_limit_error(
             reported_path,
-            format!(
-                "JPEG file exceeds rotation file size budget ({} bytes > {MAX_JPEG_ROTATION_FILE_BYTES} bytes)",
-                raw_bytes.len()
-            ),
+            u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX),
+            MAX_JPEG_ROTATION_FILE_BYTES,
         ));
     }
     let total_transform = header.orientation.compose_rotation(direction);

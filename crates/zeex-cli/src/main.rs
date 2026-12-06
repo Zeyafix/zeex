@@ -9,7 +9,7 @@ use serde_json::Value;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
-    CoreRuntime, SessionId, TrashItemId, ZeexError,
+    CoreRuntime, PreviewRequest, RotationDirection, SessionId, TrashItemId, ZeexError,
 };
 use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
 use zeex_server::transport::TransportConfig;
@@ -42,6 +42,23 @@ impl From<CliClipboardMode> for ClipboardMode {
         match value {
             CliClipboardMode::Copy => Self::Copy,
             CliClipboardMode::Cut => Self::Cut,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRotationDirection {
+    #[value(alias = "left90")]
+    Left,
+    #[value(alias = "right90")]
+    Right,
+}
+
+impl From<CliRotationDirection> for RotationDirection {
+    fn from(value: CliRotationDirection) -> Self {
+        match value {
+            CliRotationDirection::Left => Self::Left90,
+            CliRotationDirection::Right => Self::Right90,
         }
     }
 }
@@ -186,6 +203,36 @@ enum CliCommand {
         session_id: String,
         #[arg(long)]
         conflict_id: String,
+    },
+    ImageInspect {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+    },
+    ImagePreview {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 1024)]
+        max_width: u32,
+        #[arg(long, default_value_t = 1024)]
+        max_height: u32,
+    },
+    ImageRotate {
+        #[arg(long, alias = "local")]
+        root: PathBuf,
+        #[arg(long, default_value = "cli-session")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long, value_enum)]
+        direction: CliRotationDirection,
     },
 }
 
@@ -520,6 +567,62 @@ fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> R
                 json_mode,
             )
         }
+        other => run_image_command(other, json_mode),
+    }
+}
+
+fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::ImageInspect {
+            root,
+            session_id,
+            path,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::InspectImage {
+                    session_id: session,
+                    path,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ImagePreview {
+            root,
+            session_id,
+            path,
+            max_width,
+            max_height,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::LoadImagePreview {
+                    session_id: session,
+                    path,
+                    request: PreviewRequest::new(max_width, max_height),
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ImageRotate {
+            root,
+            session_id,
+            path,
+            direction,
+        } => {
+            let session = parse_session_id(&session_id, json_mode)?;
+            execute_local_command(
+                &root,
+                CoreCommand::RotateImage {
+                    session_id: session,
+                    path,
+                    direction: direction.into(),
+                },
+                json_mode,
+            )
+        }
         CliCommand::ContractVersion
         | CliCommand::Schema { .. }
         | CliCommand::TransportDefaults
@@ -531,7 +634,12 @@ fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> R
         | CliCommand::ListTrash { .. }
         | CliCommand::RestoreTrash { .. }
         | CliCommand::DeleteTrashPermanent { .. }
-        | CliCommand::EmptyTrash { .. } => Ok(()),
+        | CliCommand::EmptyTrash { .. }
+        | CliCommand::SetClipboard { .. }
+        | CliCommand::ClearClipboard { .. }
+        | CliCommand::Paste { .. }
+        | CliCommand::ResolveConflict { .. }
+        | CliCommand::CancelConflict { .. } => Ok(()),
     }
 }
 

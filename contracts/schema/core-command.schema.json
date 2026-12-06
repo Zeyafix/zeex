@@ -444,6 +444,74 @@
     {
       "type": "object",
       "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "inspect_image"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/PreviewRequest"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "load_image_preview"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path",
+        "request"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "$ref": "#/$defs/RotationDirection"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "rotate_image"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path",
+        "direction"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
@@ -541,6 +609,32 @@
         "allowHttpOverrideAcknowledged",
         "autoResetHttpToTlsOnDisable",
         "autoResetHttpToTlsOnNetworkChange"
+      ]
+    },
+    "PreviewRequest": {
+      "type": "object",
+      "properties": {
+        "maxHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "maxWidth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "maxWidth",
+        "maxHeight"
+      ]
+    },
+    "RotationDirection": {
+      "type": "string",
+      "enum": [
+        "left90",
+        "right90"
       ]
     },
     "SessionId": {
