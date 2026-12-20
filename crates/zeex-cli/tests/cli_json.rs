@@ -109,6 +109,23 @@ fn schema_json_returns_manifest_and_named_schema() -> TestResult {
         .ok_or("expected schemas object in CLI output")?;
     assert!(schemas.contains_key("core-command.schema.json"));
     assert!(schemas.contains_key("manifest.json"));
+    let manifest = schemas
+        .get("protocol-manifest.json")
+        .ok_or("missing protocol manifest")?;
+    assert_eq!(
+        manifest
+            .pointer("/webSocketEvents/version")
+            .and_then(Value::as_str),
+        Some("1")
+    );
+    for name in manifest
+        .get("schemas")
+        .and_then(Value::as_array)
+        .ok_or("missing protocol schema list")?
+    {
+        assert!(schemas.contains_key(name.as_str().ok_or("invalid schema name")?));
+    }
+    assert!(schemas.contains_key("session-update.schema.json"));
 
     let single_output = Command::new(cli_binary())
         .args(["--json", "schema", "--name", "contract-version.schema.json"])
@@ -2130,5 +2147,236 @@ fn cli_text_memory_budget_prevents_persisted_state_lockout_and_allows_reversible
         "big-3.txt",
     ])?;
     assert_eq!(data_str(&fourth_ok, "type"), Some("text_document_opened"));
+    Ok(())
+}
+
+fn run_session_script(
+    port: u16,
+    pin: &str,
+    code: &str,
+    commands: &[&str],
+) -> std::io::Result<process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut process = Command::new(cli_binary())
+        .args([
+            "--json",
+            "session",
+            "--server-url",
+            &format!("https://127.0.0.1:{port}"),
+            "--tls-fingerprint",
+            pin,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        process
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("stdin missing"))?,
+        "{code}\n{}",
+        commands.join("\n")
+    )?;
+    process.wait_with_output()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_pairs_once_streams_json_lines_and_disconnects_on_eof_or_error() -> TestResult {
+    let state = TempTestDir::create("script-state")?;
+    let storage = TempTestDir::create("script-files")?;
+    fs::create_dir(storage.path().join("docs"))?;
+    fs::write(storage.path().join("docs/a.txt"), b"a")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:script",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 15))],
+        )?)
+        .await?;
+    let port = server.local_addr().await.ok_or("no listener")?.port();
+    let pin = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("no fingerprint")?;
+    for (commands, expected_error) in [
+        (
+            vec![
+                r#"{"type":"open_tab","path":"docs"}"#,
+                r#"{"type":"session","action":{"type":"select_only","path":"docs/a.txt"}}"#,
+                r#"{"type":"session","action":{"type":"copy_selected"}}"#,
+                r#"{"type":"session","action":{"type":"switch_previous_tab"}}"#,
+                r#"{"type":"paste_clipboard","destinationDir":""}"#,
+                r#"{"type":"clear_clipboard"}"#,
+                r#"{"type":"session","action":{"type":"get_snapshot"}}"#,
+            ],
+            None,
+        ),
+        (
+            vec![r#"{"type":"issue_pc_pairing_code"}"#],
+            Some("permission_denied"),
+        ),
+        (vec!["not-json"], Some("invalid_command")),
+    ] {
+        let code = server
+            .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+            .await?
+            .code;
+        let output = run_session_script(port, &pin, &code, &commands)?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        for stream in [&stdout, &stderr] {
+            assert!(!stream.contains(&code));
+            assert!(!stream.contains("bearerToken"));
+            assert!(!stream.contains("wsBindingToken"));
+        }
+        if let Some(error) = expected_error {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(stdout, "");
+            assert_eq!(
+                data_str(&serde_json::from_str(&stderr)?, "code"),
+                Some(error)
+            );
+        } else {
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(stderr, "");
+            let results = stdout
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(results.len(), commands.len());
+            let first = results.first().ok_or("no events")?;
+            let last = results.last().ok_or("no snapshot")?;
+            let id = first.pointer("/data/sessionId").ok_or("no session")?;
+            assert_eq!(last.pointer("/data/snapshot/sessionId"), Some(id));
+            assert_eq!(last.pointer("/data/snapshot/clipboard"), Some(&Value::Null));
+            assert_eq!(fs::read(storage.path().join("a.txt"))?, b"a");
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server
+                .with_auth(|auth| !auth.session_ids().is_empty())
+                .await
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+    }
+    server.disable().await;
+    Ok(())
+}
+
+#[test]
+fn json_cli_rejects_bad_arguments_and_commands_without_echoing_input() -> TestResult {
+    for (args, code, status) in [
+        (
+            vec!["session", "--bad-argument", "sensitive-value"],
+            "invalid_arguments",
+            2,
+        ),
+        (
+            vec!["dispatch", "--command-json", "sensitive-value"],
+            "invalid_command",
+            1,
+        ),
+        (vec!["schema", "--name", "missing"], "unknown_schema", 1),
+    ] {
+        let output = Command::new(cli_binary())
+            .arg("--json")
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(status));
+        assert_eq!(output.stdout, b"");
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(data_str(&error, "code"), Some(code));
+        assert!(!error.to_string().contains("sensitive-value"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_events_are_distinct_json_lines_while_stdin_is_idle() -> TestResult {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let state = TempTestDir::create("stream-state")?;
+    let storage = TempTestDir::create("stream-files")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:events",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 16))],
+        )?)
+        .await?;
+    let port = server.local_addr().await.ok_or("missing listener")?.port();
+    let pin = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing pin")?;
+    let code = server
+        .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+        .await?
+        .code;
+    let mut child = Command::new(cli_binary())
+        .args([
+            "--json",
+            "session",
+            "--events",
+            "--server-url",
+            &format!("https://127.0.0.1:{port}"),
+            "--tls-fingerprint",
+            &pin,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("missing stdin")?;
+    let output = child.stdout.take().ok_or("missing stdout")?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    writeln!(input, "{code}")?;
+    let snapshot = r#"{"type":"session","action":{"type":"get_snapshot"}}"#;
+    writeln!(input, "{snapshot}")?;
+    let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await?
+        .ok_or("missing command result")??;
+    assert_eq!(
+        data_str(&serde_json::from_str(&first)?, "type"),
+        Some("session_state")
+    );
+    server
+        .execute_phone_command(CoreCommand::CreateDirectory {
+            session_id: SessionId::new("private-android-id")?,
+            path: "shared".into(),
+        })
+        .await?;
+    let update = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await?
+        .ok_or("missing notification")??;
+    assert!(!update.contains("private-android-id"));
+    let payload: Value = serde_json::from_str(&update)?;
+    assert_eq!(data_str(&payload, "type"), Some("session_update"));
+    assert_eq!(
+        payload.pointer("/data/update/type").and_then(Value::as_str),
+        Some("fs_changed")
+    );
+    assert_eq!(
+        payload
+            .pointer("/data/update/affectedPaths/0")
+            .and_then(Value::as_str),
+        Some("shared")
+    );
+    drop(input);
+    let result = child.wait_with_output()?;
+    assert!(result.status.success());
+    reader.join().map_err(|_| "reader failed")?;
+    server.disable().await;
     Ok(())
 }

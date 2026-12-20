@@ -6,8 +6,8 @@ use std::task::{Context, Poll};
 use axum::body::Bytes;
 use hyper::body::{Body, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use zeex_protocol::MAX_INFLIGHT_RESPONSE_BYTES;
 
-pub const MAX_INFLIGHT_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 pub const HTTP1_MAX_BUF_BYTES: usize = 64 * 1024;
 

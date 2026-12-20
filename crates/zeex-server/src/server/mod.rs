@@ -34,13 +34,12 @@ use crate::transport::{
     TransportTransition, validate_bind_host,
 };
 
-pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
-pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
-pub use router::{
-    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
-    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS};
+pub use zeex_protocol::{
+    ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
+    ExchangePairingCodeRequest, IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+    MAX_INFLIGHT_RESPONSE_BYTES, WS_BINDING_HEADER_NAME, WsServerMessage,
 };
-pub use ws::WsServerMessage;
 
 const EXPIRED_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -543,7 +542,9 @@ impl PcAccessServer {
 
     pub async fn with_runtime_mut<R>(&self, f: impl FnOnce(&mut CoreRuntime) -> R) -> R {
         let mut runtime = self.runtime.write().await;
-        f(&mut runtime)
+        let result = f(&mut runtime);
+        self.ws_hub.runtime_changed();
+        result
     }
 
     pub async fn sweep_expired_sessions(&self) -> Vec<SessionId> {
@@ -601,8 +602,8 @@ impl PcAccessServer {
                 runtime.execute(CoreCommand::ResetPcAccessTransport { session_id })
             }
             other => {
-                let mut runtime = self.runtime.write().await;
-                runtime.execute(other)
+                self.with_runtime_mut(|runtime| runtime.execute(other))
+                    .await
             }
         }
     }

@@ -298,6 +298,59 @@ pub(crate) fn bench() -> Result {
     Ok(())
 }
 
+pub(crate) fn bench_listing(count: usize) -> Result {
+    use zeex_protocol::ApiEnvelope;
+    let scratch = Scratch::create()?;
+    let root = directory(&scratch, count)?;
+    let mut runtime = CoreRuntime::from_storage_root(root);
+    let session_id = SessionId::new("listing-bench")?;
+    let tab_id = runtime
+        .register_pc_session(session_id.clone())?
+        .active_tab_id;
+    let command = CoreCommand::ListDirectory {
+        session_id,
+        tab_id,
+        path: "files".into(),
+    };
+    let request_bytes = serde_json::to_vec(&command)?.len();
+    let start = Instant::now();
+    let event = runtime.execute(command)?;
+    let listed = start.elapsed();
+    let response = serde_json::to_vec(&ApiEnvelope::new(event))?;
+    let encoded = start.elapsed();
+    let event = serde_json::from_slice::<ApiEnvelope<CoreEvent>>(&response)?.data;
+    let decoded = start.elapsed();
+    let CoreEvent::DirectoryListed { entries, .. } = event else {
+        return Err("expected complete directory listing".into());
+    };
+    if entries.len() != count
+        || entries.first().is_none_or(|e| e.name != "00000.txt")
+        || entries
+            .last()
+            .is_none_or(|e| e.name != format!("{:05}.txt", count - 1))
+    {
+        return Err("invalid listing".into());
+    }
+    let report = json!({
+        "head": crate::revision("HEAD")?, "dirty": !crate::git(&["status", "--porcelain"])?.is_empty(),
+        "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "profile": "release",
+        "command": "list_directory", "files": count, "calls": 1,
+        "rows_materialized": entries.len(), "rows_returned": entries.len(),
+        "request_json_bytes": request_bytes, "response_json_bytes": response.len(),
+        "enumeration_and_sort_us": listed.as_micros(),
+        "serialize_us": encoded.saturating_sub(listed).as_micros(),
+        "deserialize_us": decoded.saturating_sub(encoded).as_micros(),
+        "first_rows_after_local_json_roundtrip_us": decoded.as_micros(),
+    });
+    fs::create_dir_all("temp/reports")?;
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let path = format!("temp/reports/listing-{count}-{timestamp}.json");
+    let content = serde_json::to_string_pretty(&report)?;
+    fs::write(&path, &content)?;
+    println!("{path}\n{content}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

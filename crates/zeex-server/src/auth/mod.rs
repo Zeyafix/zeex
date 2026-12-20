@@ -11,19 +11,23 @@ use zeex_core::{SessionId, TransportSecurityMode};
 pub use crypto::{constant_time_eq, encode_hex, sha256_digest, sha256_hex};
 pub use download_token::{
     DEFAULT_DOWNLOAD_TOKEN_TTL_SECS, DEFAULT_MAX_DOWNLOAD_TOKENS, DownloadAuthorization,
-    IssuedDownloadToken,
 };
 pub use pairing_code::{
     DEFAULT_MAX_RATE_LIMIT_CLIENTS, DEFAULT_PAIRING_CODE_DIGITS, DEFAULT_PAIRING_CODE_TTL_SECS,
     DEFAULT_RATE_LIMIT_MAX_FAILURES, DEFAULT_RATE_LIMIT_WINDOW_SECS, PairingCodeIssued,
 };
 pub use qr::{
-    DEFAULT_MAX_PENDING_QR_CHALLENGES, DEFAULT_QR_CHALLENGE_TTL_SECS, QrChallengeCreated,
-    QrChallengeDetails, QrChallengeStatus, QrClaimOutcome, QrPairingPayload,
+    DEFAULT_MAX_PENDING_QR_CHALLENGES, DEFAULT_QR_CHALLENGE_TTL_SECS, QrChallengeDetails,
+    QrChallengeStatus, QrPairingPayload,
 };
 pub use session::{
     BoundWsSession, DEFAULT_HEARTBEAT_TIMEOUT_SECS, DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS,
-    DEFAULT_MAX_ACTIVE_SESSIONS, IssuedPcSession, PcSessionSummary, WsConnectionId,
+    DEFAULT_MAX_ACTIVE_SESSIONS,
+};
+
+pub use zeex_protocol::{
+    AuthPolicy, IssuedDownloadToken, IssuedPcSession, PairingMode, PcSessionSummary,
+    QrChallengeCreated, QrClaimOutcome, WsConnectionId,
 };
 
 use download_token::DownloadTokenStore;
@@ -32,30 +36,6 @@ use qr::QrChallengeStore;
 use session::SessionRegistry;
 
 const MAX_LABEL_LEN: usize = 128;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PairingMode {
-    LocalOnly,
-    LanPin,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthPolicy {
-    pub pairing_mode: PairingMode,
-    pub require_token: bool,
-}
-
-impl AuthPolicy {
-    #[must_use]
-    pub const fn secure_default() -> Self {
-        Self {
-            pairing_mode: PairingMode::LanPin,
-            require_token: true,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

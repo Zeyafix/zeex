@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiEnvelope",
+  "type": "object",
+  "properties": {
+    "contractVersion": {
+      "$ref": "#/$defs/ContractVersion"
+    },
+    "data": {
+      "$ref": "#/$defs/HealthSnapshot"
+    }
+  },
+  "required": [
+    "contractVersion",
+    "data"
+  ],
+  "$defs": {
+    "AuthPolicy": {
+      "type": "object",
+      "properties": {
+        "pairingMode": {
+          "$ref": "#/$defs/PairingMode"
+        },
+        "requireToken": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pairingMode",
+        "requireToken"
+      ]
+    },
+    "ContractVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "patch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor",
+        "patch"
+      ]
+    },
+    "HealthSnapshot": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/AuthPolicy"
+        },
+        "contractVersion": {
+          "$ref": "#/$defs/ContractVersion"
+        },
+        "status": {
+          "type": "string"
+        },
+        "transport": {
+          "$ref": "#/$defs/PcAccessTransportSettings"
+        }
+      },
+      "required": [
+        "status",
+        "contractVersion",
+        "transport",
+        "auth"
+      ]
+    },
+    "PairingMode": {
+      "type": "string",
+      "enum": [
+        "local_only",
+        "lan_pin"
+      ]
+    },
+    "PcAccessTransportSettings": {
+      "type": "object",
+      "properties": {
+        "allowHttpOverrideAcknowledged": {
+          "type": "boolean"
+        },
+        "autoResetHttpToTlsOnDisable": {
+          "type": "boolean"
+        },
+        "autoResetHttpToTlsOnNetworkChange": {
+          "type": "boolean"
+        },
+        "bindHost": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "securityMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        }
+      },
+      "required": [
+        "securityMode",
+        "bindHost",
+        "port",
+        "allowHttpOverrideAcknowledged",
+        "autoResetHttpToTlsOnDisable",
+        "autoResetHttpToTlsOnNetworkChange"
+      ]
+    },
+    "TransportSecurityMode": {
+      "type": "string",
+      "enum": [
+        "tls",
+        "http_trusted_network"
+      ]
+    }
+  }
+}

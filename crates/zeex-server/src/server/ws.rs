@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,9 +8,14 @@ use axum::extract::{Extension, Query, State, WebSocketUpgrade};
 use axum::response::Response;
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, StatusCode};
-use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, watch};
-use zeex_core::{CoreRuntime, SessionId};
+use serde::Deserialize;
+use tokio::sync::{Mutex, Notify, RwLock, watch};
+use zeex_core::session::EventRead;
+use zeex_core::{CoreRuntime, SessionEvent, SessionId};
+use zeex_protocol::{
+    MAX_WS_FRAME_BYTES, SessionUpdate, WS_CLOSE_CODE_EXPIRED, WS_CLOSE_CODE_REVOKED,
+    WS_EVENTS_HEADER, WS_EVENTS_VERSION, WsClientMessage, WsServerMessage,
+};
 
 use crate::auth::{AuthError, WsConnectionId};
 use crate::server::PcAccessCoordinator;
@@ -21,9 +25,7 @@ use crate::server::guard::{
 use crate::server::router::{AppState, sweep_and_cleanup_expired};
 
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(150);
-const INITIAL_HANDSHAKE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
-const WS_CLOSE_CODE_REVOKED: u16 = 4000;
-const WS_CLOSE_CODE_EXPIRED: u16 = 4001;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CLOSE_CODE_SERVER_STOPPED: u16 = 1001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +63,14 @@ struct ActiveWsEntry {
 #[derive(Debug, Default)]
 pub(crate) struct WsSessionHub {
     connections: Mutex<HashMap<SessionId, ActiveWsEntry>>,
+    changes: Notify,
 }
 
 impl WsSessionHub {
+    pub(crate) fn runtime_changed(&self) {
+        self.changes.notify_waiters();
+    }
+
     pub(crate) async fn register(
         &self,
         session_id: SessionId,
@@ -126,60 +133,10 @@ pub(crate) struct WsAuthQuery {
     token: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsClientMessage {
-    Ping,
-    Heartbeat,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WsServerMessage {
-    #[serde(rename_all = "camelCase")]
-    SessionBound {
-        session_id: SessionId,
-        connection_id: WsConnectionId,
-        ws_binding_token: String,
-        heartbeat_timeout_secs: u64,
-    },
-    #[serde(rename_all = "camelCase")]
-    Pong {
-        session_id: SessionId,
-        server_unix_secs: u64,
-    },
-}
-
-impl fmt::Debug for WsServerMessage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SessionBound {
-                session_id,
-                connection_id,
-                ws_binding_token: _,
-                heartbeat_timeout_secs,
-            } => formatter
-                .debug_struct("SessionBound")
-                .field("session_id", session_id)
-                .field("connection_id", connection_id)
-                .field("ws_binding_token", &"[REDACTED]")
-                .field("heartbeat_timeout_secs", heartbeat_timeout_secs)
-                .finish(),
-            Self::Pong {
-                session_id,
-                server_unix_secs,
-            } => formatter
-                .debug_struct("Pong")
-                .field("session_id", session_id)
-                .field("server_unix_secs", server_unix_secs)
-                .finish(),
-        }
-    }
-}
-
 struct WsSessionSettings {
     ws_binding_token: String,
     heartbeat_timeout_secs: u64,
+    events: bool,
     ping_interval: Duration,
     tick_interval: Duration,
 }
@@ -341,7 +298,11 @@ pub(crate) async fn handle_ws_upgrade(
         );
     }
 
+    let events = headers
+        .get(WS_EVENTS_HEADER)
+        .is_some_and(|value| value == WS_EVENTS_VERSION);
     let settings = WsSessionSettings {
+        events,
         ws_binding_token,
         heartbeat_timeout_secs,
         ping_interval: Duration::from_secs((heartbeat_timeout_secs / 3).clamp(1, 15)),
@@ -356,7 +317,17 @@ pub(crate) async fn handle_ws_upgrade(
         cleaned_up: false,
     };
 
-    ws.on_upgrade(move |socket| run_ws_session(socket, close_rx, cleanup_guard, settings))
+    let mut response = ws
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| run_ws_session(socket, close_rx, cleanup_guard, settings));
+    if events {
+        response.headers_mut().insert(
+            WS_EVENTS_HEADER,
+            http::HeaderValue::from_static(WS_EVENTS_VERSION),
+        );
+    }
+    response
 }
 
 async fn wait_for_close_reason(rx: &mut watch::Receiver<Option<WsCloseReason>>) -> WsCloseReason {
@@ -399,6 +370,13 @@ async fn record_heartbeat_or_close(
     true
 }
 
+async fn send_frame(socket: &mut WebSocket, frame: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_incoming_ws_message(
     socket: &mut WebSocket,
     cleanup_guard: &WsSessionCleanupGuard,
@@ -410,7 +388,7 @@ async fn handle_incoming_ws_message(
             if !record_heartbeat_or_close(socket, cleanup_guard, now).await {
                 return false;
             }
-            socket.send(Message::Pong(payload)).await.is_ok()
+            send_frame(socket, Message::Pong(payload)).await
         }
         Some(Ok(Message::Pong(_))) => {
             let now = current_unix_secs();
@@ -429,7 +407,7 @@ async fn handle_incoming_ws_message(
                     server_unix_secs: now,
                 };
                 if let Ok(encoded) = serde_json::to_string(&reply)
-                    && socket.send(Message::Text(encoded.into())).await.is_err()
+                    && !send_frame(socket, Message::Text(encoded.into())).await
                 {
                     return false;
                 }
@@ -458,14 +436,7 @@ async fn send_initial_session_bound(
         return false;
     };
     drop(message);
-    matches!(
-        tokio::time::timeout(
-            INITIAL_HANDSHAKE_SEND_TIMEOUT,
-            socket.send(Message::Text(encoded.into())),
-        )
-        .await,
-        Ok(Ok(()))
-    )
+    send_frame(socket, Message::Text(encoded.into())).await
 }
 
 async fn run_ws_session(
@@ -477,6 +448,7 @@ async fn run_ws_session(
     let WsSessionSettings {
         ws_binding_token,
         heartbeat_timeout_secs,
+        events,
         ping_interval,
         tick_interval,
     } = settings;
@@ -503,6 +475,7 @@ async fn run_ws_session(
     let mut ticker = tokio::time::interval(tick_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_ping = Instant::now();
+    let mut cursor = 0;
 
     loop {
         tokio::select! {
@@ -526,7 +499,7 @@ async fn run_ws_session(
                     break;
                 }
                 if last_ping.elapsed() >= ping_interval {
-                    if socket.send(Message::Ping(Bytes::from_static(b"zeex-hb"))).await.is_err() {
+                    if !send_frame(&mut socket, Message::Ping(Bytes::from_static(b"zeex-hb"))).await {
                         break;
                     }
                     last_ping = Instant::now();
@@ -537,8 +510,136 @@ async fn run_ws_session(
                     break;
                 }
             }
+            update = next_update(&cleanup_guard, cursor), if events => {
+                let Some((next, encoded)) = update else { break; };
+                if !send_frame(&mut socket, Message::Text(encoded.into())).await {
+                    break;
+                }
+                cursor = next;
+            }
         }
     }
 
     cleanup_guard.finish().await;
+}
+
+fn scoped_update(id: &SessionId, event: &SessionEvent) -> SessionUpdate {
+    match event {
+        SessionEvent::FsChanged(change) => {
+            let mut remaining = MAX_WS_FRAME_BYTES;
+            for path in change
+                .affected_paths
+                .iter()
+                .chain(&change.parent_directories)
+            {
+                let Some(left) = remaining.checked_sub(path.len() + 2) else {
+                    return SessionUpdate::ResyncRequired;
+                };
+                remaining = left;
+            }
+            SessionUpdate::FsChanged {
+                kind: change.kind,
+                own_change: change.origin_session_id == *id,
+                affected_paths: change.affected_paths.clone(),
+                parent_directories: change.parent_directories.clone(),
+            }
+        }
+        SessionEvent::TabPathHealed {
+            tab_id,
+            previous_path,
+            current_path,
+        } => {
+            if previous_path.len() + current_path.len() > MAX_WS_FRAME_BYTES {
+                return SessionUpdate::ResyncRequired;
+            }
+            SessionUpdate::TabPathHealed {
+                tab_id: tab_id.clone(),
+                previous_path: previous_path.clone(),
+                current_path: current_path.clone(),
+            }
+        }
+    }
+}
+
+fn encode_update(id: &SessionId, cursor: u64, update: SessionUpdate) -> Option<String> {
+    let encode = |update| {
+        serde_json::to_string(&WsServerMessage::SessionUpdate {
+            session_id: id.clone(),
+            cursor,
+            update,
+        })
+        .ok()
+        .filter(|s| s.len() <= MAX_WS_FRAME_BYTES)
+    };
+    encode(update).or_else(|| encode(SessionUpdate::ResyncRequired))
+}
+
+async fn next_update(guard: &WsSessionCleanupGuard, after: u64) -> Option<(u64, String)> {
+    loop {
+        let changed = guard.ws_hub.changes.notified();
+        let item = {
+            let runtime = guard.runtime.read().await;
+            match runtime
+                .sessions()
+                .event_after(&guard.session_id, after)
+                .ok()?
+            {
+                EventRead::Current => None,
+                EventRead::Next { cursor, event } => {
+                    Some((cursor, scoped_update(&guard.session_id, event)))
+                }
+                EventRead::ResyncRequired { cursor } => {
+                    Some((cursor, SessionUpdate::ResyncRequired))
+                }
+            }
+        };
+        if let Some((cursor, update)) = item {
+            let encoded = encode_update(&guard.session_id, cursor, update)?;
+            let coordinator = guard.coordinator.read().await;
+            return coordinator
+                .auth()
+                .is_ws_connection_alive(
+                    &guard.session_id,
+                    &guard.connection_id,
+                    current_unix_secs(),
+                )
+                .then_some((cursor, encoded));
+        }
+        changed.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeex_core::{FsChangeEvent, FsChangeKind};
+
+    #[test]
+    fn large_paths_and_json_expansion_require_a_refresh_instead_of_truncated_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = SessionId::new("observer")?;
+        for path in [
+            "x".repeat(MAX_WS_FRAME_BYTES + 1),
+            "\"".repeat(MAX_WS_FRAME_BYTES / 2),
+        ] {
+            let event = SessionEvent::FsChanged(FsChangeEvent {
+                sequence: 1,
+                origin_session_id: SessionId::new("actor")?,
+                kind: FsChangeKind::Created,
+                affected_paths: vec![path],
+                parent_directories: vec![],
+            });
+            let frame = encode_update(&id, 1, scoped_update(&id, &event)).ok_or("no frame")?;
+            assert!(frame.len() <= MAX_WS_FRAME_BYTES);
+            assert_eq!(
+                serde_json::from_str::<WsServerMessage>(&frame)?,
+                WsServerMessage::SessionUpdate {
+                    session_id: id.clone(),
+                    cursor: 1,
+                    update: SessionUpdate::ResyncRequired
+                }
+            );
+        }
+        Ok(())
+    }
 }

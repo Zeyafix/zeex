@@ -9,9 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, StorageRoot};
 use zeex_core::session::{
-    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, FolderContextAction,
-    FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS, NavigateUpOutcome, SelectionContextAction,
-    SessionEvent, SessionManager, SessionSnapshot,
+    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, EventRead,
+    FolderContextAction, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS, NavigateUpOutcome,
+    SelectionContextAction, SessionEvent, SessionManager, SessionSnapshot,
 };
 use zeex_core::trash::{
     BatchTransferOutcome, ConflictActionInput, RestoreOutcome, TransferEntryOutcome,
@@ -1072,7 +1072,30 @@ fn closed_tab_stack_and_event_queue_enforce_fixed_memory_bounds() -> TestResult 
         u32::try_from(MAX_QUEUED_EVENTS)?
     );
 
+    let cursor = u64::try_from(total_mutations)?;
+    assert_eq!(
+        manager.event_after(&idle_consumer_id, 0)?,
+        EventRead::ResyncRequired { cursor }
+    );
+    let EventRead::Next {
+        cursor: next,
+        event,
+    } = manager.event_after(&idle_consumer_id, cursor - 1)?
+    else {
+        return Err("expected retained event".into());
+    };
+    assert_eq!(next, cursor);
+    let retained = event.clone();
     let drained = manager.drain_events(&idle_consumer_id)?;
+    assert_eq!(drained.last(), Some(&retained));
+    assert_eq!(
+        manager.event_after(&idle_consumer_id, cursor)?,
+        EventRead::Current
+    );
+    assert_eq!(
+        manager.event_after(&idle_consumer_id, cursor - 1)?,
+        EventRead::ResyncRequired { cursor }
+    );
     assert_eq!(drained.len(), MAX_QUEUED_EVENTS);
     assert_eq!(
         manager.drain_events(&idle_consumer_id)?,

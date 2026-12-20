@@ -8,17 +8,16 @@ use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
+use zeex_client::RemoteFailure;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
-    CoreRuntime, PreviewRequest, RotationDirection, SessionId, TextDocumentSaveMode, TrashItemId,
-    ZeexError,
+    CoreRuntime, PcAccessTransportSettings, PreviewRequest, RotationDirection, SessionId,
+    TextDocumentSaveMode, TrashItemId, ZeexError, execute_seed_command,
 };
-use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
-use zeex_server::server::ApiErrorResponse;
-use zeex_server::transport::TransportConfig;
+use zeex_protocol::{ApiEnvelope, ApiErrorResponse, health_snapshot};
 
-use crate::remote::{RemoteConfig, RemoteFailure, execute_command, execute_command_with_session};
+use crate::remote::{RemoteConfig, execute_command_with_session};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliConflictPolicy {
@@ -131,6 +130,20 @@ enum CliCommand {
     },
     TransportDefaults,
     Health,
+    #[command(
+        about = "Read a pairing code on the first stdin line, then one JSON command per line. Omit sessionId to use the paired session. EOF disconnects."
+    )]
+    Session {
+        #[arg(long)]
+        server_url: String,
+        #[arg(long)]
+        tls_fingerprint: Option<String>,
+        #[arg(
+            long,
+            help = "Include session_update lines. On resync_required, refresh the session snapshot and directory listings."
+        )]
+        events: bool,
+    },
     Dispatch {
         #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
         root: Option<PathBuf>,
@@ -391,52 +404,32 @@ fn emit_core_result(result: Result<CoreEvent, ZeexError>, json_mode: bool) -> Re
 
 fn execute_local_command(root: &Path, command: CoreCommand, json_mode: bool) -> Result<(), String> {
     let result = CoreRuntime::open_persisted(root).and_then(|mut runtime| {
-        let event = dispatch_runtime_command(&mut runtime, command)?;
+        let event = runtime.execute(command)?;
         runtime.save_persisted_state()?;
         Ok(event)
     });
     emit_core_result(result, json_mode)
 }
 
+fn format_cli_error(code: &str, message: &str, json_mode: bool) -> String {
+    if !json_mode {
+        return message.to_owned();
+    }
+    let error = ApiErrorResponse {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    };
+    serde_json::to_string(&ApiEnvelope::new(error)).unwrap_or_else(|_| message.to_owned())
+}
+
 fn format_remote_failure(failure: &RemoteFailure, json_mode: bool) -> String {
     match failure {
         RemoteFailure::Core(error) => format_zeex_error(error, json_mode),
-        RemoteFailure::Api { status, error } => {
-            if json_mode {
-                serde_json::to_string_pretty(&ApiEnvelope::new(error))
-                    .unwrap_or_else(|_| error.message.clone())
-            } else {
-                format!(
-                    "HTTP {}: {} ({})",
-                    status.as_u16(),
-                    error.message,
-                    error.code
-                )
-            }
+        RemoteFailure::Api { error, .. } if json_mode => {
+            format_cli_error(&error.code, &error.message, true)
         }
-        RemoteFailure::Transport(error) => {
-            if json_mode {
-                let payload = ApiErrorResponse {
-                    code: error.code.to_owned(),
-                    message: error.message.clone(),
-                };
-                serde_json::to_string_pretty(&ApiEnvelope::new(payload))
-                    .unwrap_or_else(|_| error.message.clone())
-            } else {
-                error.message.clone()
-            }
-        }
-    }
-}
-
-fn execute_remote_command(
-    config: &RemoteConfig,
-    command: &CoreCommand,
-    json_mode: bool,
-) -> Result<(), String> {
-    match execute_command(config, command) {
-        Ok(event) => emit_core_result(Ok(event), json_mode),
-        Err(failure) => Err(format_remote_failure(&failure, json_mode)),
+        RemoteFailure::Transport(error) => format_cli_error(error.code, &error.message, json_mode),
+        RemoteFailure::Api { .. } => failure.to_string(),
     }
 }
 
@@ -477,10 +470,19 @@ fn build_conflict_resolution(
 }
 
 fn run_schema(name: Option<String>, json_mode: bool) -> Result<(), String> {
-    let files = render_json_schema_files().map_err(|error| error.to_string())?;
+    let mut files = render_json_schema_files().map_err(|error| error.to_string())?;
+    for (name, schema) in
+        zeex_protocol::render_protocol_schemas().map_err(|error| error.to_string())?
+    {
+        files.insert(name.to_owned(), schema);
+    }
     if let Some(requested_name) = name {
         let Some(raw) = files.get(&requested_name) else {
-            return Err(format!("unknown schema: {requested_name}"));
+            return Err(format_cli_error(
+                "unknown_schema",
+                &format!("unknown schema: {requested_name}"),
+                json_mode,
+            ));
         };
         if json_mode {
             let parsed: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
@@ -528,7 +530,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         CliCommand::Schema { name } => run_schema(name, json_mode),
         CliCommand::TransportDefaults => {
-            let settings = TransportConfig::secure_default().settings;
+            let settings = PcAccessTransportSettings::secure_default();
             if json_mode {
                 print_json(&ApiEnvelope::new(settings))?;
             } else {
@@ -548,6 +550,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        CliCommand::Session {
+            server_url,
+            tls_fingerprint,
+            events,
+        } => remote::run_session(&server_url, tls_fingerprint.as_deref(), json_mode, events)
+            .map_err(|e| format_remote_failure(&e, json_mode)),
         CliCommand::Dispatch {
             root,
             server_url,
@@ -556,8 +564,13 @@ fn run(cli: Cli) -> Result<(), String> {
             ws_binding_token,
             command_json,
         } => {
-            let command: CoreCommand =
-                serde_json::from_str(&command_json).map_err(|error| error.to_string())?;
+            let command: CoreCommand = serde_json::from_str(&command_json).map_err(|error| {
+                if json_mode {
+                    format_cli_error("invalid_command", "expected a JSON command", true)
+                } else {
+                    error.to_string()
+                }
+            })?;
             if let Some(storage_root) = root {
                 execute_local_command(&storage_root, command, json_mode)
             } else if let (Some(url), Some(bearer_token)) = (server_url, token) {
@@ -567,9 +580,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     tls_fingerprint,
                     ws_binding_token,
                 };
-                execute_remote_command(&remote_config, &command, json_mode)
+                let event = execute_command_with_session(&remote_config, None, |_| command)
+                    .map_err(|e| format_remote_failure(&e, json_mode))?;
+                emit_core_result(Ok(event), json_mode)
             } else {
-                emit_core_result(dispatch_command(command), json_mode)
+                emit_core_result(execute_seed_command(command), json_mode)
             }
         }
         other => run_local_storage_command(other, json_mode),
@@ -973,6 +988,7 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::Schema { .. }
         | CliCommand::TransportDefaults
         | CliCommand::Health
+        | CliCommand::Session { .. }
         | CliCommand::Dispatch { .. }
         | CliCommand::Copy { .. }
         | CliCommand::Move { .. }
@@ -996,7 +1012,17 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() && std::env::args_os().any(|arg| arg == "--json") => {
+            eprintln!(
+                "{}",
+                format_cli_error("invalid_arguments", "invalid arguments, see --help", true)
+            );
+            return ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

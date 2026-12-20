@@ -2566,6 +2566,7 @@ dependencies = [
  "toml",
  "zeex-core",
  "zeex-lint",
+ "zeex-protocol",
 ]
 
 [[package]]
@@ -2582,17 +2583,37 @@ dependencies = [
 name = "zeex-cli"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "clap",
+ "futures-util",
+ "http",
+ "jpeg-encoder",
+ "png",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "zeex-client",
+ "zeex-core",
+ "zeex-protocol",
+ "zeex-server",
+]
+
+[[package]]
+name = "zeex-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
  "futures-util",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
- "jpeg-encoder",
- "png",
  "rustls",
  "rustls-pki-types",
+ "rustls-rustcrypto",
  "serde",
  "serde_json",
  "sha2",
@@ -2600,6 +2621,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "zeex-core",
+ "zeex-protocol",
  "zeex-server",
 ]
 
@@ -2629,6 +2651,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeex-protocol"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "zeex-core",
+]
+
+[[package]]
 name = "zeex-server"
 version = "0.1.0"
 dependencies = [
@@ -2653,6 +2685,7 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "zeex-core",
+ "zeex-protocol",
 ]
 
 [[package]]

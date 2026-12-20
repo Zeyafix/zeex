@@ -5,26 +5,18 @@ use axum::body::Body;
 use axum::response::Response;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use http::{HeaderMap, HeaderValue, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use zeex_core::TransportSecurityMode;
+use zeex_protocol::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
 
 use crate::api::ApiEnvelope;
 use crate::server::budget::{BudgetedBody, ResponseBudgetPermit, ResponseMemoryBudget};
 use crate::transport::{PerimeterPolicy, PerimeterViolation};
 
-pub const WS_BINDING_HEADER_NAME: &str = "x-zeex-ws-binding";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConnectionContext {
     pub(crate) transport_mode: TransportSecurityMode,
     pub(crate) peer_addr: SocketAddr,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiErrorResponse {
-    pub code: String,
-    pub message: String,
 }
 
 pub(crate) fn current_unix_secs() -> u64 {
