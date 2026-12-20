@@ -51,6 +51,7 @@ cargo_direct:
   - normal/cap-std
   - normal/jpeg-decoder
   - normal/png
+  - normal/rustix
   - normal/schemars
   - normal/serde
   - normal/serde_json
@@ -70,6 +71,9 @@ cargo_direct:
   - dev/jpeg-encoder
   - dev/png
   - normal/axum
+  - normal/bytes
+  - normal/crc32fast
+  - normal/futures-util
   - normal/getrandom
   - normal/http
   - normal/hyper

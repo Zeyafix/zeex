@@ -469,6 +469,7 @@ impl Drop for StageDirGuard {
 pub(crate) enum PublishMode {
     ReplaceExisting,
     CreateNewOnly,
+    RequireAtomicCreate,
 }
 
 #[derive(Debug)]
@@ -585,7 +586,7 @@ fn validate_publish_target_entry(
                 }
                 Ok(())
             }
-            PublishMode::CreateNewOnly => {
+            PublishMode::CreateNewOnly | PublishMode::RequireAtomicCreate => {
                 if is_symlink_or_reparse_point(&meta) {
                     return Err(ZeexError::InvalidPath {
                         path: reported_path.to_owned(),
@@ -619,7 +620,19 @@ pub(crate) fn publish_temp_file_into_dir(
                 .map_err(|error| map_io_error(reported_path, &error))?;
             guard.disarm();
         }
-        PublishMode::CreateNewOnly => {
+        #[cfg(target_os = "android")]
+        PublishMode::RequireAtomicCreate => {
+            rustix::fs::renameat_with(
+                guard.temp_dir(),
+                guard.file_name(),
+                target_parent,
+                target_leaf,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(|error| map_io_error(reported_path, &error.into()))?;
+            guard.disarm();
+        }
+        mode => {
             match guard
                 .temp_dir()
                 .hard_link(guard.file_name(), target_parent, target_leaf)
@@ -632,6 +645,9 @@ pub(crate) fn publish_temp_file_into_dir(
                     return Err(ZeexError::AlreadyExists {
                         path: reported_path.to_owned(),
                     });
+                }
+                Err(error) if mode == PublishMode::RequireAtomicCreate => {
+                    return Err(map_io_error(reported_path, &error));
                 }
                 Err(_) => {
                     if target_parent.symlink_metadata(target_leaf).is_ok() {
@@ -739,7 +755,126 @@ fn try_create_staging_dir_attempt(
     }
 }
 
+#[derive(Debug)]
+pub struct StagedFile {
+    file: CapFile,
+    target: PreparedEntry,
+}
+
+#[derive(Debug)]
+pub struct PreparedEntry {
+    guard: EntryGuard,
+    pub(crate) root: StorageRoot,
+    pub(crate) path: String,
+}
+
+#[derive(Debug)]
+enum EntryGuard {
+    File(TempFileGuard),
+    Folder(StageDirGuard),
+}
+
+impl StagedFile {
+    pub fn append(&mut self, data: &[u8]) -> Result<(), ZeexError> {
+        self.file
+            .write_all(data)
+            .map_err(|e| map_io_error(&self.target.path, &e))
+    }
+
+    pub fn prepare(self) -> Result<PreparedEntry, ZeexError> {
+        self.file
+            .sync_all()
+            .map_err(|e| map_io_error(&self.target.path, &e))?;
+        Ok(self.target)
+    }
+}
+
+impl PreparedEntry {
+    pub(super) fn folder(root: StorageRoot, path: String, guard: StageDirGuard) -> Self {
+        Self {
+            root,
+            path,
+            guard: EntryGuard::Folder(guard),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> crate::StorageEntryKind {
+        match self.guard {
+            EntryGuard::File(_) => crate::StorageEntryKind::File,
+            EntryGuard::Folder(_) => crate::StorageEntryKind::Directory,
+        }
+    }
+
+    pub fn publish_new(mut self) -> Result<(), ZeexError> {
+        let segments = parse_non_root_segments(&self.path)?;
+        let (parent, leaf) = open_parent_for_segments(self.root.root_dir(), &segments, &self.path)?;
+        match &mut self.guard {
+            EntryGuard::File(guard) => publish_temp_file_into_dir(
+                guard,
+                &parent,
+                &leaf,
+                &self.path,
+                PublishMode::RequireAtomicCreate,
+            ),
+            EntryGuard::Folder(guard) => guard.publish_new(&parent, &leaf, &self.path),
+        }
+    }
+}
+
+impl StageDirGuard {
+    pub(crate) fn publish_new(
+        &mut self,
+        parent: &Dir,
+        leaf: &str,
+        path: &str,
+    ) -> Result<(), ZeexError> {
+        super::operations::ensure_target_slot_available(parent, leaf, path, false)?;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        rustix::fs::renameat_with(
+            self.temp_dir(),
+            self.dir_name(),
+            parent,
+            leaf,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| map_io_error(path, &error.into()))?;
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        self.temp_dir()
+            .rename(self.dir_name(), parent, leaf)
+            .map_err(|error| map_io_error(path, &error))?;
+        self.disarm();
+        sync_dir_handle(parent, path)?;
+        sync_dir_handle(self.temp_dir(), INTERNAL_TEMP_DIR_NAME)
+    }
+}
+
 impl StorageRoot {
+    pub fn stage_new_file(&self, path: &str) -> Result<StagedFile, ZeexError> {
+        let segments = parse_non_root_segments(path)?;
+        let (parent, leaf) = open_parent_for_segments(self.root_dir(), &segments, path)?;
+        validate_publish_target_entry(&parent, &leaf, path, PublishMode::RequireAtomicCreate)?;
+        self.stage_file(path)
+    }
+
+    pub fn stage_upload(&self, path: &str) -> Result<StagedFile, ZeexError> {
+        self.resolve_non_root(path)?;
+        let segments = parse_non_root_segments(path)?;
+        open_parent_for_segments(self.root_dir(), &segments, path)?;
+        self.stage_file(path)
+    }
+
+    fn stage_file(&self, path: &str) -> Result<StagedFile, ZeexError> {
+        let (guard, file) = create_unique_temp_file(&self.ensure_internal_temp_dir_handle()?)?;
+        Ok(StagedFile {
+            file,
+            target: PreparedEntry {
+                guard: EntryGuard::File(guard),
+                root: self.clone(),
+                path: path.to_owned(),
+            },
+        })
+    }
+
     pub fn atomic_write_stream<R: Read>(
         &self,
         target: &ValidatedPath,

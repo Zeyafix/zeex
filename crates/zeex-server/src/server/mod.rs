@@ -1,7 +1,10 @@
+mod archive;
 mod budget;
+mod download;
 mod guard;
 mod listener;
 mod router;
+mod upload;
 mod ws;
 
 use std::fmt;

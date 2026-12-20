@@ -3,6 +3,9 @@ mod pending;
 mod persistence;
 mod session;
 mod text;
+mod upload;
+
+pub use upload::UploadOutcome;
 
 pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
 pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
