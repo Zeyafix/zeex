@@ -4,12 +4,15 @@ mod socket;
 mod transport;
 
 use std::fmt;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use http::StatusCode;
 pub use socket::{MAX_PENDING_UPDATES, SessionUpdates};
+use tokio::sync::broadcast;
 pub use transport::Endpoint;
 use zeex_core::{ContractVersion, CoreCommand, CoreEvent, SessionId, ZeexError};
+use zeex_core::{SessionAction, TabId};
 pub use zeex_protocol::SessionUpdate;
 use zeex_protocol::{
     ApiEnvelope, ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
@@ -84,6 +87,7 @@ pub struct Client {
     session_id: SessionId,
     credentials: Credentials,
     binding: Option<socket::Binding>,
+    cancel_listings: Mutex<broadcast::Sender<Option<TabId>>>,
 }
 
 impl fmt::Debug for Client {
@@ -259,6 +263,7 @@ impl Endpoint {
             session_id: summary.session_id,
             credentials,
             binding: None,
+            cancel_listings: Mutex::new(broadcast::channel(MAX_PENDING_UPDATES).0),
         })
     }
 
@@ -275,7 +280,63 @@ impl Endpoint {
                 ws_binding_token,
             },
             binding: Some(binding),
+            cancel_listings: Mutex::new(broadcast::channel(MAX_PENDING_UPDATES).0),
         })
+    }
+}
+
+fn validate_page(command: &CoreCommand, event: &CoreEvent) -> Result<(), RemoteError> {
+    let CoreCommand::ListDirectoryRange {
+        session_id,
+        tab_id,
+        path,
+        range,
+    } = command
+    else {
+        return Ok(());
+    };
+    let invalid = || {
+        RemoteError::new(
+            "invalid_directory_page",
+            "directory page does not match the request",
+        )
+    };
+    let CoreEvent::DirectoryRangeListed {
+        session_id: owner,
+        tab_id: tab,
+        path: folder,
+        page,
+    } = event
+    else {
+        return Err(invalid());
+    };
+    let end = range.offset.saturating_add(range.limit).min(page.total);
+    if owner != session_id
+        || tab != tab_id
+        || folder != path
+        || page.offset != range.offset
+        || range.offset > page.total
+        || page.entries.len() != (end - range.offset) as usize
+        || page.next_offset != (end < page.total).then_some(end)
+        || page.revision.is_empty()
+        || range
+            .revision
+            .as_ref()
+            .is_some_and(|rev| *rev != page.revision)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn listing_cancelled(listing: Option<(&TabId, broadcast::Receiver<Option<TabId>>)>) {
+    let Some((tab, mut events)) = listing else {
+        return std::future::pending().await;
+    };
+    while let Ok(Some(other)) = events.recv().await {
+        if other == *tab {
+            break;
+        }
     }
 }
 
@@ -305,6 +366,34 @@ impl Client {
     }
 
     pub async fn execute(&self, command: &CoreCommand) -> Result<CoreEvent, RemoteFailure> {
+        let listing = {
+            let cancellations = self
+                .cancel_listings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match command {
+                CoreCommand::ListDirectoryRange { tab_id, .. } => {
+                    let _ = cancellations.send(Some(tab_id.clone()));
+                    Some((tab_id, cancellations.subscribe()))
+                }
+                CoreCommand::CloseTab { tab_id, .. } => {
+                    let _ = cancellations.send(Some(tab_id.clone()));
+                    None
+                }
+                CoreCommand::Session {
+                    action:
+                        SessionAction::NavigateTo { .. }
+                        | SessionAction::NavigateToBreadcrumb { .. }
+                        | SessionAction::NavigateUp
+                        | SessionAction::Back,
+                    ..
+                } => {
+                    let _ = cancellations.send(None);
+                    None
+                }
+                _ => None,
+            }
+        };
         let request = self.endpoint.exchange(
             Some(&self.credentials),
             "/api/commands",
@@ -313,7 +402,12 @@ impl Client {
         tokio::select! {
             biased;
             error = self.closed() => Err(error.into()),
-            result = request => result,
+            () = listing_cancelled(listing) => Err(RemoteError::new("listing_cancelled", "directory request superseded").into()),
+            result = request => {
+                let event = result?;
+                validate_page(command, &event)?;
+                Ok(event)
+            },
         }
     }
 

@@ -1128,6 +1128,84 @@ public object FfiConverterTypeCopyReport: FfiConverterRustBuffer<CopyReport> {
     }
 }
 
+data class DirectoryPage (
+    var `offset`: kotlin.UInt
+    ,
+    var `total`: kotlin.UInt
+    ,
+    var `revision`: kotlin.String
+    ,
+    var `nextOffset`: kotlin.UInt?
+    ,
+    var `entries`: List<StorageEntryMetadata>
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeDirectoryPage: FfiConverterRustBuffer<DirectoryPage> {
+    override fun read(buf: ByteBuffer): DirectoryPage {
+        return DirectoryPage(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterSequenceTypeStorageEntryMetadata.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DirectoryPage) = (
+            FfiConverterUInt.allocationSize(value.`offset`) +
+            FfiConverterUInt.allocationSize(value.`total`) +
+            FfiConverterString.allocationSize(value.`revision`) +
+            FfiConverterOptionalUInt.allocationSize(value.`nextOffset`) +
+            FfiConverterSequenceTypeStorageEntryMetadata.allocationSize(value.`entries`)
+    )
+
+    override fun write(value: DirectoryPage, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`offset`, buf)
+            FfiConverterUInt.write(value.`total`, buf)
+            FfiConverterString.write(value.`revision`, buf)
+            FfiConverterOptionalUInt.write(value.`nextOffset`, buf)
+            FfiConverterSequenceTypeStorageEntryMetadata.write(value.`entries`, buf)
+    }
+}
+
+data class DirectoryRange (
+    var `offset`: kotlin.UInt
+    ,
+    var `limit`: kotlin.UInt
+    ,
+    var `revision`: kotlin.String?
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeDirectoryRange: FfiConverterRustBuffer<DirectoryRange> {
+    override fun read(buf: ByteBuffer): DirectoryRange {
+        return DirectoryRange(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DirectoryRange) = (
+            FfiConverterUInt.allocationSize(value.`offset`) +
+            FfiConverterUInt.allocationSize(value.`limit`) +
+            FfiConverterOptionalString.allocationSize(value.`revision`)
+    )
+
+    override fun write(value: DirectoryRange, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`offset`, buf)
+            FfiConverterUInt.write(value.`limit`, buf)
+            FfiConverterOptionalString.write(value.`revision`, buf)
+    }
+}
+
 data class FsChangeEvent (
     var `sequence`: kotlin.ULong
     ,
@@ -2815,6 +2893,17 @@ sealed class CoreCommand {
         companion object
     }
 
+    data class ListDirectoryRange(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `tabId`: com.zeex.core.uniffi.contracts.TabId,
+        val `path`: kotlin.String,
+        val `range`: com.zeex.core.uniffi.contracts.DirectoryRange) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
     companion object
 }
 
@@ -2985,6 +3074,12 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 )
             39 -> CoreCommand.DrainSessionEvents(
                 FfiConverterTypeSessionId.read(buf),
+                )
+            40 -> CoreCommand.ListDirectoryRange(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeTabId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeDirectoryRange.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -3313,6 +3408,16 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
             )
         }
+        is CoreCommand.ListDirectoryRange -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeTabId.allocationSize(value.`tabId`)
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterTypeDirectoryRange.allocationSize(value.`range`)
+            )
+        }
     }
 
     override fun write(value: CoreCommand, buf: ByteBuffer) {
@@ -3559,6 +3664,14 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
             is CoreCommand.DrainSessionEvents -> {
                 buf.putInt(39)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.ListDirectoryRange -> {
+                buf.putInt(40)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeTabId.write(value.`tabId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterTypeDirectoryRange.write(value.`range`, buf)
                 Unit
             }
         }.let {  }
@@ -3913,6 +4026,17 @@ sealed class CoreEvent {
         companion object
     }
 
+    data class DirectoryRangeListed(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `tabId`: com.zeex.core.uniffi.contracts.TabId,
+        val `path`: kotlin.String,
+        val `page`: com.zeex.core.uniffi.contracts.DirectoryPage) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
     companion object
 }
 
@@ -4084,6 +4208,12 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
             36 -> CoreEvent.SessionEvents(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterSequenceTypeSessionEvent.read(buf),
+                )
+            37 -> CoreEvent.DirectoryRangeListed(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeTabId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeDirectoryPage.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -4400,6 +4530,16 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterSequenceTypeSessionEvent.allocationSize(value.`events`)
             )
         }
+        is CoreEvent.DirectoryRangeListed -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeTabId.allocationSize(value.`tabId`)
+                + FfiConverterString.allocationSize(value.`path`)
+                + FfiConverterTypeDirectoryPage.allocationSize(value.`page`)
+            )
+        }
     }
 
     override fun write(value: CoreEvent, buf: ByteBuffer) {
@@ -4640,6 +4780,14 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 buf.putInt(36)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 FfiConverterSequenceTypeSessionEvent.write(value.`events`, buf)
+                Unit
+            }
+            is CoreEvent.DirectoryRangeListed -> {
+                buf.putInt(37)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeTabId.write(value.`tabId`, buf)
+                FfiConverterString.write(value.`path`, buf)
+                FfiConverterTypeDirectoryPage.write(value.`page`, buf)
                 Unit
             }
         }.let {  }
@@ -5883,6 +6031,24 @@ sealed class ZeexException: kotlin.Exception() {
             get() = "mode=${ `mode` }, reason=${ `reason` }"
     }
 
+    class StaleDirectory(
+
+        val `path`: kotlin.String
+        ) : ZeexException() {
+        override val message
+            get() = "path=${ `path` }"
+    }
+
+    class InvalidDirectoryRange(
+
+        val `offset`: kotlin.UInt,
+
+        val `limit`: kotlin.UInt
+        ) : ZeexException() {
+        override val message
+            get() = "offset=${ `offset` }, limit=${ `limit` }"
+    }
+
     class Internal(
 
         val `detail`: kotlin.String
@@ -5962,7 +6128,14 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 FfiConverterTypeTransportSecurityMode.read(buf),
                 FfiConverterString.read(buf),
                 )
-            17 -> ZeexException.Internal(
+            17 -> ZeexException.StaleDirectory(
+                FfiConverterString.read(buf),
+                )
+            18 -> ZeexException.InvalidDirectoryRange(
+                FfiConverterUInt.read(buf),
+                FfiConverterUInt.read(buf),
+                )
+            19 -> ZeexException.Internal(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -6063,6 +6236,17 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 4UL
                 + FfiConverterTypeTransportSecurityMode.allocationSize(value.`mode`)
                 + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is ZeexException.StaleDirectory -> (
+
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+            is ZeexException.InvalidDirectoryRange -> (
+
+                4UL
+                + FfiConverterUInt.allocationSize(value.`offset`)
+                + FfiConverterUInt.allocationSize(value.`limit`)
             )
             is ZeexException.Internal -> (
 
@@ -6167,8 +6351,19 @@ public object FfiConverterTypeZeexError : FfiConverterRustBuffer<ZeexException> 
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is ZeexException.Internal -> {
+            is ZeexException.StaleDirectory -> {
                 buf.putInt(17)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is ZeexException.InvalidDirectoryRange -> {
+                buf.putInt(18)
+                FfiConverterUInt.write(value.`offset`, buf)
+                FfiConverterUInt.write(value.`limit`, buf)
+                Unit
+            }
+            is ZeexException.Internal -> {
+                buf.putInt(19)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }

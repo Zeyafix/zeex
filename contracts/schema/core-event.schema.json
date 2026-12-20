@@ -867,6 +867,34 @@
         "sessionId",
         "events"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "page": {
+          "$ref": "#/$defs/DirectoryPage"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "directory_range_listed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path",
+        "page"
+      ]
     }
   ],
   "$defs": {
@@ -1155,6 +1183,45 @@
         "filesCopied",
         "directoriesCreated",
         "bytesCopied"
+      ]
+    },
+    "DirectoryPage": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageEntryMetadata"
+          },
+          "maxItems": 256
+        },
+        "nextOffset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "offset": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "revision": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "offset",
+        "total",
+        "revision",
+        "entries"
       ]
     },
     "ExifOrientation": {
@@ -2608,6 +2675,46 @@
             "code",
             "mode",
             "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "stale_directory"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "invalid_directory_range"
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "offset": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "code",
+            "offset",
+            "limit"
           ]
         },
         {

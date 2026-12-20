@@ -345,6 +345,7 @@ pub struct PcAccessServer {
     listener: Mutex<Option<RunningListener>>,
     response_budget: ResponseMemoryBudget,
     connection_slots: Arc<Semaphore>,
+    listing_slot: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PcAccessServer {
@@ -370,6 +371,7 @@ impl PcAccessServer {
             listener: Mutex::new(None),
             response_budget: ResponseMemoryBudget::default_budget(),
             connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            listing_slot: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -600,6 +602,22 @@ impl PcAccessServer {
                     .map_err(server_error_to_zeex_error)?;
                 let mut runtime = self.runtime.write().await;
                 runtime.execute(CoreCommand::ResetPcAccessTransport { session_id })
+            }
+            CoreCommand::ListDirectoryRange {
+                session_id,
+                tab_id,
+                path,
+                range,
+            } => {
+                let (result, _permit) = self
+                    .app_state()
+                    .run_listing(session_id, tab_id, path, range)
+                    .await?;
+                self.runtime
+                    .write()
+                    .await
+                    .sessions_mut()
+                    .finish_directory_read(result)
             }
             other => {
                 self.with_runtime_mut(|runtime| runtime.execute(other))
@@ -925,6 +943,7 @@ impl PcAccessServer {
             runtime: Arc::clone(&self.runtime),
             ws_hub: Arc::clone(&self.ws_hub),
             response_budget: self.response_budget.clone(),
+            listing_slot: self.listing_slot.clone(),
         }
     }
 

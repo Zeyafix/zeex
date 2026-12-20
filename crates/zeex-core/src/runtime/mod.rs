@@ -174,6 +174,17 @@ impl CoreRuntime {
             CoreCommand::CloseTab { session_id, tab_id } => {
                 self.handle_close_tab(session_id, tab_id)
             }
+            CoreCommand::ListDirectoryRange {
+                session_id,
+                tab_id,
+                path,
+                range,
+            } => {
+                let read = self
+                    .sessions
+                    .begin_directory_read(session_id, tab_id, path, range)?;
+                self.sessions.finish_directory_read(read.run(|| false)?)
+            }
             CoreCommand::ListDirectory {
                 session_id,
                 tab_id,

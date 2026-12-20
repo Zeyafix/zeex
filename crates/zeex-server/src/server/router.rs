@@ -7,8 +7,9 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
 use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
+use zeex_core::{DirectoryRange, DirectoryReadResult, TabId};
 use zeex_protocol::{
     ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
     IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
@@ -35,6 +36,39 @@ pub(crate) struct AppState {
     pub(crate) runtime: Arc<RwLock<CoreRuntime>>,
     pub(crate) ws_hub: Arc<WsSessionHub>,
     pub(crate) response_budget: ResponseMemoryBudget,
+    pub(crate) listing_slot: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub(super) async fn run_listing(
+        &self,
+        session: SessionId,
+        tab: TabId,
+        path: String,
+        range: DirectoryRange,
+    ) -> Result<(DirectoryReadResult, OwnedSemaphorePermit), ZeexError> {
+        let read = self
+            .runtime
+            .write()
+            .await
+            .sessions_mut()
+            .begin_directory_read(session, tab, path, range)?;
+        let stopped = || ZeexError::Internal {
+            detail: "directory worker stopped".into(),
+        };
+        let permit = self
+            .listing_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| stopped())?;
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = read.run(|| tx.is_closed());
+            let _ = tx.send(result.map(|page| (page, permit)));
+        });
+        rx.await.map_err(|_| stopped())?
+    }
 }
 
 pub(crate) fn build_router(state: AppState) -> Router {
@@ -472,6 +506,25 @@ async fn handle_commands(
         return *response;
     }
 
+    let listing = match &command {
+        CoreCommand::ListDirectoryRange {
+            session_id,
+            tab_id,
+            path,
+            range,
+        } => Some(
+            state
+                .run_listing(
+                    session_id.clone(),
+                    tab_id.clone(),
+                    path.clone(),
+                    range.clone(),
+                )
+                .await,
+        ),
+        _ => None,
+    };
+
     let (result, reserved_permit) = {
         let coordinator = state.coordinator.read().await;
         let verified = match coordinator.authenticate_bound_session_for_transport(
@@ -490,7 +543,7 @@ async fn handle_commands(
         if command.session_id().is_some()
             && runtime
                 .sessions()
-                .session_snapshot(&verified.session_id)
+                .client_kind(&verified.session_id)
                 .is_err()
         {
             return json_error_response(
@@ -505,8 +558,13 @@ async fn handle_commands(
                 Ok(permit) => permit,
                 Err(response) => return *response,
             };
-        let dispatch_result = dispatch_runtime_command(&mut runtime, command);
-        state.ws_hub.runtime_changed();
+        let dispatch_result = if let Some(result) = listing {
+            result.and_then(|(page, _permit)| runtime.sessions_mut().finish_directory_read(page))
+        } else {
+            let result = dispatch_runtime_command(&mut runtime, command);
+            state.ws_hub.runtime_changed();
+            result
+        };
         (dispatch_result, reserved_permit)
     };
 
@@ -579,7 +637,8 @@ fn auth_error_response(error: &AuthError) -> Response {
 
 const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
     match error {
-        ZeexError::InvalidIdentifier { .. }
+        ZeexError::InvalidDirectoryRange { .. }
+        | ZeexError::InvalidIdentifier { .. }
         | ZeexError::InvalidPath { .. }
         | ZeexError::UnsupportedAction { .. }
         | ZeexError::InvalidTextWindow { .. } => StatusCode::BAD_REQUEST,
@@ -592,7 +651,9 @@ const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
             StatusCode::PAYLOAD_TOO_LARGE
         }
         ZeexError::NotFound { .. } => StatusCode::NOT_FOUND,
-        ZeexError::AlreadyExists { .. } | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
+        ZeexError::StaleDirectory { .. }
+        | ZeexError::AlreadyExists { .. }
+        | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
         ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {
             StatusCode::FORBIDDEN
         }
