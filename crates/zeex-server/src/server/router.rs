@@ -74,6 +74,19 @@ impl AppState {
 pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(handle_health))
+        .route(zeex_protocol::FILE_UPLOAD_PATH, post(super::upload::file))
+        .route(
+            zeex_protocol::FOLDER_UPLOAD_PATH,
+            post(super::upload::folder),
+        )
+        .route(
+            zeex_protocol::FILE_DOWNLOAD_PATH,
+            get(super::download::entry),
+        )
+        .route(
+            zeex_protocol::FOLDER_DOWNLOAD_PATH,
+            get(super::download::entry),
+        )
         .route("/api/auth/qr/challenge", post(handle_qr_challenge))
         .route("/api/auth/qr/claim", post(handle_qr_claim))
         .route("/api/auth/code/exchange", post(handle_code_exchange))
@@ -352,7 +365,7 @@ async fn handle_issue_download_token(
     }
 }
 
-async fn authenticate_request(
+pub(super) async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
     context: ConnectionContext,
@@ -591,7 +604,7 @@ async fn handle_not_found() -> Response {
     )
 }
 
-fn auth_error_response(error: &AuthError) -> Response {
+pub(super) fn auth_error_response(error: &AuthError) -> Response {
     let (status, code) = match error {
         AuthError::InvalidConfig { .. } => (StatusCode::BAD_REQUEST, "invalid_config"),
         AuthError::InvalidInput { .. } => (StatusCode::BAD_REQUEST, "invalid_input"),
@@ -635,7 +648,7 @@ fn auth_error_response(error: &AuthError) -> Response {
     response
 }
 
-const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
+pub(super) const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
     match error {
         ZeexError::InvalidDirectoryRange { .. }
         | ZeexError::InvalidIdentifier { .. }

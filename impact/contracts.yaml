@@ -84,6 +84,9 @@ protocol:
 - code-exchange-response.schema.json
 - download-token-request.schema.json
 - download-token-response.schema.json
+- file-upload-response.schema.json
+- file-upload.schema.json
+- folder-upload-entry.schema.json
 - health-response.schema.json
 - protocol-manifest.json
 - qr-challenge-request.schema.json
@@ -94,8 +97,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: 7b9570178584084c79c0fc53690d5f697adfa7686827f6d60e7021c5cb862a53
-schemas: 79
+schema_sha256: 7f2a87ac57b30e4648277346d417e377d3e194263aacaeee543422d45c5317a2
+schemas: 82
 version:
   major: 0
   minor: 3

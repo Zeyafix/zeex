@@ -87,8 +87,7 @@ impl DownloadTokenStore {
     pub(crate) fn consume_token(
         &mut self,
         download_token: &str,
-        expected_relative_path: &str,
-        expected_is_directory: bool,
+        matches_target: impl FnOnce(&SessionId, &str, bool) -> bool,
         now_unix_secs: u64,
         config: &AuthConfig,
         sessions: &SessionRegistry,
@@ -103,9 +102,11 @@ impl DownloadTokenStore {
             self.tokens.remove(&token_digest);
             return Err(AuthError::InvalidDownloadToken);
         }
-        if record.relative_path != expected_relative_path
-            || record.is_directory != expected_is_directory
-        {
+        if !matches_target(
+            &record.session_id,
+            &record.relative_path,
+            record.is_directory,
+        ) {
             return Err(AuthError::DownloadTargetMismatch);
         }
 

@@ -8,10 +8,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::{sleep, timeout};
 use zeex_client::{
-    Client, Endpoint, MAX_PENDING_UPDATES, RemoteFailure, SessionUpdate, SessionUpdates,
+    BatchUploadOutcome, Client, Endpoint, MAX_PENDING_UPDATES, RemoteFailure, SessionUpdate,
+    SessionUpdates,
 };
 use zeex_core::{
-    CoreCommand, CoreEvent, FsChangeKind, SessionAction, SessionId, SessionSnapshot, ZeexError,
+    ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, FsChangeKind, SessionAction,
+    SessionId, SessionSnapshot, UploadOutcome, ZeexError,
 };
 use zeex_server::auth::{AuthConfig, QrPairingPayload};
 use zeex_server::server::PcAccessServer;
@@ -97,6 +99,1074 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn download_root(fixture: &Fixture) -> Result<zeex_core::StorageRoot> {
+    let root = fixture.root.join("downloads");
+    fs::create_dir(&root)?;
+    Ok(zeex_core::StorageRoot::new(root)?)
+}
+
+#[tokio::test]
+async fn downloads_stream_binary_data_and_ranges_without_overwriting_local_files() -> Result {
+    let fixture = Fixture::start("downloads").await?;
+    let root = download_root(&fixture)?;
+    let data: Vec<u8> = (0..=255).cycle().take(262_151).collect();
+    fs::write(fixture.root.join("storage/docs/данные.bin"), &data)?;
+    fs::write(fixture.root.join("storage/empty"), [])?;
+    let client = fixture.pair().await?;
+    let mut received = Vec::new();
+    let report = client
+        .download_file("docs/данные.bin", &root, "copy", None, |progress| {
+            assert!(!root.root_path().join("copy").exists());
+            assert_eq!(progress.total_bytes, data.len() as u64);
+            received.push(progress.received_bytes);
+            Ok(())
+        })
+        .await?;
+    assert!(received.len() > 2);
+    assert!(received.is_sorted());
+    assert_eq!(received.first(), Some(&0));
+    assert_eq!(report.received_bytes, data.len() as u64);
+    assert!(matches!(
+        client
+            .download_file("empty", &root, "copy", None, |_| Ok(()))
+            .await,
+        Err(RemoteFailure::Core(ZeexError::AlreadyExists { .. }))
+    ));
+    assert_eq!(fs::read(root.root_path().join("copy"))?, data);
+    let collision = root.root_path().join("late");
+    let result = client
+        .download_file("docs/a.txt", &root, "late", None, |progress| {
+            if progress.received_bytes == 0 {
+                fs::write(&collision, b"keep").map_err(|e| zeex_client::RemoteError {
+                    code: "test_write_failed",
+                    message: e.to_string(),
+                })?;
+            }
+            Ok(())
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(RemoteFailure::Core(ZeexError::AlreadyExists { .. }))
+    ));
+    assert_eq!(fs::read(collision)?, b"keep");
+    client
+        .download_file("empty", &root, "empty", None, |_| Ok(()))
+        .await?;
+    assert_eq!(fs::metadata(root.root_path().join("empty"))?.len(), 0);
+    assert!(matches!(
+        client.download_file("docs/данные.bin", &root, "tail", Some(data.len() as u64), |_| Ok(())).await,
+        Err(RemoteFailure::Api { error, .. }) if error.code == "invalid_range"
+    ));
+    client
+        .download_file("docs/данные.bin", &root, "tail", Some(262_144), |_| Ok(()))
+        .await?;
+    assert_eq!(
+        fs::read(root.root_path().join("tail"))?,
+        data.get(262_144..).ok_or("missing bytes")?
+    );
+    for (source, destination) in [
+        ("docs", "invalid"),
+        ("missing", "invalid"),
+        ("../state", "invalid"),
+        (".zeex-temp/private", "invalid"),
+        ("docs/a.txt", "../outside"),
+        ("docs/a.txt", ".zeex-trash/private"),
+    ] {
+        assert!(
+            client
+                .download_file(source, &root, destination, None, |_| Ok(()))
+                .await
+                .is_err()
+        );
+    }
+    assert!(!fixture.root.join("outside").exists());
+    assert!(!root.root_path().join("invalid").exists());
+    client.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+fn verify_folder_archive(archive: &[u8]) -> Result {
+    let mut offset = 0;
+    let mut central = Vec::new();
+    for (name, data, crc) in [
+        ("docs/", "", 0_u32),
+        ("docs/a.txt", "a", 0xe8b7_be43),
+        ("docs/папка/", "", 0),
+        ("docs/папка/empty/", "", 0),
+        ("docs/папка/zero", "", 0),
+    ] {
+        let local = archive.get(offset..).ok_or("missing local header")?;
+        assert!(local.starts_with(b"PK\x03\x04"));
+        assert_eq!(local.get(8..10), Some([0, 0].as_slice()));
+        assert!(
+            local
+                .get(30..)
+                .is_some_and(|s| s.starts_with(name.as_bytes()))
+        );
+        central.push((offset, name, crc));
+        offset += 30 + name.len();
+        if !name.ends_with('/') {
+            assert!(
+                archive
+                    .get(offset..)
+                    .is_some_and(|s| s.starts_with(data.as_bytes()))
+            );
+            offset += data.len();
+            assert_eq!(
+                archive.get(offset..offset + 4),
+                Some(b"PK\x07\x08".as_slice())
+            );
+            assert_eq!(
+                archive.get(offset + 4..offset + 8),
+                Some(crc.to_le_bytes().as_slice())
+            );
+            offset += 16;
+        }
+    }
+    let start = u32::try_from(offset)?;
+    for (position, name, crc) in central {
+        let record = archive.get(offset..).ok_or("missing central record")?;
+        assert!(record.starts_with(b"PK\x01\x02"));
+        assert_eq!(record.get(16..20), Some(crc.to_le_bytes().as_slice()));
+        assert_eq!(
+            record.get(42..46),
+            Some(u32::try_from(position)?.to_le_bytes().as_slice())
+        );
+        assert!(
+            record
+                .get(46..)
+                .is_some_and(|s| s.starts_with(name.as_bytes()))
+        );
+        offset += 46 + name.len();
+    }
+    let end = archive.get(offset..).ok_or("missing end record")?;
+    assert_eq!(end.len(), 22);
+    assert!(end.starts_with(b"PK\x05\x06\0\0\0\0\x05\0\x05\0"));
+    assert_eq!(end.get(16..20), Some(start.to_le_bytes().as_slice()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_downloads_store_contents_with_utf8_names_empty_entries_and_no_service_files()
+-> Result {
+    let fixture = Fixture::with_auth("folder", AuthConfig::secure_default()).await?;
+    let storage = fixture.root.join("storage");
+    let root = download_root(&fixture)?;
+    let client = fixture.pair().await?;
+    fs::create_dir_all(storage.join("docs/папка/empty"))?;
+    fs::write(storage.join("docs/папка/zero"), [])?;
+    for dir in [".zeex-temp", ".zeex-trash"] {
+        fs::create_dir_all(storage.join(dir))?;
+        fs::write(storage.join(dir).join("private"), b"private")?;
+    }
+    let mut received = 0;
+    let report = client
+        .download_folder("", &root, "root.zip", |progress| {
+            assert!(progress.received_bytes >= received);
+            received = progress.received_bytes;
+            Ok(())
+        })
+        .await?;
+    let archive = fs::read(root.root_path().join("root.zip"))?;
+    assert_eq!(report.total_bytes, received);
+    assert_eq!(received, archive.len() as u64);
+    verify_folder_archive(&archive)?;
+    client
+        .download_folder("docs/папка/empty", &root, "empty.zip", |_| Ok(()))
+        .await?;
+    assert_eq!(
+        fs::read(root.root_path().join("empty.zip"))?,
+        [b"PK\x05\x06".as_slice(), &[0; 18]].concat()
+    );
+    for (path, dest) in [
+        ("docs/a.txt", "bad"),
+        ("docs", "../bad"),
+        ("docs", "root.zip"),
+        ("../docs", "bad"),
+    ] {
+        assert!(
+            client
+                .download_folder(path, &root, dest, |_| Ok(()))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fs::read(root.root_path().join("root.zip"))?, archive);
+    assert!(!root.root_path().join("bad").exists());
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release HTTPS transfer of 65,536 ZIP entries"]
+async fn measure_large_folder_download() -> Result {
+    use std::io::{Read, Seek, SeekFrom};
+    let fixture = Fixture::with_auth("folder-large", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    let source = fixture.root.join("storage/tree");
+    fs::create_dir(&source)?;
+    for i in 0..256_u16 {
+        let dir = source.join(format!("{i:03}"));
+        fs::create_dir(&dir)?;
+        for j in 0..255_u8 {
+            fs::write(dir.join(format!("{j:03}.bin")), [j; 256])?;
+        }
+    }
+    let client = fixture.pair().await?;
+    let started = std::time::Instant::now();
+    let mut frames = 0_usize;
+    let result = client
+        .download_folder("tree", &root, "tree.zip", |_| {
+            frames += 1;
+            Ok(())
+        })
+        .await?;
+    eprintln!(
+        "entries=65536 bytes={} progress={frames} elapsed={:?}",
+        result.received_bytes,
+        started.elapsed()
+    );
+    let path = root.root_path().join("tree.zip");
+    let mut file = fs::File::open(&path)?;
+    assert_eq!(file.metadata()?.len(), result.total_bytes);
+    let mut footer = [0; 98];
+    file.seek(SeekFrom::End(-98))?;
+    file.read_exact(&mut footer)?;
+    assert!(footer.starts_with(b"PK\x06\x06"));
+    assert_eq!(footer.get(32..40), Some(65536_u64.to_le_bytes().as_slice()));
+    assert_eq!(footer.get(56..60), Some(b"PK\x06\x07".as_slice()));
+    assert_eq!(footer.get(76..80), Some(b"PK\x05\x06".as_slice()));
+    #[cfg(windows)]
+    {
+        let reports = fixture.root.join("../reports");
+        fs::create_dir_all(&reports)?;
+        fs::copy(&path, reports.join("folder-65536.zip"))?;
+    }
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_planning_stops_on_cancellation_and_rejects_changes_before_open() -> Result {
+    let fixture = Fixture::start("folder-plan").await?;
+    let root = download_root(&fixture)?;
+    let path = root.root_path().join("file");
+    fs::write(&path, b"data")?;
+    assert!(root.plan_folder("", || true).is_err());
+    let plan = root.plan_folder("", || false)?;
+    let entry = plan.entries().first().ok_or("missing file")?;
+    fs::write(path, b"shorter or longer")?;
+    assert!(plan.open_file(entry).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(fixture.root.join("storage"), root.root_path().join("link"))?;
+        assert!(root.plan_folder("", || false).is_err());
+    }
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_and_revocation_discard_partial_downloads_and_release_the_budget() -> Result {
+    interrupted_download(false).await
+}
+
+#[tokio::test]
+async fn cancelled_and_revoked_folder_downloads_leave_no_archive_or_budget_reservation() -> Result {
+    interrupted_download(true).await
+}
+
+async fn interrupted_download(folder: bool) -> Result {
+    let fixture = Fixture::with_auth("interrupted", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    fs::File::create(fixture.root.join("storage/large"))?.set_len(16 * 1024 * 1024)?;
+    let client = fixture.pair().await?;
+    let cancel = |progress: zeex_client::DownloadProgress| {
+        if progress.received_bytes == 0 {
+            return Ok(());
+        }
+        assert!(progress.received_bytes < progress.total_bytes);
+        Err(zeex_client::RemoteError {
+            code: "cancelled",
+            message: "cancelled".into(),
+        }
+        .into())
+    };
+    let cancelled = if folder {
+        client.download_folder("", &root, "copy", cancel).await
+    } else {
+        client
+            .download_file("large", &root, "copy", None, cancel)
+            .await
+    };
+    assert!(matches!(cancelled, Err(RemoteFailure::Transport(e)) if e.code == "cancelled"));
+    assert!(!root.root_path().join("copy").exists());
+    action(&client, SessionAction::GetSnapshot).await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut signal = Some(tx);
+    let report = |progress: zeex_client::DownloadProgress| {
+        if progress.received_bytes > 0
+            && let Some(tx) = signal.take()
+        {
+            assert!(progress.received_bytes < progress.total_bytes);
+            let _ = tx.send(());
+        }
+        Ok(())
+    };
+    let download = async {
+        if folder {
+            client.download_folder("", &root, "copy", report).await
+        } else {
+            client
+                .download_file("large", &root, "copy", None, report)
+                .await
+        }
+    };
+    let revoke = async {
+        rx.await?;
+        assert!(fixture.server.revoke_session(client.session_id()).await);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (result, revoked) = tokio::join!(download, revoke);
+    revoked?;
+    assert!(result.is_err());
+    assert!(!root.root_path().join("copy").exists());
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let mut files = fs::read_dir(root.internal_temp_dir())?;
+            if fixture.server.inflight_response_bytes_used() == 0 && files.next().is_none() {
+                return Ok::<_, std::io::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release HTTPS transfer of 2 GiB requiring 4 GiB of free storage"]
+async fn measure_large_file_download() -> Result {
+    measure_large_file_transfer(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release HTTPS transfer of 2 GiB requiring 4 GiB of free storage"]
+async fn measure_large_file_upload() -> Result {
+    measure_large_file_transfer(true).await
+}
+
+async fn measure_large_file_transfer(upload: bool) -> Result {
+    use std::io::{Read, Write};
+    use zeex_core::STREAM_COPY_BUFFER_BYTES;
+    const SIZE: u64 = 2 * 1024 * 1024 * 1024;
+    let fixture = Fixture::with_auth("file-bench", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    let phone = fixture.root.join("storage");
+    let (from, to) = if upload {
+        (root.root_path(), phone.as_path())
+    } else {
+        (phone.as_path(), root.root_path())
+    };
+    let mut source = fs::File::create(from.join("large"))?;
+    let mut block = vec![0; STREAM_COPY_BUFFER_BYTES];
+    for index in 0..SIZE / STREAM_COPY_BUFFER_BYTES as u64 {
+        block.fill(index.to_le_bytes()[0]);
+        source.write_all(&block)?;
+    }
+    drop(source);
+    let client = fixture.pair().await?;
+    let mut peak_reserved = 0;
+    let start = std::time::Instant::now();
+    if upload {
+        let mut sent = 0;
+        let result = client
+            .upload_file(&root, "large", "copy", None, |progress| {
+                assert!(progress.sent_bytes - sent <= STREAM_COPY_BUFFER_BYTES as u64);
+                sent = progress.sent_bytes;
+                Ok(())
+            })
+            .await?;
+        assert!(matches!(result, UploadOutcome::Stored { .. }));
+        assert_eq!(sent, SIZE);
+    } else {
+        let report = client
+            .download_file("large", &root, "copy", None, |_| {
+                peak_reserved = peak_reserved.max(fixture.server.inflight_response_bytes_used());
+                Ok(())
+            })
+            .await?;
+        assert_eq!(report.received_bytes, SIZE);
+        assert_eq!(peak_reserved, STREAM_COPY_BUFFER_BYTES);
+    }
+    let elapsed = start.elapsed().as_millis();
+    client.disconnect().await;
+    fixture.server.disable().await;
+    let mut copy = fs::File::open(to.join("copy"))?;
+    assert_eq!(copy.metadata()?.len(), SIZE);
+    for index in 0..SIZE / STREAM_COPY_BUFFER_BYTES as u64 {
+        copy.read_exact(&mut block)?;
+        assert!(block.iter().all(|byte| *byte == index.to_le_bytes()[0]));
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "file_bytes": SIZE, "https_ms": elapsed, "peak_response_budget_bytes": (!upload).then_some(peak_reserved),
+            "upload": upload, "block_bytes": STREAM_COPY_BUFFER_BYTES,
+            "blocks_verified": SIZE / STREAM_COPY_BUFFER_BYTES as u64,
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn uploads_stream_binary_and_empty_files_and_notify_an_independent_session() -> Result {
+    let fixture = Fixture::start("upload").await?;
+    let root = download_root(&fixture)?;
+    let data: Vec<u8> = (0..=255).cycle().take(262_151).collect();
+    fs::write(root.root_path().join("source"), &data)?;
+    fs::write(root.root_path().join("empty"), [])?;
+    let observer = fixture.pair().await?;
+    let mut updates = observer.subscribe()?;
+    let client = fixture.pair().await?;
+    let mut sent = Vec::new();
+    let path = "docs/файл.bin";
+    let report = client
+        .upload_file(&root, "source", path, None, |progress| {
+            assert_eq!(progress.total_bytes, data.len() as u64);
+            sent.push(progress.sent_bytes);
+            Ok(())
+        })
+        .await?;
+    assert_eq!(
+        report,
+        UploadOutcome::Stored {
+            path: path.into(),
+            overwritten_trash_item_id: None
+        }
+    );
+    assert!(sent.is_sorted());
+    assert!(sent.len() > 2);
+    assert_eq!(sent.first(), Some(&0));
+    assert_eq!(sent.last(), Some(&(data.len() as u64)));
+    assert_eq!(fs::read(fixture.root.join("storage").join(path))?, data);
+    assert_eq!(
+        receive(&mut updates).await?,
+        SessionUpdate::FsChanged {
+            kind: FsChangeKind::Created,
+            own_change: false,
+            affected_paths: vec![path.into()],
+            parent_directories: vec!["docs".into()],
+        }
+    );
+    client
+        .upload_file(&root, "empty", "zero", None, |_| Ok(()))
+        .await?;
+    assert_eq!(fs::metadata(fixture.root.join("storage/zero"))?.len(), 0);
+    for (source, destination) in [
+        ("../outside", "invalid"),
+        ("source", "../outside"),
+        ("source", ".zeex-temp/invalid"),
+        ("source", ".zeex-trash/invalid"),
+        ("source", "docs"),
+        ("source", "not-here/file"),
+    ] {
+        assert!(
+            client
+                .upload_file(
+                    &root,
+                    source,
+                    destination,
+                    Some(ConflictPolicy::Overwrite),
+                    |_| Ok(())
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert!(fixture.root.join("storage/docs").is_dir());
+    assert!(!fixture.root.join("outside").exists());
+    assert!(!fixture.root.join("storage/invalid").exists());
+    client.disconnect().await;
+    observer.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_conflicts_preserve_originals_and_allow_restoring_an_overwrite() -> Result {
+    let fixture = Fixture::with_auth("upload-conflict", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    fs::write(root.root_path().join("source"), b"replacement")?;
+    let client = fixture.pair().await?;
+    let target = fixture.root.join("storage/docs/a.txt");
+    let upload = async |policy| {
+        client
+            .upload_file(&root, "source", "docs/a.txt", policy, |_| Ok(()))
+            .await
+    };
+    assert!(matches!(
+        upload(None).await,
+        Err(RemoteFailure::Core(ZeexError::AlreadyExists { .. }))
+    ));
+    assert!(matches!(
+        upload(Some(ConflictPolicy::Skip)).await?,
+        UploadOutcome::Skipped { .. }
+    ));
+    assert!(
+        matches!(upload(Some(ConflictPolicy::Rename)).await?, UploadOutcome::Stored { path, overwritten_trash_item_id: None } if path == "docs/a (1).txt")
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("storage/docs/a (1).txt"))?,
+        b"replacement"
+    );
+    assert_eq!(fs::read(&target)?, b"a");
+    let UploadOutcome::Stored {
+        overwritten_trash_item_id: Some(previous),
+        ..
+    } = upload(Some(ConflictPolicy::Overwrite)).await?
+    else {
+        return Err("expected trash entry".into());
+    };
+    assert_eq!(fs::read(&target)?, b"replacement");
+    client
+        .execute(&CoreCommand::RestoreFromTrash {
+            session_id: client.session_id().clone(),
+            item_ids: vec![previous],
+            conflict_resolution: Some(ConflictResolution {
+                policy: ConflictPolicy::Overwrite,
+                apply_to_all: false,
+            }),
+        })
+        .await?;
+    assert_eq!(fs::read(&target)?, b"a");
+    client.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_and_revoked_uploads_never_publish_or_trash_the_original() -> Result {
+    let fixture = Fixture::start("upload-interrupted").await?;
+    let root = download_root(&fixture)?;
+    fs::File::create(root.root_path().join("large"))?.set_len(16 * 1024 * 1024)?;
+    let client = fixture.pair().await?;
+    let cancelled = client
+        .upload_file(
+            &root,
+            "large",
+            "docs/a.txt",
+            Some(ConflictPolicy::Overwrite),
+            |progress| {
+                if progress.sent_bytes > 256 * 1024 {
+                    return Err(zeex_client::RemoteError {
+                        code: "cancelled",
+                        message: "cancelled".into(),
+                    }
+                    .into());
+                }
+                Ok(())
+            },
+        )
+        .await;
+    assert!(matches!(cancelled, Err(RemoteFailure::Transport(e)) if e.code == "cancelled"));
+    action(&client, SessionAction::GetSnapshot).await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut signal = Some(tx);
+    let upload = client.upload_file(
+        &root,
+        "large",
+        "docs/a.txt",
+        Some(ConflictPolicy::Overwrite),
+        |progress| {
+            if progress.sent_bytes > 256 * 1024
+                && let Some(tx) = signal.take()
+            {
+                let _ = tx.send(());
+            }
+            Ok(())
+        },
+    );
+    let revoke = async {
+        rx.await?;
+        assert!(fixture.server.revoke_session(client.session_id()).await);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (result, revoked) = tokio::join!(upload, revoke);
+    revoked?;
+    assert!(result.is_err());
+    let temp = fixture
+        .root
+        .join("storage")
+        .join(zeex_core::INTERNAL_TEMP_DIR_NAME);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if !temp.exists()
+                || !fs::read_dir(&temp)?
+                    .flatten()
+                    .any(|f| f.file_name().to_string_lossy().ends_with(".tmp"))
+            {
+                return Ok::<_, std::io::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(fs::read(fixture.root.join("storage/docs/a.txt"))?, b"a");
+    assert!(
+        !fixture
+            .root
+            .join("storage")
+            .join(zeex_core::INTERNAL_TRASH_DIR_NAME)
+            .exists()
+    );
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_uploads_stream_nested_utf8_empty_trees_and_notify_other_sessions() -> Result {
+    let fixture = Fixture::with_auth("folder-upload", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    let data: Vec<u8> = (0..=255).cycle().take(262_151).collect();
+    let local_tree = root.root_path().join("tree");
+    fs::create_dir_all(local_tree.join("папка/empty"))?;
+    fs::write(local_tree.join("папка/файл.bin"), &data)?;
+    fs::write(local_tree.join("zero"), [])?;
+    fs::create_dir_all(root.root_path().join("empty_dir"))?;
+    fs::write(root.root_path().join("plain"), b"file")?;
+    fs::create_dir_all(root.root_path().join(".zeex-temp"))?;
+    fs::write(root.root_path().join(".zeex-temp/private"), b"secret")?;
+    let observer = fixture.pair().await?;
+    let mut updates = observer.subscribe()?;
+    let client = fixture.pair().await?;
+    let mut sent = Vec::new();
+    let outcome = client
+        .upload_folder(&root, "tree", "docs/импорт", None, |progress| {
+            sent.push(progress.sent_bytes);
+            assert!(progress.sent_bytes <= progress.total_bytes);
+            Ok(())
+        })
+        .await?;
+    assert_eq!(
+        outcome,
+        UploadOutcome::Stored {
+            path: "docs/импорт".into(),
+            overwritten_trash_item_id: None
+        }
+    );
+    assert!(sent.is_sorted());
+    assert!(sent.len() > 2);
+    assert_eq!(sent.first(), Some(&0));
+    let imported = fixture.root.join("storage/docs/импорт");
+    assert!(imported.join("папка/empty").is_dir());
+    assert_eq!(fs::read(imported.join("папка/файл.bin"))?, data);
+    assert_eq!(fs::metadata(imported.join("zero"))?.len(), 0);
+    assert_eq!(
+        receive(&mut updates).await?,
+        SessionUpdate::FsChanged {
+            kind: FsChangeKind::Created,
+            own_change: false,
+            affected_paths: vec!["docs/импорт".into()],
+            parent_directories: vec!["docs".into()],
+        }
+    );
+    client
+        .upload_folder(&root, "empty_dir", "empty_out", None, |_| Ok(()))
+        .await?;
+    assert!(fixture.root.join("storage/empty_out").is_dir());
+    client
+        .upload_folder(&root, "", "all_root", None, |_| Ok(()))
+        .await?;
+    assert!(!fixture.root.join("storage/all_root/.zeex-temp").exists());
+    for (source, destination) in [
+        ("../outside", "bad"),
+        ("tree", "../outside"),
+        ("tree", ".zeex-temp/bad"),
+        ("tree", ".zeex-trash/bad"),
+        ("plain", "bad"),
+        ("tree", "docs/a.txt"),
+        ("tree", "missing/dir"),
+    ] {
+        assert!(
+            client
+                .upload_folder(
+                    &root,
+                    source,
+                    destination,
+                    Some(ConflictPolicy::Overwrite),
+                    |_| Ok(())
+                )
+                .await
+                .is_err(),
+            "{source} -> {destination}"
+        );
+    }
+    assert_eq!(fs::read(fixture.root.join("storage/docs/a.txt"))?, b"a");
+    assert!(!fixture.root.join("storage/bad").exists());
+    client.disconnect().await;
+    observer.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_upload_conflicts_heal_observer_tabs_and_restore_from_trash() -> Result {
+    let fixture = Fixture::with_auth("folder-conflict", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    let storage = fixture.root.join("storage");
+    fs::create_dir_all(storage.join("docs/sub"))?;
+    fs::write(storage.join("docs/sub/old.txt"), b"old")?;
+    fs::create_dir_all(root.root_path().join("next/inner"))?;
+    fs::write(root.root_path().join("next/inner/new.txt"), b"new")?;
+    let observer = fixture.pair().await?;
+    let mut updates = observer.subscribe()?;
+    let tab = action(
+        &observer,
+        SessionAction::NavigateTo {
+            path: "docs/sub".into(),
+        },
+    )
+    .await?
+    .active_tab_id;
+    let client = fixture.pair().await?;
+    let upload = async |policy| {
+        client
+            .upload_folder(&root, "next", "docs", policy, |_| Ok(()))
+            .await
+    };
+    assert!(matches!(
+        upload(None).await,
+        Err(RemoteFailure::Core(ZeexError::AlreadyExists { .. }))
+    ));
+    assert!(matches!(
+        upload(Some(ConflictPolicy::Skip)).await?,
+        UploadOutcome::Skipped { path } if path == "docs"
+    ));
+    assert!(matches!(
+        upload(Some(ConflictPolicy::Rename)).await?,
+        UploadOutcome::Stored { path, overwritten_trash_item_id: None } if path == "docs (1)"
+    ));
+    assert_eq!(fs::read(storage.join("docs (1)/inner/new.txt"))?, b"new");
+    let _ = receive(&mut updates).await?;
+    let UploadOutcome::Stored {
+        overwritten_trash_item_id: Some(trash_id),
+        ..
+    } = upload(Some(ConflictPolicy::Overwrite)).await?
+    else {
+        return Err("expected trashed folder".into());
+    };
+    assert_eq!(fs::read(storage.join("docs/inner/new.txt"))?, b"new");
+    assert!(!storage.join("docs/sub").exists());
+    assert_eq!(
+        receive(&mut updates).await?,
+        SessionUpdate::FsChanged {
+            kind: FsChangeKind::Modified,
+            own_change: false,
+            affected_paths: vec!["docs".into()],
+            parent_directories: vec![String::new()],
+        }
+    );
+    assert_eq!(
+        receive(&mut updates).await?,
+        SessionUpdate::TabPathHealed {
+            tab_id: tab,
+            previous_path: "docs/sub".into(),
+            current_path: "docs".into(),
+        }
+    );
+    client
+        .execute(&CoreCommand::RestoreFromTrash {
+            session_id: client.session_id().clone(),
+            item_ids: vec![trash_id],
+            conflict_resolution: Some(ConflictResolution {
+                policy: ConflictPolicy::Overwrite,
+                apply_to_all: false,
+            }),
+        })
+        .await?;
+    assert_eq!(fs::read(storage.join("docs/sub/old.txt"))?, b"old");
+    assert!(!storage.join("docs/inner").exists());
+    client.disconnect().await;
+    observer.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_and_revoked_folder_uploads_discard_staging_and_preserve_originals() -> Result {
+    let fixture = Fixture::with_auth("folder-interrupted", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    let local = root.root_path().join("big");
+    fs::create_dir(&local)?;
+    fs::File::create(local.join("blob"))?.set_len(16 * 1024 * 1024)?;
+    let client = fixture.pair().await?;
+    let cancelled = client
+        .upload_folder(
+            &root,
+            "big",
+            "docs",
+            Some(ConflictPolicy::Overwrite),
+            |progress| {
+                if progress.sent_bytes > 256 * 1024 {
+                    return Err(zeex_client::RemoteError {
+                        code: "cancelled",
+                        message: "cancelled".into(),
+                    }
+                    .into());
+                }
+                Ok(())
+            },
+        )
+        .await;
+    assert!(matches!(cancelled, Err(RemoteFailure::Transport(e)) if e.code == "cancelled"));
+    action(&client, SessionAction::GetSnapshot).await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut signal = Some(tx);
+    let upload = client.upload_folder(
+        &root,
+        "big",
+        "docs",
+        Some(ConflictPolicy::Overwrite),
+        |progress| {
+            if progress.sent_bytes > 256 * 1024
+                && let Some(tx) = signal.take()
+            {
+                let _ = tx.send(());
+            }
+            Ok(())
+        },
+    );
+    let revoke = async {
+        rx.await?;
+        assert!(fixture.server.revoke_session(client.session_id()).await);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (result, revoked) = tokio::join!(upload, revoke);
+    revoked?;
+    assert!(result.is_err());
+    let temp = fixture
+        .root
+        .join("storage")
+        .join(zeex_core::INTERNAL_TEMP_DIR_NAME);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if !temp.exists()
+                || !fs::read_dir(&temp)?
+                    .flatten()
+                    .any(|f| f.file_name().to_string_lossy().starts_with("stage-"))
+            {
+                return Ok::<_, std::io::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(fs::read(fixture.root.join("storage/docs/a.txt"))?, b"a");
+    assert!(
+        !fixture
+            .root
+            .join("storage")
+            .join(zeex_core::INTERNAL_TRASH_DIR_NAME)
+            .exists()
+    );
+    fixture.server.disable().await;
+    Ok(())
+}
+
+async fn prepare_batch_upload(label: &str) -> Result<(Fixture, zeex_core::StorageRoot, Client)> {
+    let fixture = Fixture::with_auth(label, AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    let storage = fixture.root.join("storage");
+    fs::write(storage.join("docs/b.txt"), b"old-b")?;
+    fs::create_dir_all(storage.join("docs/sub"))?;
+    fs::write(storage.join("docs/sub/keep.txt"), b"old-sub")?;
+    for (name, body) in [
+        ("fresh.txt", b"fresh".as_slice()),
+        ("extra.txt", b"extra"),
+        ("a.txt", b"new-a"),
+        ("b.txt", b"new-b"),
+    ] {
+        fs::write(root.root_path().join(name), body)?;
+    }
+    fs::create_dir_all(root.root_path().join("sub"))?;
+    fs::write(root.root_path().join("sub/fresh.txt"), b"new-sub")?;
+    let client = fixture.pair().await?;
+    Ok((fixture, root, client))
+}
+
+#[tokio::test]
+async fn batch_uploads_enforce_single_and_apply_to_all_conflict_policies() -> Result {
+    let (fixture, root, client) = prepare_batch_upload("upload-batch").await?;
+    let storage = fixture.root.join("storage");
+    let sources: Vec<String> = ["fresh.txt", "a.txt", "b.txt", "sub"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let BatchUploadOutcome::ConflictRequired {
+        completed,
+        source,
+        destination,
+        remaining,
+    } = client
+        .upload_entries(&root, &sources, "docs", None, |_, _| Ok(()))
+        .await?
+    else {
+        return Err("expected first conflict".into());
+    };
+    assert_eq!(completed.len(), 1);
+    assert_eq!(
+        (source.as_str(), destination.as_str()),
+        ("a.txt", "docs/a.txt")
+    );
+    assert_eq!(remaining, ["a.txt", "b.txt", "sub"]);
+
+    let resolve = |policy, apply_to_all| {
+        Some(ConflictResolution {
+            policy,
+            apply_to_all,
+        })
+    };
+    let BatchUploadOutcome::ConflictRequired {
+        completed,
+        source,
+        remaining,
+        ..
+    } = client
+        .upload_entries(
+            &root,
+            &remaining,
+            "docs",
+            resolve(ConflictPolicy::Rename, false),
+            |_, _| Ok(()),
+        )
+        .await?
+    else {
+        return Err("expected second conflict after single rename".into());
+    };
+    assert_eq!((completed.len(), source.as_str()), (1, "b.txt"));
+    assert_eq!(remaining, ["b.txt", "sub"]);
+
+    let overwrite_all = resolve(ConflictPolicy::Overwrite, true);
+    let BatchUploadOutcome::Completed {
+        entries,
+        applied_to_all_policy,
+    } = client
+        .upload_entries(&root, &remaining, "docs", overwrite_all, |_, _| Ok(()))
+        .await?
+    else {
+        return Err("expected apply_to_all completion".into());
+    };
+    assert_eq!(applied_to_all_policy, Some(ConflictPolicy::Overwrite));
+    let trash_ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            UploadOutcome::Stored {
+                overwritten_trash_item_id,
+                ..
+            } => overwritten_trash_item_id.clone(),
+            UploadOutcome::Skipped { .. } => None,
+        })
+        .collect();
+    assert_eq!(trash_ids.len(), 2);
+    assert_eq!(fs::read(storage.join("docs/b.txt"))?, b"new-b");
+    assert_eq!(fs::read(storage.join("docs/sub/fresh.txt"))?, b"new-sub");
+    client
+        .execute(&CoreCommand::RestoreFromTrash {
+            session_id: client.session_id().clone(),
+            item_ids: trash_ids,
+            conflict_resolution: overwrite_all,
+        })
+        .await?;
+    assert_eq!(fs::read(storage.join("docs/b.txt"))?, b"old-b");
+    assert_eq!(fs::read(storage.join("docs/sub/keep.txt"))?, b"old-sub");
+    client.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_upload_preserves_one_shot_policy_across_non_colliding_entries() -> Result {
+    let (fixture, root, client) = prepare_batch_upload("upload-batch-oneshot").await?;
+    let one_shot: Vec<String> = ["extra.txt", "a.txt", "b.txt"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let skip_once = Some(ConflictResolution {
+        policy: ConflictPolicy::Skip,
+        apply_to_all: false,
+    });
+    let BatchUploadOutcome::ConflictRequired {
+        completed,
+        source,
+        remaining,
+        ..
+    } = client
+        .upload_entries(&root, &one_shot, "docs", skip_once, |_, _| Ok(()))
+        .await?
+    else {
+        return Err("expected non-colliding item to preserve one-shot resolution".into());
+    };
+    assert_eq!((completed.len(), source.as_str()), (2, "b.txt"));
+    assert_eq!(remaining, ["b.txt"]);
+    client.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release HTTPS upload of 65,536 entries"]
+async fn measure_large_folder_upload() -> Result {
+    let fixture = Fixture::with_auth("folder-upload-large", AuthConfig::secure_default()).await?;
+    let root = download_root(&fixture)?;
+    let source = root.root_path().join("tree");
+    fs::create_dir(&source)?;
+    for i in 0..256_u16 {
+        let dir = source.join(format!("{i:03}"));
+        fs::create_dir(&dir)?;
+        for j in 0..255_u8 {
+            fs::write(dir.join(format!("{j:03}.bin")), [j; 256])?;
+        }
+    }
+    let client = fixture.pair().await?;
+    let started = std::time::Instant::now();
+    let mut frames = 0_usize;
+    let mut total = 0_u64;
+    let outcome = client
+        .upload_folder(&root, "tree", "imported", None, |progress| {
+            frames += 1;
+            total = progress.sent_bytes;
+            Ok(())
+        })
+        .await?;
+    eprintln!(
+        "entries=65536 bytes={total} progress={frames} elapsed={:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        outcome,
+        UploadOutcome::Stored {
+            path: "imported".into(),
+            overwritten_trash_item_id: None
+        }
+    );
+    let target = fixture.root.join("storage/imported");
+    for i in [0_u16, 127, 255] {
+        for j in [0_u8, 128, 254] {
+            assert_eq!(
+                fs::read(target.join(format!("{i:03}/{j:03}.bin")))?,
+                [j; 256]
+            );
+        }
+    }
+    client.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
 }
 
 async fn action(client: &Client, action: SessionAction) -> Result<SessionSnapshot> {

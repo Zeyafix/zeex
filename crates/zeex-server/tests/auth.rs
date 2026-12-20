@@ -121,7 +121,14 @@ async fn send_https_request(
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nOrigin: https://{host_header}\r\n{auth_header}{binding_header}{content_headers}Connection: close\r\n\r\n{body_text}"
     );
+    send_raw_https(addr, client_config, &request).await
+}
 
+async fn send_raw_https(
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    request: &str,
+) -> Result<HttpResponse, Box<dyn Error>> {
     let tcp = TcpStream::connect(addr).await?;
     let connector = TlsConnector::from(client_config);
     let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
@@ -1549,6 +1556,99 @@ async fn pair_live_qr_over_https(
     }
 }
 
+#[tokio::test]
+async fn live_file_ranges_require_the_owning_session_and_a_fresh_file_token() -> TestResult {
+    use zeex_protocol::{DOWNLOAD_TOKEN_HEADER_NAME, FILE_DOWNLOAD_PATH, FOLDER_DOWNLOAD_PATH};
+    let temp = TempTestDir::create("download")?;
+    let storage = temp.path().join("storage");
+    fs::create_dir(&storage)?;
+    fs::write(storage.join("note.txt"), b"abcdef")?;
+    let server = PcAccessServer::with_state_and_storage_dir(temp.path().join("state"), storage)?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:download",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))],
+        )?)
+        .await?;
+    let addr = server.local_addr().await.ok_or("missing listener")?;
+    let tls = build_tls_client(server.ca_cert_der().await)?;
+    let phone = SessionId::new("android-phone")?;
+    let pair = async |label: &str| {
+        let issued =
+            pair_live_qr_over_https(&server, addr, tls.clone(), &phone, label, None).await?;
+        let (ws, bound) = connect_and_bind_ws(addr, tls.clone(), &issued.bearer_token).await?;
+        Ok::<_, Box<dyn Error>>((ws, issued.bearer_token, bound.ws_binding_token))
+    };
+    let (_ws, bearer, binding) = pair("owner").await?;
+    let (_other_ws, other_bearer, other_binding) = pair("other").await?;
+    let issue = async |directory| {
+        server
+            .with_auth_mut(|auth| {
+                auth.issue_download_token(
+                    &bearer,
+                    &binding,
+                    if directory { "" } else { "note.txt" },
+                    directory,
+                    PcAccessServer::now_unix_secs(),
+                )
+            })
+            .await
+    };
+    let request = async |path: &str, token: &str, range: &str, owner: bool| {
+        let (auth, ws) = if owner {
+            (&bearer, &binding)
+        } else {
+            (&other_bearer, &other_binding)
+        };
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {auth}\r\n{WS_BINDING_HEADER_NAME}: {ws}\r\n{DOWNLOAD_TOKEN_HEADER_NAME}: {token}\r\nRange: bytes={range}\r\nConnection: close\r\n\r\n"
+        );
+        send_raw_https(addr, tls.clone(), &request).await
+    };
+    let get = async |token: &str, range: &str, owner: bool| {
+        request(FILE_DOWNLOAD_PATH, token, range, owner).await
+    };
+    let zip =
+        async |token: &str, owner: bool| request(FOLDER_DOWNLOAD_PATH, token, "1-", owner).await;
+    let folder = issue(true).await?;
+    assert_eq!(zip(&folder.token, false).await?.status, 403);
+    assert_eq!(zip(&folder.token, true).await?.status, 416);
+    assert_eq!(zip(&folder.token, true).await?.status, 401);
+    let file = issue(false).await?;
+    assert_eq!(zip(&file.token, true).await?.status, 403);
+    assert_eq!(get(&file.token, "1-3", false).await?.status, 403);
+    let response = get(&file.token, "1-3", true).await?;
+    assert_eq!(response.status, 206);
+    assert!(
+        response
+            .headers
+            .to_ascii_lowercase()
+            .contains("content-range: bytes 1-3/6")
+    );
+    assert_eq!(response.body, "bcd");
+    assert_eq!(get(&file.token, "4-", true).await?.status, 401);
+    assert_eq!(
+        get(&issue(true).await?.token, "0-", true).await?.status,
+        403
+    );
+    let retry = issue(false).await?;
+    let invalid = get(&retry.token, "6-", true).await?;
+    assert_eq!(invalid.status, 416);
+    assert!(
+        invalid
+            .headers
+            .to_ascii_lowercase()
+            .contains("content-range: bytes */6")
+    );
+    assert_eq!(get(&retry.token, "0-", true).await?.status, 401);
+    assert_eq!(
+        get(&issue(false).await?.token, "-2", true).await?.body,
+        "ef"
+    );
+    server.disable().await;
+    Ok(())
+}
+
 async fn assert_live_pc_commands_and_guards(
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
@@ -2917,5 +3017,97 @@ async fn live_https_second_client_cannot_reuse_session_over_http_without_active_
     ws_c.send_close().await?;
     drop(ws_c);
     let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_folder_upload_enforces_auth_media_type_framing_and_confined_paths() -> TestResult {
+    use zeex_protocol::{FILE_UPLOAD_MEDIA_TYPE, FOLDER_UPLOAD_MEDIA_TYPE, FOLDER_UPLOAD_PATH};
+    let temp = TempTestDir::create("folder-upload-auth")?;
+    let storage = temp.path().join("storage");
+    fs::create_dir(&storage)?;
+    let server = PcAccessServer::with_state_and_storage_dir(temp.path().join("state"), &storage)?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:upload-auth",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51))],
+        )?)
+        .await?;
+    let addr = server.local_addr().await.ok_or("missing listener")?;
+    let tls = build_tls_client(server.ca_cert_der().await)?;
+    let phone = SessionId::new("android-phone")?;
+    let issued =
+        pair_live_qr_over_https(&server, addr, tls.clone(), &phone, "uploader", None).await?;
+    let (_ws, bound) = connect_and_bind_ws(addr, tls.clone(), &issued.bearer_token).await?;
+    let auth = format!(
+        "Authorization: Bearer {}\r\n{WS_BINDING_HEADER_NAME}: {}\r\n",
+        issued.bearer_token, bound.ws_binding_token
+    );
+    let send = async |headers: &str, body: &str| {
+        let raw = format!(
+            "POST {FOLDER_UPLOAD_PATH} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n{body}"
+        );
+        send_raw_https(addr, tls.clone(), &raw).await
+    };
+    assert_eq!(
+        send(
+            &format!("Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\nContent-Length: 0\r\n"),
+            ""
+        )
+        .await?
+        .status,
+        401
+    );
+    assert_eq!(
+        send(
+            &format!("{auth}Content-Type: {FILE_UPLOAD_MEDIA_TYPE}\r\nContent-Length: 0\r\n"),
+            ""
+        )
+        .await?
+        .status,
+        415
+    );
+    assert_eq!(
+        send(
+            &format!("{auth}Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\n"),
+            ""
+        )
+        .await?
+        .status,
+        400
+    );
+    let traversal_entry = "{\"type\":\"file\",\"path\":\"../escape\",\"sizeBytes\":0}\n";
+    let traversal_body = format!(
+        "{{\"destination\":\"bad\",\"sizeBytes\":{}}}\n{traversal_entry}",
+        traversal_entry.len()
+    );
+    assert_eq!(
+        send(
+            &format!(
+                "{auth}Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\nContent-Length: {}\r\n",
+                traversal_body.len()
+            ),
+            &traversal_body
+        )
+        .await?
+        .status,
+        400
+    );
+    let empty_body = "{\"destination\":\"empty\",\"sizeBytes\":0}\n";
+    assert_eq!(
+        send(
+            &format!(
+                "{auth}Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\nContent-Length: {}\r\n",
+                empty_body.len()
+            ),
+            empty_body
+        )
+        .await?
+        .status,
+        200
+    );
+    assert!(storage.join("empty").is_dir());
+    assert!(!storage.join("bad").exists());
+    server.disable().await;
     Ok(())
 }

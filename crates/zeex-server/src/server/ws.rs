@@ -67,6 +67,19 @@ pub(crate) struct WsSessionHub {
 }
 
 impl WsSessionHub {
+    pub(super) async fn session_closed(&self, id: &SessionId) {
+        let Some(mut rx) = self
+            .connections
+            .lock()
+            .await
+            .get(id)
+            .map(|entry| entry.close_tx.subscribe())
+        else {
+            return;
+        };
+        let _ = rx.wait_for(Option::is_some).await;
+    }
+
     pub(crate) fn runtime_changed(&self) {
         self.changes.notify_waiters();
     }

@@ -37,7 +37,7 @@ pub use image::{
 };
 pub use runtime::{
     CoreRuntime, LOCAL_RUNTIME_STATE_FILE_NAME, MAX_OPEN_TEXT_DOCUMENTS,
-    MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES,
+    MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES, UploadOutcome,
 };
 pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,

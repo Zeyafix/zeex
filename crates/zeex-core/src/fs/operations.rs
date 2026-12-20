@@ -470,16 +470,7 @@ impl StorageRoot {
 
         let (publish_parent, publish_leaf) =
             open_parent_for_segments(self.root_dir(), &dest_refs, dest_relative)?;
-        ensure_target_slot_available(&publish_parent, &publish_leaf, dest_relative, false)?;
-
-        stage_guard
-            .temp_dir()
-            .rename(stage_guard.dir_name(), &publish_parent, &publish_leaf)
-            .map_err(|error| map_io_error(dest_relative, &error))?;
-        stage_guard.disarm();
-        sync_dir_handle(&publish_parent, dest_relative)?;
-        sync_dir_handle(stage_guard.temp_dir(), INTERNAL_TEMP_DIR_NAME)?;
-        Ok(())
+        stage_guard.publish_new(&publish_parent, &publish_leaf, dest_relative)
     }
 
     fn copy_directory_staged(

@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use crate::{Credentials, REMOTE_IO_TIMEOUT, RemoteError};
+use crate::{Credentials, REMOTE_IO_TIMEOUT, RemoteError, RemoteFailure};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
@@ -416,19 +416,89 @@ impl Endpoint {
         }
     }
 
-    pub(crate) async fn request(
+    pub(crate) async fn request<T, F: Future<Output = Result<T, RemoteFailure>>>(
         &self,
         credentials: Option<&Credentials>,
         path: &str,
         body: Option<Bytes>,
-    ) -> Result<(StatusCode, Bytes), RemoteError> {
-        let stream = self.open_stream().await?;
-        let host_header = &self.host_header;
+        headers: http::HeaderMap,
+        receive: impl FnOnce(http::Response<hyper::body::Incoming>) -> F,
+    ) -> Result<T, RemoteFailure> {
         let method = if body.is_some() {
             Method::POST
         } else {
             Method::GET
         };
+        let bytes = body.unwrap_or_default();
+        let mut builder = self.request_builder(credentials, method, path)?;
+        if !bytes.is_empty() {
+            builder = builder
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, bytes.len());
+        }
+        let mut request = builder
+            .body(Full::new(bytes))
+            .map_err(request_build_failed)?;
+        request.headers_mut().extend(headers);
+        self.send(
+            request,
+            async { tokio::time::sleep(REMOTE_IO_TIMEOUT).await },
+            receive,
+        )
+        .await
+    }
+
+    pub(crate) fn request_builder(
+        &self,
+        credentials: Option<&Credentials>,
+        method: Method,
+        path: &str,
+    ) -> Result<http::request::Builder, RemoteError> {
+        let host_header = &self.host_header;
+        let binding_header_name = HeaderName::from_static(WS_BINDING_HEADER_NAME);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(
+                HOST,
+                HeaderValue::from_str(host_header)
+                    .map_err(|error| RemoteError::new("invalid_host_header", error.to_string()))?,
+            )
+            .header(CONNECTION, HeaderValue::from_static("close"));
+        if let Some(Credentials {
+            bearer_token,
+            ws_binding_token,
+        }) = credentials
+        {
+            builder = builder
+                .header(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {bearer_token}")).map_err(|error| {
+                        RemoteError::new("invalid_bearer_token", error.to_string())
+                    })?,
+                )
+                .header(
+                    binding_header_name,
+                    HeaderValue::from_str(ws_binding_token).map_err(|error| {
+                        RemoteError::new("invalid_ws_binding", error.to_string())
+                    })?,
+                );
+        }
+
+        Ok(builder)
+    }
+
+    pub(crate) async fn send<B, T, F>(
+        &self,
+        request: Request<B>,
+        deadline: impl Future<Output = ()>,
+        receive: impl FnOnce(http::Response<hyper::body::Incoming>) -> F,
+    ) -> Result<T, RemoteFailure>
+    where
+        B: hyper::body::Body<Data = Bytes, Error = std::convert::Infallible> + Send + 'static,
+        F: Future<Output = Result<T, RemoteFailure>>,
+    {
+        let stream = self.open_stream().await?;
         let (mut sender, connection) =
             http1::handshake(TokioIo::new(stream))
                 .await
@@ -438,80 +508,13 @@ impl Endpoint {
                         format!("HTTP/1.1 connection handshake failed: {error}"),
                     )
                 })?;
+
         let exchange = async move {
-            let body_bytes = body.unwrap_or_default();
-            let content_length = body_bytes.len();
-            let binding_header_name = HeaderName::from_static(WS_BINDING_HEADER_NAME);
-            let mut builder = Request::builder()
-                .method(method)
-                .uri(path)
-                .header(
-                    HOST,
-                    HeaderValue::from_str(host_header).map_err(|error| {
-                        RemoteError::new("invalid_host_header", error.to_string())
-                    })?,
-                )
-                .header(CONNECTION, HeaderValue::from_static("close"));
-            if let Some(Credentials {
-                bearer_token,
-                ws_binding_token,
-            }) = credentials
-            {
-                builder = builder
-                    .header(
-                        AUTHORIZATION,
-                        HeaderValue::from_str(&format!("Bearer {bearer_token}")).map_err(
-                            |error| RemoteError::new("invalid_bearer_token", error.to_string()),
-                        )?,
-                    )
-                    .header(
-                        binding_header_name,
-                        HeaderValue::from_str(ws_binding_token).map_err(|error| {
-                            RemoteError::new("invalid_ws_binding", error.to_string())
-                        })?,
-                    );
-            }
-            if content_length > 0 {
-                builder = builder
-                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-                    .header(CONTENT_LENGTH, content_length);
-            }
-
-            let request = builder
-                .body(Full::new(body_bytes))
-                .map_err(|error| RemoteError::new("request_build_failed", error.to_string()))?;
-
-            let response = tokio::time::timeout(REMOTE_IO_TIMEOUT, sender.send_request(request))
-                .await
-                .map_err(|_| {
-                    RemoteError::new(
-                        "request_timeout",
-                        String::from("timed out waiting for server response headers"),
-                    )
-                })?
-                .map_err(|error| {
-                    RemoteError::new("request_failed", format!("HTTP request failed: {error}"))
-                })?;
-
-            let status = response.status();
-            let limited = Limited::new(response.into_body(), MAX_INFLIGHT_RESPONSE_BYTES);
-            let collected = tokio::time::timeout(REMOTE_IO_TIMEOUT, limited.collect())
-                .await
-                .map_err(|_| {
-                    RemoteError::new(
-                        "response_timeout",
-                        String::from("timed out reading server response body"),
-                    )
-                })?
-                .map_err(|error| {
-                    RemoteError::new(
-                        "response_read_failed",
-                        format!("failed to read HTTP response body: {error}"),
-                    )
-                })?
-                .to_bytes();
-
-            Ok((status, collected))
+            let response = tokio::select! {
+                () = deadline => return Err(RemoteError::new("request_timeout", "timed out waiting for response headers").into()),
+                result = sender.send_request(request) => result.map_err(|error| RemoteError::new("request_failed", format!("HTTP request failed: {error}")))?,
+            };
+            receive(response).await
         };
         tokio::pin!(exchange);
         tokio::select! {
@@ -519,4 +522,32 @@ impl Endpoint {
             _ = connection => exchange.await,
         }
     }
+}
+
+pub(crate) fn request_build_failed(_: http::Error) -> RemoteError {
+    RemoteError::new("request_build_failed", "cannot build HTTP request")
+}
+
+pub(crate) async fn collect_response(
+    response: http::Response<hyper::body::Incoming>,
+) -> Result<(StatusCode, Bytes), RemoteFailure> {
+    let status = response.status();
+    let limited = Limited::new(response.into_body(), MAX_INFLIGHT_RESPONSE_BYTES);
+    let collected = tokio::time::timeout(REMOTE_IO_TIMEOUT, limited.collect())
+        .await
+        .map_err(|_| {
+            RemoteError::new(
+                "response_timeout",
+                String::from("timed out reading server response body"),
+            )
+        })?
+        .map_err(|error| {
+            RemoteError::new(
+                "response_read_failed",
+                format!("failed to read HTTP response body: {error}"),
+            )
+        })?
+        .to_bytes();
+
+    Ok((status, collected))
 }

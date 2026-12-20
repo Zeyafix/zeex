@@ -2633,6 +2633,7 @@ dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
  "png",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -2665,6 +2666,9 @@ name = "zeex-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
+ "crc32fast",
+ "futures-util",
  "getrandom 0.4.3",
  "http",
  "hyper",

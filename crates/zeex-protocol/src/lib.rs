@@ -214,6 +214,34 @@ impl fmt::Debug for ExchangePairingCodeRequest {
 }
 
 pub const WS_BINDING_HEADER_NAME: &str = "x-zeex-ws-binding";
+pub const DOWNLOAD_TOKEN_HEADER_NAME: &str = "x-zeex-download-token";
+pub const FILE_DOWNLOAD_PATH: &str = "/api/download/file";
+pub const FOLDER_DOWNLOAD_PATH: &str = "/api/download/folder";
+pub const FILE_UPLOAD_PATH: &str = "/api/upload/file";
+pub const FILE_UPLOAD_MEDIA_TYPE: &str = "application/vnd.zeex.file";
+pub const FOLDER_UPLOAD_PATH: &str = "/api/upload/folder";
+pub const FOLDER_UPLOAD_MEDIA_TYPE: &str = "application/vnd.zeex.folder";
+pub const MAX_UPLOAD_METADATA_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileUpload {
+    pub destination: String,
+    pub size_bytes: u64,
+    pub on_conflict: Option<zeex_core::ConflictPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FolderUploadEntry {
+    Directory { path: String },
+    File { path: String, size_bytes: u64 },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

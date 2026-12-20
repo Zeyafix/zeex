@@ -7,6 +7,39 @@
     "minor": 3,
     "patch": 0
   },
+  "fileDownload": {
+    "method": "GET",
+    "path": "/api/download/file",
+    "range": "one byte range per fresh token",
+    "tokenHeader": "x-zeex-download-token"
+  },
+  "fileUpload": {
+    "body": "One UTF-8 JSON line (file-upload.schema.json), LF, then exactly sizeBytes raw bytes",
+    "contentLengthRequired": true,
+    "contentType": "application/vnd.zeex.file",
+    "maxMetadataBytes": 16384,
+    "method": "POST",
+    "path": "/api/upload/file"
+  },
+  "folderDownload": {
+    "contentType": "application/zip",
+    "format": "Stored ZIP of directory contents with UTF-8 paths and ZIP64 when needed",
+    "maxPlanBytes": 16777216,
+    "method": "GET",
+    "path": "/api/download/folder",
+    "range": "unsupported, restart with a fresh directory token",
+    "tokenHeader": "x-zeex-download-token"
+  },
+  "folderUpload": {
+    "body": "One UTF-8 JSON line (file-upload.schema.json) and LF. sizeBytes counts all subsequent bytes. Each entry is one UTF-8 JSON line (folder-upload-entry.schema.json) and LF, followed for files by exactly sizeBytes raw bytes. Parents precede children.",
+    "conflict": "One destination folder. Overwrite moves the entire previous folder to Trash.",
+    "contentLengthRequired": true,
+    "contentType": "application/vnd.zeex.folder",
+    "maxMetadataBytes": 16384,
+    "maxPlanBytes": 16777216,
+    "method": "POST",
+    "path": "/api/upload/folder"
+  },
   "schemas": [
     "api-envelope.schema.json",
     "api-error.schema.json",
@@ -14,6 +47,9 @@
     "code-exchange-response.schema.json",
     "download-token-request.schema.json",
     "download-token-response.schema.json",
+    "file-upload-response.schema.json",
+    "file-upload.schema.json",
+    "folder-upload-entry.schema.json",
     "health-response.schema.json",
     "qr-challenge-request.schema.json",
     "qr-challenge-response.schema.json",

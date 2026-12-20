@@ -512,12 +512,33 @@ impl PcAuthManager {
     ) -> Result<DownloadAuthorization, AuthError> {
         self.download_tokens.consume_token(
             download_token,
-            expected_relative_path,
-            expected_is_directory,
+            |_, path, directory| {
+                path == expected_relative_path && directory == expected_is_directory
+            },
             now_unix_secs,
             &self.config,
             &self.sessions,
         )
+    }
+
+    pub(crate) fn consume_transfer_token(
+        &mut self,
+        token: &str,
+        session: &SessionId,
+        expect_directory: bool,
+        now: u64,
+    ) -> Result<DownloadAuthorization, AuthError> {
+        self.download_tokens.consume_token(
+            token,
+            |owner, _, directory| owner == session && directory == expect_directory,
+            now,
+            &self.config,
+            &self.sessions,
+        )
+    }
+
+    pub(crate) fn is_session_active(&self, session: &SessionId, now: u64) -> bool {
+        self.sessions.is_session_active(session, now, &self.config)
     }
 
     #[must_use]

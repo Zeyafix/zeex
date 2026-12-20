@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 
+mod download;
 mod socket;
 mod transport;
+mod upload;
+
+pub use upload::{BatchUploadOutcome, UploadProgress};
 
 use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub use download::DownloadProgress;
 use http::StatusCode;
 pub use socket::{MAX_PENDING_UPDATES, SessionUpdates};
 use tokio::sync::broadcast;
@@ -159,14 +164,16 @@ impl Endpoint {
         path: &str,
         body: Option<bytes::Bytes>,
     ) -> Result<T, RemoteFailure> {
-        let (status, bytes) = self.request(credentials, path, body).await?;
-        if status != StatusCode::OK {
-            return Err(parse_error_response(status, &bytes));
-        }
-        let envelope: ApiEnvelope<T> = serde_json::from_slice(&bytes)
-            .map_err(|_| RemoteError::new("invalid_server_response", "invalid API response"))?;
-        check_version(envelope.contract_version)?;
-        Ok(envelope.data)
+        let (status, bytes) = self
+            .request(
+                credentials,
+                path,
+                body,
+                http::HeaderMap::new(),
+                transport::collect_response,
+            )
+            .await?;
+        decode(status, &bytes)
     }
 
     async fn check_compatibility(&self) -> Result<(), RemoteFailure> {
@@ -283,6 +290,19 @@ impl Endpoint {
             cancel_listings: Mutex::new(broadcast::channel(MAX_PENDING_UPDATES).0),
         })
     }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(
+    status: StatusCode,
+    bytes: &[u8],
+) -> Result<T, RemoteFailure> {
+    if status != StatusCode::OK {
+        return Err(parse_error_response(status, bytes));
+    }
+    let envelope: ApiEnvelope<T> = serde_json::from_slice(bytes)
+        .map_err(|_| RemoteError::new("invalid_server_response", "invalid API response"))?;
+    check_version(envelope.contract_version)?;
+    Ok(envelope.data)
 }
 
 fn validate_page(command: &CoreCommand, event: &CoreEvent) -> Result<(), RemoteError> {

@@ -143,6 +143,16 @@ enum CliCommand {
             help = "Include session_update lines. On resync_required, refresh the session snapshot and directory listings."
         )]
         events: bool,
+        #[arg(
+            long,
+            help = "Allow download_file (optional byte offset) and download_folder (Stored ZIP) with path and destination relative to this existing folder. Send cancel_download to stop the current download. --events includes progress."
+        )]
+        download_root: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Allow upload_file, upload_folder, and upload_entries commands with paths relative to this existing folder, destination or destinationDir on the phone, and optional conflict policy (overwrite, skip, rename, applyToAll). Send cancel_upload before the final block to cancel. --events includes progress."
+        )]
+        upload_root: Option<PathBuf>,
     },
     Dispatch {
         #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
@@ -554,8 +564,17 @@ fn run(cli: Cli) -> Result<(), String> {
             server_url,
             tls_fingerprint,
             events,
-        } => remote::run_session(&server_url, tls_fingerprint.as_deref(), json_mode, events)
-            .map_err(|e| format_remote_failure(&e, json_mode)),
+            download_root,
+            upload_root,
+        } => remote::run_session(
+            &server_url,
+            tls_fingerprint.as_deref(),
+            json_mode,
+            events,
+            download_root.as_deref(),
+            upload_root.as_deref(),
+        )
+        .map_err(|e| format_remote_failure(&e, json_mode)),
         CliCommand::Dispatch {
             root,
             server_url,
