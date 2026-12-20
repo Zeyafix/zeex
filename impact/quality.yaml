@@ -1,7 +1,7 @@
 xtask:
-  rust_files: 3
-  rust_lines_including_tests: 837
-  test_functions: 4
+  rust_files: 4
+  rust_lines_including_tests: 1593
+  test_functions: 7
   ignored_tests: 0
   unsafe_blocks: 0
 zeex-cli:

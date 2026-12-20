@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod compare;
 mod metrics;
 mod scenarios;
 
@@ -33,6 +34,8 @@ enum Action {
         base: String,
         #[arg(default_value = "HEAD")]
         head: String,
+        #[arg(long)]
+        markdown: bool,
     },
     #[command(about = "Run release measurements under temp/reports")]
     Bench,
@@ -54,7 +57,11 @@ fn main() -> Result {
             run_all_checks(Path::new("."))?;
             Ok(())
         }
-        Action::Compare { base, head } => compare(&base, &head),
+        Action::Compare {
+            base,
+            head,
+            markdown,
+        } => compare::run(&base, &head, markdown),
         Action::Bench | Action::BenchListing { .. } if cfg!(debug_assertions) => {
             let status = Command::new("cargo")
                 .args(["run", "--locked", "--release", "-p", "xtask", "--"])
@@ -70,7 +77,7 @@ fn main() -> Result {
     }
 }
 
-fn git(args: &[&str]) -> Result<String> {
+pub(crate) fn git(args: &[&str]) -> Result<String> {
     let output = Command::new("git").args(args).output()?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
@@ -78,7 +85,7 @@ fn git(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn revision(reference: &str) -> Result<String> {
+pub(crate) fn revision(reference: &str) -> Result<String> {
     Ok(git(&[
         "rev-parse",
         "--verify",
@@ -87,65 +94,6 @@ fn revision(reference: &str) -> Result<String> {
     ])?
     .trim()
     .to_owned())
-}
-
-fn compare(base: &str, head: &str) -> Result {
-    let base = revision(base)?;
-    let head = revision(head)?;
-    println!("Impact {base} -> {head}");
-    let before = quality_totals(&base)?;
-    let after = quality_totals(&head)?;
-    if before.is_empty() {
-        println!("No previous baseline. Added values are initial observations.");
-    }
-    if !after.is_empty() {
-        println!(
-            "{:<34} {:>10} {:>10} {:>10}",
-            "Rust src/ and tests/", "Before", "After", "Delta"
-        );
-        for (name, current) in after {
-            if let Some(previous) = before.get(&name) {
-                println!(
-                    "{name:<34} {previous:>10} {current:>10} {:+10}",
-                    current - previous
-                );
-            } else {
-                println!("{name:<34} {:>10} {current:>10} {:>10}", "-", "-");
-            }
-        }
-    }
-    let diff = git(&[
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "--unified=1",
-        &base,
-        &head,
-        "--",
-        "impact/",
-        "tests/fixtures/",
-    ])?;
-    if diff.is_empty() {
-        println!("No committed snapshot or scenario changes.");
-    } else {
-        print!("{diff}");
-    }
-    Ok(())
-}
-
-fn quality_totals(rev: &str) -> Result<BTreeMap<String, i64>> {
-    let file = "impact/quality.yaml";
-    let mut totals = BTreeMap::new();
-    if !git(&["ls-tree", "--name-only", rev, "--", file])?.is_empty() {
-        let yaml = git(&["show", &format!("{rev}:{file}")])?;
-        let packages: BTreeMap<String, BTreeMap<String, i64>> = serde_yaml_ng::from_str(&yaml)?;
-        for metrics in packages.into_values() {
-            for (name, value) in metrics {
-                *totals.entry(name).or_default() += value;
-            }
-        }
-    }
-    Ok(totals)
 }
 
 fn impact(update: bool) -> Result {
