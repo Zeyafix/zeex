@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - nightly
   pull_request:
 
 permissions:
@@ -19,13 +20,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - name: Run zero-comment and Kotlin token guard
+      - name: Check Markdown policy, source comments and Kotlin tokens
         run: cargo run -p zeex-lint -- check
+      - name: Verify deterministic Impact and behavioral fixtures
+        run: cargo xtask impact
+      - name: Summarize PR Impact
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eo pipefail
+          echo '## Impact' >> "$GITHUB_STEP_SUMMARY"
+          cargo xtask compare "$(git merge-base "$BASE" "$HEAD")" "$HEAD" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
