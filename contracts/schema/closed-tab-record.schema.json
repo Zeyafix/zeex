@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ClosedTabRecord",
+  "type": "object",
+  "properties": {
+    "previousTabId": {
+      "$ref": "#/$defs/TabId"
+    },
+    "relativePath": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "previousTabId",
+    "relativePath"
+  ],
+  "$defs": {
+    "TabId": {
+      "type": "string"
+    }
+  }
+}

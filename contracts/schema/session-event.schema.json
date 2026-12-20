@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionEvent",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "fs_changed"
+        }
+      },
+      "$ref": "#/$defs/FsChangeEvent",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "currentPath": {
+          "type": "string"
+        },
+        "previousPath": {
+          "type": "string"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "tab_path_healed"
+        }
+      },
+      "required": [
+        "type",
+        "tabId",
+        "previousPath",
+        "currentPath"
+      ]
+    }
+  ],
+  "$defs": {
+    "FsChangeEvent": {
+      "type": "object",
+      "properties": {
+        "affectedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/FsChangeKind"
+        },
+        "originSessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "parentDirectories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sequence",
+        "originSessionId",
+        "kind",
+        "affectedPaths",
+        "parentDirectories"
+      ]
+    },
+    "FsChangeKind": {
+      "type": "string",
+      "enum": [
+        "created",
+        "modified",
+        "renamed",
+        "copied",
+        "moved",
+        "moved_to_trash",
+        "restored_from_trash"
+      ]
+    },
+    "SessionId": {
+      "type": "string"
+    },
+    "TabId": {
+      "type": "string"
+    }
+  }
+}

@@ -387,17 +387,38 @@ async fn assert_command_auth_and_session_binding(
     .await?;
     assert_eq!(wrong_binding_status, 403);
 
-    let (spoofed_status, _) = post_command_https(
-        client.addr,
-        Arc::clone(&client.client_config),
-        Some(&client.bearer_token),
-        Some(&client.ws_binding_token),
-        &CoreCommand::ListTrash {
-            session_id: SessionId::new("pc-spoofed-other-client")?,
+    let other = SessionId::new("pc-spoofed-other-client")?;
+    for command in [
+        CoreCommand::ListTrash {
+            session_id: other.clone(),
         },
-    )
-    .await?;
-    assert_eq!(spoofed_status, 403);
+        CoreCommand::Session {
+            session_id: other.clone(),
+            action: zeex_core::SessionAction::GetSnapshot,
+        },
+        CoreCommand::DrainSessionEvents { session_id: other },
+    ] {
+        let (spoofed_status, _) = post_command_https(
+            client.addr,
+            Arc::clone(&client.client_config),
+            Some(&client.bearer_token),
+            Some(&client.ws_binding_token),
+            &command,
+        )
+        .await?;
+        assert_eq!(spoofed_status, 403);
+    }
+    let CoreEvent::SessionState { snapshot } = client
+        .execute(&CoreCommand::Session {
+            session_id: session_id.clone(),
+            action: zeex_core::SessionAction::GetSnapshot,
+        })
+        .await?
+    else {
+        return Err("expected PC session state".into());
+    };
+    assert_eq!(snapshot.client_kind, ClientKind::PcNative);
+    assert_eq!(&snapshot.session_id, session_id);
     Ok(())
 }
 

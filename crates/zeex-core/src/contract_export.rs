@@ -6,6 +6,7 @@ use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::contracts::SessionAction;
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
     PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionId, StorageEntryKind,
@@ -16,7 +17,12 @@ use crate::image::{
     ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
     ImageRotationReport, JpegRotationMode, PreviewRequest, RotationDirection,
 };
-use crate::session::{ClipboardMode, SessionClipboard};
+use crate::session::{
+    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
+    FolderContextAction, FsChangeEvent, FsChangeKind, NavigateUpOutcome, SelectionContextAction,
+    SelectionState, SessionClipboard, SessionContextActions, SessionEvent, SessionSnapshot,
+    TabSnapshot,
+};
 use crate::text::{
     ConflictActualState, LineEndingStyle, OpenedTextDocument, ReadOnlyTextDocument,
     TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow,
@@ -89,6 +95,24 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<MoveReport>("move-report.schema.json", &mut files)?;
     export_json_schema::<ClipboardMode>("clipboard-mode.schema.json", &mut files)?;
     export_json_schema::<SessionClipboard>("session-clipboard.schema.json", &mut files)?;
+    export_json_schema::<ClientKind>("client-kind.schema.json", &mut files)?;
+    export_json_schema::<BreadcrumbSegment>("breadcrumb-segment.schema.json", &mut files)?;
+    export_json_schema::<SelectionState>("selection-state.schema.json", &mut files)?;
+    export_json_schema::<FolderContextAction>("folder-context-action.schema.json", &mut files)?;
+    export_json_schema::<SelectionContextAction>(
+        "selection-context-action.schema.json",
+        &mut files,
+    )?;
+    export_json_schema::<SessionContextActions>("session-context-actions.schema.json", &mut files)?;
+    export_json_schema::<ClosedTabRecord>("closed-tab-record.schema.json", &mut files)?;
+    export_json_schema::<TabSnapshot>("tab-snapshot.schema.json", &mut files)?;
+    export_json_schema::<SessionSnapshot>("session-snapshot.schema.json", &mut files)?;
+    export_json_schema::<NavigateUpOutcome>("navigate-up-outcome.schema.json", &mut files)?;
+    export_json_schema::<BackActionOutcome>("back-action-outcome.schema.json", &mut files)?;
+    export_json_schema::<FsChangeKind>("fs-change-kind.schema.json", &mut files)?;
+    export_json_schema::<FsChangeEvent>("fs-change-event.schema.json", &mut files)?;
+    export_json_schema::<SessionEvent>("session-event.schema.json", &mut files)?;
+    export_json_schema::<SessionAction>("session-action.schema.json", &mut files)?;
     export_json_schema::<TrashReason>("trash-reason.schema.json", &mut files)?;
     export_json_schema::<TrashItemMetadata>("trash-item-metadata.schema.json", &mut files)?;
     export_json_schema::<ConflictOperation>("conflict-operation.schema.json", &mut files)?;

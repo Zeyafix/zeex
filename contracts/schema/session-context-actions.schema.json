@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionContextActions",
+  "type": "object",
+  "properties": {
+    "folderActions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FolderContextAction"
+      }
+    },
+    "selectionActions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SelectionContextAction"
+      }
+    }
+  },
+  "required": [
+    "folderActions",
+    "selectionActions"
+  ],
+  "$defs": {
+    "FolderContextAction": {
+      "type": "string",
+      "enum": [
+        "create_file",
+        "create_directory",
+        "paste",
+        "cancel_clipboard"
+      ]
+    },
+    "SelectionContextAction": {
+      "type": "string",
+      "enum": [
+        "open",
+        "copy",
+        "cut",
+        "rename",
+        "delete",
+        "edit_text",
+        "edit_image"
+      ]
+    }
+  }
+}

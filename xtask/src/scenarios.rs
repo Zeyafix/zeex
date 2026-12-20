@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeex_core::{
-    BackActionOutcome, ClientKind, CoreRuntime, INTERNAL_TEMP_DIR_NAME,
-    LOCAL_RUNTIME_STATE_FILE_NAME, SelectionContextAction, SessionId, SessionManager, StorageRoot,
+    BackActionOutcome, ClientKind, ClipboardMode, CoreCommand, CoreEvent, CoreRuntime,
+    INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME, SelectionContextAction, SessionAction,
+    SessionId, SessionSnapshot, StorageRoot,
 };
 
 use crate::Result;
@@ -15,10 +17,12 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     pub(crate) fn create() -> Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let temp = zeex_lint::default_repo_root().join("temp");
         fs::create_dir_all(&temp)?;
         let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = temp.join(format!("impact-{}-{id}", std::process::id()));
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = temp.join(format!("impact-{}-{id}-{seq}", std::process::id()));
         fs::create_dir(&path)?;
         Ok(Self(path))
     }
@@ -51,38 +55,87 @@ struct Outcome {
     back_stops_at_root: bool,
 }
 
+fn session_state(
+    runtime: &mut CoreRuntime,
+    id: &SessionId,
+    action: SessionAction,
+) -> Result<SessionSnapshot> {
+    let CoreEvent::SessionState { snapshot } = runtime.execute(CoreCommand::Session {
+        session_id: id.clone(),
+        action,
+    })?
+    else {
+        return Err("expected session state".into());
+    };
+    Ok(snapshot)
+}
+
 fn session(case: &Scenario, client: ClientKind) -> Result<Outcome> {
     let scratch = Scratch::create()?;
     let root = StorageRoot::new(&scratch.0)?;
     root.create_directory(&case.folder)?;
     root.create_file(&case.file)?;
     let id = SessionId::new("impact")?;
-    let mut manager = SessionManager::new(root);
-    manager.create_session(id.clone(), client)?;
-    let tab = manager.open_tab(&id, &case.folder)?;
-    manager.select_only(&id, &case.file)?;
-    let selected = manager.session_snapshot(&id)?;
-    manager.cut_selected(&id)?;
-    manager.clear_clipboard(&id)?;
-    let cancelled = manager.session_snapshot(&id)?.clipboard.is_none()
-        && manager.root().open_file(&case.file).is_ok();
-    let cleared = manager.handle_back_action(&id)? == BackActionOutcome::SelectionCleared
-        && manager
-            .session_snapshot(&id)?
-            .active_tab()
-            .is_some_and(|t| t.current_path == case.folder && t.selection.is_empty());
-    let closed = manager.close_tab(&id, &tab.tab_id)?;
-    let restored = manager.reopen_last_closed_tab(&id)?;
-    let tabs_restored = manager.session_snapshot(&id)?.tabs.len();
-    let reached_root = matches!(manager.handle_back_action(&id)?, BackActionOutcome::NavigatedUp { path } if path.is_empty())
-        && manager.handle_back_action(&id)? == BackActionOutcome::AtRoot;
+    let mut runtime = CoreRuntime::from_storage_root(root);
+    runtime.sessions_mut().create_session(id.clone(), client)?;
+    let CoreEvent::TabOpened { tab_id, .. } = runtime.execute(CoreCommand::OpenTab {
+        session_id: id.clone(),
+        path: case.folder.clone(),
+    })?
+    else {
+        return Err("expected opened tab".into());
+    };
+    let selected = session_state(
+        &mut runtime,
+        &id,
+        SessionAction::SelectOnly {
+            path: case.file.clone(),
+        },
+    )?;
+    let cut = session_state(&mut runtime, &id, SessionAction::CutSelected)?;
+    runtime.execute(CoreCommand::ClearClipboard {
+        session_id: id.clone(),
+    })?;
+    let cancelled = cut
+        .clipboard
+        .is_some_and(|c| c.mode == ClipboardMode::Cut && c.entries == [case.file.as_str()])
+        && session_state(&mut runtime, &id, SessionAction::GetSnapshot)?
+            .clipboard
+            .is_none()
+        && runtime.root().open_file(&case.file).is_ok();
+    let back = || CoreCommand::Session {
+        session_id: id.clone(),
+        action: SessionAction::Back,
+    };
+    let cleared = matches!(runtime.execute(back())?,
+        CoreEvent::BackHandled { outcome: BackActionOutcome::SelectionCleared, snapshot }
+        if snapshot.active_tab().is_some_and(|t| t.current_path == case.folder && t.selection.is_empty()));
+    runtime.execute(CoreCommand::CloseTab {
+        session_id: id.clone(),
+        tab_id,
+    })?;
+    let closed = session_state(&mut runtime, &id, SessionAction::GetSnapshot)?;
+    let restored = session_state(&mut runtime, &id, SessionAction::ReopenLastClosedTab)?;
+    let reached_root = matches!(runtime.execute(back())?, CoreEvent::BackHandled {
+        outcome: BackActionOutcome::NavigatedUp { path }, .. } if path.is_empty())
+        && matches!(
+            runtime.execute(back())?,
+            CoreEvent::BackHandled {
+                outcome: BackActionOutcome::AtRoot,
+                ..
+            }
+        );
     Ok(Outcome {
         tabs_open: selected.tabs.len(),
         tabs_closed: closed.tabs.len(),
-        tabs_restored,
+        tabs_restored: restored.tabs.len(),
         selection_actions: selected.context_actions.selection_actions,
         back_clears_selection_first: cleared,
-        restored_path: restored.current_path,
+        restored_path: restored
+            .active_tab()
+            .ok_or("missing restored tab")?
+            .current_path
+            .clone(),
         cut_cancelled_without_moving_file: cancelled,
         back_stops_at_root: reached_root,
     })

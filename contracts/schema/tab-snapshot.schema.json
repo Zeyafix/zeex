@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TabSnapshot",
+  "type": "object",
+  "properties": {
+    "breadcrumbs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BreadcrumbSegment"
+      }
+    },
+    "currentPath": {
+      "type": "string"
+    },
+    "selection": {
+      "$ref": "#/$defs/SelectionState"
+    },
+    "tabId": {
+      "$ref": "#/$defs/TabId"
+    }
+  },
+  "required": [
+    "tabId",
+    "currentPath",
+    "breadcrumbs",
+    "selection"
+  ],
+  "$defs": {
+    "BreadcrumbSegment": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "relativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "relativePath"
+      ]
+    },
+    "SelectionState": {
+      "type": "object",
+      "properties": {
+        "selectedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "selectedPaths"
+      ]
+    },
+    "TabId": {
+      "type": "string"
+    }
+  }
+}

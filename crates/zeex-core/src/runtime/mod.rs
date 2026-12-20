@@ -1,6 +1,7 @@
 mod image;
 mod pending;
 mod persistence;
+mod session;
 mod text;
 
 pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
@@ -159,6 +160,16 @@ impl CoreRuntime {
             CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {
                 version: crate::contracts::ContractVersion::current(),
             }),
+            CoreCommand::Session { session_id, action } => {
+                self.execute_session_action(&session_id, action)
+            }
+            CoreCommand::DrainSessionEvents { session_id } => {
+                self.ensure_session(&session_id)?;
+                Ok(CoreEvent::SessionEvents {
+                    events: self.sessions.drain_events(&session_id)?,
+                    session_id,
+                })
+            }
             CoreCommand::OpenTab { session_id, path } => self.handle_open_tab(session_id, &path),
             CoreCommand::CloseTab { session_id, tab_id } => {
                 self.handle_close_tab(session_id, tab_id)

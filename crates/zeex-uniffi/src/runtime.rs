@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use zeex_core::{CoreCommand, CoreEvent, CoreRuntime, ZeexError};
+use zeex_core::{ClientKind, CoreCommand, CoreEvent, CoreRuntime, ZeexError};
 
 #[derive(Debug, uniffi::Object)]
 pub struct ZeexCoreRuntime {
@@ -21,6 +21,11 @@ impl ZeexCoreRuntime {
         let mut runtime = self.inner.lock().map_err(|_| ZeexError::Internal {
             detail: String::from("core runtime lock poisoned"),
         })?;
+        if let Some(id) = command.session_id() {
+            runtime
+                .sessions_mut()
+                .ensure_session(id, ClientKind::Android)?;
+        }
         runtime.execute(command)
     }
 }
