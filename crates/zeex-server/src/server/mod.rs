@@ -362,7 +362,7 @@ impl PcAccessServer {
         for session_id in coordinator.auth().session_ids() {
             let _ = runtime
                 .sessions_mut()
-                .ensure_session(&session_id, ClientKind::PcWeb);
+                .ensure_session(&session_id, ClientKind::PcNative);
         }
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
@@ -504,7 +504,7 @@ impl PcAccessServer {
                 for session_id in &added {
                     let _ = runtime
                         .sessions_mut()
-                        .ensure_session(session_id, ClientKind::PcWeb);
+                        .ensure_session(session_id, ClientKind::PcNative);
                 }
             }
             (result, removed)
@@ -532,7 +532,7 @@ impl PcAccessServer {
         self.cleanup_terminated_sessions(&revoked, WsCloseReason::Revoked)
             .await;
         let mut runtime = self.runtime.write().await;
-        let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+        let _ = runtime.close_sessions_by_kind(ClientKind::PcNative);
         revoked
     }
 
@@ -555,27 +555,18 @@ impl PcAccessServer {
         &self,
         command: CoreCommand,
     ) -> Result<CoreEvent, ZeexError> {
-        if command.is_phone_pc_management() {
-            if let Some(caller_session_id) = command.session_id() {
-                let _ = SessionId::new(caller_session_id.as_str())?;
-                let is_pc_browser = {
-                    let runtime = self.runtime.read().await;
-                    runtime
-                        .sessions()
-                        .session_snapshot(caller_session_id)
-                        .is_ok_and(|snapshot| snapshot.client_kind == ClientKind::PcWeb)
-                };
-                if is_pc_browser {
-                    return Err(ZeexError::PermissionDenied {
-                        path: caller_session_id.as_str().to_owned(),
-                    });
-                }
-                let mut runtime = self.runtime.write().await;
-                runtime
-                    .sessions_mut()
-                    .ensure_session(caller_session_id, ClientKind::Android)?;
+        if let Some(id) = command.session_id() {
+            let mut runtime = self.runtime.write().await;
+            let sessions = runtime.sessions_mut();
+            sessions.ensure_session(id, ClientKind::Android)?;
+            if sessions.client_kind(id)? != ClientKind::Android {
+                return Err(ZeexError::PermissionDenied {
+                    path: id.as_str().to_owned(),
+                });
             }
+        }
 
+        if command.is_phone_pc_management() {
             let now = current_unix_secs();
             let (event, terminated_sessions) = {
                 let mut coordinator = self.coordinator.write().await;
@@ -591,7 +582,6 @@ impl PcAccessServer {
                 session_id,
                 settings,
             } => {
-                let _ = SessionId::new(session_id.as_str())?;
                 let _ = self
                     .update_settings(settings.clone())
                     .await
@@ -603,7 +593,6 @@ impl PcAccessServer {
                 })
             }
             CoreCommand::ResetPcAccessTransport { session_id } => {
-                let _ = SessionId::new(session_id.as_str())?;
                 let _ = self
                     .reset_to_secure_default()
                     .await
@@ -770,7 +759,7 @@ impl PcAccessServer {
         self.ws_hub.close_all(WsCloseReason::ServerStopped).await;
         {
             let mut runtime = self.runtime.write().await;
-            let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+            let _ = runtime.close_sessions_by_kind(ClientKind::PcNative);
         }
         if let Some(running) = listener_slot.take() {
             running.stop().await;

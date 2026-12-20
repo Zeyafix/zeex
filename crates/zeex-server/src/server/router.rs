@@ -22,7 +22,7 @@ use crate::server::guard::{
 };
 use crate::server::ws::{WsCloseReason, WsSessionHub, handle_ws_upgrade};
 
-const DEFAULT_PC_CLIENT_LABEL: &str = "PC Browser";
+const DEFAULT_PC_CLIENT_LABEL: &str = "ZeEx PC";
 
 pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
 

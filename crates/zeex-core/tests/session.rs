@@ -238,7 +238,7 @@ fn verify_cut_overwrite_and_restore(
 }
 
 #[test]
-fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() -> TestResult {
+fn sessions_isolate_tabs_selection_and_clipboard_across_android_pc_and_cli() -> TestResult {
     let temp = TempTestDir::create("isolate-clients")?;
     let root = StorageRoot::new(temp.path())?;
     root.create_directory("docs")?;
@@ -250,19 +250,19 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
 
     let mut manager = SessionManager::new(root);
     let android_id = SessionId::new("android-main")?;
-    let web_id = SessionId::new("pc-web-tab-1")?;
+    let pc_id = SessionId::new("pc-1")?;
     let cli_id = SessionId::new("cli-agent-1")?;
 
     let android_init = manager.create_session(android_id.clone(), ClientKind::Android)?;
-    let web_init = manager.create_session(web_id.clone(), ClientKind::PcWeb)?;
+    let pc_init = manager.create_session(pc_id.clone(), ClientKind::PcNative)?;
     let cli_init = manager.create_session(cli_id.clone(), ClientKind::Cli)?;
 
     assert_eq!(android_init.client_kind, ClientKind::Android);
-    assert_eq!(web_init.client_kind, ClientKind::PcWeb);
+    assert_eq!(pc_init.client_kind, ClientKind::PcNative);
     assert_eq!(cli_init.client_kind, ClientKind::Cli);
     assert_eq!(
         manager.list_session_ids(),
-        vec![android_id.clone(), cli_id.clone(), web_id.clone()]
+        vec![android_id.clone(), cli_id.clone(), pc_id.clone()]
     );
 
     let android_docs_tab = manager.open_tab(&android_id, "docs")?;
@@ -271,10 +271,10 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
     let android_clip = manager.copy_selected(&android_id)?;
     assert_eq!(android_clip.entries, vec![String::from("docs/note.txt")]);
 
-    let _ = manager.navigate_to(&web_id, "photos")?;
-    let _ = manager.select_only(&web_id, "photos/pic.png")?;
-    let web_clip = manager.cut_selected(&web_id)?;
-    assert_eq!(web_clip.entries, vec![String::from("photos/pic.png")]);
+    let _ = manager.navigate_to(&pc_id, "photos")?;
+    let _ = manager.select_only(&pc_id, "photos/pic.png")?;
+    let pc_clip = manager.cut_selected(&pc_id)?;
+    assert_eq!(pc_clip.entries, vec![String::from("photos/pic.png")]);
 
     let _ = manager.navigate_to(&cli_id, "scripts")?;
     let _ = manager.select_all(&cli_id)?;
@@ -287,7 +287,7 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
         Some(ClipboardMode::Copy),
     );
     assert_snapshot_active_state(
-        &manager.session_snapshot(&web_id)?,
+        &manager.session_snapshot(&pc_id)?,
         1,
         "photos",
         &["photos/pic.png"],
@@ -301,9 +301,9 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
         None,
     );
 
-    manager.destroy_session(&web_id)?;
+    manager.destroy_session(&pc_id)?;
     assert!(matches!(
-        manager.session_snapshot(&web_id),
+        manager.session_snapshot(&pc_id),
         Err(ZeexError::NotFound { .. })
     ));
     assert_eq!(
@@ -527,7 +527,7 @@ fn context_actions_compute_rename_and_editors_only_for_single_matching_selection
 
     let mut manager = SessionManager::new(root);
     let session_id = SessionId::new("pc-context")?;
-    let _ = manager.create_session(session_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(session_id.clone(), ClientKind::PcNative)?;
 
     let empty_actions = manager.context_actions(&session_id)?;
     assert_eq!(
@@ -614,9 +614,9 @@ fn clipboard_copy_cut_cancel_and_paste_with_conflicts_keep_operations_reversible
 
     let mut manager = SessionManager::new(root);
     let session_id = SessionId::new("cli-clipboard")?;
-    let observer_id = SessionId::new("web-observer")?;
+    let observer_id = SessionId::new("pc-observer")?;
     let _ = manager.create_session(session_id.clone(), ClientKind::Cli)?;
-    let _ = manager.create_session(observer_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(observer_id.clone(), ClientKind::PcNative)?;
 
     let _ = manager.navigate_to(&session_id, "src")?;
     let _ = manager.select_only(&session_id, "src/alpha.txt")?;
@@ -702,22 +702,22 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
 
     let mut manager = SessionManager::new(root);
     let android_id = SessionId::new("android")?;
-    let web_id = SessionId::new("web")?;
+    let pc_id = SessionId::new("pc")?;
     let _ = manager.create_session(android_id.clone(), ClientKind::Android)?;
-    let _ = manager.create_session(web_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(pc_id.clone(), ClientKind::PcNative)?;
 
-    let web_nested_tab = manager.open_tab(&web_id, "projects/alpha/nested")?;
-    let _ = manager.select_only(&web_id, "projects/alpha/nested/task.txt")?;
-    let web_stable_tab = manager.open_tab(&web_id, "keep")?;
+    let pc_nested_tab = manager.open_tab(&pc_id, "projects/alpha/nested")?;
+    let _ = manager.select_only(&pc_id, "projects/alpha/nested/task.txt")?;
+    let pc_stable_tab = manager.open_tab(&pc_id, "keep")?;
 
     let created_file = manager.create_file_in_active_tab(&android_id, "inbox.txt")?;
     assert_eq!(created_file.relative_path, "inbox.txt");
     let created_dir = manager.create_directory_in_active_tab(&android_id, "archive")?;
     assert_eq!(created_dir.relative_path, "archive");
 
-    let web_creation_events = manager.drain_events(&web_id)?;
-    assert_eq!(web_creation_events.len(), 2);
-    assert!(web_creation_events.iter().all(|event| matches!(
+    let pc_creation_events = manager.drain_events(&pc_id)?;
+    assert_eq!(pc_creation_events.len(), 2);
+    assert!(pc_creation_events.iter().all(|event| matches!(
         event,
         SessionEvent::FsChanged(change)
             if change.kind == FsChangeKind::Created && change.origin_session_id == android_id
@@ -728,20 +728,20 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
     let renamed = manager.rename_selected_in_active_tab(&android_id, "beta")?;
     assert_eq!(renamed.relative_path, "projects/beta");
 
-    let web_after_rename = manager.session_snapshot(&web_id)?;
-    assert_tab_path_and_empty_selection(&web_after_rename, &web_nested_tab.tab_id, "projects")?;
-    assert_tab_path_and_empty_selection(&web_after_rename, &web_stable_tab.tab_id, "keep")?;
+    let pc_after_rename = manager.session_snapshot(&pc_id)?;
+    assert_tab_path_and_empty_selection(&pc_after_rename, &pc_nested_tab.tab_id, "projects")?;
+    assert_tab_path_and_empty_selection(&pc_after_rename, &pc_stable_tab.tab_id, "keep")?;
     assert_fs_and_heal_events(
-        &manager.drain_events(&web_id)?,
+        &manager.drain_events(&pc_id)?,
         FsChangeKind::Renamed,
-        &web_nested_tab.tab_id,
+        &pc_nested_tab.tab_id,
         "projects/alpha/nested",
         "projects",
     );
 
-    let _ = manager.switch_tab(&web_id, &web_nested_tab.tab_id)?;
-    let _ = manager.navigate_to(&web_id, "projects/beta/nested")?;
-    let _ = manager.select_only(&web_id, "projects/beta/nested/task.txt")?;
+    let _ = manager.switch_tab(&pc_id, &pc_nested_tab.tab_id)?;
+    let _ = manager.navigate_to(&pc_id, "projects/beta/nested")?;
+    let _ = manager.select_only(&pc_id, "projects/beta/nested/task.txt")?;
 
     let _ = manager.navigate_to(&android_id, "")?;
     let _ = manager.select_only(&android_id, "projects")?;
@@ -749,12 +749,12 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
     assert_eq!(trashed.len(), 1);
     let trashed_projects = trashed.first().ok_or("expected trashed projects entry")?;
 
-    let web_after_delete = manager.session_snapshot(&web_id)?;
-    assert_tab_path_and_empty_selection(&web_after_delete, &web_nested_tab.tab_id, "")?;
+    let pc_after_delete = manager.session_snapshot(&pc_id)?;
+    assert_tab_path_and_empty_selection(&pc_after_delete, &pc_nested_tab.tab_id, "")?;
     assert_fs_and_heal_events(
-        &manager.drain_events(&web_id)?,
+        &manager.drain_events(&pc_id)?,
         FsChangeKind::MovedToTrash,
-        &web_nested_tab.tab_id,
+        &pc_nested_tab.tab_id,
         "projects/beta/nested",
         "",
     );
@@ -768,10 +768,10 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
         } if restored_relative_path == "projects"
     ));
 
-    let web_restore_events = manager.drain_events(&web_id)?;
-    assert_eq!(web_restore_events.len(), 1);
+    let pc_restore_events = manager.drain_events(&pc_id)?;
+    assert_eq!(pc_restore_events.len(), 1);
     assert!(matches!(
-        web_restore_events.first(),
+        pc_restore_events.first(),
         Some(SessionEvent::FsChanged(change))
             if change.kind == FsChangeKind::RestoredFromTrash
                 && change.affected_paths == vec![String::from("projects")]
@@ -799,7 +799,7 @@ fn closed_tab_stack_and_event_queue_enforce_fixed_memory_bounds() -> TestResult 
     let producer_id = SessionId::new("producer")?;
     let idle_consumer_id = SessionId::new("idle-consumer")?;
     let _ = manager.create_session(producer_id.clone(), ClientKind::Cli)?;
-    let _ = manager.create_session(idle_consumer_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(idle_consumer_id.clone(), ClientKind::PcNative)?;
 
     for index in 0..=MAX_CLOSED_TABS {
         let opened = manager.open_tab(&producer_id, &format!("dir-{index:02}"))?;
@@ -862,7 +862,7 @@ fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_round
     let _ = manager.create_session(session_id.clone(), ClientKind::Android)?;
 
     assert!(matches!(
-        manager.create_session(session_id.clone(), ClientKind::PcWeb),
+        manager.create_session(session_id.clone(), ClientKind::PcNative),
         Err(ZeexError::AlreadyExists { .. })
     ));
 
@@ -963,7 +963,7 @@ fn cut_paste_move_heals_tabs_prunes_cross_session_selection_and_toggles_reversib
     let actor = SessionId::new("actor")?;
     let watcher = SessionId::new("watcher")?;
     let _ = manager.create_session(actor.clone(), ClientKind::Android)?;
-    let _ = manager.create_session(watcher.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(watcher.clone(), ClientKind::PcNative)?;
 
     let single_next = manager.switch_next_tab(&actor)?;
     let single_prev = manager.switch_previous_tab(&actor)?;

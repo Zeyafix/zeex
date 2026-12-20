@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "sessions": {
+    "sessions": {
+      "pc": {
+        "sessionId": "pc",
+        "clientKind": "pc_web",
+        "activeTabId": "tab-2",
+        "tabs": [
+          {
+            "tabId": "tab-1",
+            "currentPath": "",
+            "selectedPaths": []
+          },
+          {
+            "tabId": "tab-2",
+            "currentPath": "notes",
+            "selectedPaths": [
+              "notes/draft.txt"
+            ]
+          }
+        ],
+        "closedTabs": [],
+        "clipboard": {
+          "mode": "copy",
+          "entries": [
+            "notes/draft.txt"
+          ]
+        },
+        "events": []
+      }
+    },
+    "nextTabSequence": 2,
+    "nextEventSequence": 0
+  },
+  "transportSettings": {
+    "securityMode": "tls",
+    "bindHost": "127.0.0.1",
+    "port": 8443,
+    "allowHttpOverrideAcknowledged": false,
+    "autoResetHttpToTlsOnDisable": true,
+    "autoResetHttpToTlsOnNetworkChange": true
+  },
+  "pendingConflicts": {},
+  "nextConflictSequence": 0,
+  "openTextDocuments": {},
+  "nextTextDocumentSequence": 0
+}

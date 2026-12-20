@@ -7,7 +7,8 @@ use crate::contracts::{SessionId, TabId};
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
     Android,
-    PcWeb,
+    #[serde(alias = "pc_web")]
+    PcNative,
     Cli,
 }
 

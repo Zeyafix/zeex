@@ -174,7 +174,7 @@ pub enum AuthError {
     #[error("session token is invalid, expired, or revoked")]
     UnauthorizedSession,
 
-    #[error("PC session is already bound to an active browser tab connection")]
+    #[error("PC session is already bound to an active WebSocket connection")]
     SessionAlreadyBound,
 
     #[error("PC session is not yet bound to an active WebSocket connection")]

@@ -99,7 +99,8 @@ impl CoreRuntime {
         &mut self,
         session_id: SessionId,
     ) -> Result<SessionSnapshot, ZeexError> {
-        self.sessions.create_session(session_id, ClientKind::PcWeb)
+        self.sessions
+            .create_session(session_id, ClientKind::PcNative)
     }
 
     pub fn destroy_session(&mut self, session_id: &SessionId) -> bool {

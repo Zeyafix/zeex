@@ -5,7 +5,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeex_core::{
-    BackActionOutcome, ClientKind, SelectionContextAction, SessionId, SessionManager, StorageRoot,
+    BackActionOutcome, ClientKind, CoreRuntime, INTERNAL_TEMP_DIR_NAME,
+    LOCAL_RUNTIME_STATE_FILE_NAME, SelectionContextAction, SessionId, SessionManager, StorageRoot,
 };
 
 use crate::Result;
@@ -87,11 +88,47 @@ fn session(case: &Scenario, client: ClientKind) -> Result<Outcome> {
     })
 }
 
+fn verify_pc_migration() -> Result {
+    let scratch = Scratch::create()?;
+    fs::create_dir(scratch.0.join("notes"))?;
+    fs::write(scratch.0.join("notes/draft.txt"), b"draft")?;
+    let state_dir = scratch.0.join(INTERNAL_TEMP_DIR_NAME);
+    fs::create_dir(&state_dir)?;
+    let path = state_dir.join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    let legacy = include_str!("../../tests/fixtures/sessions/pc-web-v1.json");
+    fs::write(&path, legacy)?;
+    let runtime = CoreRuntime::open_persisted(&scratch.0)?;
+    let id = SessionId::new("pc")?;
+    let snapshot = runtime.sessions().session_snapshot(&id)?;
+    if snapshot.client_kind != ClientKind::PcNative {
+        return Err("legacy PC session did not migrate to the native client".into());
+    }
+    runtime.save_persisted_state()?;
+    let mut expected: serde_json::Value = serde_json::from_str(legacy)?;
+    let kind = expected
+        .pointer_mut("/sessions/sessions/pc/clientKind")
+        .ok_or("missing PC client kind")?;
+    if kind != "pc_web" {
+        return Err("migration fixture must contain a legacy PC session".into());
+    }
+    *kind = json!("pc_native");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    if saved != expected {
+        return Err("PC migration must change only the client kind".into());
+    }
+    let reopened = CoreRuntime::open_persisted(&scratch.0)?;
+    if reopened.sessions().session_snapshot(&id)? != snapshot {
+        return Err("PC session changed after reopening migrated state".into());
+    }
+    Ok(())
+}
+
 fn verify_clients() -> Result {
+    verify_pc_migration()?;
     let case: Scenario = serde_yaml_ng::from_str(include_str!(
         "../../tests/fixtures/sessions/back-and-restore.yaml"
     ))?;
-    for client in [ClientKind::Android, ClientKind::PcWeb, ClientKind::Cli] {
+    for client in [ClientKind::Android, ClientKind::PcNative, ClientKind::Cli] {
         let actual = session(&case, client)?;
         if actual != case.expected {
             return Err(format!(
