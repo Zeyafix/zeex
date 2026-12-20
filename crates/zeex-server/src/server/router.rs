@@ -7,9 +7,12 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
-use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
+use zeex_protocol::{
+    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
+    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+};
 
 use crate::api::{HealthSnapshot, dispatch_runtime_command};
 use crate::auth::{AuthError, AuthPolicy, PcSessionSummary, QrClaimOutcome};
@@ -24,8 +27,6 @@ use crate::server::ws::{WsCloseReason, WsSessionHub, handle_ws_upgrade};
 
 const DEFAULT_PC_CLIENT_LABEL: &str = "ZeEx PC";
 
-pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
-
 const PREVIEW_ENVELOPE_OVERHEAD_BYTES: usize = 1024;
 
 #[derive(Clone)]
@@ -34,34 +35,6 @@ pub(crate) struct AppState {
     pub(crate) runtime: Arc<RwLock<CoreRuntime>>,
     pub(crate) ws_hub: Arc<WsSessionHub>,
     pub(crate) response_budget: ResponseMemoryBudget,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateQrChallengeRequest {
-    pub client_label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaimQrChallengeRequest {
-    pub challenge_id: String,
-    pub claim_secret: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExchangePairingCodeRequest {
-    pub code: String,
-    pub client_label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IssueDownloadTokenRequest {
-    pub relative_path: String,
-    #[serde(default)]
-    pub is_directory: bool,
 }
 
 pub(crate) fn build_router(state: AppState) -> Router {

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use zeex_core::{PcSessionInfo, SessionId, TransportSecurityMode};
+use zeex_core::{SessionId, TransportSecurityMode};
+use zeex_protocol::{IssuedPcSession, PcSessionSummary, WsConnectionId};
 
 use super::crypto::{
     TokenDigest, digest_bearer_token, digest_ws_binding_token, generate_random_hex,
@@ -17,29 +18,6 @@ const SESSION_ID_ENTROPY_BYTES: usize = 16;
 const BEARER_TOKEN_ENTROPY_BYTES: usize = 32;
 const WS_CONNECTION_ID_ENTROPY_BYTES: usize = 16;
 const WS_BINDING_TOKEN_ENTROPY_BYTES: usize = 32;
-
-pub type PcSessionSummary = PcSessionInfo;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct WsConnectionId(String);
-
-impl WsConnectionId {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
-    }
-}
-
-impl fmt::Display for WsConnectionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,23 +34,6 @@ impl fmt::Debug for BoundWsSession {
             .field("summary", &self.summary)
             .field("connection_id", &self.connection_id)
             .field("ws_binding_token", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IssuedPcSession {
-    pub summary: PcSessionSummary,
-    pub bearer_token: String,
-}
-
-impl fmt::Debug for IssuedPcSession {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("IssuedPcSession")
-            .field("summary", &self.summary)
-            .field("bearer_token", &"[REDACTED]")
             .finish()
     }
 }
@@ -297,7 +258,7 @@ impl SessionRegistry {
         }
         match record.ws_binding {
             WsBindingState::AwaitingFirstWs { .. } => {
-                let connection_id = WsConnectionId(format!(
+                let connection_id = WsConnectionId::from(format!(
                     "ws-{}",
                     generate_random_hex(WS_CONNECTION_ID_ENTROPY_BYTES)?
                 ));

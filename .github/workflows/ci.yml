@@ -56,6 +56,18 @@ jobs:
       - name: Check Android Rust target compilation
         run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-server -p zeex-uniffi --lib
 
+  windows-client:
+    name: Windows client and CLI
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build without server fixtures
+        run: cargo build --locked -p zeex-client -p zeex-cli
+      - name: Run client and CLI integration tests
+        run: cargo test --locked -p zeex-client -p zeex-cli -p zeex-protocol
+
   android:
     name: Android Kotlin lint and debug build
     runs-on: ubuntu-latest

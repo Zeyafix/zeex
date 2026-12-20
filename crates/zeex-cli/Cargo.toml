@@ -6,25 +6,22 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bytes = { workspace = true }
 clap = { workspace = true }
-futures-util = { workspace = true }
-http = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 tokio = { workspace = true }
-tokio-rustls = { workspace = true }
-tokio-tungstenite = { workspace = true }
+zeex-client = { workspace = true }
 zeex-core = { workspace = true }
-zeex-server = { workspace = true }
+zeex-protocol = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
+http = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+zeex-server = { workspace = true }
 jpeg-encoder = "0.7.1"
 png = "0.18.1"
 

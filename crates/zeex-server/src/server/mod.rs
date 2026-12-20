@@ -34,13 +34,12 @@ use crate::transport::{
     TransportTransition, validate_bind_host,
 };
 
-pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
-pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
-pub use router::{
-    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
-    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS};
+pub use zeex_protocol::{
+    ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
+    ExchangePairingCodeRequest, IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+    MAX_INFLIGHT_RESPONSE_BYTES, WS_BINDING_HEADER_NAME, WsServerMessage,
 };
-pub use ws::WsServerMessage;
 
 const EXPIRED_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 

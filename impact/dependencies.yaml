@@ -10,10 +10,25 @@ cargo_direct:
   - normal/zeex-core
   - normal/zeex-lint
   zeex-cli:
+  - dev/futures-util
+  - dev/http
   - dev/jpeg-encoder
   - dev/png
-  - normal/bytes
+  - dev/rustls
+  - dev/rustls-pki-types
+  - dev/tokio-rustls
+  - dev/tokio-tungstenite
+  - dev/zeex-server
   - normal/clap
+  - normal/serde
+  - normal/serde_json
+  - normal/tokio
+  - normal/zeex-client
+  - normal/zeex-core
+  - normal/zeex-protocol
+  zeex-client:
+  - dev/zeex-server
+  - normal/bytes
   - normal/futures-util
   - normal/http
   - normal/http-body-util
@@ -21,6 +36,7 @@ cargo_direct:
   - normal/hyper-util
   - normal/rustls
   - normal/rustls-pki-types
+  - normal/rustls-rustcrypto
   - normal/serde
   - normal/serde_json
   - normal/sha2
@@ -28,7 +44,7 @@ cargo_direct:
   - normal/tokio-rustls
   - normal/tokio-tungstenite
   - normal/zeex-core
-  - normal/zeex-server
+  - normal/zeex-protocol
   zeex-core:
   - dev/jpeg-encoder
   - normal/cap-std
@@ -44,6 +60,9 @@ cargo_direct:
   - normal/serde
   - normal/serde_json
   - normal/thiserror
+  zeex-protocol:
+  - normal/serde
+  - normal/zeex-core
   zeex-server:
   - dev/jpeg-encoder
   - dev/png
@@ -66,6 +85,7 @@ cargo_direct:
   - normal/tokio-rustls
   - normal/tower
   - normal/zeex-core
+  - normal/zeex-protocol
   zeex-uniffi:
   - dev/jpeg-encoder
   - dev/png

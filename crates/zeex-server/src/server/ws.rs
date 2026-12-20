@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,9 +8,12 @@ use axum::extract::{Extension, Query, State, WebSocketUpgrade};
 use axum::response::Response;
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock, watch};
 use zeex_core::{CoreRuntime, SessionId};
+use zeex_protocol::{
+    WS_CLOSE_CODE_EXPIRED, WS_CLOSE_CODE_REVOKED, WsClientMessage, WsServerMessage,
+};
 
 use crate::auth::{AuthError, WsConnectionId};
 use crate::server::PcAccessCoordinator;
@@ -22,8 +24,6 @@ use crate::server::router::{AppState, sweep_and_cleanup_expired};
 
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(150);
 const INITIAL_HANDSHAKE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
-const WS_CLOSE_CODE_REVOKED: u16 = 4000;
-const WS_CLOSE_CODE_EXPIRED: u16 = 4001;
 const WS_CLOSE_CODE_SERVER_STOPPED: u16 = 1001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,57 +124,6 @@ impl WsSessionHub {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WsAuthQuery {
     token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsClientMessage {
-    Ping,
-    Heartbeat,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WsServerMessage {
-    #[serde(rename_all = "camelCase")]
-    SessionBound {
-        session_id: SessionId,
-        connection_id: WsConnectionId,
-        ws_binding_token: String,
-        heartbeat_timeout_secs: u64,
-    },
-    #[serde(rename_all = "camelCase")]
-    Pong {
-        session_id: SessionId,
-        server_unix_secs: u64,
-    },
-}
-
-impl fmt::Debug for WsServerMessage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SessionBound {
-                session_id,
-                connection_id,
-                ws_binding_token: _,
-                heartbeat_timeout_secs,
-            } => formatter
-                .debug_struct("SessionBound")
-                .field("session_id", session_id)
-                .field("connection_id", connection_id)
-                .field("ws_binding_token", &"[REDACTED]")
-                .field("heartbeat_timeout_secs", heartbeat_timeout_secs)
-                .finish(),
-            Self::Pong {
-                session_id,
-                server_unix_secs,
-            } => formatter
-                .debug_struct("Pong")
-                .field("session_id", session_id)
-                .field("server_unix_secs", server_unix_secs)
-                .finish(),
-        }
-    }
 }
 
 struct WsSessionSettings {

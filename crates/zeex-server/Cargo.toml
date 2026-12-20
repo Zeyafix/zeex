@@ -25,6 +25,7 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tower = { workspace = true }
 zeex-core = { workspace = true }
+zeex-protocol = { workspace = true }
 
 [dev-dependencies]
 jpeg-encoder = "0.7.1"
