@@ -7,8 +7,10 @@ use std::fmt;
 use std::time::Duration;
 
 use http::StatusCode;
+pub use socket::{MAX_PENDING_UPDATES, SessionUpdates};
 pub use transport::Endpoint;
 use zeex_core::{ContractVersion, CoreCommand, CoreEvent, SessionId, ZeexError};
+pub use zeex_protocol::SessionUpdate;
 use zeex_protocol::{
     ApiEnvelope, ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
     ExchangePairingCodeRequest, IssuedPcSession, MAX_COMMANDS_BODY_BYTES, PcSessionSummary,
@@ -262,10 +264,9 @@ impl Endpoint {
 
     async fn bind(&self, bearer_token: String) -> Result<Client, RemoteFailure> {
         validate_token(&bearer_token, "invalid_bearer_token")?;
-        let (socket, session_id, ws_binding_token, timeout) =
+        let (binding, session_id, ws_binding_token) =
             socket::connect_and_bind_ws(self, &bearer_token).await?;
         validate_token(&ws_binding_token, "invalid_ws_binding")?;
-        let binding = socket::Binding::start(socket, timeout, session_id.clone());
         Ok(Client {
             endpoint: self.clone(),
             session_id,
@@ -282,6 +283,18 @@ impl Client {
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    pub fn subscribe(&self) -> Result<SessionUpdates<'_>, RemoteError> {
+        self.binding
+            .as_ref()
+            .and_then(socket::Binding::subscribe)
+            .ok_or_else(|| {
+                RemoteError::new(
+                    "events_unavailable",
+                    "session updates require a compatible owned WebSocket",
+                )
+            })
     }
 
     pub async fn closed(&self) -> RemoteError {

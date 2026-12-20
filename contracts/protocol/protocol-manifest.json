@@ -1,0 +1,31 @@
+{
+  "commandErrorData": "zeex-error.schema.json",
+  "commandRequest": "core-command.schema.json",
+  "commandResponseData": "core-event.schema.json",
+  "contractVersion": {
+    "major": 0,
+    "minor": 2,
+    "patch": 0
+  },
+  "schemas": [
+    "api-envelope.schema.json",
+    "api-error.schema.json",
+    "code-exchange-request.schema.json",
+    "code-exchange-response.schema.json",
+    "download-token-request.schema.json",
+    "download-token-response.schema.json",
+    "health-response.schema.json",
+    "qr-challenge-request.schema.json",
+    "qr-challenge-response.schema.json",
+    "qr-claim-request.schema.json",
+    "qr-claim-response.schema.json",
+    "session-status-response.schema.json",
+    "session-update.schema.json",
+    "ws-client-message.schema.json",
+    "ws-server-message.schema.json"
+  ],
+  "webSocketEvents": {
+    "header": "x-zeex-events",
+    "version": "1"
+  }
+}

@@ -2566,6 +2566,7 @@ dependencies = [
  "toml",
  "zeex-core",
  "zeex-lint",
+ "zeex-protocol",
 ]
 
 [[package]]
@@ -2653,7 +2654,9 @@ dependencies = [
 name = "zeex-protocol"
 version = "0.1.0"
 dependencies = [
+ "schemars",
  "serde",
+ "serde_json",
  "zeex-core",
 ]
 

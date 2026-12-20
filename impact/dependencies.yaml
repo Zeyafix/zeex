@@ -9,6 +9,7 @@ cargo_direct:
   - normal/toml
   - normal/zeex-core
   - normal/zeex-lint
+  - normal/zeex-protocol
   zeex-cli:
   - dev/futures-util
   - dev/http
@@ -61,7 +62,9 @@ cargo_direct:
   - normal/serde_json
   - normal/thiserror
   zeex-protocol:
+  - normal/schemars
   - normal/serde
+  - normal/serde_json
   - normal/zeex-core
   zeex-server:
   - dev/jpeg-encoder

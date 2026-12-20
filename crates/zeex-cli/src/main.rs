@@ -138,6 +138,11 @@ enum CliCommand {
         server_url: String,
         #[arg(long)]
         tls_fingerprint: Option<String>,
+        #[arg(
+            long,
+            help = "Include session_update lines. On resync_required, refresh the session snapshot and directory listings."
+        )]
+        events: bool,
     },
     Dispatch {
         #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
@@ -465,7 +470,12 @@ fn build_conflict_resolution(
 }
 
 fn run_schema(name: Option<String>, json_mode: bool) -> Result<(), String> {
-    let files = render_json_schema_files().map_err(|error| error.to_string())?;
+    let mut files = render_json_schema_files().map_err(|error| error.to_string())?;
+    for (name, schema) in
+        zeex_protocol::render_protocol_schemas().map_err(|error| error.to_string())?
+    {
+        files.insert(name.to_owned(), schema);
+    }
     if let Some(requested_name) = name {
         let Some(raw) = files.get(&requested_name) else {
             return Err(format_cli_error(
@@ -543,7 +553,8 @@ fn run(cli: Cli) -> Result<(), String> {
         CliCommand::Session {
             server_url,
             tls_fingerprint,
-        } => remote::run_session(&server_url, tls_fingerprint.as_deref(), json_mode)
+            events,
+        } => remote::run_session(&server_url, tls_fingerprint.as_deref(), json_mode, events)
             .map_err(|e| format_remote_failure(&e, json_mode)),
         CliCommand::Dispatch {
             root,

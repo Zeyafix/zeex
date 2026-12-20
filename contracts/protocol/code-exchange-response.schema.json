@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiEnvelope",
+  "type": "object",
+  "properties": {
+    "contractVersion": {
+      "$ref": "#/$defs/ContractVersion"
+    },
+    "data": {
+      "$ref": "#/$defs/IssuedPcSession"
+    }
+  },
+  "required": [
+    "contractVersion",
+    "data"
+  ],
+  "$defs": {
+    "ContractVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "patch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor",
+        "patch"
+      ]
+    },
+    "IssuedPcSession": {
+      "type": "object",
+      "properties": {
+        "bearerToken": {
+          "type": "string"
+        },
+        "summary": {
+          "$ref": "#/$defs/PcSessionInfo"
+        }
+      },
+      "required": [
+        "summary",
+        "bearerToken"
+      ]
+    },
+    "PcSessionInfo": {
+      "type": "object",
+      "properties": {
+        "clientLabel": {
+          "type": "string"
+        },
+        "createdAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "lastHeartbeatUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transportMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        },
+        "wsConnected": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessionId",
+        "clientLabel",
+        "transportMode",
+        "createdAtUnixSecs",
+        "lastHeartbeatUnixSecs",
+        "wsConnected"
+      ]
+    },
+    "SessionId": {
+      "type": "string"
+    },
+    "TransportSecurityMode": {
+      "type": "string",
+      "enum": [
+        "tls",
+        "http_trusted_network"
+      ]
+    }
+  }
+}

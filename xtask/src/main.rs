@@ -36,6 +36,11 @@ enum Action {
     },
     #[command(about = "Run release measurements under temp/reports")]
     Bench,
+    #[command(about = "Measure a full listing and its JSON round trip in a release build")]
+    BenchListing {
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..=100_000))]
+        entries: u32,
+    },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
 }
@@ -50,9 +55,10 @@ fn main() -> Result {
             Ok(())
         }
         Action::Compare { base, head } => compare(&base, &head),
-        Action::Bench if cfg!(debug_assertions) => {
+        Action::Bench | Action::BenchListing { .. } if cfg!(debug_assertions) => {
             let status = Command::new("cargo")
-                .args(["run", "--locked", "--release", "-p", "xtask", "--", "bench"])
+                .args(["run", "--locked", "--release", "-p", "xtask", "--"])
+                .args(env::args_os().skip(1))
                 .status()?;
             if !status.success() {
                 return Err("release benchmark failed".into());
@@ -60,6 +66,7 @@ fn main() -> Result {
             Ok(())
         }
         Action::Bench => scenarios::bench(),
+        Action::BenchListing { entries } => scenarios::bench_listing(entries as usize),
     }
 }
 
@@ -142,7 +149,9 @@ fn quality_totals(rev: &str) -> Result<BTreeMap<String, i64>> {
 }
 
 fn impact(update: bool) -> Result {
-    let mut outputs = metrics::collect()?;
+    let protocol = zeex_protocol::render_protocol_schemas()?;
+    snapshots(Path::new("contracts/protocol"), &protocol, update)?;
+    let mut outputs = metrics::collect(&protocol)?;
     outputs.insert("perf-counters.yaml", scenarios::exercise()?);
     snapshots(Path::new("impact"), &outputs, update)?;
     println!(

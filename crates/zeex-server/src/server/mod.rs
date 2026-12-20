@@ -542,7 +542,9 @@ impl PcAccessServer {
 
     pub async fn with_runtime_mut<R>(&self, f: impl FnOnce(&mut CoreRuntime) -> R) -> R {
         let mut runtime = self.runtime.write().await;
-        f(&mut runtime)
+        let result = f(&mut runtime);
+        self.ws_hub.runtime_changed();
+        result
     }
 
     pub async fn sweep_expired_sessions(&self) -> Vec<SessionId> {
@@ -600,8 +602,8 @@ impl PcAccessServer {
                 runtime.execute(CoreCommand::ResetPcAccessTransport { session_id })
             }
             other => {
-                let mut runtime = self.runtime.write().await;
-                runtime.execute(other)
+                self.with_runtime_mut(|runtime| runtime.execute(other))
+                    .await
             }
         }
     }

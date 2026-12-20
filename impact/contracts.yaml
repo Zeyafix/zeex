@@ -75,9 +75,27 @@ events:
 - trash_items_moved
 - trash_listed
 - trash_restored
-schema_sha256: 60157da8033e03ddf77d606bb4bcfbe0caa8238c431ca3508edb74d51702225f
-schemas: 61
+protocol:
+- api-envelope.schema.json
+- api-error.schema.json
+- code-exchange-request.schema.json
+- code-exchange-response.schema.json
+- download-token-request.schema.json
+- download-token-response.schema.json
+- health-response.schema.json
+- protocol-manifest.json
+- qr-challenge-request.schema.json
+- qr-challenge-response.schema.json
+- qr-claim-request.schema.json
+- qr-claim-response.schema.json
+- session-status-response.schema.json
+- session-update.schema.json
+- ws-client-message.schema.json
+- ws-server-message.schema.json
+schema_sha256: c37b569e5544ae4c9381a19c9b24a8ca5541a288ce3e228a9fcb1c27494f112b
+schemas: 77
 version:
   major: 0
   minor: 2
   patch: 0
+websocket_events_version: '1'

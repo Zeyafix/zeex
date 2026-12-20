@@ -289,8 +289,21 @@ fn validate_persisted_session(
         tabs,
         closed_tabs,
         clipboard,
+        event_cursor: events.len() as u64,
         events,
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EventRead<'a> {
+    Current,
+    Next {
+        cursor: u64,
+        event: &'a SessionEvent,
+    },
+    ResyncRequired {
+        cursor: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -1120,6 +1133,30 @@ impl SessionManager {
             self.reconcile_all_sessions();
         }
         Ok(outcome)
+    }
+
+    pub fn event_after(
+        &self,
+        session_id: &SessionId,
+        after: u64,
+    ) -> Result<EventRead<'_>, ZeexError> {
+        let session = self.session(session_id)?;
+        let cursor = session.event_cursor;
+        if cursor == after {
+            return Ok(EventRead::Current);
+        }
+        let oldest = cursor - session.events.len() as u64;
+        let event = after
+            .checked_sub(oldest)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| session.events.get(index));
+        Ok(match event {
+            Some(event) => EventRead::Next {
+                cursor: after + 1,
+                event,
+            },
+            None => EventRead::ResyncRequired { cursor },
+        })
     }
 
     pub fn drain_events(&mut self, session_id: &SessionId) -> Result<Vec<SessionEvent>, ZeexError> {

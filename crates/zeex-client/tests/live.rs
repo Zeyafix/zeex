@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::{sleep, timeout};
-use zeex_client::{Client, Endpoint, RemoteFailure};
-use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionSnapshot, ZeexError};
+use zeex_client::{
+    Client, Endpoint, MAX_PENDING_UPDATES, RemoteFailure, SessionUpdate, SessionUpdates,
+};
+use zeex_core::{
+    CoreCommand, CoreEvent, FsChangeKind, SessionAction, SessionId, SessionSnapshot, ZeexError,
+};
 use zeex_server::auth::{AuthConfig, QrPairingPayload};
 use zeex_server::server::PcAccessServer;
 use zeex_server::transport::NetworkIdentity;
@@ -54,6 +58,13 @@ impl Fixture {
             endpoint,
             root,
         })
+    }
+
+    async fn pair(&self) -> Result<Client> {
+        Ok(self
+            .endpoint
+            .pair_with_code(self.code().await?, None)
+            .await?)
     }
 
     async fn code(&self) -> Result<String> {
@@ -347,6 +358,7 @@ async fn missing_heartbeat_interrupts_an_inflight_command_and_disables_further_r
     };
     let exercise = async {
         let client = endpoint.connect("test-token".into(), None).await?;
+        assert!(matches!(client.subscribe(),Err(error) if error.code == "events_unavailable"));
         for _ in 0..2 {
             assert!(matches!(
                 client.execute(&CoreCommand::GetContractVersion).await,
@@ -360,5 +372,178 @@ async fn missing_heartbeat_interrupts_an_inflight_command_and_disables_further_r
         tokio::try_join!(silent_server, exercise)
     })
     .await??;
+    Ok(())
+}
+
+async fn receive(updates: &mut SessionUpdates<'_>) -> Result<SessionUpdate> {
+    Ok(timeout(Duration::from_secs(3), updates.recv()).await??)
+}
+
+#[tokio::test]
+async fn live_updates_preserve_order_and_only_disclose_the_receivers_healed_tab() -> Result {
+    let fixture = Fixture::start("scope").await?;
+    let observer = fixture.pair().await?;
+    let actor = fixture.pair().await?;
+    let mut received = observer.subscribe()?;
+    let mut emitted = actor.subscribe()?;
+    let tab = action(
+        &observer,
+        SessionAction::NavigateTo {
+            path: "docs".into(),
+        },
+    )
+    .await?
+    .active_tab_id;
+    action(
+        &observer,
+        SessionAction::SelectOnly {
+            path: "docs/a.txt".into(),
+        },
+    )
+    .await?;
+    action(&observer, SessionAction::CopySelected).await?;
+    actor
+        .execute(&CoreCommand::RenameEntry {
+            session_id: actor.session_id().clone(),
+            from_path: "docs".into(),
+            to_path: "archive".into(),
+        })
+        .await?;
+    fixture
+        .server
+        .execute_phone_command(CoreCommand::CreateDirectory {
+            session_id: SessionId::new("android-private")?,
+            path: "mobile".into(),
+        })
+        .await?;
+    for (updates, own_change) in [(&mut received, false), (&mut emitted, true)] {
+        let change = receive(updates).await?;
+        assert_eq!(
+            change,
+            SessionUpdate::FsChanged {
+                kind: FsChangeKind::Renamed,
+                own_change,
+                affected_paths: vec!["docs".into(), "archive".into()],
+                parent_directories: vec![String::new()],
+            }
+        );
+        if !own_change {
+            assert_eq!(
+                receive(updates).await?,
+                SessionUpdate::TabPathHealed {
+                    tab_id: tab.clone(),
+                    previous_path: "docs".into(),
+                    current_path: String::new()
+                }
+            );
+        }
+        assert_eq!(
+            receive(updates).await?,
+            SessionUpdate::FsChanged {
+                kind: FsChangeKind::Created,
+                own_change: false,
+                affected_paths: vec!["mobile".into()],
+                parent_directories: vec![String::new()],
+            }
+        );
+    }
+    let drained = observer
+        .execute(&CoreCommand::DrainSessionEvents {
+            session_id: observer.session_id().clone(),
+        })
+        .await?;
+    assert!(matches!(drained, CoreEvent::SessionEvents { events, .. } if events.len() == 3));
+    assert!(fixture.server.revoke_session(observer.session_id()).await);
+    assert!(matches!(
+        timeout(Duration::from_secs(3), received.recv()).await?,
+        Err(err) if err.code == "session_revoked"
+    ));
+    actor.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lagging_subscriber_resyncs_without_blocking_other_listeners_or_heartbeat() -> Result {
+    let fixture = Fixture::start("lag").await?;
+    let client = fixture.pair().await?;
+    let mut slow = client.subscribe()?;
+    let mut fast = client.subscribe()?;
+    let phone = SessionId::new("phone")?;
+    for i in 0..=MAX_PENDING_UPDATES {
+        let path = format!("folder-{i}");
+        fixture
+            .server
+            .execute_phone_command(CoreCommand::CreateDirectory {
+                session_id: phone.clone(),
+                path: path.clone(),
+            })
+            .await?;
+        assert!(matches!(
+            receive(&mut fast).await?,
+            SessionUpdate::FsChanged { affected_paths, .. } if affected_paths == [path]
+        ));
+    }
+    assert_eq!(receive(&mut slow).await?, SessionUpdate::ResyncRequired);
+    let snapshot = action(&client, SessionAction::GetSnapshot).await?;
+    let event = client
+        .execute(&CoreCommand::ListDirectory {
+            session_id: client.session_id().clone(),
+            tab_id: snapshot.active_tab_id,
+            path: String::new(),
+        })
+        .await?;
+    assert!(matches!(
+        event,
+        CoreEvent::DirectoryListed { entries, .. } if entries.len() == MAX_PENDING_UPDATES + 2
+    ));
+    fixture
+        .server
+        .execute_phone_command(CoreCommand::RenameEntry {
+            session_id: phone,
+            from_path: "folder-0".into(),
+            to_path: "renamed".into(),
+        })
+        .await?;
+    assert_eq!(receive(&mut slow).await?, receive(&mut fast).await?);
+    client.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn drained_history_signals_a_gap_then_resumes_at_the_next_change() -> Result {
+    let fixture = Fixture::start("gap").await?;
+    let client = fixture.pair().await?;
+    let mut updates = client.subscribe()?;
+    fixture
+        .server
+        .with_runtime_mut(|runtime| {
+            runtime.execute(CoreCommand::CreateFile {
+                session_id: client.session_id().clone(),
+                path: "gap.txt".into(),
+            })?;
+            runtime.sessions_mut().drain_events(client.session_id())
+        })
+        .await?;
+    assert_eq!(receive(&mut updates).await?, SessionUpdate::ResyncRequired);
+    let snapshot = action(&client, SessionAction::GetSnapshot).await?;
+    assert_eq!(snapshot.pending_events_count, 0);
+    client
+        .execute(&CoreCommand::MoveToTrash {
+            session_id: client.session_id().clone(),
+            paths: vec!["gap.txt".into()],
+        })
+        .await?;
+    assert!(matches!(
+        receive(&mut updates).await?,
+        SessionUpdate::FsChanged {
+            kind: FsChangeKind::MovedToTrash,
+            own_change: true,
+            ..
+        }
+    ));
+    client.disconnect().await;
+    fixture.server.disable().await;
     Ok(())
 }

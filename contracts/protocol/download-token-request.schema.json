@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IssueDownloadTokenRequest",
+  "type": "object",
+  "properties": {
+    "isDirectory": {
+      "type": "boolean",
+      "default": false
+    },
+    "relativePath": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "relativePath"
+  ]
+}

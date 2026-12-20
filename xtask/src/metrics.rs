@@ -116,7 +116,7 @@ fn check_layer(package: &str, dependency: &str, kind: &str) -> Result {
         "zeex-client" => matches!(dependency, "zeex-core" | "zeex-protocol"),
         "zeex-cli" => matches!(dependency, "zeex-core" | "zeex-client" | "zeex-protocol"),
         "zeex-uniffi" => matches!(dependency, "zeex-core" | "zeex-server"),
-        "xtask" => matches!(dependency, "zeex-core" | "zeex-lint"),
+        "xtask" => matches!(dependency, "zeex-core" | "zeex-lint" | "zeex-protocol"),
         _ => false,
     };
     if !allowed {
@@ -137,7 +137,7 @@ fn workspace() -> Result<Workspace> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn contracts() -> Result<String> {
+fn contracts(protocol: &BTreeMap<&str, String>) -> Result<String> {
     let schemas = render_json_schema_files()?;
     let variants = |file: &str| -> Result<Vec<String>> {
         let schema: Value = serde_json::from_str(schemas.get(file).ok_or("missing contract")?)?;
@@ -163,20 +163,26 @@ fn contracts() -> Result<String> {
         hash.update(name);
         hash.update(content);
     }
+    for (name, content) in protocol {
+        hash.update(name);
+        hash.update(content);
+    }
     let mut fingerprint = String::new();
     for byte in hash.finalize() {
         write!(fingerprint, "{byte:02x}")?;
     }
     Ok(serde_yaml_ng::to_string(&json!({
         "version": zeex_core::CURRENT_CONTRACT_VERSION,
-        "schemas": schemas.len(),
+        "schemas": schemas.len() + protocol.len(),
+        "protocol": protocol.keys().collect::<Vec<_>>(),
+        "websocket_events_version": zeex_protocol::WS_EVENTS_VERSION,
         "schema_sha256": fingerprint,
         "commands": variants("core-command.schema.json")?,
         "events": variants("core-event.schema.json")?,
     }))?)
 }
 
-pub(crate) fn collect() -> Result<BTreeMap<&'static str, String>> {
+pub(crate) fn collect(protocol: &BTreeMap<&str, String>) -> Result<BTreeMap<&'static str, String>> {
     let workspace = workspace()?;
     let names: BTreeSet<_> = workspace.packages.iter().map(|p| &p.name).collect();
     let mut quality = BTreeMap::new();
@@ -209,7 +215,7 @@ pub(crate) fn collect() -> Result<BTreeMap<&'static str, String>> {
                 "platforms": platform_declarations()?,
             }))?,
         ),
-        ("contracts.yaml", contracts()?),
+        ("contracts.yaml", contracts(protocol)?),
     ]))
 }
 

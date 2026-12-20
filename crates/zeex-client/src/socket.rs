@@ -8,17 +8,23 @@ use http::header::{
 };
 use http::{HeaderValue, Method, Request};
 use std::time::Duration;
+use tokio::sync::broadcast;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::error::Error as TungsteniteError;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use zeex_core::SessionId;
-use zeex_protocol::{WS_CLOSE_CODE_EXPIRED, WS_CLOSE_CODE_REVOKED, WsServerMessage};
+use zeex_protocol::{
+    MAX_WS_FRAME_BYTES, SessionUpdate, WS_CLOSE_CODE_EXPIRED, WS_CLOSE_CODE_REVOKED,
+    WS_EVENTS_HEADER, WS_EVENTS_VERSION, WsServerMessage,
+};
+
+pub const MAX_PENDING_UPDATES: usize = 32;
 
 pub(crate) async fn connect_and_bind_ws(
     parsed: &Endpoint,
     bearer_token: &str,
-) -> Result<(WebSocketStream<RemoteIo>, SessionId, String, Duration), RemoteFailure> {
+) -> Result<(Binding, SessionId, String), RemoteFailure> {
     let stream = parsed.open_stream().await?;
     let (ws_scheme, origin_scheme) = match parsed.scheme {
         ServerScheme::Https => ("wss", "https"),
@@ -44,6 +50,7 @@ pub(crate) async fn connect_and_bind_ws(
             HeaderValue::from_str(&format!("Bearer {bearer_token}"))
                 .map_err(|error| RemoteError::new("invalid_bearer_token", error.to_string()))?,
         )
+        .header(WS_EVENTS_HEADER, WS_EVENTS_VERSION)
         .header(CONNECTION, HeaderValue::from_static("Upgrade"))
         .header(UPGRADE, HeaderValue::from_static("websocket"))
         .header(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"))
@@ -55,15 +62,15 @@ pub(crate) async fn connect_and_bind_ws(
         .body(())
         .map_err(|error| RemoteError::new("ws_request_build_failed", error.to_string()))?;
 
-    let (mut ws_stream, _) = tokio::time::timeout(
+    let (mut ws_stream, response) = tokio::time::timeout(
         REMOTE_IO_TIMEOUT,
         tokio_tungstenite::client_async_with_config(
             request,
             stream,
             Some(
                 tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-                    .max_message_size(Some(64 * 1024))
-                    .max_frame_size(Some(64 * 1024)),
+                    .max_message_size(Some(MAX_WS_FRAME_BYTES))
+                    .max_frame_size(Some(MAX_WS_FRAME_BYTES)),
             ),
         ),
     )
@@ -82,7 +89,12 @@ pub(crate) async fn connect_and_bind_ws(
             .map_err(|_| {
                 RemoteError::new("ws_bind_timeout", "timed out waiting for session binding")
             })??;
-    Ok((ws_stream, session_id, ws_binding_token, timeout))
+    let negotiated = response
+        .headers()
+        .get(WS_EVENTS_HEADER)
+        .is_some_and(|v| v == WS_EVENTS_VERSION);
+    let binding = Binding::start(ws_stream, timeout, session_id.clone(), negotiated);
+    Ok((binding, session_id, ws_binding_token))
 }
 
 fn map_tungstenite_handshake_error(error: TungsteniteError) -> RemoteFailure {
@@ -167,25 +179,40 @@ async fn read_session_bound_frame(
 pub(crate) struct Binding {
     ended: tokio::sync::watch::Receiver<Option<RemoteError>>,
     task: tokio::task::JoinHandle<()>,
+    updates: Option<broadcast::Sender<SessionUpdate>>,
 }
 
 impl Binding {
-    pub(crate) fn start(
+    fn start(
         mut socket: WebSocketStream<RemoteIo>,
         timeout: Duration,
         session: SessionId,
+        negotiated: bool,
     ) -> Self {
+        let updates = negotiated.then(|| broadcast::channel(MAX_PENDING_UPDATES).0);
+        let sender = updates.clone();
         let (tx, ended) = tokio::sync::watch::channel(None);
         let task = tokio::spawn(async move {
             tokio::select! {
                 () = tx.closed() => {}
-                error = monitor(&mut socket, timeout, &session) => {
+                error = monitor(&mut socket, timeout, &session, sender.as_ref()) => {
                     tx.send_replace(Some(error));
                 }
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), socket.close(None)).await;
         });
-        Self { ended, task }
+        Self {
+            ended,
+            task,
+            updates,
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> Option<SessionUpdates<'_>> {
+        Some(SessionUpdates {
+            binding: self,
+            receiver: self.updates.as_ref()?.subscribe(),
+        })
     }
 
     pub(crate) async fn closed(&self) -> RemoteError {
@@ -207,7 +234,9 @@ async fn monitor(
     socket: &mut WebSocketStream<RemoteIo>,
     timeout: Duration,
     session: &SessionId,
+    updates: Option<&broadcast::Sender<SessionUpdate>>,
 ) -> RemoteError {
+    let mut cursor = 0_u64;
     loop {
         match tokio::time::timeout(timeout, socket.next()).await {
             Err(_) => return RemoteError::new("heartbeat_timeout", "server heartbeat timed out"),
@@ -223,11 +252,31 @@ async fn monitor(
                 }
             }
             Ok(Some(Ok(WsMessage::Pong(_)))) => {}
-            Ok(Some(Ok(WsMessage::Text(text))))
-                if matches!(
-                    serde_json::from_str(&text),
-                    Ok(WsServerMessage::Pong { session_id, .. }) if &session_id == session
-                ) => {}
+            Ok(Some(Ok(WsMessage::Text(text)))) => match serde_json::from_str(&text) {
+                Ok(WsServerMessage::Pong { session_id, .. }) if &session_id == session => {}
+                Ok(WsServerMessage::SessionUpdate {
+                    session_id,
+                    cursor: next,
+                    update,
+                }) if &session_id == session && next > cursor => {
+                    let Some(sender) = updates else {
+                        return RemoteError::new("invalid_ws_frame", "unsolicited session update");
+                    };
+                    let update = if next == cursor + 1 {
+                        update
+                    } else {
+                        SessionUpdate::ResyncRequired
+                    };
+                    cursor = next;
+                    let _ = sender.send(update);
+                }
+                _ => {
+                    return RemoteError::new(
+                        "invalid_ws_frame",
+                        "invalid session or WebSocket message",
+                    );
+                }
+            },
             Ok(Some(Ok(WsMessage::Close(frame)))) => {
                 return match frame.map(|f| u16::from(f.code)) {
                     Some(WS_CLOSE_CODE_REVOKED) => {
@@ -245,6 +294,36 @@ async fn monitor(
             Ok(Some(Ok(_))) => {
                 return RemoteError::new("invalid_ws_frame", "unexpected WebSocket message");
             }
+        }
+    }
+}
+
+pub struct SessionUpdates<'a> {
+    binding: &'a Binding,
+    receiver: broadcast::Receiver<SessionUpdate>,
+}
+
+impl std::fmt::Debug for SessionUpdates<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionUpdates")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionUpdates<'_> {
+    pub async fn recv(&mut self) -> Result<SessionUpdate, RemoteError> {
+        tokio::select! {
+            biased;
+            error = self.binding.closed() => Err(error),
+            item = self.receiver.recv() => match item {
+                Ok(update) => Ok(update),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.receiver = self.receiver.resubscribe();
+                    Ok(SessionUpdate::ResyncRequired)
+                }
+                Err(broadcast::error::RecvError::Closed) => Err(RemoteError::new("ws_closed", "session closed")),
+            },
         }
     }
 }

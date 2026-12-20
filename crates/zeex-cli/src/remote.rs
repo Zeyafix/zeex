@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Read, Write};
 
 use tokio::sync::mpsc;
-use zeex_client::{Client, Endpoint, RemoteError, RemoteFailure};
+use zeex_client::{Client, Endpoint, RemoteError, RemoteFailure, SessionUpdate};
 use zeex_core::{CoreCommand, CoreEvent, SessionId};
 use zeex_protocol::{ApiEnvelope, MAX_COMMANDS_BODY_BYTES};
 
@@ -95,29 +95,47 @@ fn parse_command(line: &str, session: &SessionId) -> Result<CoreCommand, RemoteF
     serde_json::from_value(value).map_err(|_| invalid())
 }
 
-async fn run_commands(client: &Client, json_mode: bool) -> Result<(), RemoteFailure> {
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Notification {
+    SessionUpdate { update: SessionUpdate },
+}
+
+fn write_line(value: &impl serde::Serialize, json_mode: bool) -> Result<(), RemoteFailure> {
+    let output = if json_mode {
+        serde_json::to_string(&ApiEnvelope::new(value))
+    } else {
+        serde_json::to_string(value)
+    }
+    .map_err(|_| failure("serialization_error", "cannot serialize server event"))?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{output}")
+        .and_then(|()| stdout.flush())
+        .map_err(|_| failure("stdout_error", "cannot write server event"))
+}
+
+async fn run_commands(client: &Client, json_mode: bool, events: bool) -> Result<(), RemoteFailure> {
+    let mut updates = events.then(|| client.subscribe()).transpose()?;
     let mut input = commands()?;
     loop {
         let line = tokio::select! {
-            biased;
-            error = client.closed() => return Err(error.into()),
             item = input.recv() => item,
+            event = async {
+                match &mut updates {
+                    Some(stream) => stream.recv().await,
+                    None => Err(client.closed().await),
+                }
+            } => {
+                write_line(&Notification::SessionUpdate { update: event? }, json_mode)?;
+                continue;
+            }
         };
         let Some(line) = line else {
             return Ok(());
         };
         let command = parse_command(&line?, client.session_id())?;
         let event = client.execute(&command).await?;
-        let output = if json_mode {
-            serde_json::to_string(&ApiEnvelope::new(event))
-        } else {
-            serde_json::to_string(&event)
-        }
-        .map_err(|_| failure("serialization_error", "cannot serialize server event"))?;
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{output}")
-            .and_then(|()| stdout.flush())
-            .map_err(|_| failure("stdout_error", "cannot write server event"))?;
+        write_line(&event, json_mode)?;
     }
 }
 
@@ -125,6 +143,7 @@ pub(crate) fn run_session(
     url: &str,
     fingerprint: Option<&str>,
     json_mode: bool,
+    events: bool,
 ) -> Result<(), RemoteFailure> {
     let endpoint = Endpoint::new(url, fingerprint)?;
     let code = read_line(&mut io::stdin().lock(), 64)?.ok_or_else(|| {
@@ -133,11 +152,16 @@ pub(crate) fn run_session(
             "expected a pairing code on the first line",
         )
     })?;
-    runtime()?.block_on(async {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|_| failure("runtime_init_failed", "failed to initialize async runtime"))?;
+    runtime.block_on(async {
         let client = endpoint
             .pair_with_code(code.trim().to_owned(), Some("ZeEx CLI".into()))
             .await?;
-        let result = run_commands(&client, json_mode).await;
+        let result = run_commands(&client, json_mode, events).await;
         client.disconnect().await;
         result
     })

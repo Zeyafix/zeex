@@ -506,6 +506,7 @@ async fn handle_commands(
                 Err(response) => return *response,
             };
         let dispatch_result = dispatch_runtime_command(&mut runtime, command);
+        state.ws_hub.runtime_changed();
         (dispatch_result, reserved_permit)
     };
 

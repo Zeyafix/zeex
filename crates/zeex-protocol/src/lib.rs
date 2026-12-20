@@ -1,18 +1,25 @@
 #![forbid(unsafe_code)]
 
+mod schema;
+
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-use zeex_core::{ContractVersion, PcAccessTransportSettings, PcSessionInfo, SessionId};
+use schemars::JsonSchema;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub use schema::render_protocol_schemas;
+use serde::{Deserialize, Serialize};
+use zeex_core::{
+    ContractVersion, FsChangeKind, PcAccessTransportSettings, PcSessionInfo, SessionId, TabId,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PairingMode {
     LocalOnly,
     LanPin,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthPolicy {
     pub pairing_mode: PairingMode,
@@ -29,7 +36,7 @@ impl AuthPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiEnvelope<T> {
     pub contract_version: ContractVersion,
@@ -46,7 +53,7 @@ impl<T> ApiEnvelope<T> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthSnapshot {
     pub status: String,
@@ -67,7 +74,7 @@ pub fn health_snapshot() -> HealthSnapshot {
 
 pub type PcSessionSummary = PcSessionInfo;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct WsConnectionId(String);
 
 impl From<String> for WsConnectionId {
@@ -94,7 +101,7 @@ impl fmt::Display for WsConnectionId {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IssuedPcSession {
     pub summary: PcSessionSummary,
@@ -111,7 +118,7 @@ impl fmt::Debug for IssuedPcSession {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QrChallengeCreated {
     pub challenge_id: String,
@@ -132,7 +139,7 @@ impl fmt::Debug for QrChallengeCreated {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum QrClaimOutcome {
     Pending,
@@ -141,7 +148,7 @@ pub enum QrClaimOutcome {
     Approved(IssuedPcSession),
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IssuedDownloadToken {
     pub token: String,
@@ -164,27 +171,27 @@ impl fmt::Debug for IssuedDownloadToken {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateQrChallengeRequest {
     pub client_label: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaimQrChallengeRequest {
     pub challenge_id: String,
     pub claim_secret: String,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExchangePairingCodeRequest {
     pub code: String,
     pub client_label: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueDownloadTokenRequest {
     pub relative_path: String,
@@ -208,23 +215,54 @@ impl fmt::Debug for ExchangePairingCodeRequest {
 
 pub const WS_BINDING_HEADER_NAME: &str = "x-zeex-ws-binding";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiErrorResponse {
     pub code: String,
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsClientMessage {
     Ping,
     Heartbeat,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub const WS_EVENTS_HEADER: &str = "x-zeex-events";
+pub const WS_EVENTS_VERSION: &str = "1";
+pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SessionUpdate {
+    FsChanged {
+        kind: FsChangeKind,
+        own_change: bool,
+        affected_paths: Vec<String>,
+        parent_directories: Vec<String>,
+    },
+    TabPathHealed {
+        tab_id: TabId,
+        previous_path: String,
+        current_path: String,
+    },
+    ResyncRequired,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerMessage {
+    #[serde(rename_all = "camelCase")]
+    SessionUpdate {
+        session_id: SessionId,
+        cursor: u64,
+        update: SessionUpdate,
+    },
     #[serde(rename_all = "camelCase")]
     SessionBound {
         session_id: SessionId,
@@ -242,6 +280,16 @@ pub enum WsServerMessage {
 impl fmt::Debug for WsServerMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SessionUpdate {
+                session_id,
+                cursor,
+                update,
+            } => formatter
+                .debug_struct("SessionUpdate")
+                .field("session_id", session_id)
+                .field("cursor", cursor)
+                .field("update", update)
+                .finish(),
             Self::SessionBound {
                 session_id,
                 connection_id,
