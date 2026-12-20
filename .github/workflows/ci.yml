@@ -18,6 +18,8 @@ jobs:
   rust:
     name: Rust quality, tests, and contracts
     runs-on: ubuntu-latest
+    outputs:
+      impact_ready: ${{ steps.upload-impact.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -33,14 +35,30 @@ jobs:
       - name: Verify deterministic Impact and behavioral fixtures
         run: cargo xtask impact
       - name: Summarize PR Impact
+        id: summarize-impact
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eo pipefail
-          echo '## Impact' >> "$GITHUB_STEP_SUMMARY"
-          cargo xtask compare "$(git merge-base "$BASE" "$HEAD")" "$HEAD" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p temp/reports
+          cargo xtask compare --markdown "$(git merge-base "$BASE" "$HEAD")" "$HEAD" > temp/reports/pr-impact.md
+          cat temp/reports/pr-impact.md >> "$GITHUB_STEP_SUMMARY"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Upload PR Impact report
+        id: upload-impact
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          steps.summarize-impact.outputs.ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-impact-report
+          path: temp/reports/pr-impact.md
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
@@ -107,3 +125,40 @@ jobs:
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -f "${APK_PATH}"
           unzip -l "${APK_PATH}" | grep -q "lib/arm64-v8a/libzeex_uniffi.so"
+
+  pr-impact:
+    name: Publish PR Impact comment
+    needs: rust
+    if: >-
+      !cancelled() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.rust.outputs.impact_ready == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download PR Impact report
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-impact-report
+          path: pr-impact
+      - name: Upsert PR Impact comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          REPORT="pr-impact/pr-impact.md"
+          grep -Fq '<!-- zeex-pr-impact -->' "$REPORT"
+          COMMENT_ID="$(
+            gh api --paginate "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" \
+              --jq '.[] | select((.user.login // "") == "github-actions[bot]" and ((.body // "") | contains("<!-- zeex-pr-impact -->"))) | .id' \
+              | awk 'NR == 1 { print }'
+          )"
+          if [ -n "$COMMENT_ID" ]; then
+            gh api --method PATCH "repos/${GH_REPO}/issues/comments/${COMMENT_ID}" -F "body=@${REPORT}" >/dev/null
+          else
+            gh api --method POST "repos/${GH_REPO}/issues/${PR_NUMBER}/comments" -F "body=@${REPORT}" >/dev/null
+          fi

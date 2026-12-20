@@ -21,7 +21,7 @@ Run `cargo xtask impact` and inspect any changes in impact/ and tests/fixtures/ 
 
 ## Commit message
 
-The title is a standard Conventional Commit in plain language. Follow the repository's commit title conventions; look at recent Git history for examples, including language, type, and scope, once history exists. Prefer a short, human-readable title that explains why the change matters and uses ZeEx terminology (`developer`, `user`, `tab`). Name a concrete outcome supported by the changes; numerical improvements require measurements.
+The title is a standard Conventional Commit in plain language (`type(scope): outcome`). Follow the repository's commit title conventions; look at recent Git history for examples, including language, type, and scope, once history exists. Mark breaking changes with `!` immediately before the colon (and add a `BREAKING CHANGE:` footer explaining incompatibility and migration when helpful). Prefer a short, human-readable title (aiming for ~72 characters or fewer) that explains why the change matters and uses ZeEx terminology (`developer`, `user`, `tab`, `session`, `PC access`). Name a concrete outcome supported by the changes; numerical improvements require measurements.
 
 BAD
 
