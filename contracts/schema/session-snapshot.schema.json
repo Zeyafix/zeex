@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionSnapshot",
+  "type": "object",
+  "properties": {
+    "activeTabId": {
+      "$ref": "#/$defs/TabId"
+    },
+    "clientKind": {
+      "$ref": "#/$defs/ClientKind"
+    },
+    "clipboard": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionClipboard"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "closedTabs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ClosedTabRecord"
+      }
+    },
+    "contextActions": {
+      "$ref": "#/$defs/SessionContextActions"
+    },
+    "pendingEventsCount": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "sessionId": {
+      "$ref": "#/$defs/SessionId"
+    },
+    "tabs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TabSnapshot"
+      }
+    }
+  },
+  "required": [
+    "sessionId",
+    "clientKind",
+    "activeTabId",
+    "tabs",
+    "closedTabs",
+    "contextActions",
+    "pendingEventsCount"
+  ],
+  "$defs": {
+    "BreadcrumbSegment": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "relativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "relativePath"
+      ]
+    },
+    "ClientKind": {
+      "type": "string",
+      "enum": [
+        "android",
+        "pc_native",
+        "cli"
+      ]
+    },
+    "ClipboardMode": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "cut"
+      ]
+    },
+    "ClosedTabRecord": {
+      "type": "object",
+      "properties": {
+        "previousTabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "relativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "previousTabId",
+        "relativePath"
+      ]
+    },
+    "FolderContextAction": {
+      "type": "string",
+      "enum": [
+        "create_file",
+        "create_directory",
+        "paste",
+        "cancel_clipboard"
+      ]
+    },
+    "SelectionContextAction": {
+      "type": "string",
+      "enum": [
+        "open",
+        "copy",
+        "cut",
+        "rename",
+        "delete",
+        "edit_text",
+        "edit_image"
+      ]
+    },
+    "SelectionState": {
+      "type": "object",
+      "properties": {
+        "selectedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "selectedPaths"
+      ]
+    },
+    "SessionClipboard": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mode": {
+          "$ref": "#/$defs/ClipboardMode"
+        }
+      },
+      "required": [
+        "mode",
+        "entries"
+      ]
+    },
+    "SessionContextActions": {
+      "type": "object",
+      "properties": {
+        "folderActions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FolderContextAction"
+          }
+        },
+        "selectionActions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelectionContextAction"
+          }
+        }
+      },
+      "required": [
+        "folderActions",
+        "selectionActions"
+      ]
+    },
+    "SessionId": {
+      "type": "string"
+    },
+    "TabId": {
+      "type": "string"
+    },
+    "TabSnapshot": {
+      "type": "object",
+      "properties": {
+        "breadcrumbs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BreadcrumbSegment"
+          }
+        },
+        "currentPath": {
+          "type": "string"
+        },
+        "selection": {
+          "$ref": "#/$defs/SelectionState"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        }
+      },
+      "required": [
+        "tabId",
+        "currentPath",
+        "breadcrumbs",
+        "selection"
+      ]
+    }
+  }
+}

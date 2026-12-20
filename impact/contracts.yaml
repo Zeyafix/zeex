@@ -8,6 +8,7 @@ commands:
 - create_directory
 - create_file
 - delete_trash_item_permanently
+- drain_session_events
 - empty_trash
 - get_contract_version
 - inspect_image
@@ -32,12 +33,14 @@ commands:
 - revoke_pc_session
 - rotate_image
 - save_text_document
+- session
 - set_clipboard
 - undo_text_document
 - update_pc_access_transport
 - update_text_document
 events:
 - all_pc_sessions_revoked
+- back_handled
 - clipboard_updated
 - command_failed
 - conflict_cancelled
@@ -49,12 +52,15 @@ events:
 - image_inspected
 - image_preview_loaded
 - image_rotated
+- navigate_up_handled
 - pc_access_transport_updated
 - pc_pairing_code_issued
 - pc_qr_pairing_approved
 - pc_qr_pairing_rejected
 - pc_session_revoked
 - pc_sessions_listed
+- session_events
+- session_state
 - tab_closed
 - tab_opened
 - text_document_closed
@@ -69,9 +75,9 @@ events:
 - trash_items_moved
 - trash_listed
 - trash_restored
-schema_sha256: 41617965f65c509b0e857a92fa9fa5f2df01e9c343d883b3c604dbe6ed05df65
-schemas: 46
+schema_sha256: 60157da8033e03ddf77d606bb4bcfbe0caa8238c431ca3508edb74d51702225f
+schemas: 61
 version:
   major: 0
-  minor: 1
+  minor: 2
   patch: 0

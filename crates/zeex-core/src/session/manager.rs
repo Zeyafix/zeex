@@ -1198,7 +1198,11 @@ impl SessionManager {
             closed_tabs: session.closed_tabs.iter().cloned().collect(),
             clipboard: session.clipboard.clone(),
             context_actions,
-            pending_events_count: session.events.len(),
+            pending_events_count: u32::try_from(session.events.len()).map_err(|_| {
+                ZeexError::Internal {
+                    detail: String::from("session event count exceeds u32"),
+                }
+            })?,
         })
     }
 

@@ -8,15 +8,18 @@ mod runtime;
 pub use pc_access::ZeexPcAccessServer;
 pub use runtime::ZeexCoreRuntime;
 pub use zeex_core::{
-    ClipboardMode, ConflictActualState, ConflictOperation, ConflictPolicy, ConflictPrompt,
-    ConflictResolution, ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent,
-    ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
-    ImageRotationReport, JpegRotationMode, LineEndingStyle, MoveReport, OpenedTextDocument,
-    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, PreviewRequest,
-    ReadOnlyTextDocument, RestoreEntryOutcome, RestoreOutcome, RotationDirection, SessionClipboard,
-    SessionId, StorageEntryKind, StorageEntryMetadata, TabId, TextDocumentSaveMode,
-    TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow, TransferEntryOutcome,
-    TransportSecurityMode, TrashItemId, TrashItemMetadata, TrashReason, ZeexError,
+    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
+    ConflictActualState, ConflictOperation, ConflictPolicy, ConflictPrompt, ConflictResolution,
+    ContextAction, ContractVersion, CopyReport, CoreCommand, CoreEvent, ExifOrientation,
+    FolderContextAction, FsChangeEvent, FsChangeKind, ImageChangeEvent, ImageFormat, ImageMetadata,
+    ImagePreview, ImageRotationReport, JpegRotationMode, LineEndingStyle, MoveReport,
+    NavigateUpOutcome, OpenedTextDocument, PcAccessTransportSettings, PcPairingCodeSnapshot,
+    PcSessionInfo, PreviewRequest, ReadOnlyTextDocument, RestoreEntryOutcome, RestoreOutcome,
+    RotationDirection, SelectionContextAction, SelectionState, SessionAction, SessionClipboard,
+    SessionContextActions, SessionEvent, SessionId, SessionSnapshot, StorageEntryKind,
+    StorageEntryMetadata, TabId, TabSnapshot, TextDocumentSaveMode, TextEditorSnapshot,
+    TextRevision, TextSaveReport, TextWindow, TransferEntryOutcome, TransportSecurityMode,
+    TrashItemId, TrashItemMetadata, TrashReason, ZeexError,
 };
 
 uniffi::setup_scaffolding!();

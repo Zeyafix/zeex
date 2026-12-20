@@ -257,6 +257,31 @@ fn uniffi_entrypoints_mirror_core_behavior() -> TestResult {
 }
 
 #[test]
+fn android_session_reports_the_active_tab_and_selection_through_uniffi() -> TestResult {
+    let temp = TempTestDir::create(&default_repo_root(), "android-session")?;
+    fs::write(temp.path().join("draft.txt"), b"draft")?;
+    let runtime = ZeexCoreRuntime::open(temp.path().to_string_lossy().into_owned())?;
+    let CoreEvent::SessionState { snapshot } = runtime.execute(CoreCommand::Session {
+        session_id: SessionId::new("android")?,
+        action: zeex_uniffi::SessionAction::ToggleSelection {
+            path: "draft.txt".into(),
+        },
+    })?
+    else {
+        return Err("missing session state".into());
+    };
+    assert_eq!(snapshot.client_kind, zeex_uniffi::ClientKind::Android);
+    assert!(
+        snapshot
+            .active_tab()
+            .ok_or("no active tab")?
+            .selection
+            .contains("draft.txt")
+    );
+    Ok(())
+}
+
+#[test]
 fn uniffi_core_runtime_executes_conflict_aware_copy_trash_and_restore() -> TestResult {
     let root = default_repo_root();
     let temp = TempTestDir::create(&root, "zeex-uniffi-runtime")?;
@@ -518,6 +543,9 @@ fn generated_kotlin_bindings_reflect_authoritative_core_contracts() -> TestResul
     assert!(core_kt.contains("data class PcSessionInfo"));
     assert!(core_kt.contains("sealed class CoreCommand"));
     assert!(core_kt.contains("sealed class CoreEvent"));
+    assert!(core_kt.contains("sealed class SessionAction"));
+    assert!(core_kt.contains("sealed class SessionEvent"));
+    assert!(core_kt.contains("data class SessionSnapshot"));
     assert!(core_kt.contains("IssuePcPairingCode"));
     assert!(core_kt.contains("ApprovePcQrPairing"));
     assert!(core_kt.contains("RejectPcQrPairing"));

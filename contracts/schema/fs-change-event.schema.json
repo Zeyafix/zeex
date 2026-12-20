@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FsChangeEvent",
+  "type": "object",
+  "properties": {
+    "affectedPaths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "kind": {
+      "$ref": "#/$defs/FsChangeKind"
+    },
+    "originSessionId": {
+      "$ref": "#/$defs/SessionId"
+    },
+    "parentDirectories": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "sequence": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "sequence",
+    "originSessionId",
+    "kind",
+    "affectedPaths",
+    "parentDirectories"
+  ],
+  "$defs": {
+    "FsChangeKind": {
+      "type": "string",
+      "enum": [
+        "created",
+        "modified",
+        "renamed",
+        "copied",
+        "moved",
+        "moved_to_trash",
+        "restored_from_trash"
+      ]
+    },
+    "SessionId": {
+      "type": "string"
+    }
+  }
+}

@@ -16,7 +16,10 @@ use zeex_core::session::{
 use zeex_core::trash::{
     BatchTransferOutcome, ConflictActionInput, RestoreOutcome, TransferEntryOutcome,
 };
-use zeex_core::{ConflictPolicy, ConflictResolution, ContextAction, SessionId, TabId, ZeexError};
+use zeex_core::{
+    ConflictPolicy, ConflictResolution, ContextAction, CoreCommand, CoreEvent, CoreRuntime,
+    SessionAction, SessionId, TabId, ZeexError,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -234,6 +237,243 @@ fn verify_cut_overwrite_and_restore(
         read_storage_file(manager.root(), &restored_relative_path)?,
         b"beta-existing"
     );
+    Ok(())
+}
+
+fn session_command(id: &SessionId, action: SessionAction) -> CoreCommand {
+    CoreCommand::Session {
+        session_id: id.clone(),
+        action,
+    }
+}
+
+fn state_after(
+    runtime: &mut CoreRuntime,
+    id: &SessionId,
+    action: SessionAction,
+) -> Result<SessionSnapshot, Box<dyn Error>> {
+    let CoreEvent::SessionState { snapshot } = runtime.execute(session_command(id, action))? else {
+        return Err("expected session snapshot".into());
+    };
+    assert_eq!(snapshot.session_id, *id);
+    Ok(snapshot)
+}
+
+fn drain(runtime: &mut CoreRuntime, id: &SessionId) -> Result<Vec<SessionEvent>, Box<dyn Error>> {
+    let response = runtime.execute(CoreCommand::DrainSessionEvents {
+        session_id: id.clone(),
+    })?;
+    let encoded = serde_json::to_vec(&response)?;
+    let CoreEvent::SessionEvents { session_id, events } = serde_json::from_slice(&encoded)? else {
+        return Err("expected session events".into());
+    };
+    assert_eq!(session_id, *id);
+    Ok(events)
+}
+
+#[test]
+fn command_navigation_preserves_tab_selection_and_rejects_foreign_tabs_and_paths() -> TestResult {
+    let temp = TempTestDir::create("command-navigation")?;
+    fs::create_dir_all(temp.path().join("docs/nested"))?;
+    fs::write(temp.path().join("docs/nested/a.txt"), b"a")?;
+    let mut rt = CoreRuntime::open(temp.path())?;
+    let id = SessionId::new("cli")?;
+    let other = SessionId::new("pc")?;
+    let foreign = rt.register_pc_session(other.clone())?;
+    let root = state_after(&mut rt, &id, SessionAction::GetSnapshot)?;
+    rt.execute(CoreCommand::OpenTab {
+        session_id: id.clone(),
+        path: "docs/nested".into(),
+    })?;
+    let selected = state_after(
+        &mut rt,
+        &id,
+        SessionAction::ToggleSelection {
+            path: "docs/nested/a.txt".into(),
+        },
+    )?;
+    assert_eq!(
+        selected
+            .active_tab()
+            .ok_or("missing tab")?
+            .breadcrumbs
+            .len(),
+        3
+    );
+    assert_single_selection_actions(
+        &selected.context_actions.selection_actions,
+        Some(SelectionContextAction::EditText),
+    );
+    for invalid in [
+        SessionAction::SwitchTab {
+            tab_id: foreign.active_tab_id.clone(),
+        },
+        SessionAction::NavigateTo {
+            path: "../escape".into(),
+        },
+        SessionAction::NavigateToBreadcrumb { index: 3 },
+        SessionAction::SelectMany {
+            paths: vec!["docs/nested/a.txt".into(), "docs".into()],
+        },
+    ] {
+        assert!(rt.execute(session_command(&id, invalid)).is_err());
+        assert_eq!(
+            state_after(&mut rt, &id, SessionAction::GetSnapshot)?,
+            selected
+        );
+    }
+    assert_eq!(
+        state_after(&mut rt, &id, SessionAction::SwitchPreviousTab)?.active_tab_id,
+        root.active_tab_id
+    );
+    assert_eq!(
+        state_after(&mut rt, &id, SessionAction::SwitchNextTab)?,
+        selected
+    );
+    let mut switch = |tab_id| state_after(&mut rt, &id, SessionAction::SwitchTab { tab_id });
+    assert_snapshot_active_state(&switch(root.active_tab_id)?, 2, "", &[], None);
+    assert_eq!(switch(selected.active_tab_id.clone())?, selected);
+    let docs = state_after(
+        &mut rt,
+        &id,
+        SessionAction::NavigateToBreadcrumb { index: 1 },
+    )?;
+    assert_snapshot_active_state(&docs, 2, "docs", &[], None);
+    for expected in [
+        NavigateUpOutcome::Navigated {
+            path: String::new(),
+        },
+        NavigateUpOutcome::AtRoot,
+    ] {
+        let CoreEvent::NavigateUpHandled { outcome, snapshot } =
+            rt.execute(session_command(&id, SessionAction::NavigateUp))?
+        else {
+            return Err("missing navigation outcome".into());
+        };
+        assert_eq!(outcome, expected);
+        assert_snapshot_active_state(&snapshot, 2, "", &[], None);
+    }
+    assert_eq!(
+        state_after(&mut rt, &other, SessionAction::GetSnapshot)?,
+        foreign
+    );
+    Ok(())
+}
+
+#[test]
+fn selection_commands_recompute_actions_without_sharing_clipboard_or_selection() -> TestResult {
+    let temp = TempTestDir::create("command-selection")?;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(temp.path().join(name), b"draft")?;
+    }
+    let mut rt = CoreRuntime::open(temp.path())?;
+    let id = SessionId::new("cli")?;
+    let pc = SessionId::new("pc")?;
+    let initial = rt.register_pc_session(pc.clone())?;
+    let all = state_after(&mut rt, &id, SessionAction::SelectAll)?;
+    assert_snapshot_active_state(&all, 1, "", &["a.txt", "b.txt", "c.txt"], None);
+    let many = state_after(
+        &mut rt,
+        &id,
+        SessionAction::SelectMany {
+            paths: vec!["c.txt".into(), "b.txt".into(), "c.txt".into()],
+        },
+    )?;
+    assert_snapshot_active_state(&many, 1, "", &["b.txt", "c.txt"], None);
+    assert!(
+        !many
+            .context_actions
+            .selection_actions
+            .contains(&SelectionContextAction::Rename)
+    );
+    let single = state_after(
+        &mut rt,
+        &id,
+        SessionAction::ToggleSelection {
+            path: "c.txt".into(),
+        },
+    )?;
+    assert_single_selection_actions(
+        &single.context_actions.selection_actions,
+        Some(SelectionContextAction::EditText),
+    );
+    let copied = state_after(&mut rt, &id, SessionAction::CopySelected)?;
+    assert!(
+        copied
+            .context_actions
+            .folder_actions
+            .contains(&FolderContextAction::CancelClipboard)
+    );
+    let cleared = state_after(&mut rt, &id, SessionAction::ClearSelection)?;
+    assert_snapshot_active_state(&cleared, 1, "", &[], Some(ClipboardMode::Copy));
+    assert_eq!(
+        state_after(&mut rt, &pc, SessionAction::GetSnapshot)?,
+        initial
+    );
+    rt.execute(CoreCommand::ClearClipboard {
+        session_id: id.clone(),
+    })?;
+    let reset = state_after(&mut rt, &id, SessionAction::GetSnapshot)?;
+    assert!(
+        !reset
+            .context_actions
+            .folder_actions
+            .contains(&FolderContextAction::CancelClipboard)
+    );
+    Ok(())
+}
+
+#[test]
+fn session_events_share_changed_folders_but_only_heal_the_affected_clients_tab() -> TestResult {
+    let temp = TempTestDir::create("command-events")?;
+    fs::create_dir_all(temp.path().join("docs/old"))?;
+    let mut rt = CoreRuntime::open(temp.path())?;
+    let id = SessionId::new("actor")?;
+    let pc = SessionId::new("observer")?;
+    let tab = rt.register_pc_session(pc.clone())?.active_tab_id;
+    for (path, command, kind, healed, parent) in [
+        (
+            "docs/old",
+            CoreCommand::RenameEntry {
+                session_id: id.clone(),
+                from_path: "docs/old".into(),
+                to_path: "docs/new".into(),
+            },
+            FsChangeKind::Renamed,
+            "docs",
+            "docs",
+        ),
+        (
+            "docs/new",
+            CoreCommand::MoveToTrash {
+                session_id: id.clone(),
+                paths: vec!["docs".into()],
+            },
+            FsChangeKind::MovedToTrash,
+            "",
+            "",
+        ),
+    ] {
+        state_after(
+            &mut rt,
+            &pc,
+            SessionAction::NavigateTo { path: path.into() },
+        )?;
+        rt.execute(command)?;
+        let snapshot = state_after(&mut rt, &pc, SessionAction::GetSnapshot)?;
+        assert_snapshot_active_state(&snapshot, 1, healed, &[], None);
+        assert_eq!(snapshot.pending_events_count, 2);
+        let changes = drain(&mut rt, &pc)?;
+        assert_fs_and_heal_events(&changes, kind, &tab, path, healed);
+        assert_eq!(drain(&mut rt, &pc)?, Vec::<SessionEvent>::new());
+        let actor_events = drain(&mut rt, &id)?;
+        assert_eq!(actor_events.len(), 1);
+        assert_eq!(changes.first(), actor_events.first());
+        assert!(
+            matches!(actor_events.first(), Some(SessionEvent::FsChanged(change))
+            if change.origin_session_id == id && change.parent_directories == [parent])
+        );
+    }
     Ok(())
 }
 
@@ -827,7 +1067,10 @@ fn closed_tab_stack_and_event_queue_enforce_fixed_memory_bounds() -> TestResult 
     }
 
     let consumer_snap = manager.session_snapshot(&idle_consumer_id)?;
-    assert_eq!(consumer_snap.pending_events_count, MAX_QUEUED_EVENTS);
+    assert_eq!(
+        consumer_snap.pending_events_count,
+        u32::try_from(MAX_QUEUED_EVENTS)?
+    );
 
     let drained = manager.drain_events(&idle_consumer_id)?;
     assert_eq!(drained.len(), MAX_QUEUED_EVENTS);

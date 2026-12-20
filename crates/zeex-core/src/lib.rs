@@ -15,7 +15,8 @@ pub mod trash;
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
     CoreCommand, CoreEvent, PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo,
-    SessionId, StorageEntryKind, TabId, TransportSecurityMode, ZeexError, execute_seed_command,
+    SessionAction, SessionId, StorageEntryKind, TabId, TransportSecurityMode, ZeexError,
+    execute_seed_command,
 };
 pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,

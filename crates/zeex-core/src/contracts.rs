@@ -8,7 +8,10 @@ use crate::fs::StorageEntryMetadata;
 use crate::image::{
     ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
 };
-use crate::session::{ClipboardMode, SessionClipboard};
+use crate::session::{
+    BackActionOutcome, ClipboardMode, NavigateUpOutcome, SessionClipboard, SessionEvent,
+    SessionSnapshot,
+};
 use crate::text::{
     ConflictActualState, OpenedTextDocument, TextDocumentSaveMode, TextEditorSnapshot,
     TextRevision, TextSaveReport, TextWindow,
@@ -20,7 +23,7 @@ use crate::trash::{
 
 pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 0,
-    minor: 1,
+    minor: 2,
     patch: 0,
 };
 
@@ -312,6 +315,41 @@ pub enum ZeexError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionAction {
+    GetSnapshot,
+    SwitchTab {
+        #[serde(rename = "tabId")]
+        tab_id: TabId,
+    },
+    SwitchNextTab,
+    SwitchPreviousTab,
+    ReopenLastClosedTab,
+    NavigateTo {
+        path: String,
+    },
+    NavigateToBreadcrumb {
+        index: u32,
+    },
+    NavigateUp,
+    Back,
+    ToggleSelection {
+        path: String,
+    },
+    SelectOnly {
+        path: String,
+    },
+    SelectMany {
+        paths: Vec<String>,
+    },
+    SelectAll,
+    ClearSelection,
+    CopySelected,
+    CutSelected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
     GetContractVersion,
 
@@ -543,6 +581,17 @@ pub enum CoreCommand {
     RevokeAllPcSessions {
         session_id: SessionId,
     },
+
+    #[serde(rename_all = "camelCase")]
+    Session {
+        session_id: SessionId,
+        action: SessionAction,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    DrainSessionEvents {
+        session_id: SessionId,
+    },
 }
 
 impl CoreCommand {
@@ -550,7 +599,9 @@ impl CoreCommand {
     pub const fn session_id(&self) -> Option<&SessionId> {
         match self {
             Self::GetContractVersion => None,
-            Self::OpenTab { session_id, .. }
+            Self::Session { session_id, .. }
+            | Self::DrainSessionEvents { session_id }
+            | Self::OpenTab { session_id, .. }
             | Self::CloseTab { session_id, .. }
             | Self::ListDirectory { session_id, .. }
             | Self::CreateFile { session_id, .. }
@@ -640,7 +691,9 @@ pub struct PcSessionInfo {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
     #[serde(rename_all = "camelCase")]
-    ContractVersionReported { version: ContractVersion },
+    ContractVersionReported {
+        version: ContractVersion,
+    },
 
     #[serde(rename_all = "camelCase")]
     TabOpened {
@@ -851,6 +904,26 @@ pub enum CoreEvent {
         session_id: SessionId,
         revoked_session_ids: Vec<SessionId>,
     },
+
+    SessionState {
+        snapshot: SessionSnapshot,
+    },
+
+    BackHandled {
+        snapshot: SessionSnapshot,
+        outcome: BackActionOutcome,
+    },
+
+    NavigateUpHandled {
+        snapshot: SessionSnapshot,
+        outcome: NavigateUpOutcome,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    SessionEvents {
+        session_id: SessionId,
+        events: Vec<SessionEvent>,
+    },
 }
 
 fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
@@ -916,7 +989,9 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
                 settings: PcAccessTransportSettings::secure_default(),
             })
         }
-        CoreCommand::CreateFile { .. }
+        CoreCommand::Session { .. }
+        | CoreCommand::DrainSessionEvents { .. }
+        | CoreCommand::CreateFile { .. }
         | CoreCommand::CreateDirectory { .. }
         | CoreCommand::RenameEntry { .. }
         | CoreCommand::SetClipboard { .. }

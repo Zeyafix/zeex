@@ -126,6 +126,53 @@ fn schema_json_returns_manifest_and_named_schema() -> TestResult {
 }
 
 #[test]
+fn session_dispatch_keeps_selection_and_tabs_across_cli_processes() -> TestResult {
+    let temp = TempTestDir::create("session-dispatch")?;
+    let root = temp.path().to_string_lossy();
+    fs::create_dir(temp.path().join("notes"))?;
+    fs::write(temp.path().join("notes/draft.txt"), b"draft")?;
+    let dispatch = |command: &str| {
+        run_cli_json_ok(&[
+            "--json",
+            "dispatch",
+            "--root",
+            &root,
+            "--command-json",
+            command,
+        ])
+    };
+    let opened = dispatch(r#"{"type":"open_tab","sessionId":"agent","path":"notes"}"#)?;
+    let tab = data_str(&opened, "tabId").ok_or("missing tab")?;
+    dispatch(
+        r#"{"type":"session","sessionId":"agent","action":{"type":"select_only","path":"notes/draft.txt"}}"#,
+    )?;
+    let resumed =
+        dispatch(r#"{"type":"session","sessionId":"agent","action":{"type":"get_snapshot"}}"#)?;
+    assert_eq!(
+        resumed
+            .pointer("/data/snapshot/activeTabId")
+            .and_then(Value::as_str),
+        Some(tab)
+    );
+    assert_eq!(
+        resumed
+            .pointer("/data/snapshot/clientKind")
+            .and_then(Value::as_str),
+        Some("cli")
+    );
+    assert_eq!(
+        resumed.pointer("/data/snapshot/tabs/1/selection/selectedPaths"),
+        Some(&serde_json::json!(["notes/draft.txt"]))
+    );
+    let back = dispatch(r#"{"type":"session","sessionId":"agent","action":{"type":"back"}}"#)?;
+    assert_eq!(
+        back.pointer("/data/outcome/status").and_then(Value::as_str),
+        Some("selection_cleared")
+    );
+    Ok(())
+}
+
+#[test]
 fn dispatch_json_handles_valid_and_invalid_commands() -> TestResult {
     let command = CoreCommand::OpenTab {
         session_id: SessionId::new("cli-agent")?,

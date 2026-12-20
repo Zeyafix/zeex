@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FolderContextAction",
+  "type": "string",
+  "enum": [
+    "create_file",
+    "create_directory",
+    "paste",
+    "cancel_clipboard"
+  ]
+}

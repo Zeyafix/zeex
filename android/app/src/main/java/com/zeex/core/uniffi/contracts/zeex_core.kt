@@ -909,6 +909,64 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
     }
 }
 
+data class BreadcrumbSegment (
+    var `name`: kotlin.String
+    ,
+    var `relativePath`: kotlin.String
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeBreadcrumbSegment: FfiConverterRustBuffer<BreadcrumbSegment> {
+    override fun read(buf: ByteBuffer): BreadcrumbSegment {
+        return BreadcrumbSegment(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: BreadcrumbSegment) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`relativePath`)
+    )
+
+    override fun write(value: BreadcrumbSegment, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`relativePath`, buf)
+    }
+}
+
+data class ClosedTabRecord (
+    var `previousTabId`: TabId
+    ,
+    var `relativePath`: kotlin.String
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeClosedTabRecord: FfiConverterRustBuffer<ClosedTabRecord> {
+    override fun read(buf: ByteBuffer): ClosedTabRecord {
+        return ClosedTabRecord(
+            FfiConverterTypeTabId.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ClosedTabRecord) = (
+            FfiConverterTypeTabId.allocationSize(value.`previousTabId`) +
+            FfiConverterString.allocationSize(value.`relativePath`)
+    )
+
+    override fun write(value: ClosedTabRecord, buf: ByteBuffer) {
+            FfiConverterTypeTabId.write(value.`previousTabId`, buf)
+            FfiConverterString.write(value.`relativePath`, buf)
+    }
+}
+
 data class ConflictPrompt (
     var `operation`: ConflictOperation
     ,
@@ -1067,6 +1125,50 @@ public object FfiConverterTypeCopyReport: FfiConverterRustBuffer<CopyReport> {
             FfiConverterULong.write(value.`filesCopied`, buf)
             FfiConverterULong.write(value.`directoriesCreated`, buf)
             FfiConverterULong.write(value.`bytesCopied`, buf)
+    }
+}
+
+data class FsChangeEvent (
+    var `sequence`: kotlin.ULong
+    ,
+    var `originSessionId`: SessionId
+    ,
+    var `kind`: FsChangeKind
+    ,
+    var `affectedPaths`: List<kotlin.String>
+    ,
+    var `parentDirectories`: List<kotlin.String>
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeFsChangeEvent: FfiConverterRustBuffer<FsChangeEvent> {
+    override fun read(buf: ByteBuffer): FsChangeEvent {
+        return FsChangeEvent(
+            FfiConverterULong.read(buf),
+            FfiConverterTypeSessionId.read(buf),
+            FfiConverterTypeFsChangeKind.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FsChangeEvent) = (
+            FfiConverterULong.allocationSize(value.`sequence`) +
+            FfiConverterTypeSessionId.allocationSize(value.`originSessionId`) +
+            FfiConverterTypeFsChangeKind.allocationSize(value.`kind`) +
+            FfiConverterSequenceString.allocationSize(value.`affectedPaths`) +
+            FfiConverterSequenceString.allocationSize(value.`parentDirectories`)
+    )
+
+    override fun write(value: FsChangeEvent, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`sequence`, buf)
+            FfiConverterTypeSessionId.write(value.`originSessionId`, buf)
+            FfiConverterTypeFsChangeKind.write(value.`kind`, buf)
+            FfiConverterSequenceString.write(value.`affectedPaths`, buf)
+            FfiConverterSequenceString.write(value.`parentDirectories`, buf)
     }
 }
 
@@ -1575,6 +1677,30 @@ public object FfiConverterTypeReadOnlyTextDocument: FfiConverterRustBuffer<ReadO
     }
 }
 
+data class SelectionState (
+    var `selectedPaths`: List<kotlin.String>
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeSelectionState: FfiConverterRustBuffer<SelectionState> {
+    override fun read(buf: ByteBuffer): SelectionState {
+        return SelectionState(
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SelectionState) = (
+            FfiConverterSequenceString.allocationSize(value.`selectedPaths`)
+    )
+
+    override fun write(value: SelectionState, buf: ByteBuffer) {
+            FfiConverterSequenceString.write(value.`selectedPaths`, buf)
+    }
+}
+
 data class SessionClipboard (
     var `mode`: ClipboardMode
     ,
@@ -1601,6 +1727,94 @@ public object FfiConverterTypeSessionClipboard: FfiConverterRustBuffer<SessionCl
     override fun write(value: SessionClipboard, buf: ByteBuffer) {
             FfiConverterTypeClipboardMode.write(value.`mode`, buf)
             FfiConverterSequenceString.write(value.`entries`, buf)
+    }
+}
+
+data class SessionContextActions (
+    var `folderActions`: List<FolderContextAction>
+    ,
+    var `selectionActions`: List<SelectionContextAction>
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeSessionContextActions: FfiConverterRustBuffer<SessionContextActions> {
+    override fun read(buf: ByteBuffer): SessionContextActions {
+        return SessionContextActions(
+            FfiConverterSequenceTypeFolderContextAction.read(buf),
+            FfiConverterSequenceTypeSelectionContextAction.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SessionContextActions) = (
+            FfiConverterSequenceTypeFolderContextAction.allocationSize(value.`folderActions`) +
+            FfiConverterSequenceTypeSelectionContextAction.allocationSize(value.`selectionActions`)
+    )
+
+    override fun write(value: SessionContextActions, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFolderContextAction.write(value.`folderActions`, buf)
+            FfiConverterSequenceTypeSelectionContextAction.write(value.`selectionActions`, buf)
+    }
+}
+
+data class SessionSnapshot (
+    var `sessionId`: SessionId
+    ,
+    var `clientKind`: ClientKind
+    ,
+    var `activeTabId`: TabId
+    ,
+    var `tabs`: List<TabSnapshot>
+    ,
+    var `closedTabs`: List<ClosedTabRecord>
+    ,
+    var `clipboard`: SessionClipboard?
+    ,
+    var `contextActions`: SessionContextActions
+    ,
+    var `pendingEventsCount`: kotlin.UInt
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeSessionSnapshot: FfiConverterRustBuffer<SessionSnapshot> {
+    override fun read(buf: ByteBuffer): SessionSnapshot {
+        return SessionSnapshot(
+            FfiConverterTypeSessionId.read(buf),
+            FfiConverterTypeClientKind.read(buf),
+            FfiConverterTypeTabId.read(buf),
+            FfiConverterSequenceTypeTabSnapshot.read(buf),
+            FfiConverterSequenceTypeClosedTabRecord.read(buf),
+            FfiConverterOptionalTypeSessionClipboard.read(buf),
+            FfiConverterTypeSessionContextActions.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SessionSnapshot) = (
+            FfiConverterTypeSessionId.allocationSize(value.`sessionId`) +
+            FfiConverterTypeClientKind.allocationSize(value.`clientKind`) +
+            FfiConverterTypeTabId.allocationSize(value.`activeTabId`) +
+            FfiConverterSequenceTypeTabSnapshot.allocationSize(value.`tabs`) +
+            FfiConverterSequenceTypeClosedTabRecord.allocationSize(value.`closedTabs`) +
+            FfiConverterOptionalTypeSessionClipboard.allocationSize(value.`clipboard`) +
+            FfiConverterTypeSessionContextActions.allocationSize(value.`contextActions`) +
+            FfiConverterUInt.allocationSize(value.`pendingEventsCount`)
+    )
+
+    override fun write(value: SessionSnapshot, buf: ByteBuffer) {
+            FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+            FfiConverterTypeClientKind.write(value.`clientKind`, buf)
+            FfiConverterTypeTabId.write(value.`activeTabId`, buf)
+            FfiConverterSequenceTypeTabSnapshot.write(value.`tabs`, buf)
+            FfiConverterSequenceTypeClosedTabRecord.write(value.`closedTabs`, buf)
+            FfiConverterOptionalTypeSessionClipboard.write(value.`clipboard`, buf)
+            FfiConverterTypeSessionContextActions.write(value.`contextActions`, buf)
+            FfiConverterUInt.write(value.`pendingEventsCount`, buf)
     }
 }
 
@@ -1650,6 +1864,45 @@ public object FfiConverterTypeStorageEntryMetadata: FfiConverterRustBuffer<Stora
             FfiConverterULong.write(value.`sizeBytes`, buf)
             FfiConverterOptionalULong.write(value.`modifiedUnixSecs`, buf)
             FfiConverterBoolean.write(value.`readonly`, buf)
+    }
+}
+
+data class TabSnapshot (
+    var `tabId`: TabId
+    ,
+    var `currentPath`: kotlin.String
+    ,
+    var `breadcrumbs`: List<BreadcrumbSegment>
+    ,
+    var `selection`: SelectionState
+
+){
+
+    companion object
+}
+
+public object FfiConverterTypeTabSnapshot: FfiConverterRustBuffer<TabSnapshot> {
+    override fun read(buf: ByteBuffer): TabSnapshot {
+        return TabSnapshot(
+            FfiConverterTypeTabId.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeBreadcrumbSegment.read(buf),
+            FfiConverterTypeSelectionState.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TabSnapshot) = (
+            FfiConverterTypeTabId.allocationSize(value.`tabId`) +
+            FfiConverterString.allocationSize(value.`currentPath`) +
+            FfiConverterSequenceTypeBreadcrumbSegment.allocationSize(value.`breadcrumbs`) +
+            FfiConverterTypeSelectionState.allocationSize(value.`selection`)
+    )
+
+    override fun write(value: TabSnapshot, buf: ByteBuffer) {
+            FfiConverterTypeTabId.write(value.`tabId`, buf)
+            FfiConverterString.write(value.`currentPath`, buf)
+            FfiConverterSequenceTypeBreadcrumbSegment.write(value.`breadcrumbs`, buf)
+            FfiConverterTypeSelectionState.write(value.`selection`, buf)
     }
 }
 
@@ -1920,6 +2173,99 @@ public object FfiConverterTypeTrashItemMetadata: FfiConverterRustBuffer<TrashIte
             FfiConverterULong.write(value.`sizeBytes`, buf)
             FfiConverterULong.write(value.`deletedUnixSecs`, buf)
             FfiConverterTypeTrashReason.write(value.`reason`, buf)
+    }
+}
+
+sealed class BackActionOutcome {
+
+    object SelectionCleared : BackActionOutcome()
+
+    data class NavigatedUp(
+        val `path`: kotlin.String) : BackActionOutcome()
+
+    {
+
+        companion object
+    }
+
+    object AtRoot : BackActionOutcome()
+
+    companion object
+}
+
+public object FfiConverterTypeBackActionOutcome : FfiConverterRustBuffer<BackActionOutcome>{
+    override fun read(buf: ByteBuffer): BackActionOutcome {
+        return when(buf.getInt()) {
+            1 -> BackActionOutcome.SelectionCleared
+            2 -> BackActionOutcome.NavigatedUp(
+                FfiConverterString.read(buf),
+                )
+            3 -> BackActionOutcome.AtRoot
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: BackActionOutcome): ULong = when(value) {
+        is BackActionOutcome.SelectionCleared -> {
+
+            (
+                4UL
+            )
+        }
+        is BackActionOutcome.NavigatedUp -> {
+
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is BackActionOutcome.AtRoot -> {
+
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: BackActionOutcome, buf: ByteBuffer) {
+        when(value) {
+            is BackActionOutcome.SelectionCleared -> {
+                buf.putInt(1)
+                Unit
+            }
+            is BackActionOutcome.NavigatedUp -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is BackActionOutcome.AtRoot -> {
+                buf.putInt(3)
+                Unit
+            }
+        }.let {  }
+    }
+}
+
+enum class ClientKind {
+
+    ANDROID,
+    PC_NATIVE,
+    CLI;
+
+    companion object
+}
+
+public object FfiConverterTypeClientKind: FfiConverterRustBuffer<ClientKind> {
+    override fun read(buf: ByteBuffer) = try {
+        ClientKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: ClientKind) = 4UL
+
+    override fun write(value: ClientKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -2452,6 +2798,23 @@ sealed class CoreCommand {
         companion object
     }
 
+    data class Session(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `action`: com.zeex.core.uniffi.contracts.SessionAction) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
+    data class DrainSessionEvents(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId) : CoreCommand()
+
+    {
+
+        companion object
+    }
+
     companion object
 }
 
@@ -2614,6 +2977,13 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 FfiConverterTypeSessionId.read(buf),
                 )
             37 -> CoreCommand.RevokeAllPcSessions(
+                FfiConverterTypeSessionId.read(buf),
+                )
+            38 -> CoreCommand.Session(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterTypeSessionAction.read(buf),
+                )
+            39 -> CoreCommand.DrainSessionEvents(
                 FfiConverterTypeSessionId.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -2928,6 +3298,21 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
                 + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
             )
         }
+        is CoreCommand.Session -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterTypeSessionAction.allocationSize(value.`action`)
+            )
+        }
+        is CoreCommand.DrainSessionEvents -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+            )
+        }
     }
 
     override fun write(value: CoreCommand, buf: ByteBuffer) {
@@ -3162,6 +3547,17 @@ public object FfiConverterTypeCoreCommand : FfiConverterRustBuffer<CoreCommand>{
             }
             is CoreCommand.RevokeAllPcSessions -> {
                 buf.putInt(37)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                Unit
+            }
+            is CoreCommand.Session -> {
+                buf.putInt(38)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterTypeSessionAction.write(value.`action`, buf)
+                Unit
+            }
+            is CoreCommand.DrainSessionEvents -> {
+                buf.putInt(39)
                 FfiConverterTypeSessionId.write(value.`sessionId`, buf)
                 Unit
             }
@@ -3482,6 +3878,41 @@ sealed class CoreEvent {
         companion object
     }
 
+    data class SessionState(
+        val `snapshot`: com.zeex.core.uniffi.contracts.SessionSnapshot) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class BackHandled(
+        val `snapshot`: com.zeex.core.uniffi.contracts.SessionSnapshot,
+        val `outcome`: com.zeex.core.uniffi.contracts.BackActionOutcome) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class NavigateUpHandled(
+        val `snapshot`: com.zeex.core.uniffi.contracts.SessionSnapshot,
+        val `outcome`: com.zeex.core.uniffi.contracts.NavigateUpOutcome) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
+    data class SessionEvents(
+        val `sessionId`: com.zeex.core.uniffi.contracts.SessionId,
+        val `events`: List<com.zeex.core.uniffi.contracts.SessionEvent>) : CoreEvent()
+
+    {
+
+        companion object
+    }
+
     companion object
 }
 
@@ -3638,6 +4069,21 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
             32 -> CoreEvent.AllPcSessionsRevoked(
                 FfiConverterTypeSessionId.read(buf),
                 FfiConverterSequenceTypeSessionId.read(buf),
+                )
+            33 -> CoreEvent.SessionState(
+                FfiConverterTypeSessionSnapshot.read(buf),
+                )
+            34 -> CoreEvent.BackHandled(
+                FfiConverterTypeSessionSnapshot.read(buf),
+                FfiConverterTypeBackActionOutcome.read(buf),
+                )
+            35 -> CoreEvent.NavigateUpHandled(
+                FfiConverterTypeSessionSnapshot.read(buf),
+                FfiConverterTypeNavigateUpOutcome.read(buf),
+                )
+            36 -> CoreEvent.SessionEvents(
+                FfiConverterTypeSessionId.read(buf),
+                FfiConverterSequenceTypeSessionEvent.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -3923,6 +4369,37 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterSequenceTypeSessionId.allocationSize(value.`revokedSessionIds`)
             )
         }
+        is CoreEvent.SessionState -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionSnapshot.allocationSize(value.`snapshot`)
+            )
+        }
+        is CoreEvent.BackHandled -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionSnapshot.allocationSize(value.`snapshot`)
+                + FfiConverterTypeBackActionOutcome.allocationSize(value.`outcome`)
+            )
+        }
+        is CoreEvent.NavigateUpHandled -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionSnapshot.allocationSize(value.`snapshot`)
+                + FfiConverterTypeNavigateUpOutcome.allocationSize(value.`outcome`)
+            )
+        }
+        is CoreEvent.SessionEvents -> {
+
+            (
+                4UL
+                + FfiConverterTypeSessionId.allocationSize(value.`sessionId`)
+                + FfiConverterSequenceTypeSessionEvent.allocationSize(value.`events`)
+            )
+        }
     }
 
     override fun write(value: CoreEvent, buf: ByteBuffer) {
@@ -4142,6 +4619,29 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterSequenceTypeSessionId.write(value.`revokedSessionIds`, buf)
                 Unit
             }
+            is CoreEvent.SessionState -> {
+                buf.putInt(33)
+                FfiConverterTypeSessionSnapshot.write(value.`snapshot`, buf)
+                Unit
+            }
+            is CoreEvent.BackHandled -> {
+                buf.putInt(34)
+                FfiConverterTypeSessionSnapshot.write(value.`snapshot`, buf)
+                FfiConverterTypeBackActionOutcome.write(value.`outcome`, buf)
+                Unit
+            }
+            is CoreEvent.NavigateUpHandled -> {
+                buf.putInt(35)
+                FfiConverterTypeSessionSnapshot.write(value.`snapshot`, buf)
+                FfiConverterTypeNavigateUpOutcome.write(value.`outcome`, buf)
+                Unit
+            }
+            is CoreEvent.SessionEvents -> {
+                buf.putInt(36)
+                FfiConverterTypeSessionId.write(value.`sessionId`, buf)
+                FfiConverterSequenceTypeSessionEvent.write(value.`events`, buf)
+                Unit
+            }
         }.let {  }
     }
 }
@@ -4170,6 +4670,57 @@ public object FfiConverterTypeExifOrientation: FfiConverterRustBuffer<ExifOrient
     override fun allocationSize(value: ExifOrientation) = 4UL
 
     override fun write(value: ExifOrientation, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class FolderContextAction {
+
+    CREATE_FILE,
+    CREATE_DIRECTORY,
+    PASTE,
+    CANCEL_CLIPBOARD;
+
+    companion object
+}
+
+public object FfiConverterTypeFolderContextAction: FfiConverterRustBuffer<FolderContextAction> {
+    override fun read(buf: ByteBuffer) = try {
+        FolderContextAction.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FolderContextAction) = 4UL
+
+    override fun write(value: FolderContextAction, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class FsChangeKind {
+
+    CREATED,
+    MODIFIED,
+    RENAMED,
+    COPIED,
+    MOVED,
+    MOVED_TO_TRASH,
+    RESTORED_FROM_TRASH;
+
+    companion object
+}
+
+public object FfiConverterTypeFsChangeKind: FfiConverterRustBuffer<FsChangeKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FsChangeKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FsChangeKind) = 4UL
+
+    override fun write(value: FsChangeKind, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -4238,6 +4789,63 @@ public object FfiConverterTypeLineEndingStyle: FfiConverterRustBuffer<LineEnding
 
     override fun write(value: LineEndingStyle, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+sealed class NavigateUpOutcome {
+
+    data class Navigated(
+        val `path`: kotlin.String) : NavigateUpOutcome()
+
+    {
+
+        companion object
+    }
+
+    object AtRoot : NavigateUpOutcome()
+
+    companion object
+}
+
+public object FfiConverterTypeNavigateUpOutcome : FfiConverterRustBuffer<NavigateUpOutcome>{
+    override fun read(buf: ByteBuffer): NavigateUpOutcome {
+        return when(buf.getInt()) {
+            1 -> NavigateUpOutcome.Navigated(
+                FfiConverterString.read(buf),
+                )
+            2 -> NavigateUpOutcome.AtRoot
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: NavigateUpOutcome): ULong = when(value) {
+        is NavigateUpOutcome.Navigated -> {
+
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is NavigateUpOutcome.AtRoot -> {
+
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: NavigateUpOutcome, buf: ByteBuffer) {
+        when(value) {
+            is NavigateUpOutcome.Navigated -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is NavigateUpOutcome.AtRoot -> {
+                buf.putInt(2)
+                Unit
+            }
+        }.let {  }
     }
 }
 
@@ -4524,6 +5132,397 @@ public object FfiConverterTypeRotationDirection: FfiConverterRustBuffer<Rotation
 
     override fun write(value: RotationDirection, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+enum class SelectionContextAction {
+
+    OPEN,
+    COPY,
+    CUT,
+    RENAME,
+    DELETE,
+    EDIT_TEXT,
+    EDIT_IMAGE;
+
+    companion object
+}
+
+public object FfiConverterTypeSelectionContextAction: FfiConverterRustBuffer<SelectionContextAction> {
+    override fun read(buf: ByteBuffer) = try {
+        SelectionContextAction.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: SelectionContextAction) = 4UL
+
+    override fun write(value: SelectionContextAction, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+sealed class SessionAction {
+
+    object GetSnapshot : SessionAction()
+
+    data class SwitchTab(
+        val `tabId`: com.zeex.core.uniffi.contracts.TabId) : SessionAction()
+
+    {
+
+        companion object
+    }
+
+    object SwitchNextTab : SessionAction()
+
+    object SwitchPreviousTab : SessionAction()
+
+    object ReopenLastClosedTab : SessionAction()
+
+    data class NavigateTo(
+        val `path`: kotlin.String) : SessionAction()
+
+    {
+
+        companion object
+    }
+
+    data class NavigateToBreadcrumb(
+        val `index`: kotlin.UInt) : SessionAction()
+
+    {
+
+        companion object
+    }
+
+    object NavigateUp : SessionAction()
+
+    object Back : SessionAction()
+
+    data class ToggleSelection(
+        val `path`: kotlin.String) : SessionAction()
+
+    {
+
+        companion object
+    }
+
+    data class SelectOnly(
+        val `path`: kotlin.String) : SessionAction()
+
+    {
+
+        companion object
+    }
+
+    data class SelectMany(
+        val `paths`: List<kotlin.String>) : SessionAction()
+
+    {
+
+        companion object
+    }
+
+    object SelectAll : SessionAction()
+
+    object ClearSelection : SessionAction()
+
+    object CopySelected : SessionAction()
+
+    object CutSelected : SessionAction()
+
+    companion object
+}
+
+public object FfiConverterTypeSessionAction : FfiConverterRustBuffer<SessionAction>{
+    override fun read(buf: ByteBuffer): SessionAction {
+        return when(buf.getInt()) {
+            1 -> SessionAction.GetSnapshot
+            2 -> SessionAction.SwitchTab(
+                FfiConverterTypeTabId.read(buf),
+                )
+            3 -> SessionAction.SwitchNextTab
+            4 -> SessionAction.SwitchPreviousTab
+            5 -> SessionAction.ReopenLastClosedTab
+            6 -> SessionAction.NavigateTo(
+                FfiConverterString.read(buf),
+                )
+            7 -> SessionAction.NavigateToBreadcrumb(
+                FfiConverterUInt.read(buf),
+                )
+            8 -> SessionAction.NavigateUp
+            9 -> SessionAction.Back
+            10 -> SessionAction.ToggleSelection(
+                FfiConverterString.read(buf),
+                )
+            11 -> SessionAction.SelectOnly(
+                FfiConverterString.read(buf),
+                )
+            12 -> SessionAction.SelectMany(
+                FfiConverterSequenceString.read(buf),
+                )
+            13 -> SessionAction.SelectAll
+            14 -> SessionAction.ClearSelection
+            15 -> SessionAction.CopySelected
+            16 -> SessionAction.CutSelected
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: SessionAction): ULong = when(value) {
+        is SessionAction.GetSnapshot -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.SwitchTab -> {
+
+            (
+                4UL
+                + FfiConverterTypeTabId.allocationSize(value.`tabId`)
+            )
+        }
+        is SessionAction.SwitchNextTab -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.SwitchPreviousTab -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.ReopenLastClosedTab -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.NavigateTo -> {
+
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is SessionAction.NavigateToBreadcrumb -> {
+
+            (
+                4UL
+                + FfiConverterUInt.allocationSize(value.`index`)
+            )
+        }
+        is SessionAction.NavigateUp -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.Back -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.ToggleSelection -> {
+
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is SessionAction.SelectOnly -> {
+
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`path`)
+            )
+        }
+        is SessionAction.SelectMany -> {
+
+            (
+                4UL
+                + FfiConverterSequenceString.allocationSize(value.`paths`)
+            )
+        }
+        is SessionAction.SelectAll -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.ClearSelection -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.CopySelected -> {
+
+            (
+                4UL
+            )
+        }
+        is SessionAction.CutSelected -> {
+
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: SessionAction, buf: ByteBuffer) {
+        when(value) {
+            is SessionAction.GetSnapshot -> {
+                buf.putInt(1)
+                Unit
+            }
+            is SessionAction.SwitchTab -> {
+                buf.putInt(2)
+                FfiConverterTypeTabId.write(value.`tabId`, buf)
+                Unit
+            }
+            is SessionAction.SwitchNextTab -> {
+                buf.putInt(3)
+                Unit
+            }
+            is SessionAction.SwitchPreviousTab -> {
+                buf.putInt(4)
+                Unit
+            }
+            is SessionAction.ReopenLastClosedTab -> {
+                buf.putInt(5)
+                Unit
+            }
+            is SessionAction.NavigateTo -> {
+                buf.putInt(6)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is SessionAction.NavigateToBreadcrumb -> {
+                buf.putInt(7)
+                FfiConverterUInt.write(value.`index`, buf)
+                Unit
+            }
+            is SessionAction.NavigateUp -> {
+                buf.putInt(8)
+                Unit
+            }
+            is SessionAction.Back -> {
+                buf.putInt(9)
+                Unit
+            }
+            is SessionAction.ToggleSelection -> {
+                buf.putInt(10)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is SessionAction.SelectOnly -> {
+                buf.putInt(11)
+                FfiConverterString.write(value.`path`, buf)
+                Unit
+            }
+            is SessionAction.SelectMany -> {
+                buf.putInt(12)
+                FfiConverterSequenceString.write(value.`paths`, buf)
+                Unit
+            }
+            is SessionAction.SelectAll -> {
+                buf.putInt(13)
+                Unit
+            }
+            is SessionAction.ClearSelection -> {
+                buf.putInt(14)
+                Unit
+            }
+            is SessionAction.CopySelected -> {
+                buf.putInt(15)
+                Unit
+            }
+            is SessionAction.CutSelected -> {
+                buf.putInt(16)
+                Unit
+            }
+        }.let {  }
+    }
+}
+
+sealed class SessionEvent {
+
+    data class FsChanged(
+        val v1: com.zeex.core.uniffi.contracts.FsChangeEvent) : SessionEvent()
+
+    {
+
+        companion object
+    }
+
+    data class TabPathHealed(
+        val `tabId`: com.zeex.core.uniffi.contracts.TabId,
+        val `previousPath`: kotlin.String,
+        val `currentPath`: kotlin.String) : SessionEvent()
+
+    {
+
+        companion object
+    }
+
+    companion object
+}
+
+public object FfiConverterTypeSessionEvent : FfiConverterRustBuffer<SessionEvent>{
+    override fun read(buf: ByteBuffer): SessionEvent {
+        return when(buf.getInt()) {
+            1 -> SessionEvent.FsChanged(
+                FfiConverterTypeFsChangeEvent.read(buf),
+                )
+            2 -> SessionEvent.TabPathHealed(
+                FfiConverterTypeTabId.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: SessionEvent): ULong = when(value) {
+        is SessionEvent.FsChanged -> {
+
+            (
+                4UL
+                + FfiConverterTypeFsChangeEvent.allocationSize(value.v1)
+            )
+        }
+        is SessionEvent.TabPathHealed -> {
+
+            (
+                4UL
+                + FfiConverterTypeTabId.allocationSize(value.`tabId`)
+                + FfiConverterString.allocationSize(value.`previousPath`)
+                + FfiConverterString.allocationSize(value.`currentPath`)
+            )
+        }
+    }
+
+    override fun write(value: SessionEvent, buf: ByteBuffer) {
+        when(value) {
+            is SessionEvent.FsChanged -> {
+                buf.putInt(1)
+                FfiConverterTypeFsChangeEvent.write(value.v1, buf)
+                Unit
+            }
+            is SessionEvent.TabPathHealed -> {
+                buf.putInt(2)
+                FfiConverterTypeTabId.write(value.`tabId`, buf)
+                FfiConverterString.write(value.`previousPath`, buf)
+                FfiConverterString.write(value.`currentPath`, buf)
+                Unit
+            }
+        }.let {  }
     }
 }
 
@@ -5434,6 +6433,50 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     }
 }
 
+public object FfiConverterSequenceTypeBreadcrumbSegment: FfiConverterRustBuffer<List<BreadcrumbSegment>> {
+    override fun read(buf: ByteBuffer): List<BreadcrumbSegment> {
+        val len = buf.getInt()
+        return List<BreadcrumbSegment>(len) {
+            FfiConverterTypeBreadcrumbSegment.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<BreadcrumbSegment>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeBreadcrumbSegment.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<BreadcrumbSegment>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeBreadcrumbSegment.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeClosedTabRecord: FfiConverterRustBuffer<List<ClosedTabRecord>> {
+    override fun read(buf: ByteBuffer): List<ClosedTabRecord> {
+        val len = buf.getInt()
+        return List<ClosedTabRecord>(len) {
+            FfiConverterTypeClosedTabRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ClosedTabRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeClosedTabRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ClosedTabRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeClosedTabRecord.write(it, buf)
+        }
+    }
+}
+
 public object FfiConverterSequenceTypePcSessionInfo: FfiConverterRustBuffer<List<PcSessionInfo>> {
     override fun read(buf: ByteBuffer): List<PcSessionInfo> {
         val len = buf.getInt()
@@ -5478,6 +6521,28 @@ public object FfiConverterSequenceTypeStorageEntryMetadata: FfiConverterRustBuff
     }
 }
 
+public object FfiConverterSequenceTypeTabSnapshot: FfiConverterRustBuffer<List<TabSnapshot>> {
+    override fun read(buf: ByteBuffer): List<TabSnapshot> {
+        val len = buf.getInt()
+        return List<TabSnapshot>(len) {
+            FfiConverterTypeTabSnapshot.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TabSnapshot>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTabSnapshot.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TabSnapshot>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTabSnapshot.write(it, buf)
+        }
+    }
+}
+
 public object FfiConverterSequenceTypeTrashItemMetadata: FfiConverterRustBuffer<List<TrashItemMetadata>> {
     override fun read(buf: ByteBuffer): List<TrashItemMetadata> {
         val len = buf.getInt()
@@ -5500,6 +6565,28 @@ public object FfiConverterSequenceTypeTrashItemMetadata: FfiConverterRustBuffer<
     }
 }
 
+public object FfiConverterSequenceTypeFolderContextAction: FfiConverterRustBuffer<List<FolderContextAction>> {
+    override fun read(buf: ByteBuffer): List<FolderContextAction> {
+        val len = buf.getInt()
+        return List<FolderContextAction>(len) {
+            FfiConverterTypeFolderContextAction.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FolderContextAction>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFolderContextAction.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FolderContextAction>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFolderContextAction.write(it, buf)
+        }
+    }
+}
+
 public object FfiConverterSequenceTypeRestoreEntryOutcome: FfiConverterRustBuffer<List<RestoreEntryOutcome>> {
     override fun read(buf: ByteBuffer): List<RestoreEntryOutcome> {
         val len = buf.getInt()
@@ -5518,6 +6605,50 @@ public object FfiConverterSequenceTypeRestoreEntryOutcome: FfiConverterRustBuffe
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeRestoreEntryOutcome.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeSelectionContextAction: FfiConverterRustBuffer<List<SelectionContextAction>> {
+    override fun read(buf: ByteBuffer): List<SelectionContextAction> {
+        val len = buf.getInt()
+        return List<SelectionContextAction>(len) {
+            FfiConverterTypeSelectionContextAction.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<SelectionContextAction>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeSelectionContextAction.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<SelectionContextAction>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeSelectionContextAction.write(it, buf)
+        }
+    }
+}
+
+public object FfiConverterSequenceTypeSessionEvent: FfiConverterRustBuffer<List<SessionEvent>> {
+    override fun read(buf: ByteBuffer): List<SessionEvent> {
+        val len = buf.getInt()
+        return List<SessionEvent>(len) {
+            FfiConverterTypeSessionEvent.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<SessionEvent>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeSessionEvent.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<SessionEvent>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeSessionEvent.write(it, buf)
         }
     }
 }
