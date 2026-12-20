@@ -141,6 +141,17 @@ fn collect_candidate_files(
             let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
                 continue;
             };
+            if matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdx"
+            ) && !matches!(relative.as_str(), "AGENTS.md" | "README.md")
+                && !relative.starts_with(".agents/skills/")
+            {
+                return Err(LintError::StepFailed {
+                    step: String::from("Markdown policy"),
+                    detail: format!("unexpected Markdown file: {relative}"),
+                });
+            }
             let Some(language) = Language::from_extension(extension) else {
                 continue;
             };

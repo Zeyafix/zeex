@@ -1,0 +1,11 @@
+folder: notes
+file: notes/draft.txt
+expected:
+  tabs_open: 2
+  tabs_closed: 1
+  tabs_restored: 2
+  selection_actions: [open, edit_text, copy, cut, rename, delete]
+  back_clears_selection_first: true
+  restored_path: notes
+  cut_cancelled_without_moving_file: true
+  back_stops_at_root: true

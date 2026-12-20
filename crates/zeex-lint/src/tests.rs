@@ -389,6 +389,32 @@ fn repository_scan_skips_ignored_dirs_and_reports_exact_paths() -> TestResult {
 }
 
 #[test]
+fn markdown_is_reserved_for_root_guidance_and_skills() -> TestResult {
+    let temp = TempTestDir::create("markdown")?;
+    for path in [
+        "README.md",
+        "AGENTS.md",
+        ".agents/skills/test/SKILL.md",
+        "temp/report.md",
+    ] {
+        temp.write_file(path, "allowed")?;
+    }
+    assert!(check_repository(temp.path())?.is_clean());
+    for path in [
+        "docs/README.md",
+        "src/AGENTS.md",
+        ".agents/skills-extra/note.MD",
+        "notes.markdown",
+    ] {
+        temp.write_file(path, "unexpected")?;
+        let result = check_repository(temp.path());
+        assert!(matches!(result, Err(error) if error.to_string().contains(path)));
+        fs::remove_file(temp.path().join(path))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn current_zeex_repository_has_zero_comment_and_kotlin_violations() -> TestResult {
     let report = check_repository(&default_repo_root())?;
     assert!(

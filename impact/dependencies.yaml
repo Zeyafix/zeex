@@ -1,0 +1,97 @@
+cargo_direct:
+  xtask:
+  - normal/clap
+  - normal/serde
+  - normal/serde_json
+  - normal/serde_yaml_ng
+  - normal/sha2
+  - normal/syn
+  - normal/toml
+  - normal/zeex-core
+  - normal/zeex-lint
+  zeex-cli:
+  - dev/jpeg-encoder
+  - dev/png
+  - normal/bytes
+  - normal/clap
+  - normal/futures-util
+  - normal/http
+  - normal/http-body-util
+  - normal/hyper
+  - normal/hyper-util
+  - normal/rustls
+  - normal/rustls-pki-types
+  - normal/serde
+  - normal/serde_json
+  - normal/sha2
+  - normal/tokio
+  - normal/tokio-rustls
+  - normal/tokio-tungstenite
+  - normal/zeex-core
+  - normal/zeex-server
+  zeex-core:
+  - dev/jpeg-encoder
+  - normal/cap-std
+  - normal/jpeg-decoder
+  - normal/png
+  - normal/schemars
+  - normal/serde
+  - normal/serde_json
+  - normal/thiserror
+  - normal/ts-rs
+  - normal/uniffi
+  zeex-lint:
+  - normal/clap
+  - normal/serde
+  - normal/serde_json
+  - normal/thiserror
+  zeex-server:
+  - dev/jpeg-encoder
+  - dev/png
+  - normal/axum
+  - normal/getrandom
+  - normal/http
+  - normal/hyper
+  - normal/hyper-util
+  - normal/p256
+  - normal/rcgen
+  - normal/rustls
+  - normal/rustls-pki-types
+  - normal/rustls-rustcrypto
+  - normal/serde
+  - normal/serde_json
+  - normal/sha2
+  - normal/thiserror
+  - normal/time
+  - normal/tokio
+  - normal/tokio-rustls
+  - normal/tower
+  - normal/zeex-core
+  zeex-uniffi:
+  - dev/jpeg-encoder
+  - dev/png
+  - dev/rustls
+  - dev/rustls-pki-types
+  - dev/serde
+  - dev/serde_json
+  - normal/camino
+  - normal/thiserror
+  - normal/tokio
+  - normal/uniffi
+  - normal/zeex-core
+  - normal/zeex-server
+platforms:
+  android_library_catalog:
+  - androidx.activity:activity-compose
+  - androidx.compose.material3:material3
+  - androidx.compose.ui:ui
+  - androidx.compose:compose-bom
+  - androidx.core:core-ktx
+  - net.java.dev.jna:jna
+  web_dependencies: null
+  web_dev_dependencies:
+    '@eslint/js': 10.0.1
+    esbuild: 0.28.2
+    eslint: 10.16.0
+    typescript: 6.0.3
+    typescript-eslint: 8.74.0

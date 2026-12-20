@@ -1,0 +1,11 @@
+configured_limits_bytes:
+  open_text: 6291456
+  png_rotation: 67108864
+  preview_cache: 25165824
+directory_128:
+  entries_returned: 128
+  relative_path_bytes: 1920
+stream_copy:
+  bytes_copied: 1048593
+  configured_buffer_bytes: 65536
+  files_copied: 1

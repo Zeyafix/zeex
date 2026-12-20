@@ -7,13 +7,17 @@ description: Use when the developer asks to create or open a pull request for ch
 
 Create a pull request in `Zeyafix/zeex` for the developer's requested change. Write the entire PR in English, including the title, body, media captions, and generation attribution.
 
+## Branches
+
+Start regular work from origin/nightly and target nightly. Only accepted stable releases target main. After a release, integrate main back into nightly. Substitute the actual base in all checks and commands below for release work. Require passing CI before merge.
+
 ## Workflow
 
 1. Identify the requested problem, linked GitHub issue(s), current branch, target repository (`Zeyafix/zeex`), and working tree state. Read `git status --short`, local diffs, and any new files in scope. Preserve unrelated work. ZeEx follows Issues Driven Development ([AGENTS.md](../../../AGENTS.md)): if the PR implements a feature or fixes a bug without an associated GitHub issue, find the matching issue or report/create one before submission. If commits are needed, read [the commit skill](../ze-commit/SKILL.md) and follow its workflow within the requested scope. This step is complete when the proposed PR has one clear purpose, its issue link is clear, and every intended change is accounted for.
-2. Before opening the PR, fetch the latest main branch with `git fetch origin` and bring the PR branch up to date with `origin/main` (when `origin/main` exists). Follow repository integration conventions; otherwise merge `origin/main` into the PR branch to preserve existing history. Preserve uncommitted work before integration. Resolve conflicts within the requested scope; report conflicts that require a developer decision. Stale branches and their conflicts cause failures during review. This step is complete when the fetched `origin/main` is an ancestor of the PR branch (`git merge-base --is-ancestor origin/main HEAD` succeeds) and no conflicts remain.
-3. Check whether a PR already exists for this branch, including open, closed, and merged PRs. Use the repository's available GitHub tool or CLI, for example `gh pr list --head <branch> --state all`, and confirm the source repository for fork branches. Reuse an open PR for the same work instead of creating a duplicate; inspect closed or merged PRs before deciding whether the remaining changes warrant a new PR. Review the local comparison with `origin/main`: `git log --oneline origin/main..HEAD`, `git diff --stat origin/main...HEAD`, and `git diff origin/main...HEAD`. Keep one problem per PR. If the description needs "also", split the unrelated work into separate PRs instead of merely rewording it. This step is complete when every changed file serves the requested problem and the existing-PR decision is explicit; if no changes remain, report that and finish.
+2. Before opening the PR, fetch the latest integration branch with `git fetch origin` and bring the PR branch up to date with `origin/nightly` (when `origin/nightly` exists). Follow repository integration conventions; otherwise merge `origin/nightly` into the PR branch to preserve existing history. Preserve uncommitted work before integration. Resolve conflicts within the requested scope; report conflicts that require a developer decision. Stale branches and their conflicts cause failures during review. This step is complete when the fetched `origin/nightly` is an ancestor of the PR branch (`git merge-base --is-ancestor origin/nightly HEAD` succeeds) and no conflicts remain.
+3. Check whether a PR already exists for this branch, including open, closed, and merged PRs. Use the repository's available GitHub tool or CLI, for example `gh pr list --head <branch> --state all`, and confirm the source repository for fork branches. Reuse an open PR for the same work instead of creating a duplicate; inspect closed or merged PRs before deciding whether the remaining changes warrant a new PR. Review the local comparison with `origin/nightly`: `git log --oneline origin/nightly..HEAD`, `git diff --stat origin/nightly...HEAD`, and `git diff origin/nightly...HEAD`. Keep one problem per PR. If the description needs "also", split the unrelated work into separate PRs instead of merely rewording it. This step is complete when every changed file serves the requested problem and the existing-PR decision is explicit; if no changes remain, report that and finish.
 4. Run the checks required for the final changes after integration and collect any required UI evidence. Apply the completion checklist from [AGENTS.md](../../../AGENTS.md): reversible states for functionality, equivalent user actions for humans and AI agents, single source of truth, and temporary files confined to `temp/`. Write the title and body using the rules below. This step is complete when required checks pass, required evidence is available, and the description accurately represents the final diff; report any blocking failure before submission.
-5. Push the prepared branch and create the PR, or update the existing open PR for this work. A request to create a PR authorizes the necessary push and PR submission; do not ask for the same permission again. Use an available GitHub tool or `gh`; prefer structured title/body arguments. With `gh`, write the exact Markdown body to a temporary file inside the ignored `temp/` directory (for example, `temp/ze-pr/body.md`), confirm it stays ignored and untracked, and use `--body-file` to preserve real newlines. Specify the head branch and `main` base explicitly. Recheck for an open PR immediately before creation. This step is complete when GitHub confirms the created or updated PR.
+5. Push the prepared branch and create the PR, or update the existing open PR for this work. A request to create a PR authorizes the necessary push and PR submission; do not ask for the same permission again. Use an available GitHub tool or `gh`; prefer structured title/body arguments. With `gh`, write the exact Markdown body to a temporary file inside the ignored `temp/` directory (for example, `temp/ze-pr/body.md`), confirm it stays ignored and untracked, and use `--body-file` to preserve real newlines. Specify the head branch and `nightly` base explicitly. Recheck for an open PR immediately before creation. This step is complete when GitHub confirms the created or updated PR.
 6. Read back the PR and verify its URL, head, base, linked issue(s), title, body, and published changes. Report the URL, check results, and any material limitations. This step is complete when the remote PR matches the reviewed local changes and all required description sections are present in English.
 
 ## Title
@@ -65,9 +69,13 @@ After Summary, add `## Changes`. Describe the actual changes with imperative ver
 - Route UI saves and AI-agent file writes through the same storage action.
 ```
 
+### Impact
+
+Include an Impact section in every PR after Changes. Run `cargo xtask impact` and `cargo xtask compare origin/nightly HEAD` on the reviewed revision. Report relevant before and after values, units, quality and dependency changes, user-visible behavior, regressions, and reasons for changed expectations. Flag a first baseline explicitly. Distinguish reproducible counters from measurements. Compare both builds with the same scenario, hardware and profile for performance claims. State which dimensions were unchanged, inapplicable or unmeasured. Keep raw reports under temp/reports/. Never infer device performance or UI parity from a core test.
+
 ### UI Changes
 
-For UI changes in either the Android app or the PC file-access interface, add `## UI Changes` after Changes. Include actual before and after images showing comparable states on the same Android device/emulator configuration (or the same browser viewport for PC web UI) and clearly identifying the changed behavior. For motion or timing changes, include a short video demonstrating the behavior (native device/emulator resolution for Android UI, or 1920x1080 for PC/web UI).
+For UI changes in either the Android app or the PC file-access interface, add `## UI Changes` after Impact. Include actual before, after and difference images showing comparable states on the same Android device/emulator configuration (or the same native Windows viewport, DPI and theme) and clearly identifying the changed behavior. For motion or timing changes, include a short video demonstrating the behavior (native device/emulator resolution for Android UI, or 1920x1080 for Windows UI).
 
 Store all temporary PR files, including images, videos, and the Markdown body, in the repository's ignored `temp/` directory (for example, `temp/ze-pr/`). Confirm that files stored under `temp/` are ignored by Git and remain untracked. Upload evidence media as PR attachments only; do not stage or commit temporary files. Before submission, verify that the PR diff contains no temporary files or evidence media.
 
@@ -78,28 +86,30 @@ For example, save the complete PR body to `temp/ze-pr/body.md` with this fragmen
 ```markdown
 ## UI Changes
 
-![Before: folder tab bar with five open tabs](temp/ze-pr/before.png)
+![Before: folder tab bar with five open tabs](temp/reports/before.png)
 
-![After: folder tab bar with five open tabs](temp/ze-pr/after.png)
+![After: folder tab bar with five open tabs](temp/reports/after.png)
 
-Tab switching transition:
+![Difference](temp/reports/diff.png)
 
-![](temp/ze-pr/tab-switch.mp4)
+Tab switching transition
+
+![](temp/reports/tab-switch.mp4)
 ```
 
 Run from the repository root, using the actual title, branch, and file paths:
 
 ```text
-gh pr create --base main --head <branch> --title "<title>" --body-file temp/ze-pr/body.md --attach temp/ze-pr/before.png --attach temp/ze-pr/after.png --attach temp/ze-pr/tab-switch.mp4
+gh pr create --base nightly --head <branch> --title "<title>" --body-file temp/ze-pr/body.md --attach temp/reports/before.png --attach temp/reports/after.png --attach temp/reports/diff.png --attach temp/reports/tab-switch.mp4
 ```
 
 For an existing PR, use `gh pr edit <number> --body-file <path>` with the same attachment flags. Omit the video reference and flag when motion or timing is unaffected. Keep each video reference alone in its paragraph to render a player; videos do not support alt text. Verify the published media renders within UI Changes.
 
-Capture evidence using the environment's permitted Android emulator/device or browser tools. If required media cannot be captured or attached (for example, no emulator, device, or preview runtime is available), finish the other preparation and report the specific missing evidence before submission.
+Capture evidence using the environment's permitted Android emulator/device or native Windows tools. If required media cannot be captured or attached (for example, no emulator, device, or preview runtime is available), finish the other preparation and report the specific missing evidence before submission.
 
 ### Testing
 
-After Changes and any UI Changes section, add `## Testing`. List the checks actually performed for this PR and their outcomes. Include relevant automated tests, manual or emulator checks, and verification of the `AGENTS.md` checklist (reversibility, human/agent parity, single source of truth, and clean `temp/` handling). Distinguish passed, failed, and skipped checks; explain material coverage gaps. Never present a planned or unavailable check as passed.
+After Impact and any UI Changes section, add `## Testing`. List the checks actually performed for this PR and their outcomes. Include relevant automated tests, manual or emulator checks, and verification of the `AGENTS.md` checklist (reversibility, human/agent parity, single source of truth, Windows/Android parity, and clean `temp/` handling). Distinguish passed, failed, and skipped checks; explain material coverage gaps. Never present a planned or unavailable check as passed.
 
 ### Generation attribution
 

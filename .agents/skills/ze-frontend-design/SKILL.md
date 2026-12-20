@@ -12,7 +12,7 @@ Approach ZeEx UI with the craft of a small design studio building a signature to
 Anchor every design decision in ZeEx's real product scope from [AGENTS.md](../../../AGENTS.md):
 
 - **Android app (primary surface)**: browsing folders and files, switching across multiple tabs (`tab` = a screen displaying folders and files), viewing and editing text files, and viewing and making basic edits to images.
-- **PC file-access interface (companion surface)**: browsing and managing phone files from a PC.
+- **Portable Windows client (companion surface)**: browsing and managing phone files from a PC.
 
 Before designing a screen or component, state three things concretely: the target surface (Android or PC), the user's single primary job on this screen, and how it fits ZeEx's existing visual system and adjacent flows. Draw design cues from the subject's real materials — folders, nested paths, tabs, metadata, plain text, image canvases, selection states, and transfer progress. Build with realistic filenames, long paths, empty folders, and real failure states throughout rather than placeholder copy.
 
@@ -47,7 +47,7 @@ Then critique the plan before writing code: if any part reads like a generic tem
 Apply platform-appropriate implementation discipline:
 
 - **Android UI**: consume shared theme tokens instead of hardcoded color or dimension literals; respect system insets and safe areas, thumb-reachable primary controls, comfortable touch targets (at least 48dp), portrait and landscape layouts, dynamic text scaling, and light/dark themes.
-- **PC / web UI**: when authoring CSS, keep selector specificity clean and flat so container rules and component classes do not cancel each other's spacing or state styles; support full keyboard navigation, visible focus rings, and responsive resizing.
+- **Windows** — Design for a portable Win32 application. Check DPI changes, keyboard navigation, focus, native text input, Explorer transfers and UI Automation. Share presentation and accessible actions with Android through ZeEx Rust code (#52).
 
 Do the exploration and iteration in your thinking first, presenting ideas to the developer once they are coherent and well-justified.
 
@@ -55,7 +55,7 @@ Do the exploration and iteration in your thinking first, presenting ideas to the
 
 Spend boldness in one place. Let the signature detail carry the identity, keep everything around the user's files quiet and disciplined, and cut any decoration that does not serve the task. Build to a quality floor without announcing it: responsive across target screens, accessible semantics and visible keyboard focus, reduced motion respected, clear contrast in light and dark themes, and graceful handling of long filenames and deep paths.
 
-Critique your own work visually as you build using screenshots from the Android emulator/device or browser preview when available. Store any temporary screenshots, mockups, or design notes strictly inside the ignored `temp/` directory (for example, `temp/ze-frontend-design/`) so they remain untracked and never enter commits. Before finishing, look over the screen and remove any visual element that does not earn its space.
+Critique your own work visually as you build using screenshots from the Android emulator/device or native Windows client when available. Store any temporary screenshots, mockups, or design notes strictly inside the ignored `temp/` directory (for example, `temp/reports/ze-frontend-design/`) so they remain untracked and never enter commits. Capture comparable before, after and difference images for affected screens. Record viewport, theme, scale and font settings. Keep visual measurements separate from deterministic layout expectations. Before finishing, look over the screen and remove any visual element that does not earn its space.
 
 ## Writing in ZeEx interfaces
 
