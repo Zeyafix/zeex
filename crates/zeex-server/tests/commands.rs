@@ -393,7 +393,7 @@ async fn assert_command_auth_and_session_binding(
         Some(&client.bearer_token),
         Some(&client.ws_binding_token),
         &CoreCommand::ListTrash {
-            session_id: SessionId::new("pc-spoofed-other-tab")?,
+            session_id: SessionId::new("pc-spoofed-other-client")?,
         },
     )
     .await?;
@@ -823,7 +823,7 @@ async fn verify_https_text_conflict_and_guards(
     expected_forced.extend_from_slice(b"pc-resolved\r\n");
     assert_eq!(fs::read(note_path)?, expected_forced);
 
-    let wrong_session = SessionId::new("other-pc-tab")?;
+    let wrong_session = SessionId::new("other-pc-client")?;
     let denied = client
         .execute_error(
             &CoreCommand::UpdateTextDocument {
@@ -1265,7 +1265,7 @@ async fn verify_network_reset_and_disable_purge_open_text_documents(
         .with_auth_mut(|auth| {
             let issued = pair_via_qr(
                 auth,
-                "PC HTTP Tab",
+                "PC HTTP Client",
                 TransportSecurityMode::HttpTrustedNetwork,
                 now,
             )?;
@@ -1556,10 +1556,10 @@ async fn live_https_session_lifecycle_prevents_missing_file_leaks_and_tears_down
 
     let now = PcAccessServer::now_unix_secs();
     let issued_two = server
-        .with_auth_mut(|auth| pair_via_qr(auth, "PC Tab 2", TransportSecurityMode::Tls, now))
+        .with_auth_mut(|auth| pair_via_qr(auth, "PC Client 2", TransportSecurityMode::Tls, now))
         .await?;
     let issued_three = server
-        .with_auth_mut(|auth| pair_via_qr(auth, "PC Tab 3", TransportSecurityMode::Tls, now))
+        .with_auth_mut(|auth| pair_via_qr(auth, "PC Client 3", TransportSecurityMode::Tls, now))
         .await?;
     assert_eq!(
         server

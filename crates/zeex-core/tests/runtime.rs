@@ -221,8 +221,8 @@ fn copy_skip_and_move_rename_honor_explicit_policies() -> TestResult {
 fn interactive_conflict_pause_enforces_session_ownership_and_step_resume() -> TestResult {
     let temp = TempTestDir::create("interactive-step")?;
     let mut runtime = CoreRuntime::open(temp.path())?;
-    let owner = SessionId::new("pc-tab-1")?;
-    let other = SessionId::new("pc-tab-2")?;
+    let owner = SessionId::new("pc-client-1")?;
+    let other = SessionId::new("pc-client-2")?;
 
     setup_src_dst(&mut runtime, &owner)?;
     write_file(&runtime, "src/clean.txt", b"clean")?;
@@ -314,7 +314,7 @@ fn interactive_conflict_pause_enforces_session_ownership_and_step_resume() -> Te
 fn interactive_conflict_supports_cancel_and_apply_to_all_overwrite() -> TestResult {
     let temp = TempTestDir::create("interactive-cancel-all")?;
     let mut runtime = CoreRuntime::open(temp.path())?;
-    let owner = SessionId::new("pc-tab-1")?;
+    let owner = SessionId::new("pc-client-1")?;
 
     setup_src_dst(&mut runtime, &owner)?;
     write_file(&runtime, "src/a.txt", b"src-a")?;

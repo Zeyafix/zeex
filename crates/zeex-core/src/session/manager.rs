@@ -376,6 +376,10 @@ impl SessionManager {
             .collect()
     }
 
+    pub fn client_kind(&self, session_id: &SessionId) -> Result<ClientKind, ZeexError> {
+        Ok(self.session(session_id)?.client_kind)
+    }
+
     pub fn session_snapshot(&self, session_id: &SessionId) -> Result<SessionSnapshot, ZeexError> {
         let session = self.session(session_id)?;
         self.build_session_snapshot(session)
