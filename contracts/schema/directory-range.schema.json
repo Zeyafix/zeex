@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DirectoryRange",
+  "type": "object",
+  "properties": {
+    "limit": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 256,
+      "minimum": 1
+    },
+    "offset": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "revision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "offset",
+    "limit"
+  ]
+}

@@ -876,6 +876,34 @@
         "type",
         "sessionId"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "range": {
+          "$ref": "#/$defs/DirectoryRange"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "list_directory_range"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path",
+        "range"
+      ]
     }
   ],
   "$defs": {
@@ -907,6 +935,32 @@
       "required": [
         "policy",
         "applyToAll"
+      ]
+    },
+    "DirectoryRange": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1
+        },
+        "offset": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "offset",
+        "limit"
       ]
     },
     "PcAccessTransportSettings": {

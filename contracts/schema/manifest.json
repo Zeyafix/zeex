@@ -1,7 +1,7 @@
 {
   "contractVersion": {
     "major": 0,
-    "minor": 2,
+    "minor": 3,
     "patch": 0
   },
   "schemas": [
@@ -20,6 +20,8 @@
     "copy-report.schema.json",
     "core-command.schema.json",
     "core-event.schema.json",
+    "directory-page.schema.json",
+    "directory-range.schema.json",
     "exif-orientation.schema.json",
     "folder-context-action.schema.json",
     "fs-change-event.schema.json",

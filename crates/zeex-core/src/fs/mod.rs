@@ -1,6 +1,7 @@
 pub(crate) mod atomic;
 pub(crate) mod confined;
 pub(crate) mod error;
+pub(crate) mod listing;
 pub(crate) mod metadata;
 pub(crate) mod operations;
 pub(crate) mod path;

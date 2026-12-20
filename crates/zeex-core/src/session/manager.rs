@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
 
 use crate::contracts::{ConflictResolution, ContextAction, SessionId, TabId, ZeexError};
+use crate::fs::listing::DirectoryCache;
 use crate::fs::{StorageEntryMetadata, StorageRoot, validate_entry_name};
 use crate::session::actions::compute_context_actions;
 use crate::session::state::{
@@ -308,6 +309,7 @@ pub enum EventRead<'a> {
 
 #[derive(Debug)]
 pub struct SessionManager {
+    listings: DirectoryCache,
     root: StorageRoot,
     sessions: BTreeMap<String, ClientSession>,
     next_tab_sequence: u64,
@@ -320,6 +322,7 @@ impl SessionManager {
         Self {
             root,
             sessions: BTreeMap::new(),
+            listings: DirectoryCache::default(),
             next_tab_sequence: 0,
             next_event_sequence: 0,
         }
@@ -364,6 +367,7 @@ impl SessionManager {
 
     pub fn destroy_session(&mut self, session_id: &SessionId) -> Result<(), ZeexError> {
         validate_session_id(session_id)?;
+        self.listings.forget(session_id, None);
         if self.sessions.remove(session_id.as_str()).is_none() {
             return Err(ZeexError::NotFound {
                 path: session_id.as_str().to_owned(),
@@ -499,6 +503,8 @@ impl SessionManager {
     ) -> Result<TabSnapshot, ZeexError> {
         let _ = self.session(session_id)?;
         let validated_dir = validate_existing_directory(&self.root, relative_dir)?;
+        let tab_id = self.session(session_id)?.active_tab_id.clone();
+        self.listings.forget(session_id, Some(&tab_id));
         let session = self.session_mut(session_id)?;
         let active_tab = session.active_tab_mut()?;
         active_tab.current_path = validated_dir;
@@ -514,6 +520,8 @@ impl SessionManager {
         let immediate_parent = parent_of_relative_path(&current_path);
         let target_dir = heal_directory_path(&self.root, &immediate_parent);
         let validated_dir = validate_existing_directory(&self.root, &target_dir)?;
+        let tab_id = self.session(session_id)?.active_tab_id.clone();
+        self.listings.forget(session_id, Some(&tab_id));
         let session = self.session_mut(session_id)?;
         let active_tab = session.active_tab_mut()?;
         active_tab.current_path.clone_from(&validated_dir);
@@ -588,6 +596,7 @@ impl SessionManager {
             session.active_tab_id = next_active_id;
         }
 
+        self.listings.forget(session_id, Some(tab_id));
         self.session_snapshot(session_id)
     }
 
@@ -697,11 +706,7 @@ impl SessionManager {
 
     pub fn select_all(&mut self, session_id: &SessionId) -> Result<SelectionState, ZeexError> {
         let current_dir = self.session(session_id)?.active_tab()?.current_path.clone();
-        let entries = self.root.list_directory(&current_dir)?;
-        let selected_set: BTreeSet<String> = entries
-            .into_iter()
-            .map(|entry| entry.relative_path)
-            .collect();
+        let selected_set = self.root.directory_paths(&current_dir)?;
         let active_tab = self.session_mut(session_id)?.active_tab_mut()?;
         active_tab.selected_paths = selected_set;
         Ok(active_tab.selection_state())
@@ -794,6 +799,41 @@ impl SessionManager {
         Ok(())
     }
 
+    #[must_use]
+    pub const fn directory_listing_stats(&self) -> crate::DirectoryListingStats {
+        self.listings.stats
+    }
+
+    pub fn begin_directory_read(
+        &mut self,
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        range: crate::DirectoryRange,
+    ) -> Result<crate::DirectoryRead, ZeexError> {
+        validate_tab_id(&tab_id)?;
+        let tab = self
+            .session(&session_id)?
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == tab_id)
+            .ok_or_else(|| ZeexError::NotFound {
+                path: tab_id.as_str().to_owned(),
+            })?;
+        if tab.current_path != path {
+            return Err(ZeexError::StaleDirectory { path });
+        }
+        self.listings
+            .begin(&self.root, session_id, tab_id, path, range)
+    }
+
+    pub fn finish_directory_read(
+        &mut self,
+        result: crate::DirectoryReadResult,
+    ) -> Result<crate::CoreEvent, ZeexError> {
+        self.listings.finish(result)
+    }
+
     pub(crate) fn verify_tab_in_session(
         &self,
         session_id: &SessionId,
@@ -883,6 +923,7 @@ impl SessionManager {
     }
 
     pub(crate) fn apply_validated_state(&mut self, state: ValidatedSessionManagerState) {
+        self.listings = DirectoryCache::default();
         self.sessions = state.sessions;
         self.next_tab_sequence = state.next_tab_sequence;
         self.next_event_sequence = state.next_event_sequence;
@@ -1039,14 +1080,6 @@ impl SessionManager {
         validate_entry_name(new_name)?;
         let to_relative = join_relative_path(&current_dir, new_name);
         let metadata = self.root.rename_entry(&from_relative, &to_relative)?;
-
-        {
-            let active_tab = self.session_mut(session_id)?.active_tab_mut()?;
-            active_tab.selected_paths.clear();
-            active_tab
-                .selected_paths
-                .insert(metadata.relative_path.clone());
-        }
 
         let affected_paths = vec![from_relative, metadata.relative_path.clone()];
         let parent_directories = collect_parent_directories(&affected_paths);
@@ -1250,6 +1283,8 @@ impl SessionManager {
         affected_paths: Vec<String>,
         parent_directories: Vec<String>,
     ) {
+        self.listings
+            .invalidate(&affected_paths, &parent_directories);
         self.next_event_sequence = self.next_event_sequence.saturating_add(1);
         let event = FsChangeEvent {
             sequence: self.next_event_sequence,
@@ -1259,6 +1294,25 @@ impl SessionManager {
             parent_directories,
         };
         for session in self.sessions.values_mut() {
+            if let (FsChangeKind::Renamed, [from, to]) =
+                (event.kind, event.affected_paths.as_slice())
+            {
+                for tab in &mut session.tabs {
+                    if tab.selected_paths.remove(from) {
+                        tab.selected_paths.insert(to.clone());
+                    }
+                }
+            }
+            if matches!(
+                event.kind,
+                FsChangeKind::Copied | FsChangeKind::Moved | FsChangeKind::RestoredFromTrash
+            ) {
+                for tab in &mut session.tabs {
+                    for path in &event.affected_paths {
+                        tab.selected_paths.remove(path);
+                    }
+                }
+            }
             session.push_event(SessionEvent::FsChanged(event.clone()));
         }
     }
@@ -1274,6 +1328,7 @@ impl SessionManager {
                     tab.selected_paths
                         .retain(|path| is_existing_child_entry(root, current_dir, path));
                 } else {
+                    self.listings.forget(&session.session_id, Some(&tab.tab_id));
                     let previous_path = mem::replace(&mut tab.current_path, healed_path.clone());
                     tab.selected_paths.clear();
                     healed_events.push(SessionEvent::TabPathHealed {

@@ -14,6 +14,7 @@ commands:
 - inspect_image
 - issue_pc_pairing_code
 - list_directory
+- list_directory_range
 - list_pc_sessions
 - list_trash
 - load_image_preview
@@ -47,6 +48,7 @@ events:
 - conflict_required
 - contract_version_reported
 - directory_listed
+- directory_range_listed
 - entry_created
 - entry_renamed
 - image_inspected
@@ -92,10 +94,10 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: c37b569e5544ae4c9381a19c9b24a8ca5541a288ce3e228a9fcb1c27494f112b
-schemas: 77
+schema_sha256: 7b9570178584084c79c0fc53690d5f697adfa7686827f6d60e7021c5cb862a53
+schemas: 79
 version:
   major: 0
-  minor: 2
+  minor: 3
   patch: 0
 websocket_events_version: '1'

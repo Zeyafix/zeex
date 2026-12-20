@@ -39,17 +39,23 @@ enum Action {
     },
     #[command(about = "Run release measurements under temp/reports")]
     Bench,
-    #[command(about = "Measure a full listing and its JSON round trip in a release build")]
+    #[command(about = "Measure a full listing or its first range and JSON round trip in release")]
     BenchListing {
         #[arg(long, value_parser=clap::value_parser!(u32).range(1..=100_000))]
         entries: u32,
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..=i64::from(zeex_core::MAX_DIRECTORY_ROWS)))]
+        rows: Option<u32>,
+        #[arg(long, default_value_t = 1, value_parser=clap::value_parser!(u32).range(1..=50))]
+        samples: u32,
     },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
 }
 
 fn main() -> Result {
-    env::set_current_dir(default_repo_root())?;
+    if !cfg!(target_os = "android") {
+        env::set_current_dir(default_repo_root())?;
+    }
     match Cli::parse().action {
         Action::Impact { update } => impact(update),
         Action::Check => {
@@ -73,7 +79,11 @@ fn main() -> Result {
             Ok(())
         }
         Action::Bench => scenarios::bench(),
-        Action::BenchListing { entries } => scenarios::bench_listing(entries as usize),
+        Action::BenchListing {
+            entries,
+            rows,
+            samples,
+        } => scenarios::bench_listing(entries as usize, rows, samples),
     }
 }
 

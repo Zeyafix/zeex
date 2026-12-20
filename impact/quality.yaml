@@ -1,6 +1,6 @@
 xtask:
   rust_files: 4
-  rust_lines_including_tests: 1593
+  rust_lines_including_tests: 1712
   test_functions: 7
   ignored_tests: 0
   unsafe_blocks: 0
@@ -12,14 +12,14 @@ zeex-cli:
   unsafe_blocks: 0
 zeex-client:
   rust_files: 4
-  rust_lines_including_tests: 1725
-  test_functions: 8
-  ignored_tests: 0
+  rust_lines_including_tests: 2020
+  test_functions: 11
+  ignored_tests: 1
   unsafe_blocks: 0
 zeex-core:
-  rust_files: 48
-  rust_lines_including_tests: 29128
-  test_functions: 130
+  rust_files: 49
+  rust_lines_including_tests: 30055
+  test_functions: 137
   ignored_tests: 0
   unsafe_blocks: 0
 zeex-lint:
@@ -36,7 +36,7 @@ zeex-protocol:
   unsafe_blocks: 0
 zeex-server:
   rust_files: 22
-  rust_lines_including_tests: 14118
+  rust_lines_including_tests: 14198
   test_functions: 48
   ignored_tests: 0
   unsafe_blocks: 0

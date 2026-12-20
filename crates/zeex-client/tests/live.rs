@@ -27,20 +27,30 @@ struct Fixture {
 
 impl Fixture {
     async fn start(label: &str) -> Result<Self> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../temp")
-            .join(format!(
-                "client-{label}-{}-{}",
-                std::process::id(),
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
+        Self::with_auth(
+            label,
+            AuthConfig {
+                heartbeat_timeout_secs: 4,
+                ..AuthConfig::secure_default()
+            },
+        )
+        .await
+    }
+
+    async fn with_auth(label: &str, config: AuthConfig) -> Result<Self> {
+        let temp = if cfg!(target_os = "android") {
+            PathBuf::from("temp")
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp")
+        };
+        let root = temp.join(format!(
+            "client-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
         let storage = root.join("storage");
         fs::create_dir_all(storage.join("docs"))?;
         fs::write(storage.join("docs/a.txt"), b"a")?;
-        let config = AuthConfig {
-            heartbeat_timeout_secs: 4,
-            ..AuthConfig::secure_default()
-        };
         let server = PcAccessServer::with_state_storage_and_auth_config(
             root.join("state"),
             &storage,
@@ -546,4 +556,195 @@ async fn drained_history_signals_a_gap_then_resumes_at_the_next_change() -> Resu
     client.disconnect().await;
     fixture.server.disable().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn directory_ranges_expire_after_another_client_edits_and_cancel_on_navigation() -> Result {
+    let fixture = Fixture::start("ranges").await?;
+    let reader = fixture.pair().await?;
+    let writer = fixture.pair().await?;
+    let tab = action(&reader, SessionAction::GetSnapshot)
+        .await?
+        .active_tab_id;
+    let command = |offset, revision| CoreCommand::ListDirectoryRange {
+        session_id: reader.session_id().clone(),
+        tab_id: tab.clone(),
+        path: String::new(),
+        range: zeex_core::DirectoryRange {
+            offset,
+            limit: 1,
+            revision,
+        },
+    };
+    let first = command(0, None);
+    let CoreEvent::DirectoryRangeListed { page, .. } = reader.execute(&first).await? else {
+        return Err("missing page".into());
+    };
+    assert_eq!(page.total, 1);
+    writer
+        .execute(&CoreCommand::CreateFile {
+            session_id: writer.session_id().clone(),
+            path: "second.txt".into(),
+        })
+        .await?;
+    assert!(matches!(
+        reader.execute(&command(1, Some(page.revision))).await,
+        Err(RemoteFailure::Core(ZeexError::StaleDirectory { .. }))
+    ));
+    let CoreEvent::DirectoryRangeListed { page, .. } = reader.execute(&first).await? else {
+        return Err("missing refreshed page".into());
+    };
+    assert_eq!(page.next_offset, Some(1));
+    let second = command(1, Some(page.revision));
+    let CoreEvent::DirectoryRangeListed { page, .. } = reader.execute(&second).await? else {
+        return Err("missing next page".into());
+    };
+    assert_eq!(
+        page.entries.first().ok_or("entry")?.relative_path,
+        "second.txt"
+    );
+    assert_eq!(page.next_offset, None);
+    assert!(writer.execute(&first).await.is_err());
+    {
+        let pending = reader.execute(&second);
+        tokio::pin!(pending);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        action(
+            &reader,
+            SessionAction::NavigateTo {
+                path: "docs".into(),
+            },
+        )
+        .await?;
+        assert!(
+            matches!(pending.await, Err(RemoteFailure::Transport(error)) if error.code == "listing_cancelled")
+        );
+    }
+    assert!(matches!(
+        reader.execute(&first).await,
+        Err(RemoteFailure::Core(ZeexError::StaleDirectory { .. }))
+    ));
+    reader.disconnect().await;
+    writer.disconnect().await;
+    fixture.server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release benchmark with 110000 files"]
+async fn measure_listing_over_https() -> Result {
+    for count in [10_000_u32, 100_000] {
+        let fixture = Fixture::with_auth("listing-bench", AuthConfig::secure_default()).await?;
+        let dir = fixture.root.join("storage/files");
+        fs::create_dir(&dir)?;
+        for i in 0..count {
+            fs::write(dir.join(format!("{i:05}.txt")), b"zeex")?;
+        }
+        let client = fixture.pair().await?;
+        let tab = action(
+            &client,
+            SessionAction::NavigateTo {
+                path: "files".into(),
+            },
+        )
+        .await?
+        .active_tab_id;
+        let mut revision = None;
+        for offset in [Some(0), Some(count - 64), Some(64), None] {
+            let command = if let Some(start) = offset {
+                CoreCommand::ListDirectoryRange {
+                    session_id: client.session_id().clone(),
+                    tab_id: tab.clone(),
+                    path: "files".into(),
+                    range: zeex_core::DirectoryRange {
+                        offset: start,
+                        limit: 64,
+                        revision: revision.take(),
+                    },
+                }
+            } else {
+                CoreCommand::ListDirectory {
+                    session_id: client.session_id().clone(),
+                    tab_id: tab.clone(),
+                    path: "files".into(),
+                }
+            };
+            let start = std::time::Instant::now();
+            let event = client.execute(&command).await?;
+            let elapsed = start.elapsed().as_micros();
+            let rows = match &event {
+                CoreEvent::DirectoryRangeListed { page, .. } => {
+                    assert_eq!(page.total, count);
+                    assert_eq!(Some(page.offset), offset);
+                    revision = Some(page.revision.clone());
+                    &page.entries
+                }
+                CoreEvent::DirectoryListed { entries, .. } => entries,
+                _ => return Err("expected directory response".into()),
+            };
+            let requested = if offset.is_some() { 64 } else { count as usize };
+            assert_eq!(rows.len(), requested);
+            assert_eq!(
+                rows.first().ok_or("first row")?.name,
+                format!("{:05}.txt", offset.unwrap_or(0))
+            );
+            println!(
+                "{}",
+                serde_json::json!({
+                    "files":count, "offset":offset, "calls":1, "rows_requested":requested,
+                    "rows_returned":rows.len(), "https_round_trip_us":elapsed,
+                    "request_json_bytes":serde_json::to_vec(&command)?.len(),
+                    "response_json_bytes":serde_json::to_vec(&zeex_protocol::ApiEnvelope::new(&event))?.len(),
+                })
+            );
+        }
+        client.disconnect().await;
+        fixture.server.disable().await;
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_phone_listing_allows_remote_changes_and_rejects_the_superseded_page() -> Result {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let fixture = Fixture::start("queued-page").await?;
+            let writer = fixture.pair().await?;
+            let phone = SessionId::new("phone")?;
+            let CoreEvent::SessionState { snapshot } = fixture.server.execute_phone_command(CoreCommand::Session {
+                session_id: phone.clone(),
+                action: SessionAction::GetSnapshot,
+            }).await? else { return Err("phone session unavailable".into()) };
+            let command = CoreCommand::ListDirectoryRange {
+                session_id: phone,
+                tab_id: snapshot.active_tab_id,
+                path: String::new(),
+                range: zeex_core::DirectoryRange { offset: 0, limit: 1, revision: None },
+            };
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(10)));
+            let pending = fixture.server.execute_phone_command(command.clone());
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                result = &mut pending => return Err(format!("listing bypassed the worker: {result:?}").into()),
+                () = std::future::ready(()) => {}
+            }
+            timeout(Duration::from_secs(3), writer.execute(&CoreCommand::CreateFile {
+                session_id: writer.session_id().clone(),
+                path: "new.txt".into(),
+            })).await??;
+            release.send(())?;
+            blocker.await??;
+            assert!(matches!(pending.await, Err(ZeexError::StaleDirectory { .. })));
+            let event = fixture.server.execute_phone_command(command).await?;
+            assert!(matches!(event, CoreEvent::DirectoryRangeListed { page, .. } if page.total == 2));
+            writer.disconnect().await;
+            fixture.server.disable().await;
+            Ok(())
+        })
 }

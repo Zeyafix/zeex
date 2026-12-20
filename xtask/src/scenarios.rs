@@ -18,7 +18,11 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 impl Scratch {
     pub(crate) fn create() -> Result<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let temp = zeex_lint::default_repo_root().join("temp");
+        let temp = if cfg!(target_os = "android") {
+            PathBuf::from("temp")
+        } else {
+            zeex_lint::default_repo_root().join("temp")
+        };
         fs::create_dir_all(&temp)?;
         let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -218,7 +222,49 @@ pub(crate) fn exercise() -> Result<String> {
     {
         return Err("incomplete listing or copy".into());
     }
+    let mut runtime = CoreRuntime::from_storage_root(root);
+    let id = SessionId::new("range")?;
+    let tab = runtime.register_pc_session(id.clone())?.active_tab_id;
+    runtime.sessions_mut().navigate_to(&id, "files")?;
+    let mut revision = None;
+    let mut returned = 0;
+    let mut path_bytes = 0;
+    let offsets = [0, 112, 32];
+    for offset in offsets {
+        let CoreEvent::DirectoryRangeListed { page, .. } =
+            runtime.execute(CoreCommand::ListDirectoryRange {
+                session_id: id.clone(),
+                tab_id: tab.clone(),
+                path: "files".into(),
+                range: zeex_core::DirectoryRange {
+                    offset,
+                    limit: 16,
+                    revision,
+                },
+            })?
+        else {
+            return Err("expected directory page".into());
+        };
+        let start = offset as usize;
+        if entries.get(start..start + 16) != Some(page.entries.as_slice()) {
+            return Err("range does not match complete directory".into());
+        }
+        revision = Some(page.revision);
+        returned += page.entries.len();
+        path_bytes += page
+            .entries
+            .iter()
+            .map(|e| e.relative_path.len())
+            .sum::<usize>();
+    }
+    let stats = runtime.sessions().directory_listing_stats();
     Ok(serde_yaml_ng::to_string(&json!({
+        "directory_ranges_128": {
+            "calls": offsets.len(), "rows_requested": offsets.len() * 16,
+            "indexes_built": stats.indexes_built, "names_indexed": stats.names_indexed,
+            "rows_materialized": stats.rows_materialized,
+            "rows_returned": returned, "relative_path_bytes": path_bytes,
+        },
         "directory_128": {
             "entries_returned": entries.len(),
             "relative_path_bytes": entries.iter().map(|e| e.relative_path.len()).sum::<usize>(),
@@ -229,6 +275,7 @@ pub(crate) fn exercise() -> Result<String> {
             "bytes_copied": report.bytes_copied,
         },
         "configured_limits_bytes": {
+            "directory_indexes": zeex_core::MAX_DIRECTORY_INDEX_BYTES,
             "preview_cache": zeex_core::DEFAULT_PREVIEW_CACHE_MAX_BYTES,
             "open_text": zeex_core::MAX_OPEN_TEXT_MEMORY_BYTES,
             "png_rotation": zeex_core::MAX_PNG_ROTATION_RGBA_BYTES,
@@ -298,19 +345,64 @@ pub(crate) fn bench() -> Result {
     Ok(())
 }
 
-pub(crate) fn bench_listing(count: usize) -> Result {
-    use zeex_protocol::ApiEnvelope;
+pub(crate) fn bench_listing(count: usize, rows: Option<u32>, samples: u32) -> Result {
     let scratch = Scratch::create()?;
     let root = directory(&scratch, count)?;
+    let (head, dirty) = if cfg!(target_os = "android") {
+        (None, None)
+    } else {
+        (
+            Some(crate::revision("HEAD")?),
+            Some(!crate::git(&["status", "--porcelain"])?.is_empty()),
+        )
+    };
+    fs::create_dir_all("temp/reports")?;
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    for sample in 1..=samples {
+        let mut report = measure_listing(root.clone(), count, rows)?;
+        let fields = report
+            .as_object_mut()
+            .ok_or("missing listing measurements")?;
+        fields.insert("head".into(), json!(head));
+        fields.insert("dirty".into(), json!(dirty));
+        fields.insert("sample".into(), json!(sample));
+        let path = format!("temp/reports/listing-{count}-{timestamp}-{sample}.json");
+        let content = serde_json::to_string_pretty(&report)?;
+        fs::write(&path, &content)?;
+        println!("{path}\n{content}");
+    }
+    Ok(())
+}
+
+fn measure_listing(
+    root: StorageRoot,
+    count: usize,
+    rows: Option<u32>,
+) -> Result<serde_json::Value> {
+    use zeex_protocol::ApiEnvelope;
     let mut runtime = CoreRuntime::from_storage_root(root);
     let session_id = SessionId::new("listing-bench")?;
     let tab_id = runtime
         .register_pc_session(session_id.clone())?
         .active_tab_id;
-    let command = CoreCommand::ListDirectory {
-        session_id,
-        tab_id,
-        path: "files".into(),
+    runtime.sessions_mut().navigate_to(&session_id, "files")?;
+    let command = if let Some(limit) = rows {
+        CoreCommand::ListDirectoryRange {
+            session_id,
+            tab_id,
+            path: "files".into(),
+            range: zeex_core::DirectoryRange {
+                offset: 0,
+                limit,
+                revision: None,
+            },
+        }
+    } else {
+        CoreCommand::ListDirectory {
+            session_id,
+            tab_id,
+            path: "files".into(),
+        }
     };
     let request_bytes = serde_json::to_vec(&command)?.len();
     let start = Instant::now();
@@ -320,35 +412,52 @@ pub(crate) fn bench_listing(count: usize) -> Result {
     let encoded = start.elapsed();
     let event = serde_json::from_slice::<ApiEnvelope<CoreEvent>>(&response)?.data;
     let decoded = start.elapsed();
-    let CoreEvent::DirectoryListed { entries, .. } = event else {
-        return Err("expected complete directory listing".into());
+    let entries = match event {
+        CoreEvent::DirectoryListed { entries, .. } if rows.is_none() => entries,
+        CoreEvent::DirectoryRangeListed { page, .. }
+            if rows.is_some() && page.total as usize == count =>
+        {
+            page.entries
+        }
+        _ => return Err("unexpected directory response".into()),
     };
-    if entries.len() != count
+    let requested = rows.map_or(count, |n| n as usize);
+    let expected = requested.min(count);
+    if entries.len() != expected
         || entries.first().is_none_or(|e| e.name != "00000.txt")
         || entries
             .last()
-            .is_none_or(|e| e.name != format!("{:05}.txt", count - 1))
+            .is_none_or(|e| e.name != format!("{:05}.txt", expected - 1))
     {
         return Err("invalid listing".into());
     }
-    let report = json!({
-        "head": crate::revision("HEAD")?, "dirty": !crate::git(&["status", "--porcelain"])?.is_empty(),
+    let peak_kib = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+        s.lines().find_map(|line| {
+            line.strip_prefix("VmHWM:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    });
+    let stats = runtime.sessions().directory_listing_stats();
+    let phases = rows.map(|_| stats.last_read);
+    Ok(json!({
+        "peak_rss_kib": peak_kib,
         "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "profile": "release",
-        "command": "list_directory", "files": count, "calls": 1,
-        "rows_materialized": entries.len(), "rows_returned": entries.len(),
+        "command": if rows.is_some() { "list_directory_range" } else { "list_directory" },
+        "files": count, "calls": 1, "rows_requested": requested,
+        "rows_materialized": if rows.is_some() { stats.rows_materialized } else { entries.len() as u64 },
+        "rows_returned": entries.len(),
         "request_json_bytes": request_bytes, "response_json_bytes": response.len(),
-        "enumeration_and_sort_us": listed.as_micros(),
+        "command_us": listed.as_micros(),
+        "enumeration_us": phases.map(|p| p.enumeration.as_micros()),
+        "sort_us": phases.map(|p| p.sort.as_micros()),
+        "metadata_us": phases.map(|p| p.metadata.as_micros()),
         "serialize_us": encoded.saturating_sub(listed).as_micros(),
         "deserialize_us": decoded.saturating_sub(encoded).as_micros(),
         "first_rows_after_local_json_roundtrip_us": decoded.as_micros(),
-    });
-    fs::create_dir_all("temp/reports")?;
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let path = format!("temp/reports/listing-{count}-{timestamp}.json");
-    let content = serde_json::to_string_pretty(&report)?;
-    fs::write(&path, &content)?;
-    println!("{path}\n{content}");
-    Ok(())
+    }))
 }
 
 #[cfg(test)]

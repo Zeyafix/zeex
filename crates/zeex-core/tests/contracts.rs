@@ -57,7 +57,7 @@ fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
 fn contract_version_roundtrips_json() -> TestResult {
     let version = ContractVersion::current();
     let encoded = serde_json::to_string(&version)?;
-    assert_eq!(encoded, r#"{"major":0,"minor":2,"patch":0}"#);
+    assert_eq!(encoded, r#"{"major":0,"minor":3,"patch":0}"#);
     let decoded: ContractVersion = serde_json::from_str(&encoded)?;
     assert_eq!(decoded, version);
     Ok(())

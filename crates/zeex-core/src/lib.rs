@@ -14,9 +14,13 @@ pub mod trash;
 
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
-    CoreCommand, CoreEvent, PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo,
-    SessionAction, SessionId, StorageEntryKind, TabId, TransportSecurityMode, ZeexError,
-    execute_seed_command,
+    CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS,
+    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionAction, SessionId,
+    StorageEntryKind, TabId, TransportSecurityMode, ZeexError, execute_seed_command,
+};
+pub use fs::listing::{
+    DirectoryListingStats, DirectoryRead, DirectoryReadResult, DirectoryReadTimings,
+    MAX_DIRECTORY_INDEX_BYTES,
 };
 pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,

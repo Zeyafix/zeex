@@ -21,9 +21,33 @@ use crate::trash::{
     TrashItemMetadata,
 };
 
+pub const MAX_DIRECTORY_ROWS: u32 = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryRange {
+    pub offset: u32,
+    #[schemars(range(min = 1, max = MAX_DIRECTORY_ROWS))]
+    pub limit: u32,
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPage {
+    pub offset: u32,
+    pub total: u32,
+    pub revision: String,
+    pub next_offset: Option<u32>,
+    #[schemars(length(max = MAX_DIRECTORY_ROWS))]
+    pub entries: Vec<StorageEntryMetadata>,
+}
+
 pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 0,
-    minor: 2,
+    minor: 3,
     patch: 0,
 };
 
@@ -306,6 +330,12 @@ pub enum ZeexError {
         mode: TransportSecurityMode,
         reason: String,
     },
+
+    #[error("directory listing expired for {path}")]
+    StaleDirectory { path: String },
+
+    #[error("invalid directory range: offset {offset}, limit {limit}")]
+    InvalidDirectoryRange { offset: u32, limit: u32 },
 
     #[error("internal error: {detail}")]
     #[serde(rename_all = "camelCase")]
@@ -592,6 +622,14 @@ pub enum CoreCommand {
     DrainSessionEvents {
         session_id: SessionId,
     },
+
+    #[serde(rename_all = "camelCase")]
+    ListDirectoryRange {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        range: DirectoryRange,
+    },
 }
 
 impl CoreCommand {
@@ -604,6 +642,7 @@ impl CoreCommand {
             | Self::OpenTab { session_id, .. }
             | Self::CloseTab { session_id, .. }
             | Self::ListDirectory { session_id, .. }
+            | Self::ListDirectoryRange { session_id, .. }
             | Self::CreateFile { session_id, .. }
             | Self::CreateDirectory { session_id, .. }
             | Self::RenameEntry { session_id, .. }
@@ -924,6 +963,14 @@ pub enum CoreEvent {
         session_id: SessionId,
         events: Vec<SessionEvent>,
     },
+
+    #[serde(rename_all = "camelCase")]
+    DirectoryRangeListed {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        page: DirectoryPage,
+    },
 }
 
 fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
@@ -991,6 +1038,7 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         }
         CoreCommand::Session { .. }
         | CoreCommand::DrainSessionEvents { .. }
+        | CoreCommand::ListDirectoryRange { .. }
         | CoreCommand::CreateFile { .. }
         | CoreCommand::CreateDirectory { .. }
         | CoreCommand::RenameEntry { .. }

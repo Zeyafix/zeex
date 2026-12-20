@@ -6,12 +6,12 @@ use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::contracts::SessionAction;
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
     PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionId, StorageEntryKind,
     TabId, TransportSecurityMode, ZeexError,
 };
+use crate::contracts::{DirectoryPage, DirectoryRange, SessionAction};
 use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
 use crate::image::{
     ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
@@ -91,6 +91,8 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<TrashItemId>("trash-item-id.schema.json", &mut files)?;
     export_json_schema::<StorageEntryKind>("storage-entry-kind.schema.json", &mut files)?;
     export_json_schema::<StorageEntryMetadata>("storage-entry-metadata.schema.json", &mut files)?;
+    export_json_schema::<DirectoryRange>("directory-range.schema.json", &mut files)?;
+    export_json_schema::<DirectoryPage>("directory-page.schema.json", &mut files)?;
     export_json_schema::<CopyReport>("copy-report.schema.json", &mut files)?;
     export_json_schema::<MoveReport>("move-report.schema.json", &mut files)?;
     export_json_schema::<ClipboardMode>("clipboard-mode.schema.json", &mut files)?;
