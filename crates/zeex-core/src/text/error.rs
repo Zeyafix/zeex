@@ -3,12 +3,11 @@ use std::io;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::text::revision::TextRevision;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConflictActualState {
@@ -21,9 +20,7 @@ pub enum ConflictActualState {
 
     #[serde(rename_all = "camelCase")]
     ModifiedTooLarge {
-        #[ts(type = "number")]
         size_bytes: u64,
-        #[ts(type = "number | null")]
         modified_unix_secs: Option<u64>,
         modified_subsec_nanos: Option<u32>,
     },

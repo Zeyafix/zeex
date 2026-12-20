@@ -15,7 +15,6 @@ use std::time::UNIX_EPOCH;
 use cap_std::fs::Metadata as CapMetadata;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::StorageRoot;
@@ -36,7 +35,7 @@ pub const MAX_PNG_ROTATION_RGBA_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_JPEG_PREVIEW_DECODE_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_JPEG_DCT_ROTATION_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFormat {
@@ -44,7 +43,7 @@ pub enum ImageFormat {
     Jpeg,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum RotationDirection {
@@ -62,7 +61,7 @@ impl RotationDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ExifOrientation {
@@ -146,7 +145,7 @@ impl ExifOrientation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum JpegRotationMode {
@@ -154,7 +153,7 @@ pub enum JpegRotationMode {
     LosslessExifOrientation,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImageMetadata {
@@ -165,13 +164,11 @@ pub struct ImageMetadata {
     pub display_width: u32,
     pub display_height: u32,
     pub orientation: ExifOrientation,
-    #[ts(type = "number")]
     pub file_size_bytes: u64,
-    #[ts(type = "number")]
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewRequest {
@@ -208,7 +205,7 @@ const fn clamp_dimension(value: u32) -> u32 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImagePreview {
@@ -216,16 +213,14 @@ pub struct ImagePreview {
     pub height: u32,
     #[serde(with = "crate::image::base64_serde")]
     #[schemars(with = "String")]
-    #[ts(type = "string")]
     pub rgba_bytes: Vec<u8>,
     pub source_width: u32,
     pub source_height: u32,
     pub format: ImageFormat,
-    #[ts(type = "number")]
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImageChangeEvent {
@@ -233,13 +228,11 @@ pub struct ImageChangeEvent {
     pub format: ImageFormat,
     pub width: u32,
     pub height: u32,
-    #[ts(type = "number")]
     pub file_size_bytes: u64,
-    #[ts(type = "number")]
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ImageRotationReport {
@@ -250,11 +243,8 @@ pub struct ImageRotationReport {
     pub width: u32,
     pub height: u32,
     pub orientation: ExifOrientation,
-    #[ts(type = "number")]
     pub file_size_bytes: u64,
-    #[ts(type = "number")]
     pub revision: u64,
-    #[ts(type = "number")]
     pub invalidated_cache_entries: u64,
 }
 

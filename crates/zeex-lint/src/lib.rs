@@ -16,15 +16,7 @@ use thiserror::Error;
 use crate::lexer::{Language, ViolationKind, scan_source};
 
 const IGNORED_DIRECTORIES: &[&str] = &[
-    ".git",
-    ".gradle",
-    ".idea",
-    ".kotlin",
-    "build",
-    "dist",
-    "node_modules",
-    "target",
-    "temp",
+    ".git", ".gradle", ".idea", ".kotlin", "build", "target", "temp",
 ];
 
 const IGNORED_RELATIVE_FILES: &[&str] = &["android/gradlew", "android/gradlew.bat"];
