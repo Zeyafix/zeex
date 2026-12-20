@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::StorageRoot;
@@ -36,7 +35,7 @@ impl Default for TextBufferLimits {
 }
 
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TextEditorSnapshot {
@@ -48,9 +47,7 @@ pub struct TextEditorSnapshot {
     pub is_dirty: bool,
     pub can_undo: bool,
     pub can_redo: bool,
-    #[ts(type = "number")]
     pub undo_depth: u64,
-    #[ts(type = "number")]
     pub redo_depth: u64,
 }
 

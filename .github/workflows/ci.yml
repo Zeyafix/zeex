@@ -49,34 +49,12 @@ jobs:
         run: cargo build -p zeex-uniffi --lib
       - name: Run workspace tests
         run: cargo test --workspace
-      - name: Check TypeScript and JSON Schema contract drift
+      - name: Check JSON Schema contract drift
         run: cargo run -p zeex-core --bin zeex-contracts -- check
       - name: Check Kotlin UniFFI binding drift
         run: cargo run -p zeex-uniffi --bin uniffi-bindgen -- check
       - name: Check Android Rust target compilation
         run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-server -p zeex-uniffi --lib
-
-  web:
-    name: Web TypeScript lint and build
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Typecheck
-        run: npm run typecheck
-      - name: Lint
-        run: npm run lint
-      - name: Build bundle
-        run: npm run build
 
   android:
     name: Android Kotlin lint and debug build

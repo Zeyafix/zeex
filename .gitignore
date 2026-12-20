@@ -1,7 +1,5 @@
 /temp/
 /target/
-/web/node_modules/
-/web/dist/
 /android/.gradle/
 /android/.kotlin/
 /android/build/

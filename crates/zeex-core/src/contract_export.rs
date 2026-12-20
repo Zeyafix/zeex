@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use thiserror::Error;
-use ts_rs::{Config, TS};
 
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
@@ -27,14 +26,10 @@ use crate::trash::{
     TrashItemId, TrashItemMetadata, TrashReason,
 };
 
-pub const TYPESCRIPT_CONTRACTS_REL_DIR: &str = "web/src/contracts";
 pub const JSON_SCHEMA_REL_DIR: &str = "contracts/schema";
 
 #[derive(Debug, Error)]
 pub enum ContractExportError {
-    #[error("failed to export TypeScript contract {name}: {message}")]
-    TypeScriptExport { name: String, message: String },
-
     #[error("failed to serialize JSON schema {name}: {source}")]
     JsonSchemaSerialize {
         name: String,
@@ -66,35 +61,6 @@ fn normalize_newlines(raw: &str) -> String {
     format!("{trimmed}\n")
 }
 
-fn sanitize_typescript_output(raw: &str) -> String {
-    let lf = raw.replace("\r\n", "\n");
-    let mut lines = lf.lines().peekable();
-    while let Some(line) = lines.peek() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") || trimmed.is_empty() {
-            lines.next();
-        } else {
-            break;
-        }
-    }
-    let joined = lines.collect::<Vec<_>>().join("\n");
-    normalize_newlines(&joined)
-}
-
-fn export_ts_type<T: TS + 'static>(
-    config: &Config,
-    file_name: &str,
-    out: &mut BTreeMap<String, String>,
-) -> Result<(), ContractExportError> {
-    let rendered =
-        T::export_to_string(config).map_err(|error| ContractExportError::TypeScriptExport {
-            name: file_name.to_owned(),
-            message: error.to_string(),
-        })?;
-    out.insert(file_name.to_owned(), sanitize_typescript_output(&rendered));
-    Ok(())
-}
-
 fn export_json_schema<T: JsonSchema>(
     file_name: &str,
     out: &mut BTreeMap<String, String>,
@@ -108,74 +74,6 @@ fn export_json_schema<T: JsonSchema>(
     })?;
     out.insert(file_name.to_owned(), normalize_newlines(&rendered));
     Ok(())
-}
-
-pub fn render_typescript_files() -> Result<BTreeMap<String, String>, ContractExportError> {
-    let config = Config::default();
-    let mut files = BTreeMap::new();
-
-    export_ts_type::<ContractVersion>(&config, "ContractVersion.ts", &mut files)?;
-    export_ts_type::<SessionId>(&config, "SessionId.ts", &mut files)?;
-    export_ts_type::<TabId>(&config, "TabId.ts", &mut files)?;
-    export_ts_type::<TrashItemId>(&config, "TrashItemId.ts", &mut files)?;
-    export_ts_type::<StorageEntryKind>(&config, "StorageEntryKind.ts", &mut files)?;
-    export_ts_type::<StorageEntryMetadata>(&config, "StorageEntryMetadata.ts", &mut files)?;
-    export_ts_type::<CopyReport>(&config, "CopyReport.ts", &mut files)?;
-    export_ts_type::<MoveReport>(&config, "MoveReport.ts", &mut files)?;
-    export_ts_type::<ClipboardMode>(&config, "ClipboardMode.ts", &mut files)?;
-    export_ts_type::<SessionClipboard>(&config, "SessionClipboard.ts", &mut files)?;
-    export_ts_type::<TrashReason>(&config, "TrashReason.ts", &mut files)?;
-    export_ts_type::<TrashItemMetadata>(&config, "TrashItemMetadata.ts", &mut files)?;
-    export_ts_type::<ConflictOperation>(&config, "ConflictOperation.ts", &mut files)?;
-    export_ts_type::<ConflictPolicy>(&config, "ConflictPolicy.ts", &mut files)?;
-    export_ts_type::<ConflictResolution>(&config, "ConflictResolution.ts", &mut files)?;
-    export_ts_type::<ConflictPrompt>(&config, "ConflictPrompt.ts", &mut files)?;
-    export_ts_type::<TransferEntryOutcome>(&config, "TransferEntryOutcome.ts", &mut files)?;
-    export_ts_type::<RestoreEntryOutcome>(&config, "RestoreEntryOutcome.ts", &mut files)?;
-    export_ts_type::<RestoreOutcome>(&config, "RestoreOutcome.ts", &mut files)?;
-    export_ts_type::<ImageFormat>(&config, "ImageFormat.ts", &mut files)?;
-    export_ts_type::<RotationDirection>(&config, "RotationDirection.ts", &mut files)?;
-    export_ts_type::<ExifOrientation>(&config, "ExifOrientation.ts", &mut files)?;
-    export_ts_type::<JpegRotationMode>(&config, "JpegRotationMode.ts", &mut files)?;
-    export_ts_type::<PreviewRequest>(&config, "PreviewRequest.ts", &mut files)?;
-    export_ts_type::<ImageMetadata>(&config, "ImageMetadata.ts", &mut files)?;
-    export_ts_type::<ImagePreview>(&config, "ImagePreview.ts", &mut files)?;
-    export_ts_type::<ImageChangeEvent>(&config, "ImageChangeEvent.ts", &mut files)?;
-    export_ts_type::<ImageRotationReport>(&config, "ImageRotationReport.ts", &mut files)?;
-    export_ts_type::<LineEndingStyle>(&config, "LineEndingStyle.ts", &mut files)?;
-    export_ts_type::<TextRevision>(&config, "TextRevision.ts", &mut files)?;
-    export_ts_type::<ConflictActualState>(&config, "ConflictActualState.ts", &mut files)?;
-    export_ts_type::<TextDocumentSaveMode>(&config, "TextDocumentSaveMode.ts", &mut files)?;
-    export_ts_type::<TextEditorSnapshot>(&config, "TextEditorSnapshot.ts", &mut files)?;
-    export_ts_type::<ReadOnlyTextDocument>(&config, "ReadOnlyTextDocument.ts", &mut files)?;
-    export_ts_type::<TextWindow>(&config, "TextWindow.ts", &mut files)?;
-    export_ts_type::<OpenedTextDocument>(&config, "OpenedTextDocument.ts", &mut files)?;
-    export_ts_type::<TextSaveReport>(&config, "TextSaveReport.ts", &mut files)?;
-    export_ts_type::<TransportSecurityMode>(&config, "TransportSecurityMode.ts", &mut files)?;
-    export_ts_type::<PcAccessTransportSettings>(
-        &config,
-        "PcAccessTransportSettings.ts",
-        &mut files,
-    )?;
-    export_ts_type::<PcPairingCodeSnapshot>(&config, "PcPairingCodeSnapshot.ts", &mut files)?;
-    export_ts_type::<PcSessionInfo>(&config, "PcSessionInfo.ts", &mut files)?;
-    export_ts_type::<ContextAction>(&config, "ContextAction.ts", &mut files)?;
-    export_ts_type::<ZeexError>(&config, "ZeexError.ts", &mut files)?;
-    export_ts_type::<CoreCommand>(&config, "CoreCommand.ts", &mut files)?;
-    export_ts_type::<CoreEvent>(&config, "CoreEvent.ts", &mut files)?;
-
-    let mut index_lines = Vec::new();
-    for file_name in files.keys() {
-        if let Some(stem) = file_name.strip_suffix(".ts") {
-            index_lines.push(format!("export type {{ {stem} }} from \"./{stem}\";"));
-        }
-    }
-    files.insert(
-        String::from("index.ts"),
-        normalize_newlines(&index_lines.join("\n")),
-    );
-
-    Ok(files)
 }
 
 pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractExportError> {
@@ -353,27 +251,15 @@ fn check_directory_files(
 }
 
 pub fn write_contracts(repo_root: &Path) -> Result<Vec<PathBuf>, ContractExportError> {
-    let ts_files = render_typescript_files()?;
     let schema_files = render_json_schema_files()?;
 
-    let mut written =
-        write_directory_files(&repo_root.join(TYPESCRIPT_CONTRACTS_REL_DIR), &ts_files)?;
-    let mut written_schemas =
-        write_directory_files(&repo_root.join(JSON_SCHEMA_REL_DIR), &schema_files)?;
-    written.append(&mut written_schemas);
-    Ok(written)
+    write_directory_files(&repo_root.join(JSON_SCHEMA_REL_DIR), &schema_files)
 }
 
 pub fn check_contracts(repo_root: &Path) -> Result<(), ContractExportError> {
-    let ts_files = render_typescript_files()?;
     let schema_files = render_json_schema_files()?;
 
     let mut differences = Vec::new();
-    check_directory_files(
-        &repo_root.join(TYPESCRIPT_CONTRACTS_REL_DIR),
-        &ts_files,
-        &mut differences,
-    )?;
     check_directory_files(
         &repo_root.join(JSON_SCHEMA_REL_DIR),
         &schema_files,

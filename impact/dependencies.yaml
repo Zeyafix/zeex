@@ -38,7 +38,6 @@ cargo_direct:
   - normal/serde
   - normal/serde_json
   - normal/thiserror
-  - normal/ts-rs
   - normal/uniffi
   zeex-lint:
   - normal/clap
@@ -88,10 +87,3 @@ platforms:
   - androidx.compose:compose-bom
   - androidx.core:core-ktx
   - net.java.dev.jna:jna
-  web_dependencies: null
-  web_dev_dependencies:
-    '@eslint/js': 10.0.1
-    esbuild: 0.28.2
-    eslint: 10.16.0
-    typescript: 6.0.3
-    typescript-eslint: 8.74.0

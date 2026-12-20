@@ -103,11 +103,8 @@ fn platform_declarations() -> Result<Value> {
         .values()
         .map(|lib| format!("{}:{}", lib.group, lib.name))
         .collect();
-    let web: Value = serde_json::from_str(&fs::read_to_string("web/package.json")?)?;
     Ok(json!({
         "android_library_catalog": android,
-        "web_dependencies": web.get("dependencies"),
-        "web_dev_dependencies": web.get("devDependencies"),
     }))
 }
 

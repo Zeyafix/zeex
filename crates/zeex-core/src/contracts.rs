@@ -3,7 +3,6 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ts_rs::TS;
 
 use crate::fs::StorageEntryMetadata;
 use crate::image::{
@@ -25,7 +24,7 @@ pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
     patch: 0,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ContractVersion {
@@ -47,7 +46,7 @@ impl fmt::Display for ContractVersion {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct SessionId(String);
 
 #[cfg(feature = "uniffi")]
@@ -82,7 +81,7 @@ impl fmt::Display for SessionId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct TabId(String);
 
 #[cfg(feature = "uniffi")]
@@ -117,7 +116,7 @@ impl fmt::Display for TabId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum StorageEntryKind {
@@ -126,7 +125,7 @@ pub enum StorageEntryKind {
     Symlink,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
@@ -135,7 +134,7 @@ pub enum ConflictPolicy {
     Rename,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictResolution {
@@ -143,7 +142,7 @@ pub struct ConflictResolution {
     pub apply_to_all: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum TransportSecurityMode {
@@ -151,7 +150,7 @@ pub enum TransportSecurityMode {
     HttpTrustedNetwork,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PcAccessTransportSettings {
@@ -203,7 +202,7 @@ impl PcAccessTransportSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ContextAction {
@@ -221,7 +220,7 @@ pub enum ContextAction {
     Restore,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Error)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Error))]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ZeexError {
@@ -270,9 +269,7 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     ImageMemoryLimitExceeded {
         path: String,
-        #[ts(type = "number")]
         required_bytes: u64,
-        #[ts(type = "number")]
         limit_bytes: u64,
     },
 
@@ -286,11 +283,7 @@ pub enum ZeexError {
 
     #[error("invalid UTF-8 encoding in {path} at byte offset {valid_up_to}")]
     #[serde(rename_all = "camelCase")]
-    InvalidTextEncoding {
-        path: String,
-        #[ts(type = "number")]
-        valid_up_to: u64,
-    },
+    InvalidTextEncoding { path: String, valid_up_to: u64 },
 
     #[error("invalid text window request for {path}: {reason}")]
     #[serde(rename_all = "camelCase")]
@@ -300,7 +293,6 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     ResourceLimitExceeded {
         resource: String,
-        #[ts(type = "number")]
         limit_bytes: u64,
         reason: String,
     },
@@ -317,7 +309,7 @@ pub enum ZeexError {
     Internal { detail: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
@@ -462,9 +454,7 @@ pub enum CoreCommand {
     OpenTextDocument {
         session_id: SessionId,
         path: String,
-        #[ts(type = "number | null")]
         max_editable_bytes: Option<u64>,
-        #[ts(type = "number | null")]
         window_bytes: Option<u64>,
     },
 
@@ -472,9 +462,7 @@ pub enum CoreCommand {
     ReadTextWindow {
         session_id: SessionId,
         path: String,
-        #[ts(type = "number")]
         offset_bytes: u64,
-        #[ts(type = "number | null")]
         max_bytes: Option<u64>,
     },
 
@@ -615,14 +603,12 @@ impl CoreCommand {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PcPairingCodeSnapshot {
     pub code: String,
-    #[ts(type = "number")]
     pub created_at_unix_secs: u64,
-    #[ts(type = "number")]
     pub expires_at_unix_secs: u64,
 }
 
@@ -637,21 +623,19 @@ impl fmt::Debug for PcPairingCodeSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PcSessionInfo {
     pub session_id: SessionId,
     pub client_label: String,
     pub transport_mode: TransportSecurityMode,
-    #[ts(type = "number")]
     pub created_at_unix_secs: u64,
-    #[ts(type = "number")]
     pub last_heartbeat_unix_secs: u64,
     pub ws_connected: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
@@ -734,7 +718,6 @@ pub enum CoreEvent {
     #[serde(rename_all = "camelCase")]
     TrashEmptied {
         session_id: SessionId,
-        #[ts(type = "number")]
         removed_count: u64,
     },
 
@@ -743,9 +726,7 @@ pub enum CoreEvent {
         session_id: SessionId,
         conflict_id: String,
         prompt: ConflictPrompt,
-        #[ts(type = "number")]
         completed_count: u64,
-        #[ts(type = "number")]
         remaining_items: u64,
     },
 
@@ -754,9 +735,7 @@ pub enum CoreEvent {
         session_id: SessionId,
         conflict_id: String,
         operation: ConflictOperation,
-        #[ts(type = "number")]
         completed_count: u64,
-        #[ts(type = "number")]
         cancelled_items: u64,
     },
 
