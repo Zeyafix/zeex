@@ -110,7 +110,7 @@ fn platform_declarations() -> Result<Value> {
 
 fn check_layer(package: &str, dependency: &str, kind: &str) -> Result {
     let allowed = match package {
-        "zeex-protocol" => dependency == "zeex-core",
+        "zeex-protocol" | "zeex-ui" => dependency == "zeex-core",
         "zeex-server" => matches!(dependency, "zeex-core" | "zeex-protocol"),
         "zeex-cli" | "zeex-client" if dependency == "zeex-server" => kind == "dev",
         "zeex-client" => matches!(dependency, "zeex-core" | "zeex-protocol"),
@@ -227,6 +227,7 @@ mod tests {
     fn domain_cannot_depend_on_transport_or_clients() {
         for name in [
             "zeex-protocol",
+            "zeex-ui",
             "zeex-client",
             "zeex-server",
             "zeex-cli",
@@ -238,6 +239,21 @@ mod tests {
         assert!(check_layer("zeex-server", "zeex-core", "normal").is_ok());
         assert!(check_layer("zeex-server", "zeex-cli", "normal").is_err());
     }
+
+    #[test]
+    fn presentation_only_uses_core_contracts_from_the_workspace() {
+        assert!(check_layer("zeex-ui", "zeex-core", "normal").is_ok());
+        for dependency in [
+            "zeex-protocol",
+            "zeex-client",
+            "zeex-server",
+            "zeex-cli",
+            "zeex-uniffi",
+        ] {
+            assert!(check_layer("zeex-ui", dependency, "normal").is_err());
+        }
+    }
+
     #[test]
     fn client_and_cli_can_only_use_the_server_as_a_test_fixture() {
         for package in ["zeex-client", "zeex-cli"] {

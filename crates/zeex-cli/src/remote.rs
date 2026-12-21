@@ -1,23 +1,29 @@
-use std::io::{self, BufRead, Read, Write};
+use std::io;
 
 use tokio::sync::mpsc;
-use zeex_client::{Client, DownloadProgress, Endpoint, RemoteError, RemoteFailure, SessionUpdate};
+use zeex_client::{Client, DownloadProgress, Endpoint, RemoteFailure, SessionUpdate};
 use zeex_core::{CoreCommand, CoreEvent, SessionId, StorageRoot};
-use zeex_protocol::{ApiEnvelope, MAX_COMMANDS_BODY_BYTES};
+use zeex_protocol::MAX_COMMANDS_BODY_BYTES;
+
+use crate::session::{Command, Download, Transfer, failure, parse_command, read_line, write_line};
 
 pub(crate) struct RemoteConfig {
     pub(crate) server_url: String,
-    pub(crate) bearer_token: String,
     pub(crate) tls_fingerprint: Option<String>,
+    pub(crate) credentials: Credentials,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Credentials {
+    pub(crate) bearer_token: String,
     pub(crate) ws_binding_token: Option<String>,
 }
 
-fn failure(code: &'static str, message: &str) -> RemoteFailure {
-    RemoteError {
-        code,
-        message: message.to_owned(),
-    }
-    .into()
+pub(crate) fn read_credentials() -> Result<Credentials, RemoteFailure> {
+    let line = read_line(&mut io::stdin().lock(), 8192)?;
+    line.and_then(|v| serde_json::from_str(&v).ok())
+        .ok_or_else(|| failure("invalid_credentials", "expected one JSON credentials line"))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, RemoteFailure> {
@@ -35,7 +41,10 @@ pub(crate) fn execute_command_with_session(
     let endpoint = Endpoint::new(&config.server_url, config.tls_fingerprint.as_deref())?;
     runtime()?.block_on(async {
         let client = endpoint
-            .connect(config.bearer_token.clone(), config.ws_binding_token.clone())
+            .connect(
+                config.credentials.bearer_token.clone(),
+                config.credentials.ws_binding_token.clone(),
+            )
             .await?;
         let command =
             build_command(explicit_session_id.unwrap_or_else(|| client.session_id().clone()));
@@ -43,21 +52,6 @@ pub(crate) fn execute_command_with_session(
         client.disconnect().await;
         result
     })
-}
-
-fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<Option<String>, RemoteFailure> {
-    let mut line = String::new();
-    let len = reader
-        .take(limit as u64 + 1)
-        .read_line(&mut line)
-        .map_err(|_| failure("stdin_error", "cannot read UTF-8 input"))?;
-    if len > limit {
-        return Err(failure(
-            "input_too_large",
-            "input line exceeds the size limit",
-        ));
-    }
-    Ok((len > 0).then_some(line))
 }
 
 fn commands() -> Result<mpsc::Receiver<Result<String, RemoteFailure>>, RemoteFailure> {
@@ -78,88 +72,6 @@ fn commands() -> Result<mpsc::Receiver<Result<String, RemoteFailure>>, RemoteFai
         })
         .map_err(|_| failure("stdin_error", "cannot start input reader"))?;
     Ok(rx)
-}
-
-#[derive(serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Download {
-    DownloadFile {
-        path: String,
-        destination: String,
-        offset: Option<u64>,
-    },
-    DownloadFolder {
-        path: String,
-        destination: String,
-    },
-}
-
-#[derive(serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Transfer {
-    CancelDownload,
-    #[serde(rename_all = "camelCase")]
-    UploadFile {
-        path: String,
-        destination: String,
-        on_conflict: Option<zeex_core::ConflictPolicy>,
-    },
-    #[serde(rename_all = "camelCase")]
-    UploadFolder {
-        path: String,
-        destination: String,
-        on_conflict: Option<zeex_core::ConflictPolicy>,
-    },
-    #[serde(rename_all = "camelCase")]
-    UploadEntries {
-        sources: Vec<String>,
-        destination_dir: String,
-        conflict_resolution: Option<zeex_core::ConflictResolution>,
-    },
-    CancelUpload,
-}
-
-enum Command {
-    Core(CoreCommand),
-    Download(Download),
-    Transfer(Transfer),
-}
-
-fn parse_command(line: &str, session: &SessionId) -> Result<Command, RemoteFailure> {
-    let invalid = || {
-        failure(
-            "invalid_command",
-            "expected a JSON command on each input line",
-        )
-    };
-    let mut value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid())?;
-    let object = value.as_object_mut().ok_or_else(invalid)?;
-    let kind = object.get("type").and_then(serde_json::Value::as_str);
-    if matches!(kind, Some("download_file" | "download_folder")) {
-        return serde_json::from_value(value)
-            .map(Command::Download)
-            .map_err(|_| invalid());
-    }
-    if matches!(
-        kind,
-        Some(
-            "cancel_download"
-                | "upload_file"
-                | "upload_folder"
-                | "upload_entries"
-                | "cancel_upload"
-        )
-    ) {
-        return serde_json::from_value(value)
-            .map(Command::Transfer)
-            .map_err(|_| invalid());
-    }
-    object
-        .entry("sessionId")
-        .or_insert_with(|| session.as_str().into());
-    serde_json::from_value(value)
-        .map(Command::Core)
-        .map_err(|_| invalid())
 }
 
 #[derive(serde::Serialize)]
@@ -190,19 +102,6 @@ enum Notification {
         outcome: zeex_client::BatchUploadOutcome,
     },
     UploadCancelled,
-}
-
-fn write_line(value: &impl serde::Serialize, json_mode: bool) -> Result<(), RemoteFailure> {
-    let output = if json_mode {
-        serde_json::to_string(&ApiEnvelope::new(value))
-    } else {
-        serde_json::to_string(value)
-    }
-    .map_err(|_| failure("serialization_error", "cannot serialize server event"))?;
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{output}")
-        .and_then(|()| stdout.flush())
-        .map_err(|_| failure("stdout_error", "cannot write server event"))
 }
 
 struct SessionInput {
@@ -451,6 +350,7 @@ async fn run_commands(
 pub(crate) fn run_session(
     url: &str,
     fingerprint: Option<&str>,
+    qr: bool,
     json_mode: bool,
     events: bool,
     download_root: Option<&std::path::Path>,
@@ -465,21 +365,13 @@ pub(crate) fn run_session(
         .map(StorageRoot::new)
         .transpose()
         .map_err(RemoteFailure::Core)?;
-    let code = read_line(&mut io::stdin().lock(), 64)?.ok_or_else(|| {
-        failure(
-            "missing_pairing_code",
-            "expected a pairing code on the first line",
-        )
-    })?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .map_err(|_| failure("runtime_init_failed", "failed to initialize async runtime"))?;
     runtime.block_on(async {
-        let client = endpoint
-            .pair_with_code(code.trim().to_owned(), Some("ZeEx CLI".into()))
-            .await?;
+        let client = crate::pairing::pair(&endpoint, qr).await?;
         let result = run_commands(&client, json_mode, events, root.as_ref(), upload.as_ref()).await;
         client.disconnect().await;
         result

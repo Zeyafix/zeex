@@ -21,6 +21,7 @@ cargo_direct:
   - dev/tokio-tungstenite
   - dev/zeex-server
   - normal/clap
+  - normal/qrcodegen
   - normal/serde
   - normal/serde_json
   - normal/tokio
@@ -93,6 +94,8 @@ cargo_direct:
   - normal/tower
   - normal/zeex-core
   - normal/zeex-protocol
+  zeex-ui:
+  - normal/zeex-core
   zeex-uniffi:
   - dev/jpeg-encoder
   - dev/png

@@ -70,6 +70,9 @@ impl Drop for TempTestDir {
 }
 
 fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
+    if cfg!(target_os = "android") {
+        return Ok(std::env::current_dir()?);
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir
         .parent()
@@ -79,7 +82,11 @@ fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn cli_binary() -> &'static str {
-    env!("CARGO_BIN_EXE_zeex-cli")
+    if cfg!(target_os = "android") {
+        "./zeex-cli"
+    } else {
+        env!("CARGO_BIN_EXE_zeex-cli")
+    }
 }
 
 #[test]
@@ -1328,6 +1335,58 @@ fn remote_cli_args(
     args
 }
 
+fn verify_credentials_on_stdin(params: &RemoteSessionParams<'_>) -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+    let credentials = serde_json::json!({
+        "bearerToken": params.token,
+        "wsBindingToken": params.ws_binding,
+    });
+    for (line, success) in [
+        (credentials.to_string(), true),
+        (format!("{credentials} trailing"), false),
+    ] {
+        let mut child = Command::new(cli_binary())
+            .args([
+                "--json",
+                "image-inspect",
+                "--server-url",
+                params.server_url,
+                "--tls-fingerprint",
+                params.fingerprint,
+                "--token-stdin",
+                "--path",
+                "photos/camera.jpg",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        writeln!(child.stdin.take().ok_or("no stdin")?, "{line}")?;
+        let out = child.wait_with_output()?;
+        for stream in [&out.stdout, &out.stderr] {
+            let text = std::str::from_utf8(stream)?;
+            assert!(!text.contains(params.token));
+            assert!(!text.contains(params.ws_binding.ok_or("no binding")?));
+        }
+        if success {
+            assert!(out.status.success() && out.stderr.is_empty());
+            assert_eq!(
+                data_str(&serde_json::from_slice(&out.stdout)?, "type"),
+                Some("image_inspected")
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(out.stdout, b"");
+            assert_eq!(
+                data_str(&serde_json::from_slice(&out.stderr)?, "code"),
+                Some("invalid_credentials")
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn verify_remote_cli_negative_cases(
     params: &RemoteSessionParams<'_>,
     session_id: &str,
@@ -1759,6 +1818,7 @@ async fn cli_remote_https_image_inspect_preview_rotate_and_dispatch_match_local_
     .await?;
 
     verify_remote_cli_negative_cases(&params, &session_str).await?;
+    verify_credentials_on_stdin(&params)?;
     verify_remote_cli_auto_ws_binding_and_teardown(&server, &server_url, &fingerprint).await?;
     let _ = server.disable().await;
     Ok(())
@@ -2218,6 +2278,7 @@ async fn session_pairs_once_streams_json_lines_and_disconnects_on_eof_or_error()
         .leaf_sha256_fingerprint()
         .await
         .ok_or("no fingerprint")?;
+    let policy = serde_json::json!({"type":"update_pc_access_transport","settings":zeex_core::PcAccessTransportSettings::secure_default()}).to_string();
     for (commands, expected_error) in [
         (
             vec![
@@ -2233,6 +2294,11 @@ async fn session_pairs_once_streams_json_lines_and_disconnects_on_eof_or_error()
         ),
         (
             vec![r#"{"type":"issue_pc_pairing_code"}"#],
+            Some("permission_denied"),
+        ),
+        (vec![policy.as_str()], Some("permission_denied")),
+        (
+            vec![r#"{"type":"revoke_all_pc_sessions"}"#],
             Some("permission_denied"),
         ),
         (vec!["not-json"], Some("invalid_command")),
@@ -2645,5 +2711,400 @@ async fn session_events_are_distinct_json_lines_while_stdin_is_idle() -> TestRes
     assert!(result.status.success());
     reader.join().map_err(|_| "reader failed")?;
     server.disable().await;
+    Ok(())
+}
+
+mod session_parity {
+    use super::*;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdout, Stdio};
+
+    struct Session {
+        child: Child,
+        output: BufReader<ChildStdout>,
+    }
+
+    impl Session {
+        fn start(args: &[&str]) -> Result<Self, Box<dyn Error>> {
+            let mut child = Command::new(cli_binary())
+                .args(["--json", "session"])
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let output = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+            Ok(Self { child, output })
+        }
+
+        fn send(&mut self, line: &str) -> TestResult {
+            writeln!(self.child.stdin.as_mut().ok_or("missing stdin")?, "{line}")?;
+            Ok(())
+        }
+
+        fn request(&mut self, command: &Value) -> Result<Value, Box<dyn Error>> {
+            self.send(&command.to_string())?;
+            let mut line = String::new();
+            if self.output.read_line(&mut line)? == 0 {
+                return Err(std::io::read_to_string(
+                    self.child.stderr.take().ok_or("missing stderr")?,
+                )?
+                .into());
+            }
+            let mut event: Value = serde_json::from_str(&line)?;
+            Ok(event.get_mut("data").ok_or("missing data")?.take())
+        }
+
+        fn end(self, code: Option<&str>) -> TestResult {
+            let result = self.child.wait_with_output()?;
+            if let Some(expected) = code {
+                assert_eq!(result.status.code(), Some(1));
+                let error: Value = serde_json::from_slice(&result.stderr)?;
+                assert_eq!(data_str(&error, "code"), Some(expected));
+            } else {
+                assert!(result.status.success());
+                assert_eq!(result.stderr, b"");
+            }
+            Ok(())
+        }
+    }
+
+    fn page(tab: &Value, offset: u32, revision: &Value) -> Value {
+        json!({"type":"list_directory_range","tabId":tab,"path":"docs","range":{"offset":offset,"limit":1,"revision":revision}})
+    }
+
+    fn edit_text(session: &mut Session, root: &Path) -> TestResult {
+        let opened =
+            session.request(&json!({"type":"open_text_document","path":"new/renamed.txt"}))?;
+        let id = opened
+            .pointer("/outcome/documentId")
+            .ok_or("missing document")?;
+        session
+            .request(&json!({"type":"update_text_document","documentId":id,"content":"Правка"}))?;
+        for command in ["undo_text_document", "redo_text_document"] {
+            session.request(&json!({"type":command,"documentId":id}))?;
+        }
+        session.request(
+            &json!({"type":"save_text_document","documentId":id,"mode":"strict_revision"}),
+        )?;
+        session.request(&json!({"type":"close_text_document","documentId":id}))?;
+        assert_eq!(fs::read_to_string(root.join("new/renamed.txt"))?, "Правка");
+        Ok(())
+    }
+
+    fn exercise(session: &mut Session, root: &Path) -> TestResult {
+        let tab = session
+            .request(&json!({"type":"open_tab","path":"docs"}))?
+            .get("tabId")
+            .ok_or("missing tab")?
+            .clone();
+        let first = session.request(&page(&tab, 0, &Value::Null))?;
+        assert_eq!(
+            first
+                .pointer("/page/entries/0/name")
+                .ok_or("missing entry")?,
+            "a.txt"
+        );
+        assert_eq!(
+            first
+                .pointer("/page/nextOffset")
+                .ok_or("missing next offset")?,
+            1
+        );
+        let second = session.request(&page(
+            &tab,
+            1,
+            first.pointer("/page/revision").ok_or("missing revision")?,
+        ))?;
+        assert_eq!(
+            second
+                .pointer("/page/entries/0/name")
+                .ok_or("missing entry")?,
+            "b.txt"
+        );
+        assert!(
+            second
+                .pointer("/page/nextOffset")
+                .ok_or("missing next offset")?
+                .is_null()
+        );
+        let action = |kind| json!({"type":"session","action":{"type":kind}});
+        session.request(
+            &json!({"type":"session","action":{"type":"select_only","path":"docs/a.txt"}}),
+        )?;
+        session.request(&action("copy_selected"))?;
+        session.request(&action("switch_previous_tab"))?;
+        session.request(&json!({"type":"paste_clipboard","destinationDir":""}))?;
+        let conflict = session.request(&json!({"type":"paste_clipboard","destinationDir":""}))?;
+        session.request(&json!({"type":"cancel_conflict","conflictId":conflict.get("conflictId").ok_or("missing conflict")?}))?;
+        session.request(&json!({"type":"clear_clipboard"}))?;
+        session.request(&json!({"type":"close_tab","tabId":tab}))?;
+        let restored = session.request(&action("reopen_last_closed_tab"))?;
+        assert_eq!(
+            restored
+                .pointer("/snapshot/tabs/1/currentPath")
+                .ok_or("missing restored tab")?,
+            "docs"
+        );
+        session.request(&json!({"type":"create_directory","path":"new"}))?;
+        session.request(&json!({"type":"create_file","path":"new/name.txt"}))?;
+        session.request(
+            &json!({"type":"rename_entry","fromPath":"new/name.txt","toPath":"new/renamed.txt"}),
+        )?;
+        session.request(
+            &json!({"type":"session","action":{"type":"select_only","path":"docs/b.txt"}}),
+        )?;
+        session.request(&action("cut_selected"))?;
+        session.request(&json!({"type":"paste_clipboard","destinationDir":"new"}))?;
+        session.request(
+            &json!({"type":"move_entries","sources":["new/b.txt"],"destinationDir":"docs"}),
+        )?;
+        let removed = session.request(&json!({"type":"move_to_trash","paths":["a.txt"]}))?;
+        assert!(!root.join("a.txt").exists());
+        let trash: CoreEvent = serde_json::from_value(removed)?;
+        let CoreEvent::TrashItemsMoved { items, .. } = trash else {
+            return Err("expected trash items".into());
+        };
+        let id = &items.first().ok_or("no trash item")?.id;
+        session.request(&json!({"type":"restore_from_trash","itemIds":[id]}))?;
+        assert_eq!(fs::read(root.join("a.txt"))?, b"a");
+        assert_eq!(fs::read(root.join("docs/b.txt"))?, b"b");
+        session.request(&json!({"type":"move_to_trash","paths":["a.txt"]}))?;
+        for expected in [1, 0] {
+            let cleared = session.request(&json!({"type":"empty_trash"}))?;
+            assert_eq!(cleared.get("removedCount"), Some(&json!(expected)));
+        }
+        assert_eq!(fs::read(root.join("docs/a.txt"))?, b"a");
+        edit_text(session, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_and_https_sessions_page_restore_and_reject_revoked_access() -> TestResult {
+        let state = TempTestDir::create("parity-state")?;
+        let local = TempTestDir::create("parity-local")?;
+        let phone = TempTestDir::create("parity-phone")?;
+        for root in [local.path(), phone.path()] {
+            fs::create_dir(root.join("docs"))?;
+            fs::write(root.join("docs/a.txt"), b"a")?;
+            fs::write(root.join("docs/b.txt"), b"b")?;
+        }
+        let root = &local.path().to_string_lossy();
+        let mut offline = Session::start(&["--root", root])?;
+        exercise(&mut offline, local.path())?;
+        let defaults = zeex_core::PcAccessTransportSettings::secure_default();
+        let mut settings = defaults.clone();
+        settings.port += 1;
+        let updated =
+            offline.request(&json!({"type":"update_pc_access_transport","settings":settings}))?;
+        assert_eq!(updated.get("settings"), Some(&json!(settings)));
+        let reset = offline.request(&json!({"type":"reset_pc_access_transport"}))?;
+        assert_eq!(reset.get("settings"), Some(&json!(defaults)));
+        let busy = run_cli_json_err(&["--json", "list-trash", "--root", root])?;
+        assert_eq!(data_str(&busy, "code"), Some("local_runtime_busy"));
+        offline.end(None)?;
+        let server = PcAccessServer::with_state_and_storage_dir(state.path(), phone.path())?;
+        server
+            .enable_with_ephemeral_port(NetworkIdentity::new(
+                "wifi:parity",
+                vec!["192.168.8.18".parse()?],
+            )?)
+            .await?;
+        let url = format!(
+            "https://127.0.0.1:{}",
+            server.local_addr().await.ok_or("no listener")?.port()
+        );
+        let pin = server.leaf_sha256_fingerprint().await.ok_or("no pin")?;
+        let remote_args = ["--server-url", &url, "--tls-fingerprint", &pin];
+        let new_code = async || {
+            server
+                .with_auth_mut(|a| a.generate_pairing_code(PcAccessServer::now_unix_secs()))
+                .await
+        };
+        let code = new_code().await?.code;
+        let mut remote = Session::start(&remote_args)?;
+        remote.send(&code)?;
+        exercise(&mut remote, phone.path())?;
+        let id = server
+            .with_auth(|a| a.session_ids().into_iter().next())
+            .await
+            .ok_or("no session")?;
+        assert!(server.revoke_session(&id).await);
+        for _ in 0..100 {
+            if remote.child.try_wait()?.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        remote.end(Some("session_revoked"))?;
+        let mut retry = Session::start(&remote_args)?;
+        retry.send(&code)?;
+        retry.end(Some("invalid_pairing_code"))?;
+        let mut fresh = Session::start(&remote_args)?;
+        fresh.send(&new_code().await?.code)?;
+        let snapshot =
+            fresh.request(&json!({"type":"session","action":{"type":"get_snapshot"}}))?;
+        assert_ne!(
+            snapshot
+                .pointer("/snapshot/sessionId")
+                .ok_or("missing session")?,
+            id.as_str()
+        );
+        fresh.end(None)?;
+        server.disable().await;
+        Ok(())
+    }
+
+    #[test]
+    fn local_pages_expire_on_mutation_and_process_exit_without_losing_tabs() -> TestResult {
+        let temp = TempTestDir::create("offline-pages")?;
+        fs::create_dir(temp.path().join("docs"))?;
+        let root = temp.path().to_string_lossy();
+        let args = ["--local", &root, "--session-id", "agent"];
+        let mut session = Session::start(&args)?;
+        let tab = session
+            .request(&json!({"type":"open_tab","path":"docs"}))?
+            .get("tabId")
+            .ok_or("missing tab")?
+            .clone();
+        let first = session.request(&page(&tab, 0, &Value::Null))?;
+        let old = page(
+            &tab,
+            0,
+            first.pointer("/page/revision").ok_or("missing revision")?,
+        );
+        session.request(&json!({"type":"create_file","path":"docs/new.txt"}))?;
+        session.send(&old.to_string())?;
+        session.end(Some("stale_directory"))?;
+        let mut next = Session::start(&args)?;
+        let current = next.request(&page(&tab, 0, &Value::Null))?;
+        assert_eq!(
+            current
+                .pointer("/page/entries/0/name")
+                .ok_or("missing entry")?,
+            "new.txt"
+        );
+        let stale = page(
+            &tab,
+            0,
+            current
+                .pointer("/page/revision")
+                .ok_or("missing revision")?,
+        );
+        next.end(None)?;
+        let mut restarted = Session::start(&args)?;
+        restarted.send(&stale.to_string())?;
+        restarted.end(Some("stale_directory"))?;
+        let mut wrong = Session::start(&args)?;
+        wrong.send(r#"{"type":"create_file","sessionId":"someone","path":"forbidden"}"#)?;
+        wrong.end(Some("permission_denied"))?;
+        assert!(!temp.path().join("forbidden").exists());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn session_reports_version_mismatch_and_heartbeat_loss_without_credentials() -> TestResult {
+    use futures_util::SinkExt;
+    use std::io::Write;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use zeex_protocol::ApiEnvelope;
+
+    async fn reply(listener: &TcpListener, path: &str, response: ApiEnvelope<Value>) -> TestResult {
+        let mut conn = BufReader::new(listener.accept().await?.0);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(conn.read_line(&mut head).await? > 0);
+        }
+        assert!(head.starts_with(path));
+        let len: usize = head
+            .to_lowercase()
+            .lines()
+            .find_map(|s| s.strip_prefix("content-length: ")?.parse().ok())
+            .unwrap_or_default();
+        conn.read_exact(&mut vec![0; len]).await?;
+        let body = serde_json::to_string(&response)?;
+        conn.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    for expected in ["incompatible_contract_version", "heartbeat_timeout"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut child = Command::new(cli_binary())
+            .args([
+                "--json",
+                "session",
+                "--server-url",
+                &format!("http://{}", listener.local_addr()?),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or("no stdin")?;
+        writeln!(input, "12345678")?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut health = ApiEnvelope::new(Value::Null);
+            if expected == "incompatible_contract_version" {
+                health.contract_version.minor += 1;
+            }
+            reply(&listener, "GET /api/health ", health).await?;
+            if expected == "heartbeat_timeout" {
+                let issued = serde_json::json!({
+                    "summary": {
+                        "sessionId": "test",
+                        "clientLabel": "cli",
+                        "transportMode": "http_trusted_network",
+                        "createdAtUnixSecs": 1,
+                        "lastHeartbeatUnixSecs": 1,
+                        "wsConnected": false
+                    },
+                    "bearerToken": "test-credential"
+                });
+                reply(
+                    &listener,
+                    "POST /api/auth/code/exchange ",
+                    ApiEnvelope::new(issued),
+                )
+                .await?;
+                let mut socket =
+                    tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
+                let frame = WsServerMessage::SessionBound {
+                    session_id: SessionId::new("test")?,
+                    connection_id: String::from("test").into(),
+                    ws_binding_token: "test-binding".into(),
+                    heartbeat_timeout_secs: 1,
+                };
+                socket
+                    .send(WsMessage::Text(serde_json::to_string(&frame)?.into()))
+                    .await?;
+                assert!(matches!(socket.next().await, Some(Ok(WsMessage::Close(_)))));
+            }
+            while child.try_wait()?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+        let result = child.wait_with_output()?;
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stdout, b"");
+        for secret in ["test-credential", "test-binding", "12345678"] {
+            assert!(!std::str::from_utf8(&result.stderr)?.contains(secret));
+        }
+        assert_eq!(
+            data_str(&serde_json::from_slice(&result.stderr)?, "code"),
+            Some(expected)
+        );
+    }
     Ok(())
 }

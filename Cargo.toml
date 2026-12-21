@@ -5,6 +5,7 @@ members = [
     "crates/zeex-core",
     "crates/zeex-protocol",
     "crates/zeex-client",
+    "crates/zeex-ui",
     "crates/zeex-server",
     "crates/zeex-cli",
     "crates/zeex-uniffi",

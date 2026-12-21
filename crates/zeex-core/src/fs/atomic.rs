@@ -313,7 +313,7 @@ fn lock_file_matches_dir_entry(
     }
 }
 
-fn open_staging_lock_file(
+pub(crate) fn open_internal_lock_file(
     temp_dir: &Dir,
     lock_file_name: &str,
     reported_path: &str,
@@ -325,14 +325,14 @@ fn open_staging_lock_file(
                 return Err(ZeexError::InvalidPath {
                     path: reported_path.to_owned(),
                     reason: String::from(
-                        "internal temp staging lock escapes storage root through symlink or mount",
+                        "internal lock escapes storage root through symlink or mount",
                     ),
                 });
             }
             if !meta.is_file() {
                 return Err(ZeexError::InvalidPath {
                     path: reported_path.to_owned(),
-                    reason: String::from("internal temp staging lock path is not a regular file"),
+                    reason: String::from("internal lock path is not a regular file"),
                 });
             }
         }
@@ -359,7 +359,7 @@ fn open_staging_lock_file(
     if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
         return Err(ZeexError::InvalidPath {
             path: reported_path.to_owned(),
-            reason: String::from("internal temp staging lock path is not a regular file"),
+            reason: String::from("internal lock path is not a regular file"),
         });
     }
     Ok(Some(cap_file.into_std()))
@@ -770,7 +770,10 @@ pub struct PreparedEntry {
 
 #[derive(Debug)]
 enum EntryGuard {
-    File(TempFileGuard),
+    File {
+        file: TempFileGuard,
+        _stage: StageDirGuard,
+    },
     Folder(StageDirGuard),
 }
 
@@ -800,7 +803,7 @@ impl PreparedEntry {
 
     pub(crate) fn kind(&self) -> crate::StorageEntryKind {
         match self.guard {
-            EntryGuard::File(_) => crate::StorageEntryKind::File,
+            EntryGuard::File { .. } => crate::StorageEntryKind::File,
             EntryGuard::Folder(_) => crate::StorageEntryKind::Directory,
         }
     }
@@ -809,8 +812,8 @@ impl PreparedEntry {
         let segments = parse_non_root_segments(&self.path)?;
         let (parent, leaf) = open_parent_for_segments(self.root.root_dir(), &segments, &self.path)?;
         match &mut self.guard {
-            EntryGuard::File(guard) => publish_temp_file_into_dir(
-                guard,
+            EntryGuard::File { file, .. } => publish_temp_file_into_dir(
+                file,
                 &parent,
                 &leaf,
                 &self.path,
@@ -864,11 +867,15 @@ impl StorageRoot {
     }
 
     fn stage_file(&self, path: &str) -> Result<StagedFile, ZeexError> {
-        let (guard, file) = create_unique_temp_file(&self.ensure_internal_temp_dir_handle()?)?;
+        let stage = self.create_unique_staging_dir()?;
+        let (guard, file) = create_unique_temp_file(&stage.open_dir()?)?;
         Ok(StagedFile {
             file,
             target: PreparedEntry {
-                guard: EntryGuard::File(guard),
+                guard: EntryGuard::File {
+                    file: guard,
+                    _stage: stage,
+                },
                 root: self.clone(),
                 path: path.to_owned(),
             },
@@ -1141,7 +1148,7 @@ fn cleanup_stale_staging_dir(
     let lock_file_name = staging_lock_file_name(dir_name);
     let lock_reported_path = format!("{INTERNAL_TEMP_DIR_NAME}/{lock_file_name}");
     let Some(lock_file) =
-        open_staging_lock_file(temp_dir, &lock_file_name, &lock_reported_path, true)?
+        open_internal_lock_file(temp_dir, &lock_file_name, &lock_reported_path, true)?
     else {
         return Ok((false, false));
     };
@@ -1216,7 +1223,7 @@ fn cleanup_orphan_staging_lock(
     }
     let lock_reported_path = format!("{INTERNAL_TEMP_DIR_NAME}/{lock_file_name}");
     let Some(lock_file) =
-        open_staging_lock_file(temp_dir, lock_file_name, &lock_reported_path, false)?
+        open_internal_lock_file(temp_dir, lock_file_name, &lock_reported_path, false)?
     else {
         return Ok(false);
     };
@@ -1392,16 +1399,16 @@ mod tests {
 
     impl AtomicUnitTempDir {
         fn create(label: &str) -> Result<Self, Box<dyn Error>> {
-            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let repo_root = manifest_dir
-                .parent()
-                .and_then(Path::parent)
-                .ok_or("failed to resolve workspace root")?;
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos());
             let seq = ATOMIC_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = repo_root.join("temp").join(format!(
+            let temp = if cfg!(target_os = "android") {
+                PathBuf::from("temp")
+            } else {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp")
+            };
+            let path = temp.join(format!(
                 "zeex-atomic-unit-{label}-{}-{nanos}-{seq}",
                 process::id()
             ));
@@ -1516,6 +1523,8 @@ mod tests {
         );
 
         let root = StorageRoot::new(PathBuf::from(root_raw))?;
+        let mut transfer = root.stage_new_file("download.bin")?;
+        transfer.append(b"partial download")?;
         let stage_guard = root.create_unique_staging_dir()?;
         let stage_dir = stage_guard.open_dir()?;
         stage_dir.create_dir("nested")?;
@@ -1530,6 +1539,7 @@ mod tests {
         write_signal_file(&ready_path, stage_guard.dir_name())?;
 
         wait_for_file(&release_path, Duration::from_secs(15))?;
+        std::mem::forget(transfer);
         std::mem::forget(stage_guard);
         Ok(())
     }
@@ -1569,6 +1579,10 @@ mod tests {
         let other_root = StorageRoot::new(&storage_dir)?;
         assert_eq!(other_root.cleanup_stale_staging()?, 0);
         assert_eq!(
+            count_non_coord_temp_entries(&other_root.internal_temp_dir())?,
+            4
+        );
+        assert_eq!(
             fs::read(stage_abs.join("nested").join("payload.bin"))?,
             b"cross-process-staged-bytes"
         );
@@ -1580,8 +1594,9 @@ mod tests {
         assert!(stage_abs.is_dir());
         assert!(stage_lock_abs.is_file());
 
-        let removed = other_root.cleanup_stale_staging()?;
-        assert_eq!(removed, 1);
+        let reopened = StorageRoot::new(&storage_dir)?;
+        assert_eq!(reopened.cleanup_stale_staging()?, 0);
+        assert!(!storage_dir.join("download.bin").exists());
         assert!(!stage_abs.exists());
         assert!(!stage_lock_abs.exists());
         assert!(

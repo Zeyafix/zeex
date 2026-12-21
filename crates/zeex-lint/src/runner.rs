@@ -171,6 +171,8 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
             "-p",
             "zeex-core",
             "-p",
+            "zeex-ui",
+            "-p",
             "zeex-server",
             "-p",
             "zeex-uniffi",
