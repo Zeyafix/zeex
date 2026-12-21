@@ -17,9 +17,9 @@ zeex-client:
   ignored_tests: 5
   unsafe_blocks: 0
 zeex-core:
-  rust_files: 52
-  rust_lines_including_tests: 30770
-  test_functions: 138
+  rust_files: 53
+  rust_lines_including_tests: 30779
+  test_functions: 141
   ignored_tests: 0
   unsafe_blocks: 0
 zeex-lint:

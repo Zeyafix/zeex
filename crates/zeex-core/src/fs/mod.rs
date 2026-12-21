@@ -3,6 +3,7 @@ pub(crate) mod confined;
 pub(crate) mod error;
 mod folder_upload;
 pub(crate) mod listing;
+pub(crate) mod lock;
 pub(crate) mod metadata;
 pub(crate) mod operations;
 pub(crate) mod path;
