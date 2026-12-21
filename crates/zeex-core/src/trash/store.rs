@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::File as StdFile;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -7,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cap_std::fs::{Dir, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, Metadata as CapMetadata};
 
 use crate::contracts::{ConflictPolicy, ConflictResolution, ZeexError};
 use crate::fs::atomic::{PublishMode, publish_temp_file_into_dir};
@@ -18,6 +17,7 @@ use crate::fs::confined::{
     remove_regular_entry_in_dir, sync_confined_ancestor_dirs, sync_dir_handle,
 };
 use crate::fs::error::{is_cross_device_error, map_io_error};
+use crate::fs::lock::FileLock;
 use crate::fs::metadata::kind_from_cap_metadata;
 #[cfg(test)]
 use crate::fs::operations::is_cross_device_move_forced;
@@ -70,14 +70,8 @@ impl TrashStoreCoordinator {
 
 #[derive(Debug)]
 struct TrashLockGuard<'a> {
-    os_lock_file: StdFile,
+    _lock: FileLock,
     _in_process_guard: MutexGuard<'a, ()>,
-}
-
-impl Drop for TrashLockGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.os_lock_file.unlock();
-    }
 }
 
 enum TrashPayloadStatus {
@@ -394,47 +388,8 @@ impl StorageRoot {
 
         let in_process_guard = self.trash_coordinator().lock_state();
         let temp_dir = self.ensure_internal_temp_dir_handle()?;
-        match temp_dir.symlink_metadata(TRASH_LOCK_FILE_NAME) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(ZeexError::InvalidPath {
-                        path: TRASH_LOCK_REPORTED_PATH.to_owned(),
-                        reason: String::from(
-                            "internal trash lock path escapes storage root through symlink or mount",
-                        ),
-                    });
-                }
-                if !meta.is_file() {
-                    return Err(ZeexError::InvalidPath {
-                        path: TRASH_LOCK_REPORTED_PATH.to_owned(),
-                        reason: String::from("internal trash lock path is not a regular file"),
-                    });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(map_io_error(TRASH_LOCK_REPORTED_PATH, &error)),
-        }
-
-        let mut options = CapOpenOptions::new();
-        options.read(true).write(true).create(true);
-        let cap_file = temp_dir
-            .open_with(TRASH_LOCK_FILE_NAME, &options)
-            .map_err(|error| map_io_error(TRASH_LOCK_REPORTED_PATH, &error))?;
-        let meta = cap_file
-            .metadata()
-            .map_err(|error| map_io_error(TRASH_LOCK_REPORTED_PATH, &error))?;
-        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
-            return Err(ZeexError::InvalidPath {
-                path: TRASH_LOCK_REPORTED_PATH.to_owned(),
-                reason: String::from("internal trash lock path is not a regular file"),
-            });
-        }
-        let os_lock_file = cap_file.into_std();
-        os_lock_file
-            .lock()
-            .map_err(|error| map_io_error(TRASH_LOCK_REPORTED_PATH, &error))?;
         Ok(TrashLockGuard {
-            os_lock_file,
+            _lock: FileLock::acquire(&temp_dir, TRASH_LOCK_FILE_NAME, TRASH_LOCK_REPORTED_PATH)?,
             _in_process_guard: in_process_guard,
         })
     }

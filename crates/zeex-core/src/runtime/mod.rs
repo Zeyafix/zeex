@@ -40,7 +40,7 @@ pub struct CoreRuntime {
     next_conflict_sequence: u64,
     open_text_documents: BTreeMap<String, OpenTextDocumentEntry>,
     next_text_document_sequence: u64,
-    state_lock: Option<std::fs::File>,
+    state_lock: Option<crate::fs::lock::FileLock>,
 }
 
 impl CoreRuntime {
