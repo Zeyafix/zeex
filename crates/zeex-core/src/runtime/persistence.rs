@@ -317,6 +317,22 @@ fn remove_persisted_state_file(root: &StorageRoot) -> Result<(), ZeexError> {
 }
 
 impl CoreRuntime {
+    pub fn try_open_exclusive(storage_root: impl AsRef<Path>) -> Result<Option<Self>, ZeexError> {
+        let mut runtime = Self::open(storage_root)?;
+        let dir = runtime.root().ensure_internal_temp_dir_handle()?;
+        let path = ".zeex-temp/local-runtime.lock";
+        let lock =
+            crate::fs::atomic::open_internal_lock_file(&dir, "local-runtime.lock", path, true)?
+                .ok_or_else(|| ZeexError::NotFound { path: path.into() })?;
+        match lock.try_lock() {
+            Ok(()) => runtime.state_lock = Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(map_io_error(path, &error)),
+        }
+        runtime.load_persisted_state()?;
+        Ok(Some(runtime))
+    }
+
     pub fn open_persisted(storage_root: impl AsRef<Path>) -> Result<Self, ZeexError> {
         let mut runtime = Self::open(storage_root)?;
         let _ = runtime.load_persisted_state()?;

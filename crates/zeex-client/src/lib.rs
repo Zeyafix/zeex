@@ -306,45 +306,13 @@ fn decode<T: serde::de::DeserializeOwned>(
 }
 
 fn validate_page(command: &CoreCommand, event: &CoreEvent) -> Result<(), RemoteError> {
-    let CoreCommand::ListDirectoryRange {
-        session_id,
-        tab_id,
-        path,
-        range,
-    } = command
-    else {
-        return Ok(());
-    };
-    let invalid = || {
-        RemoteError::new(
+    if matches!(command, CoreCommand::ListDirectoryRange { .. })
+        && command.directory_page(event).is_none()
+    {
+        return Err(RemoteError::new(
             "invalid_directory_page",
             "directory page does not match the request",
-        )
-    };
-    let CoreEvent::DirectoryRangeListed {
-        session_id: owner,
-        tab_id: tab,
-        path: folder,
-        page,
-    } = event
-    else {
-        return Err(invalid());
-    };
-    let end = range.offset.saturating_add(range.limit).min(page.total);
-    if owner != session_id
-        || tab != tab_id
-        || folder != path
-        || page.offset != range.offset
-        || range.offset > page.total
-        || page.entries.len() != (end - range.offset) as usize
-        || page.next_offset != (end < page.total).then_some(end)
-        || page.revision.is_empty()
-        || range
-            .revision
-            .as_ref()
-            .is_some_and(|rev| *rev != page.revision)
-    {
-        return Err(invalid());
+        ));
     }
     Ok(())
 }

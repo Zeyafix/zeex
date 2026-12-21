@@ -33,6 +33,13 @@ pub struct DirectoryRange {
     pub revision: Option<String>,
 }
 
+impl DirectoryRange {
+    pub(crate) fn is_valid(&self) -> bool {
+        (1..=MAX_DIRECTORY_ROWS).contains(&self.limit)
+            && (self.offset == 0 || self.revision.is_some())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
@@ -633,6 +640,43 @@ pub enum CoreCommand {
 }
 
 impl CoreCommand {
+    #[must_use]
+    pub fn directory_page<'a>(&self, event: &'a CoreEvent) -> Option<&'a DirectoryPage> {
+        let Self::ListDirectoryRange {
+            session_id,
+            tab_id,
+            path,
+            range,
+        } = self
+        else {
+            return None;
+        };
+        let CoreEvent::DirectoryRangeListed {
+            session_id: owner,
+            tab_id: tab,
+            path: folder,
+            page,
+        } = event
+        else {
+            return None;
+        };
+        let end = range.offset.saturating_add(range.limit).min(page.total);
+        (owner == session_id
+            && tab == tab_id
+            && folder == path
+            && range.is_valid()
+            && page.offset == range.offset
+            && range.offset <= page.total
+            && page.entries.len() == (end - range.offset) as usize
+            && page.next_offset == (end < page.total).then_some(end)
+            && !page.revision.is_empty()
+            && range
+                .revision
+                .as_ref()
+                .is_none_or(|rev| *rev == page.revision))
+        .then_some(page)
+    }
+
     #[must_use]
     pub const fn session_id(&self) -> Option<&SessionId> {
         match self {

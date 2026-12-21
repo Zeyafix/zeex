@@ -437,8 +437,9 @@ async fn interrupted_download(folder: bool) -> Result {
     assert!(!root.root_path().join("copy").exists());
     timeout(Duration::from_secs(3), async {
         loop {
-            let mut files = fs::read_dir(root.internal_temp_dir())?;
-            if fixture.server.inflight_response_bytes_used() == 0 && files.next().is_none() {
+            if fixture.server.inflight_response_bytes_used() == 0
+                && transfer_files_removed(&root.internal_temp_dir())?
+            {
                 return Ok::<_, std::io::Error>(());
             }
             sleep(Duration::from_millis(10)).await;
@@ -706,11 +707,7 @@ async fn cancelled_and_revoked_uploads_never_publish_or_trash_the_original() -> 
         .join(zeex_core::INTERNAL_TEMP_DIR_NAME);
     timeout(Duration::from_secs(3), async {
         loop {
-            if !temp.exists()
-                || !fs::read_dir(&temp)?
-                    .flatten()
-                    .any(|f| f.file_name().to_string_lossy().ends_with(".tmp"))
-            {
+            if transfer_files_removed(&temp)? {
                 return Ok::<_, std::io::Error>(());
             }
             sleep(Duration::from_millis(10)).await;
@@ -956,11 +953,7 @@ async fn cancelled_and_revoked_folder_uploads_discard_staging_and_preserve_origi
         .join(zeex_core::INTERNAL_TEMP_DIR_NAME);
     timeout(Duration::from_secs(3), async {
         loop {
-            if !temp.exists()
-                || !fs::read_dir(&temp)?
-                    .flatten()
-                    .any(|f| f.file_name().to_string_lossy().starts_with("stage-"))
-            {
+            if transfer_files_removed(&temp)? {
                 return Ok::<_, std::io::Error>(());
             }
             sleep(Duration::from_millis(10)).await;
@@ -977,6 +970,19 @@ async fn cancelled_and_revoked_folder_uploads_discard_staging_and_preserve_origi
     );
     fixture.server.disable().await;
     Ok(())
+}
+
+fn transfer_files_removed(dir: &Path) -> std::io::Result<bool> {
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("stage-") || name.ends_with(".tmp") {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 async fn prepare_batch_upload(label: &str) -> Result<(Fixture, zeex_core::StorageRoot, Client)> {

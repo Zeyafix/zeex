@@ -72,7 +72,7 @@ jobs:
       - name: Check Kotlin UniFFI binding drift
         run: cargo run -p zeex-uniffi --bin uniffi-bindgen -- check
       - name: Check Android Rust target compilation
-        run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-server -p zeex-uniffi --lib
+        run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-ui -p zeex-server -p zeex-uniffi --lib
 
   windows-client:
     name: Windows client and CLI
@@ -82,9 +82,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build without server fixtures
-        run: cargo build --locked -p zeex-client -p zeex-cli
+        run: cargo build --locked -p zeex-client -p zeex-cli -p zeex-ui
       - name: Run client and CLI integration tests
-        run: cargo test --locked -p zeex-client -p zeex-cli -p zeex-protocol
+        run: cargo test --locked -p zeex-client -p zeex-cli -p zeex-protocol -p zeex-ui
 
   android:
     name: Android Kotlin lint and debug build

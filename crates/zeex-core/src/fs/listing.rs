@@ -10,8 +10,7 @@ use super::metadata::{
     build_entry_metadata_from_cap, child_path, cmp_case_insensitive_then_exact, visible_name,
 };
 use crate::{
-    DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS, SessionId, StorageEntryKind, StorageRoot,
-    TabId, ZeexError,
+    DirectoryPage, DirectoryRange, SessionId, StorageEntryKind, StorageRoot, TabId, ZeexError,
 };
 
 pub const MAX_DIRECTORY_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -279,9 +278,7 @@ impl DirectoryCache {
         path: String,
         range: DirectoryRange,
     ) -> Result<DirectoryRead, ZeexError> {
-        if !(1..=MAX_DIRECTORY_ROWS).contains(&range.limit)
-            || (range.revision.is_none() && range.offset != 0)
-        {
+        if !range.is_valid() {
             return Err(invalid(&range));
         }
         let slot = if let Some(revision) = &range.revision {
