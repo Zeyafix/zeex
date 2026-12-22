@@ -77,6 +77,7 @@ fn commands() -> Result<mpsc::Receiver<Result<String, RemoteFailure>>, RemoteFai
 #[derive(serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Notification {
+    Disconnected,
     SessionUpdate {
         update: SessionUpdate,
     },
@@ -286,7 +287,7 @@ async fn run_commands(
     events: bool,
     download_root: Option<&StorageRoot>,
     upload_root: Option<&StorageRoot>,
-) -> Result<(), RemoteFailure> {
+) -> Result<Option<Notification>, RemoteFailure> {
     let mut updates = events.then(|| client.subscribe()).transpose()?;
     let mut input = SessionInput {
         lines: commands()?,
@@ -305,9 +306,10 @@ async fn run_commands(
                 continue;
             }
         };
-        let Some(line) = line else { return Ok(()) };
+        let Some(line) = line else { return Ok(None) };
         let mut next = 0;
         let notification = match parse_command(&line?, client.session_id())? {
+            Command::Disconnect => return Ok(Some(Notification::Disconnected)),
             Command::Core(command) => {
                 let event = client.execute(&command).await?;
                 write_line(&event, json_mode)?;
@@ -374,6 +376,9 @@ pub(crate) fn run_session(
         let client = crate::pairing::pair(&endpoint, qr).await?;
         let result = run_commands(&client, json_mode, events, root.as_ref(), upload.as_ref()).await;
         client.disconnect().await;
-        result
+        if let Some(notification) = result? {
+            write_line(&notification, json_mode)?;
+        }
+        Ok(())
     })
 }

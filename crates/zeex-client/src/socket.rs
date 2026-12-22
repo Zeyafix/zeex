@@ -1,6 +1,6 @@
 use crate::{
     Endpoint, REMOTE_IO_TIMEOUT, RemoteError, RemoteFailure, parse_error_response,
-    transport::{RemoteIo, ServerScheme},
+    transport::{self, RemoteIo, ServerScheme},
 };
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -45,11 +45,7 @@ pub(crate) async fn connect_and_bind_ws(
             HeaderValue::from_str(&origin)
                 .map_err(|error| RemoteError::new("invalid_origin_header", error.to_string()))?,
         )
-        .header(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {bearer_token}"))
-                .map_err(|error| RemoteError::new("invalid_bearer_token", error.to_string()))?,
-        )
+        .header(AUTHORIZATION, transport::authorization(bearer_token)?)
         .header(WS_EVENTS_HEADER, WS_EVENTS_VERSION)
         .header(CONNECTION, HeaderValue::from_static("Upgrade"))
         .header(UPGRADE, HeaderValue::from_static("websocket"))
@@ -115,10 +111,10 @@ async fn read_session_bound_frame(
     loop {
         match ws_stream.next().await {
             Some(Ok(WsMessage::Text(text))) => {
-                let parsed: WsServerMessage = serde_json::from_str(&text).map_err(|error| {
+                let parsed: WsServerMessage = serde_json::from_str(&text).map_err(|_| {
                     RemoteError::new(
                         "invalid_ws_handshake",
-                        format!("failed to parse session_bound frame: {error}"),
+                        "failed to parse session_bound frame",
                     )
                 })?;
                 if let WsServerMessage::SessionBound {
@@ -237,12 +233,16 @@ async fn monitor(
     updates: Option<&broadcast::Sender<SessionUpdate>>,
 ) -> RemoteError {
     let mut cursor = 0_u64;
+    let mut deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match tokio::time::timeout(timeout, socket.next()).await {
+        if tokio::time::Instant::now() >= deadline {
+            return RemoteError::new("heartbeat_timeout", "server heartbeat timed out");
+        }
+        match tokio::time::timeout_at(deadline, socket.next()).await {
             Err(_) => return RemoteError::new("heartbeat_timeout", "server heartbeat timed out"),
             Ok(Some(Ok(WsMessage::Ping(_)))) => {
                 if !matches!(
-                    tokio::time::timeout(timeout, socket.flush()).await,
+                    tokio::time::timeout_at(deadline, socket.flush()).await,
                     Ok(Ok(()))
                 ) {
                     return RemoteError::new(
@@ -250,10 +250,15 @@ async fn monitor(
                         "failed to answer server heartbeat",
                     );
                 }
+                deadline = tokio::time::Instant::now() + timeout;
             }
-            Ok(Some(Ok(WsMessage::Pong(_)))) => {}
+            Ok(Some(Ok(WsMessage::Pong(_)))) => {
+                deadline = tokio::time::Instant::now() + timeout;
+            }
             Ok(Some(Ok(WsMessage::Text(text)))) => match serde_json::from_str(&text) {
-                Ok(WsServerMessage::Pong { session_id, .. }) if &session_id == session => {}
+                Ok(WsServerMessage::Pong { session_id, .. }) if &session_id == session => {
+                    deadline = tokio::time::Instant::now() + timeout;
+                }
                 Ok(WsServerMessage::SessionUpdate {
                     session_id,
                     cursor: next,

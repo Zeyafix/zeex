@@ -305,7 +305,58 @@ fn decode<T: serde::de::DeserializeOwned>(
     Ok(envelope.data)
 }
 
-fn validate_page(command: &CoreCommand, event: &CoreEvent) -> Result<(), RemoteError> {
+fn validate_reply(
+    session: &SessionId,
+    command: &CoreCommand,
+    event: &CoreEvent,
+) -> Result<(), RemoteError> {
+    let owner = match event {
+        CoreEvent::ContractVersionReported { .. }
+            if matches!(command, CoreCommand::GetContractVersion) =>
+        {
+            return Ok(());
+        }
+        CoreEvent::SessionState { snapshot }
+        | CoreEvent::BackHandled { snapshot, .. }
+        | CoreEvent::NavigateUpHandled { snapshot, .. } => &snapshot.session_id,
+        CoreEvent::TabOpened { session_id, .. }
+        | CoreEvent::TabClosed { session_id, .. }
+        | CoreEvent::DirectoryListed { session_id, .. }
+        | CoreEvent::DirectoryRangeListed { session_id, .. }
+        | CoreEvent::SessionEvents { session_id, .. }
+        | CoreEvent::EntryCreated { session_id, .. }
+        | CoreEvent::EntryRenamed { session_id, .. }
+        | CoreEvent::ClipboardUpdated { session_id, .. }
+        | CoreEvent::TransferCompleted { session_id, .. }
+        | CoreEvent::TrashItemsMoved { session_id, .. }
+        | CoreEvent::TrashListed { session_id, .. }
+        | CoreEvent::TrashRestored { session_id, .. }
+        | CoreEvent::TrashItemDeletedPermanently { session_id, .. }
+        | CoreEvent::TrashEmptied { session_id, .. }
+        | CoreEvent::ConflictRequired { session_id, .. }
+        | CoreEvent::ConflictCancelled { session_id, .. }
+        | CoreEvent::ImageInspected { session_id, .. }
+        | CoreEvent::ImagePreviewLoaded { session_id, .. }
+        | CoreEvent::ImageRotated { session_id, .. }
+        | CoreEvent::TextDocumentOpened { session_id, .. }
+        | CoreEvent::TextWindowRead { session_id, .. }
+        | CoreEvent::TextDocumentUpdated { session_id, .. }
+        | CoreEvent::TextDocumentSaved { session_id, .. }
+        | CoreEvent::TextDocumentExternalConflict { session_id, .. }
+        | CoreEvent::TextDocumentClosed { session_id, .. } => session_id,
+        _ => {
+            return Err(RemoteError::new(
+                "invalid_server_response",
+                "unexpected command response",
+            ));
+        }
+    };
+    if owner != session || command.session_id() != Some(session) {
+        return Err(RemoteError::new(
+            "session_mismatch",
+            "response belongs to another session",
+        ));
+    }
     if matches!(command, CoreCommand::ListDirectoryRange { .. })
         && command.directory_page(event).is_none()
     {
@@ -393,7 +444,7 @@ impl Client {
             () = listing_cancelled(listing) => Err(RemoteError::new("listing_cancelled", "directory request superseded").into()),
             result = request => {
                 let event = result?;
-                validate_page(command, &event)?;
+                validate_reply(&self.session_id, command, &event)?;
                 Ok(event)
             },
         }
@@ -403,5 +454,52 @@ impl Client {
         if let Some(binding) = self.binding {
             binding.disconnect().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_foreign_replies_and_phone_credentials_even_on_success() -> Result<(), ZeexError> {
+        let session = SessionId::new("pc-current")?;
+        let command = CoreCommand::ListTrash {
+            session_id: session.clone(),
+        };
+        let mut event = CoreEvent::TrashListed {
+            session_id: SessionId::new("pc-expired")?,
+            items: vec![],
+        };
+        assert!(
+            matches!(validate_reply(&session, &command, &event), Err(err) if err.code == "session_mismatch")
+        );
+        event = CoreEvent::PcPairingCodeIssued {
+            session_id: session.clone(),
+            pairing_code: zeex_core::PcPairingCodeSnapshot {
+                code: "never-return-this".into(),
+                created_at_unix_secs: 1,
+                expires_at_unix_secs: 2,
+            },
+        };
+        assert!(
+            matches!(validate_reply(&session, &command, &event), Err(err) if err.code == "invalid_server_response")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn credential_headers_are_redacted_in_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
+        let credentials = Credentials {
+            bearer_token: "bearer-secret".into(),
+            ws_binding_token: "binding-secret".into(),
+        };
+        let request = Endpoint::new("http://127.0.0.1", None)?
+            .request_builder(Some(&credentials), http::Method::GET, "/api/session/status")?
+            .body(())?;
+        let debug = format!("{request:?}");
+        assert!(!debug.contains(&credentials.bearer_token));
+        assert!(!debug.contains(&credentials.ws_binding_token));
+        Ok(())
     }
 }

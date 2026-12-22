@@ -70,6 +70,7 @@ pub(crate) enum Transfer {
 }
 
 pub(crate) enum Command {
+    Disconnect,
     Core(CoreCommand),
     Download(Download),
     Transfer(Transfer),
@@ -79,7 +80,7 @@ pub(crate) fn local_command(line: &str, session: &SessionId) -> Result<CoreComma
     let Command::Core(command) = parse_command(line, session)? else {
         return Err(failure(
             "invalid_command",
-            "transfers require a remote session",
+            "transfers and disconnect require a remote session",
         ));
     };
     if command.session_id().is_some_and(|id| id != session) {
@@ -101,6 +102,11 @@ pub(crate) fn parse_command(line: &str, session: &SessionId) -> Result<Command, 
     let mut value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid())?;
     let object = value.as_object_mut().ok_or_else(invalid)?;
     let kind = object.get("type").and_then(serde_json::Value::as_str);
+    if kind == Some("disconnect") {
+        return (object.len() == 1)
+            .then_some(Command::Disconnect)
+            .ok_or_else(invalid);
+    }
     if matches!(kind, Some("download_file" | "download_folder")) {
         return serde_json::from_value(value)
             .map(Command::Download)

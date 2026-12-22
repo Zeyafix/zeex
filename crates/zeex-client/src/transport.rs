@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use crate::{Credentials, REMOTE_IO_TIMEOUT, RemoteError, RemoteFailure};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
+use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -153,6 +153,13 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+pub(crate) fn authorization(token: &str) -> Result<HeaderValue, RemoteError> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| RemoteError::new("invalid_bearer_token", "invalid session credential"))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 impl Endpoint {
@@ -455,7 +462,6 @@ impl Endpoint {
         path: &str,
     ) -> Result<http::request::Builder, RemoteError> {
         let host_header = &self.host_header;
-        let binding_header_name = HeaderName::from_static(WS_BINDING_HEADER_NAME);
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
@@ -470,19 +476,13 @@ impl Endpoint {
             ws_binding_token,
         }) = credentials
         {
+            let mut binding = HeaderValue::from_str(ws_binding_token).map_err(|_| {
+                RemoteError::new("invalid_ws_binding", "invalid session credential")
+            })?;
+            binding.set_sensitive(true);
             builder = builder
-                .header(
-                    AUTHORIZATION,
-                    HeaderValue::from_str(&format!("Bearer {bearer_token}")).map_err(|error| {
-                        RemoteError::new("invalid_bearer_token", error.to_string())
-                    })?,
-                )
-                .header(
-                    binding_header_name,
-                    HeaderValue::from_str(ws_binding_token).map_err(|error| {
-                        RemoteError::new("invalid_ws_binding", error.to_string())
-                    })?,
-                );
+                .header(AUTHORIZATION, authorization(bearer_token)?)
+                .header(WS_BINDING_HEADER_NAME, binding);
         }
 
         Ok(builder)

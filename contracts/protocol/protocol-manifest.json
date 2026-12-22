@@ -7,6 +7,9 @@
     "minor": 3,
     "patch": 0
   },
+  "drainSessionEvents": {
+    "otherSessionOrigin": "other"
+  },
   "fileDownload": {
     "method": "GET",
     "path": "/api/download/file",

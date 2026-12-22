@@ -214,6 +214,7 @@ impl fmt::Debug for ExchangePairingCodeRequest {
 }
 
 pub const WS_BINDING_HEADER_NAME: &str = "x-zeex-ws-binding";
+pub const OTHER_SESSION_ORIGIN: &str = "other";
 pub const DOWNLOAD_TOKEN_HEADER_NAME: &str = "x-zeex-download-token";
 pub const FILE_DOWNLOAD_PATH: &str = "/api/download/file";
 pub const FOLDER_DOWNLOAD_PATH: &str = "/api/download/folder";
