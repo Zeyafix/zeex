@@ -70,7 +70,7 @@ impl From<CliRotationDirection> for RotationDirection {
     }
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 #[command(group(
     ArgGroup::new("execution_target")
         .required(true)
@@ -83,7 +83,7 @@ struct CommandTargetArgs {
     remote: RemoteArgs,
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 #[command(group(ArgGroup::new("credentials").args(["token", "token_stdin"])))]
 struct RemoteArgs {
     #[arg(long, requires = "credentials")]
@@ -147,17 +147,21 @@ impl CommandTargetArgs {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(name = "zeex-cli", version)]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Write versioned JSON to stdout, errors to stderr. Exit codes are 0 for success, 1 for command failure and 2 for invalid arguments."
+    )]
     json: bool,
 
     #[command(subcommand)]
     command: CliCommand,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum CliCommand {
     ContractVersion,
     Schema {
@@ -167,7 +171,7 @@ enum CliCommand {
     TransportDefaults,
     Health,
     #[command(
-        about = "Run JSON commands, one per line. Remote sessions read a pairing code first unless --qr is set. EOF disconnects.",
+        about = "Run JSON commands, one per line. Remote sessions read a pairing code first unless --qr is set. EOF ends either session. Send {\"type\":\"disconnect\"} to end your remote session without closing stdin.",
         group(ArgGroup::new("session_target").required(true).args(["root", "server_url"]))
     )]
     Session {

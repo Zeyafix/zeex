@@ -1419,16 +1419,24 @@ async fn incompatible_server_is_rejected_before_sending_pairing_credentials() ->
 }
 
 #[tokio::test]
-async fn missing_heartbeat_interrupts_an_inflight_command_and_disables_further_requests() -> Result
-{
+async fn updates_cannot_mask_a_missing_heartbeat_or_keep_commands_alive() -> Result {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = Endpoint::new(&format!("http://{}", listener.local_addr()?), None)?;
-    let silent_server = async {
+    let server = async {
         answer_health(&listener, zeex_core::ContractVersion::current()).await?;
         let (stream, _) = listener.accept().await?;
-        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let mut socket =
+            tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    zeex_protocol::WS_EVENTS_HEADER,
+                    http::HeaderValue::from_static(zeex_protocol::WS_EVENTS_VERSION),
+                );
+                Ok(response)
+            })
+            .await?;
         let frame = zeex_protocol::WsServerMessage::SessionBound {
             session_id: zeex_core::SessionId::new("test-session")?,
             connection_id: "test".to_owned().into(),
@@ -1439,23 +1447,46 @@ async fn missing_heartbeat_interrupts_an_inflight_command_and_disables_further_r
             .send(Message::Text(serde_json::to_string(&frame)?.into()))
             .await?;
         let (_pending, _) = listener.accept().await?;
-        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
-        Ok::<(), Box<dyn Error>>(())
+        for cursor in 1..=30 {
+            let update = zeex_protocol::WsServerMessage::SessionUpdate {
+                session_id: SessionId::new("test-session")?,
+                cursor,
+                update: SessionUpdate::ResyncRequired,
+            };
+            socket
+                .send(Message::Text(serde_json::to_string(&update)?.into()))
+                .await?;
+            if let Ok(frame) = timeout(Duration::from_millis(100), socket.next()).await {
+                assert!(matches!(frame, Some(Ok(Message::Close(_)))));
+                return Ok::<(), Box<dyn Error>>(());
+            }
+        }
+        Err("updates kept the expired session alive".into())
     };
     let exercise = async {
         let client = endpoint.connect("test-token".into(), None).await?;
-        assert!(matches!(client.subscribe(),Err(error) if error.code == "events_unavailable"));
-        for _ in 0..2 {
-            assert!(matches!(
-                client.execute(&CoreCommand::GetContractVersion).await,
-                Err(RemoteFailure::Transport(error)) if error.code == "heartbeat_timeout"
-            ));
-        }
+        let mut updates = client.subscribe()?;
+        let (first, result) = tokio::join!(
+            updates.recv(),
+            client.execute(&CoreCommand::GetContractVersion)
+        );
+        assert_eq!(first?, SessionUpdate::ResyncRequired);
+        assert!(
+            matches!(result, Err(RemoteFailure::Transport(error)) if error.code == "heartbeat_timeout")
+        );
+        assert_eq!(
+            updates.recv().await.err().ok_or("late event")?.code,
+            "heartbeat_timeout"
+        );
+        assert!(matches!(
+            client.execute(&CoreCommand::GetContractVersion).await,
+            Err(RemoteFailure::Transport(error)) if error.code == "heartbeat_timeout"
+        ));
         client.disconnect().await;
         Ok::<(), Box<dyn Error>>(())
     };
     timeout(Duration::from_secs(5), async {
-        tokio::try_join!(silent_server, exercise)
+        tokio::try_join!(server, exercise)
     })
     .await??;
     Ok(())
@@ -1538,7 +1569,27 @@ async fn live_updates_preserve_order_and_only_disclose_the_receivers_healed_tab(
             session_id: observer.session_id().clone(),
         })
         .await?;
-    assert!(matches!(drained, CoreEvent::SessionEvents { events, .. } if events.len() == 3));
+    let CoreEvent::SessionEvents { events, .. } = drained else {
+        return Err("expected event history".into());
+    };
+    assert_eq!(events.len(), 3);
+    for event in events {
+        if let zeex_core::SessionEvent::FsChanged(change) = event {
+            assert_eq!(change.origin_session_id.as_str(), "other");
+        }
+    }
+    let history = actor
+        .execute(&CoreCommand::DrainSessionEvents {
+            session_id: actor.session_id().clone(),
+        })
+        .await?;
+    let CoreEvent::SessionEvents { events, .. } = history else {
+        return Err("expected actor history".into());
+    };
+    assert!(
+        matches!(events.first(), Some(zeex_core::SessionEvent::FsChanged(change))
+        if &change.origin_session_id == actor.session_id())
+    );
     assert!(fixture.server.revoke_session(observer.session_id()).await);
     assert!(matches!(
         timeout(Duration::from_secs(3), received.recv()).await?,
@@ -1823,4 +1874,27 @@ fn queued_phone_listing_allows_remote_changes_and_rejects_the_superseded_page() 
             fixture.server.disable().await;
             Ok(())
         })
+}
+
+#[tokio::test]
+async fn expired_challenges_and_wrong_pins_never_open_a_session() -> Result {
+    let fixture = Fixture::start("pairing-errors").await?;
+    let server = &fixture.server;
+    let expired = server
+        .with_auth_mut(|auth| {
+            auth.create_qr_challenge("expired", zeex_core::TransportSecurityMode::Tls, 1)
+        })
+        .await?;
+    assert!(matches!(fixture.endpoint.claim_challenge(&expired).await,
+        Err(RemoteFailure::Transport(error)) if error.code == "pairing_expired"));
+    let port = server.local_addr().await.ok_or("no listener")?.port();
+    let wrong = Endpoint::new(&format!("https://127.0.0.1:{port}"), Some(&"00".repeat(32)))?;
+    let code = fixture.code().await?;
+    assert!(matches!(wrong.pair_with_code(code.clone(), None).await,
+        Err(RemoteFailure::Transport(error)) if error.code == "tls_verification_failed"));
+    assert!(server.with_auth(|auth| auth.session_ids().is_empty()).await);
+    let client = fixture.endpoint.pair_with_code(code, None).await?;
+    client.disconnect().await;
+    server.disable().await;
+    Ok(())
 }

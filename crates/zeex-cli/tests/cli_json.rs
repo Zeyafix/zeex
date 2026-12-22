@@ -2260,6 +2260,43 @@ fn run_session_script(
     process.wait_with_output()
 }
 
+fn verify_session_output(
+    output: process::Output,
+    code: &str,
+    commands: usize,
+    expected_error: Option<&str>,
+) -> TestResult {
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    for stream in [&stdout, &stderr] {
+        assert!(!stream.contains(code));
+        assert!(!stream.contains("bearerToken"));
+        assert!(!stream.contains("wsBindingToken"));
+    }
+    if let Some(error) = expected_error {
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stdout, "");
+        assert_eq!(
+            data_str(&serde_json::from_str(&stderr)?, "code"),
+            Some(error)
+        );
+    } else {
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stderr, "");
+        let results = stdout
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(results.len(), commands);
+        let first = results.first().ok_or("no events")?;
+        let last = results.last().ok_or("no snapshot")?;
+        let id = first.pointer("/data/sessionId").ok_or("no session")?;
+        assert_eq!(last.pointer("/data/snapshot/sessionId"), Some(id));
+        assert_eq!(last.pointer("/data/snapshot/clipboard"), Some(&Value::Null));
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_pairs_once_streams_json_lines_and_disconnects_on_eof_or_error() -> TestResult {
     let state = TempTestDir::create("script-state")?;
@@ -2298,6 +2335,32 @@ async fn session_pairs_once_streams_json_lines_and_disconnects_on_eof_or_error()
         ),
         (vec![policy.as_str()], Some("permission_denied")),
         (
+            vec![r#"{"type":"reset_pc_access_transport"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"list_pc_sessions"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![
+                r#"{"type":"approve_pc_qr_pairing","challengeId":"id","verificationNonce":"nonce"}"#,
+            ],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"reject_pc_qr_pairing","challengeId":"id"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"revoke_pc_session","targetSessionId":"other"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"disconnect","sessionId":"other"}"#],
+            Some("invalid_command"),
+        ),
+        (
             vec![r#"{"type":"revoke_all_pc_sessions"}"#],
             Some("permission_denied"),
         ),
@@ -2308,35 +2371,8 @@ async fn session_pairs_once_streams_json_lines_and_disconnects_on_eof_or_error()
             .await?
             .code;
         let output = run_session_script(port, &pin, &code, &commands, None, None)?;
-        let stdout = String::from_utf8(output.stdout)?;
-        let stderr = String::from_utf8(output.stderr)?;
-        for stream in [&stdout, &stderr] {
-            assert!(!stream.contains(&code));
-            assert!(!stream.contains("bearerToken"));
-            assert!(!stream.contains("wsBindingToken"));
-        }
-        if let Some(error) = expected_error {
-            assert_eq!(output.status.code(), Some(1));
-            assert_eq!(stdout, "");
-            assert_eq!(
-                data_str(&serde_json::from_str(&stderr)?, "code"),
-                Some(error)
-            );
-        } else {
-            assert!(output.status.success(), "{stderr}");
-            assert_eq!(stderr, "");
-            let results = stdout
-                .lines()
-                .map(serde_json::from_str::<Value>)
-                .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(results.len(), commands.len());
-            let first = results.first().ok_or("no events")?;
-            let last = results.last().ok_or("no snapshot")?;
-            let id = first.pointer("/data/sessionId").ok_or("no session")?;
-            assert_eq!(last.pointer("/data/snapshot/sessionId"), Some(id));
-            assert_eq!(last.pointer("/data/snapshot/clipboard"), Some(&Value::Null));
-            assert_eq!(fs::read(storage.path().join("a.txt"))?, b"a");
-        }
+        verify_session_output(output, &code, commands.len(), expected_error)?;
+        assert_eq!(fs::read(storage.path().join("a.txt"))?, b"a");
         tokio::time::timeout(Duration::from_secs(3), async {
             while server
                 .with_auth(|auth| !auth.session_ids().is_empty())
@@ -2789,7 +2825,90 @@ mod session_parity {
             &json!({"type":"save_text_document","documentId":id,"mode":"strict_revision"}),
         )?;
         session.request(&json!({"type":"close_text_document","documentId":id}))?;
+        let read = session.request(
+            &json!({"type":"read_text_window","path":"new/renamed.txt","offsetBytes":0}),
+        )?;
+        assert_eq!(read.pointer("/window/content"), Some(&json!("Правка")));
         assert_eq!(fs::read_to_string(root.join("new/renamed.txt"))?, "Правка");
+        Ok(())
+    }
+
+    fn navigation_and_selection(session: &mut Session, tab: &Value) -> TestResult {
+        let mut action = |input: Value| -> Result<zeex_core::SessionSnapshot, Box<dyn Error>> {
+            let event = session.request(&json!({"type":"session","action":input}))?;
+            Ok(serde_json::from_value(
+                event.get("snapshot").ok_or("missing snapshot")?.clone(),
+            )?)
+        };
+        let all = action(json!({"type":"select_all"}))?;
+        let active = all.active_tab().ok_or("no active tab")?;
+        assert_eq!(
+            active.selection.selected_paths,
+            ["docs/a.txt", "docs/b.txt"]
+        );
+        assert!(
+            !all.context_actions
+                .selection_actions
+                .contains(&zeex_core::SelectionContextAction::Rename)
+        );
+        let single = action(json!({"type":"toggle_selection","path":"docs/b.txt"}))?;
+        assert!(
+            single
+                .context_actions
+                .selection_actions
+                .contains(&zeex_core::SelectionContextAction::Rename)
+        );
+        let back = action(json!({"type":"back"}))?;
+        let active = back.active_tab().ok_or("no active tab")?;
+        assert!(active.selection.is_empty());
+        assert_eq!(active.current_path, "docs");
+        let many = action(json!({"type":"select_many","paths":["docs/b.txt","docs/a.txt"]}))?;
+        assert_eq!(many.active_tab().ok_or("no active tab")?.selection.len(), 2);
+        let cleared = action(json!({"type":"clear_selection"}))?;
+        assert_eq!(cleared, back);
+        let parent = action(json!({"type":"navigate_to_breadcrumb","index":0}))?;
+        assert_eq!(parent.active_tab().ok_or("no active tab")?.current_path, "");
+        let docs = json!({"type":"navigate_to","path":"docs"});
+        action(docs.clone())?;
+        assert_eq!(action(json!({"type":"navigate_up"}))?, parent);
+        action(docs)?;
+        action(json!({"type":"switch_next_tab"}))?;
+        let switched = action(json!({"type":"switch_tab","tabId":tab}))?;
+        assert_eq!(switched, back);
+        Ok(())
+    }
+
+    fn overwrite_and_restore(session: &mut Session, root: &Path) -> TestResult {
+        let copy = json!({"type":"copy_entries","sources":["docs/a.txt","docs/b.txt"],"destinationDir":"backup"});
+        let conflict = session.request(&copy)?;
+        let resolved = session.request(&json!({
+            "type":"resolve_conflict","conflictId":conflict.get("conflictId").ok_or("missing conflict")?,
+            "resolution":{"policy":"overwrite","applyToAll":true}
+        }))?;
+        assert_eq!(
+            resolved.get("appliedToAllPolicy"),
+            Some(&json!("overwrite"))
+        );
+        assert_eq!(fs::read(root.join("backup/a.txt"))?, b"a");
+        assert_eq!(fs::read(root.join("backup/b.txt"))?, b"b");
+        let trash = session.request(&json!({"type":"list_trash"}))?;
+        let CoreEvent::TrashListed { items, .. } = serde_json::from_value(trash)? else {
+            return Err("expected replaced files".into());
+        };
+        assert_eq!(items.len(), 2);
+        let ids: Vec<_> = items.iter().map(|item| &item.id).collect();
+        session.request(&json!({"type":"restore_from_trash","itemIds":ids,"conflictResolution":{"policy":"overwrite","applyToAll":true}}))?;
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(fs::read(root.join("backup").join(name))?, b"old");
+        }
+        let trash = session.request(&json!({"type":"list_trash"}))?;
+        let CoreEvent::TrashListed { items, .. } = serde_json::from_value(trash)? else {
+            return Err("expected displaced copies".into());
+        };
+        assert_eq!(items.len(), 2);
+        for item in items {
+            session.request(&json!({"type":"delete_trash_item_permanently","itemId":item.id}))?;
+        }
         Ok(())
     }
 
@@ -2799,6 +2918,7 @@ mod session_parity {
             .get("tabId")
             .ok_or("missing tab")?
             .clone();
+        navigation_and_selection(session, &tab)?;
         let first = session.request(&page(&tab, 0, &Value::Null))?;
         assert_eq!(
             first
@@ -2876,6 +2996,7 @@ mod session_parity {
             assert_eq!(cleared.get("removedCount"), Some(&json!(expected)));
         }
         assert_eq!(fs::read(root.join("docs/a.txt"))?, b"a");
+        overwrite_and_restore(session, root)?;
         edit_text(session, root)
     }
 
@@ -2886,6 +3007,9 @@ mod session_parity {
         let phone = TempTestDir::create("parity-phone")?;
         for root in [local.path(), phone.path()] {
             fs::create_dir(root.join("docs"))?;
+            fs::create_dir(root.join("backup"))?;
+            fs::write(root.join("backup/a.txt"), b"old")?;
+            fs::write(root.join("backup/b.txt"), b"old")?;
             fs::write(root.join("docs/a.txt"), b"a")?;
             fs::write(root.join("docs/b.txt"), b"b")?;
         }
@@ -2950,6 +3074,8 @@ mod session_parity {
                 .ok_or("missing session")?,
             id.as_str()
         );
+        let disconnected = fresh.request(&json!({"type":"disconnect"}))?;
+        assert_eq!(disconnected, json!({"type":"disconnected"}));
         fresh.end(None)?;
         server.disable().await;
         Ok(())

@@ -39,6 +39,7 @@ fn protocol_manifest(schemas: &[&'static str]) -> Value {
             "maxPlanBytes": zeex_core::fs::MAX_FOLDER_PLAN_BYTES
         },
         "webSocketEvents": {"header": WS_EVENTS_HEADER, "version": WS_EVENTS_VERSION},
+        "drainSessionEvents": {"otherSessionOrigin": crate::OTHER_SESSION_ORIGIN},
         "schemas": schemas,
         "commandRequest": "core-command.schema.json",
         "commandResponseData": "core-event.schema.json",
