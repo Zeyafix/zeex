@@ -1,0 +1,114 @@
+ranges:
+- limit: 48
+  offset: 0
+- limit: 96
+  offset: 49968
+- limit: 256
+  offset: 99935
+rows:
+- actions:
+    activate:
+      path: Documents
+      type: navigate_to
+    label: Folder, Documents
+    toggle:
+      path: Documents
+      type: toggle_selection
+    toggleLabel: Select Documents
+  entry:
+    folder: true
+    name: Documents
+    path: Documents
+    selected: false
+- actions:
+    activate:
+      path: Заявка.txt
+      type: toggle_selection
+    label: File, Заявка.txt
+    toggle:
+      path: Заявка.txt
+      type: toggle_selection
+    toggleLabel: Select Заявка.txt
+  entry:
+    folder: false
+    name: Заявка.txt
+    path: Заявка.txt
+    selected: true
+style:
+  check:
+  - - 4
+    - 12
+  - - 10
+    - 18
+  - - 21
+    - 6
+  dark:
+    action: 12702620
+    folder: 11455981
+    ink: 15987703
+    muted: 11842751
+    selected: 3423274
+    surface: 2105382
+  dot: 3
+  file:
+  - - 5
+    - 4
+  - - 7
+    - 2
+  - - 14
+    - 2
+  - - 19
+    - 7
+  - - 19
+    - 20
+  - - 17
+    - 22
+  - - 7
+    - 22
+  - - 5
+    - 20
+  - - 5
+    - 4
+  - - 7
+    - 2
+  - - 14
+    - 2
+  - - 14
+    - 7
+  - - 19
+    - 7
+  folder:
+  - - 2
+    - 6
+  - - 4
+    - 4
+  - - 9
+    - 4
+  - - 12
+    - 7
+  - - 20
+    - 7
+  - - 22
+    - 9
+  - - 22
+    - 18
+  - - 20
+    - 20
+  - - 4
+    - 20
+  - - 2
+    - 18
+  - - 2
+    - 6
+  gutter: 16
+  icon: 24
+  light:
+    action: 5463858
+    folder: 3562366
+    ink: 3750209
+    muted: 6842483
+    selected: 15462623
+    surface: 16777215
+  target: 48
+  text: 16
+  transition_ms: 140

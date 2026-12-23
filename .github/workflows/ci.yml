@@ -84,9 +84,11 @@ jobs:
       - name: Verify deterministic Impact and behavioral fixtures
         run: cargo xtask impact
       - name: Build without server fixtures
-        run: cargo build --locked -p zeex-client -p zeex-cli -p zeex-ui
+        run: cargo build --locked -p zeex-client -p zeex-cli -p zeex-ui -p zeex-windows
+      - name: Check Win32 bindings
+        run: cargo clippy --locked -p zeex-windows --all-targets -- -D warnings
       - name: Run Windows workspace and client integration tests
-        run: cargo test --locked -p zeex-core -p zeex-protocol -p zeex-client -p zeex-cli -p zeex-ui -p zeex-lint -p xtask
+        run: cargo test --locked -p zeex-core -p zeex-protocol -p zeex-client -p zeex-cli -p zeex-ui -p zeex-windows -p zeex-lint -p xtask
 
   android:
     name: Android Kotlin lint, JNI and ARM APKs

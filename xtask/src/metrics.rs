@@ -30,7 +30,7 @@ struct Dependency {
     kind: Option<String>,
 }
 
-const UNSAFE_ADAPTER_PACKAGES: &[&str] = &["zeex-android"];
+const UNSAFE_ADAPTER_PACKAGES: &[&str] = &["zeex-android", "zeex-windows"];
 const RETIRED_EXTERNAL_CRATES: &[&str] = &["ts-rs", "uniffi"];
 const FORBIDDEN_CORE_EXTERNAL_CRATES: &[&str] = &[
     "axum",
@@ -229,12 +229,16 @@ fn check_layer(package: &str, dependency: &str, kind: &str) -> Result {
     let allowed = match package {
         "zeex-protocol" | "zeex-ui" => dependency == "zeex-core",
         "zeex-server" => matches!(dependency, "zeex-core" | "zeex-protocol"),
-        "zeex-cli" | "zeex-client" if dependency == "zeex-server" => kind == "dev",
+        "zeex-windows" | "zeex-cli" | "zeex-client" if dependency == "zeex-server" => kind == "dev",
+        "zeex-windows" => matches!(dependency, "zeex-core" | "zeex-client" | "zeex-ui"),
         "zeex-client" => matches!(dependency, "zeex-core" | "zeex-protocol"),
         "zeex-cli" => matches!(dependency, "zeex-core" | "zeex-client" | "zeex-protocol"),
         "zeex-android" if dependency == "zeex-client" => kind == "dev",
         "zeex-android" => matches!(dependency, "zeex-core" | "zeex-server" | "zeex-ui"),
-        "xtask" => matches!(dependency, "zeex-core" | "zeex-lint" | "zeex-protocol"),
+        "xtask" => matches!(
+            dependency,
+            "zeex-core" | "zeex-lint" | "zeex-protocol" | "zeex-ui"
+        ),
         _ => false,
     };
     if !allowed {
@@ -375,6 +379,26 @@ fn contracts(protocol: &BTreeMap<&str, String>) -> Result<String> {
     }))?)
 }
 
+fn presentation() -> Result<String> {
+    use zeex_ui::{ROW_STYLE, Row, Viewport};
+    let rows = [("Documents", true, false), ("Заявка.txt", false, true)].map(
+        |(name, folder, selected)| {
+            let entry = Row {
+                path: name.into(),
+                name: name.into(),
+                folder,
+                selected,
+            };
+            json!({"entry":entry, "actions":entry.semantics()})
+        },
+    );
+    Ok(serde_yaml_ng::to_string(&json!({
+        "style":ROW_STYLE,
+        "rows":rows,
+        "ranges":[Viewport::new(0,16),Viewport::new(50000,32),Viewport::new(99999,128)]
+    }))?)
+}
+
 pub(crate) fn collect(protocol: &BTreeMap<&str, String>) -> Result<BTreeMap<&'static str, String>> {
     check_workspace_unsafe_lint(&fs::read_to_string("Cargo.toml")?)?;
     let workspace = workspace()?;
@@ -406,6 +430,7 @@ pub(crate) fn collect(protocol: &BTreeMap<&str, String>) -> Result<BTreeMap<&'st
     }
     Ok(BTreeMap::from([
         ("quality.yaml", serde_yaml_ng::to_string(&quality)?),
+        ("presentation.yaml", presentation()?),
         (
             "dependencies.yaml",
             serde_yaml_ng::to_string(&json!({
@@ -463,6 +488,19 @@ mod tests {
     }
 
     #[test]
+    fn windows_can_only_use_the_server_as_a_test_fixture() {
+        for dep in ["zeex-client", "zeex-ui", "zeex-core"] {
+            assert!(check_layer("zeex-windows", dep, "normal").is_ok());
+        }
+        for dep in ["zeex-server", "zeex-android", "zeex-protocol"] {
+            assert!(check_layer("zeex-windows", dep, "normal").is_err());
+        }
+        assert!(check_layer("zeex-windows", "zeex-server", "build").is_err());
+        assert!(check_layer("zeex-windows", "zeex-server", "dev").is_ok());
+        assert!(check_layer("zeex-ui", "zeex-windows", "normal").is_err());
+    }
+
+    #[test]
     fn client_and_cli_can_only_use_the_server_as_a_test_fixture() {
         for package in ["zeex-client", "zeex-cli"] {
             for kind in ["normal", "build"] {
@@ -494,11 +532,12 @@ mod tests {
         assert!(check_layer("xtask", "zeex-core", "normal").is_ok());
         assert!(check_layer("xtask", "zeex-lint", "normal").is_ok());
         assert!(check_layer("xtask", "zeex-protocol", "normal").is_ok());
+        assert!(check_layer("xtask", "zeex-ui", "normal").is_ok());
         for dependency in [
             "zeex-server",
             "zeex-client",
             "zeex-cli",
-            "zeex-ui",
+            "zeex-windows",
             "zeex-android",
         ] {
             assert!(check_layer("xtask", dependency, "normal").is_err());

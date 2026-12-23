@@ -23,6 +23,12 @@
             android:textSize="20sp"
             android:textStyle="bold" />
         <Button
+            android:id="@+id/theme"
+            style="@style/Action"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
+        <Button
             android:id="@+id/access"
             style="@style/Action"
             android:layout_width="wrap_content"
@@ -111,32 +117,4 @@
                 android:layout_marginTop="@dimen/gap" />
         </LinearLayout>
     </FrameLayout>
-    <LinearLayout
-        android:id="@+id/paging"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="@dimen/gap"
-        android:orientation="horizontal">
-        <Button
-            android:id="@+id/previous"
-            style="@style/Action"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/previous" />
-        <TextView
-            android:id="@+id/range"
-            style="@style/Label"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:gravity="center"
-            android:textSize="14sp" />
-        <Button
-            android:id="@+id/next"
-            style="@style/Action"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/next" />
-    </LinearLayout>
 </LinearLayout>

@@ -10,6 +10,7 @@ cargo_direct:
   - normal/zeex-core
   - normal/zeex-lint
   - normal/zeex-protocol
+  - normal/zeex-ui
   zeex-android:
   - dev/zeex-client
   - normal/jni
@@ -103,6 +104,15 @@ cargo_direct:
   - normal/zeex-core
   - normal/zeex-protocol
   zeex-ui:
+  - normal/serde
   - normal/zeex-core
+  zeex-windows:
+  - dev/zeex-server
+  - normal/tokio
+  - normal/windows
+  - normal/windows-numerics
+  - normal/zeex-client
+  - normal/zeex-core
+  - normal/zeex-ui
 platforms:
   android_library_catalog: []

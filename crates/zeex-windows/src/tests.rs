@@ -1,0 +1,136 @@
+use super::connection::{Connection, Input, Pairing, Update};
+use std::{
+    fs,
+    net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
+    time::Duration,
+};
+use zeex_core::{CoreCommand, CoreEvent, CoreRuntime, SessionAction, SessionId};
+use zeex_server::{
+    server::{PcAccessCoordinator, PcAccessServer},
+    transport::NetworkIdentity,
+};
+use zeex_ui::FolderWindow;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../temp")
+        .join(format!("windows-{name}-{}", std::process::id()));
+    fs::create_dir_all(root.parent().ok_or("missing temp")?)?;
+    fs::create_dir(&root)?;
+    let root = Root(root);
+    let storage = root.0.join("storage");
+    fs::create_dir(&storage)?;
+    fs::create_dir(storage.join("Documents"))?;
+    for n in 0..300 {
+        fs::write(storage.join(format!("Заявка-{n:03}.txt")), "draft")?;
+    }
+    let server = PcAccessServer::new(
+        PcAccessCoordinator::with_state_dir(root.0.join("state"))?,
+        CoreRuntime::open(&storage)?,
+    );
+    let mut settings = server.settings().await;
+    settings.bind_host = Ipv4Addr::LOCALHOST.to_string();
+    settings.port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    server.update_settings(settings).await?;
+    server
+        .enable(NetworkIdentity::new(
+            "test",
+            vec![Ipv4Addr::LOCALHOST.into()],
+        )?)
+        .await?;
+    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
+        .execute_phone_command(CoreCommand::IssuePcPairingCode {
+            session_id: SessionId::new("phone")?,
+        })
+        .await?
+    else {
+        return Err("missing code".into());
+    };
+    let pair = Pairing {
+        url: format!(
+            "https://{}",
+            server.local_addr().await.ok_or("missing endpoint")?
+        ),
+        fingerprint: server
+            .leaf_sha256_fingerprint()
+            .await
+            .ok_or("missing fingerprint")?,
+        code: pairing_code.code,
+    };
+    Ok((root, server, pair))
+}
+
+fn next(client: &Connection) -> Result<Update> {
+    Ok(client.updates.recv_timeout(Duration::from_secs(10))?)
+}
+
+fn folder(client: &Connection) -> Result<FolderWindow> {
+    match next(client)? {
+        Update::Folder(data) => Ok(data),
+        Update::Rejected => Err("action rejected".into()),
+        Update::Ended(message) => Err(message.into()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
+    let (_root, server, pair) = fixture("events").await?;
+    let wrong = Connection::start(Pairing {
+        url: pair.url.clone(),
+        code: pair.code.clone(),
+        fingerprint: "00".repeat(32),
+    })?;
+    assert!(matches!(next(&wrong)?, Update::Ended(_)));
+    wrong.close();
+    let client = Connection::start(pair)?;
+    let first = folder(&client)?;
+    assert_eq!(first.total, 301);
+    assert_eq!(first.rows.len(), 96);
+    let documents = first.rows.first().ok_or("missing documents")?;
+    assert_eq!(documents.name, "Documents");
+    client.input.try_send(Input::Scroll(280, 16))?;
+    let tail = folder(&client)?;
+    assert_eq!(tail.offset, 264);
+    assert_eq!(tail.rows.len(), 37);
+    client.input.try_send(Input::Action(documents.toggle()))?;
+    let selected = folder(&client)?;
+    assert_eq!(selected.revision, tail.revision);
+    assert_eq!(selected.offset, tail.offset);
+    assert_eq!(selected.selected, 1);
+    client.input.try_send(Input::Action(SessionAction::Back))?;
+    assert_eq!(folder(&client)?.selected, 0);
+    client.input.try_send(Input::Action(documents.activate()))?;
+    assert_eq!(folder(&client)?.total, 0);
+    server
+        .execute_phone_command(CoreCommand::CreateFile {
+            session_id: SessionId::new("phone")?,
+            path: "Documents/note.txt".into(),
+        })
+        .await?;
+    let changed = folder(&client)?;
+    assert_eq!(changed.rows.first().ok_or("missing edit")?.name, "note.txt");
+    client
+        .input
+        .try_send(Input::Action(SessionAction::NavigateTo {
+            path: "missing".into(),
+        }))?;
+    assert!(matches!(next(&client)?, Update::Rejected));
+    assert_eq!(folder(&client)?.path, "Documents");
+    server.disable().await;
+    assert!(matches!(next(&client)?, Update::Ended(_)));
+    client.close();
+    Ok(())
+}

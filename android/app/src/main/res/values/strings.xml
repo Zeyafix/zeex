@@ -17,10 +17,9 @@
     <string name="empty">Empty folder</string>
     <string name="failed">Cannot open this folder. Check file access and try again.</string>
     <string name="retry">Try again</string>
-    <string name="previous">Previous</string>
-    <string name="next">Next</string>
-    <string name="range">%1$d–%2$d of %3$d</string>
+    <string name="clear_selection">Clear (%1$d)</string>
+    <string name="light_theme">Light theme</string>
+    <string name="dark_theme">Dark theme</string>
+    <string name="action_failed">Could not complete this action. The folder has been refreshed.</string>
     <string name="code_failed">Cannot issue a code. Try again later.</string>
-    <string name="folder_label">Folder, %1$s</string>
-    <string name="file_label">File, %1$s</string>
 </resources>

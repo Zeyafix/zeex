@@ -3,14 +3,11 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, DirectoryRange, SessionId,
-    TransportSecurityMode, ZeexError,
+    ClientKind, CoreCommand, CoreEvent, CoreRuntime, SessionId, TransportSecurityMode, ZeexError,
 };
 use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
 use zeex_server::transport::NetworkIdentity;
 use zeex_ui::FolderView;
-
-const PAGE_SIZE: u32 = 64;
 
 pub(crate) struct Phone {
     pub(crate) server: PcAccessServer,
@@ -60,7 +57,8 @@ impl Phone {
 
     pub(crate) async fn folder(
         &self,
-        offset: u32,
+        first: u32,
+        visible: u32,
         revision: Option<String>,
     ) -> Result<Value, ZeexError> {
         let snapshot = self
@@ -68,23 +66,20 @@ impl Phone {
             .with_runtime(|core| core.sessions().session_snapshot(&self.session))
             .await?;
         let view = FolderView::new(&snapshot).ok_or_else(|| internal("missing tab"))?;
-        let tab = view.active_tab();
-        let request = CoreCommand::ListDirectoryRange {
-            session_id: self.session.clone(),
-            tab_id: tab.tab_id.clone(),
-            path: tab.current_path.clone(),
-            range: DirectoryRange {
-                offset,
-                limit: PAGE_SIZE,
-                revision,
-            },
-        };
+        let request = view.viewport(first, visible, revision);
         let response = self.execute(request.clone()).await?;
-        let page = request
-            .directory_page(&response)
-            .ok_or_else(|| internal("invalid folder page"))?;
+        let window = view
+            .page(&request, &response)
+            .ok_or_else(|| internal("invalid folder page"))?
+            .present();
+        let rows = window
+            .rows
+            .iter()
+            .map(|row| json!({"entry":row,"actions":row.semantics()}))
+            .collect::<Vec<_>>();
         Ok(
-            json!({"path": tab.current_path, "page": page, "previous": offset.saturating_sub(PAGE_SIZE)}),
+            json!({"path":window.path,"revision":window.revision,"total":window.total,
+            "offset":window.offset,"selected":window.selected,"rows":rows}),
         )
     }
 
