@@ -47,6 +47,8 @@ enum Action {
         rows: Option<u32>,
         #[arg(long, default_value_t = 1, value_parser=clap::value_parser!(u32).range(1..=50))]
         samples: u32,
+        #[arg(long)]
+        mixed: bool,
     },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
@@ -83,7 +85,8 @@ fn main() -> Result {
             entries,
             rows,
             samples,
-        } => scenarios::bench_listing(entries as usize, rows, samples),
+            mixed,
+        } => scenarios::bench_listing(entries as usize, rows, samples, mixed),
     }
 }
 

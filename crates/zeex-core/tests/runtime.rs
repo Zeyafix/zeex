@@ -57,6 +57,9 @@ impl Drop for TempTestDir {
 }
 
 fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
+    if cfg!(target_os = "android") {
+        return Ok(PathBuf::from("."));
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir
         .parent()
@@ -2310,5 +2313,97 @@ fn obsolete_reads_cannot_publish_after_navigation_mutation_close_or_disconnect()
             .rows_materialized,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn paged_listing_matches_full_listing_across_multiple_buffers_unicode_hidden_and_symlinks()
+-> TestResult {
+    let temp = TempTestDir::create("multi-buffer-pages")?;
+    fs::create_dir(temp.path().join(INTERNAL_TEMP_DIR_NAME))?;
+    fs::create_dir(temp.path().join(zeex_core::INTERNAL_TRASH_DIR_NAME))?;
+    fs::create_dir(temp.path().join("nested"))?;
+    fs::create_dir(temp.path().join("nested").join(INTERNAL_TEMP_DIR_NAME))?;
+    fs::create_dir(
+        temp.path()
+            .join("nested")
+            .join(zeex_core::INTERNAL_TRASH_DIR_NAME),
+    )?;
+
+    let prefixes = [
+        "alpha",
+        "Report_Mix",
+        "Фото",
+        "Документ",
+        "東京_file",
+        "Äpfel",
+        "äpfel",
+        "straße",
+    ];
+    for i in 0..1_200 {
+        let prefix = prefixes.get(i % prefixes.len()).ok_or("missing prefix")?;
+        if i % 25 == 0 {
+            fs::create_dir(temp.path().join(format!("{prefix}_{i:04}_dir")))?;
+        } else {
+            fs::write(temp.path().join(format!("{prefix}_{i:04}.txt")), b"z")?;
+        }
+    }
+    fs::write(temp.path().join("shared-prefix-0123456789-A.txt"), b"a")?;
+    fs::write(temp.path().join("shared-prefix-0123456789-a.txt"), b"b")?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(temp.path().join("nested"), temp.path().join("link-to-dir"))?;
+    }
+
+    let mut runtime = CoreRuntime::open(temp.path())?;
+    let id = SessionId::new("traversal")?;
+    let tab = runtime.register_pc_session(id.clone())?.active_tab_id;
+
+    for target_dir in ["", "nested"] {
+        if !target_dir.is_empty() {
+            runtime.sessions_mut().navigate_to(&id, target_dir)?;
+        }
+        let full = runtime.root().list_directory(target_dir)?;
+        let mut page = read_page(
+            &mut runtime,
+            range_command(&id, &tab, target_dir, 0, 128, None),
+        )?;
+        assert_eq!(page.total as usize, full.len());
+        let rev = page.revision.clone();
+        let mut collected = Vec::with_capacity(full.len());
+        loop {
+            assert_eq!(page.revision, rev);
+            assert_eq!(page.offset as usize, collected.len());
+            collected.extend(page.entries);
+            let Some(next) = page.next_offset else {
+                break;
+            };
+            page = read_page(
+                &mut runtime,
+                range_command(&id, &tab, target_dir, next, 128, Some(&rev)),
+            )?;
+        }
+        assert_eq!(collected, full);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad_dir = TempTestDir::create("non-utf8-page")?;
+        let bad_name = OsStr::from_bytes(&[b'b', b'a', b'd', 0xFF]);
+        fs::write(bad_dir.path().join(bad_name), b"x")?;
+        let mut bad_runtime = CoreRuntime::open(bad_dir.path())?;
+        let bad_session = SessionId::new("bad-utf8")?;
+        let bad_tab = bad_runtime
+            .register_pc_session(bad_session.clone())?
+            .active_tab_id;
+        assert!(matches!(
+            bad_runtime.execute(range_command(&bad_session, &bad_tab, "", 0, 16, None)),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+    }
+
     Ok(())
 }
