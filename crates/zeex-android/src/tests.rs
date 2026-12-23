@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde_json::json;
 use tokio::time::timeout;
 use zeex_client::{Client, Endpoint, SessionUpdate};
 use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionId, TransportSecurityMode};
@@ -71,6 +72,45 @@ async fn pair(phone: &Phone) -> Result<Client> {
 }
 
 #[tokio::test]
+async fn failed_folder_read_preserves_location_for_retry_and_back_without_pc_access() -> Result {
+    let fixture = Fixture::new("folder-recovery")?;
+    let mut phone = fixture.phone().await?;
+    let folder = fixture.0.join("storage/Photos");
+    fs::create_dir(&folder)?;
+    let session = |action| CoreCommand::Session {
+        session_id: phone.session.clone(),
+        action,
+    };
+    let back = session(SessionAction::Back);
+    phone
+        .execute(session(SessionAction::NavigateTo {
+            path: "Photos".into(),
+        }))
+        .await?;
+    let read = || FolderQuery::simple(0, 12);
+    assert_eq!(phone.folder(read()).await?.get("total"), Some(&json!(0)));
+    fs::remove_dir(&folder)?;
+    let failed = phone.folder(read()).await?;
+    assert!(failed.get("error").is_some());
+    assert_eq!(failed.get("path"), Some(&json!("Photos")));
+    assert_eq!(failed.get("selected"), Some(&json!(0)));
+    assert!(failed.get("rows").is_none());
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("image.jpeg"), b"")?;
+    let recovered = phone.folder(read()).await?;
+    assert_eq!(
+        recovered.pointer("/rows/0/entry/name"),
+        Some(&json!("image.jpeg"))
+    );
+    fs::remove_file(folder.join("image.jpeg"))?;
+    fs::remove_dir(&folder)?;
+    assert!(phone.folder(read()).await?.get("error").is_some());
+    phone.execute(back).await?;
+    assert_eq!(phone.folder(read()).await?.get("path"), Some(&json!("")));
+    Ok(())
+}
+
+#[tokio::test]
 async fn phone_and_https_client_exchange_changes_and_keep_independent_state() -> Result {
     let fixture = Fixture::new("events")?;
     let mut phone = fixture.phone().await?;
@@ -119,18 +159,29 @@ async fn phone_and_https_client_exchange_changes_and_keep_independent_state() ->
     client.execute(&foreign).await?;
     assert!(phone.changed().await?);
     assert!(!phone.changed().await?);
-    assert!(
-        phone
-            .folder(FolderQuery::simple(0, 16))
-            .await?
-            .to_string()
-            .contains("remote.txt")
+    let page = phone.folder(FolderQuery::simple(0, 16)).await?;
+    assert_eq!(
+        page.pointer("/rows/0/entry/name"),
+        Some(&json!("local.txt"))
     );
+    assert_eq!(page.pointer("/rows/0/entry/selected"), Some(&json!(true)));
+    assert_eq!(
+        page.pointer("/rows/1/entry/name"),
+        Some(&json!("remote.txt"))
+    );
+    assert_eq!(page.pointer("/rows/1/entry/selected"), Some(&json!(false)));
     let remote = phone
         .server
         .with_runtime(|core| core.sessions().session_snapshot(client.session_id()))
         .await?;
     assert!(remote.clipboard.is_none());
+    assert!(
+        remote
+            .active_tab()
+            .ok_or("missing remote tab")?
+            .selection
+            .is_empty()
+    );
     assert_eq!(remote.tabs.len(), 1);
     phone.disable().await;
     timeout(Duration::from_secs(5), client.closed()).await?;

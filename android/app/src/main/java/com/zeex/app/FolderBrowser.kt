@@ -124,19 +124,48 @@ private class FolderKeyboard(
     }
 }
 
+private class FolderLocation(
+    private val activity: Activity,
+    onBack: () -> Boolean,
+) {
+    private val container = activity.findViewById<View>(R.id.location)
+    private val path = activity.findViewById<TextView>(R.id.path)
+    private val up = activity.findViewById<Button>(R.id.up)
+    var canBack = false
+        private set
+
+    init {
+        up.setOnClickListener { onBack() }
+        container.show(false)
+    }
+
+    fun render(window: JSONObject?) {
+        container.show(window != null)
+        val current = window?.getString("path").orEmpty()
+        val selected = window?.getInt("selected") ?: 0
+        canBack = current.isNotEmpty() || selected > 0
+        up.show(canBack)
+        up.text =
+            if (selected > 0) {
+                activity.getString(R.string.clear_selection, selected)
+            } else {
+                activity.getString(R.string.parent)
+            }
+        path.text = current.ifEmpty { activity.getString(R.string.root) }
+    }
+}
+
 internal class FolderBrowser(
     private val activity: Activity,
     private var restore: FolderPosition?,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
-    private val path = activity.findViewById<TextView>(R.id.path)
-    private val up = activity.findViewById<Button>(R.id.up)
+    private val location = FolderLocation(activity, ::back)
     private val theme = activity.findViewById<Button>(R.id.theme)
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
     private var observing = false
     private var loading = false
-    private var canBack = false
     private var revision: String? = null
     private var entries: Entries? = null
     private var folder: String? = null
@@ -144,7 +173,6 @@ internal class FolderBrowser(
     private var lastViewportDp: Pair<Int, Int>? = null
 
     init {
-        up.setOnClickListener { back() }
         files.itemsCanFocus = false
         files.isFocusable = true
         files.isFocusableInTouchMode = false
@@ -195,8 +223,8 @@ internal class FolderBrowser(
         }
 
     fun back(): Boolean {
-        if (canBack) navigate(JSONObject().put("type", "back"))
-        return canBack
+        if (location.canBack) navigate(JSONObject().put("type", "back"))
+        return location.canBack
     }
 
     fun stop() {
@@ -229,7 +257,9 @@ internal class FolderBrowser(
         val kind = action.getString("type")
         activity.phone.submit(command("session") { put("action", action) }) { response ->
             if (current == generation) {
-                if (response == null) {
+                if (entries == null) {
+                    load()
+                } else if (response == null) {
                     Toast.makeText(activity, R.string.action_failed, Toast.LENGTH_SHORT).show()
                     fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true)
                 } else if (kind in SELECTION_ACTIONS) {
@@ -303,9 +333,9 @@ internal class FolderBrowser(
             if (current == generation) {
                 loading = false
                 when {
-                    result != null -> render(result, reduced)
+                    result != null && !result.has("error") -> render(result, reduced)
                     expected != null -> fetch(first, null, forceReload = true)
-                    else -> message(R.string.failed, R.string.retry, ::load)
+                    else -> message(R.string.failed, R.string.retry, ::load, result)
                 }
             }
         }
@@ -315,19 +345,9 @@ internal class FolderBrowser(
         window: JSONObject,
         reduced: Boolean,
     ) {
+        location.render(window)
         val current = window.getString("path")
-        val selected = window.getInt("selected")
         revision = window.getString("revision")
-        canBack = current.isNotEmpty() || selected > 0
-        activity.findViewById<View>(R.id.location).show(true)
-        up.show(canBack)
-        up.text =
-            if (selected > 0) {
-                activity.getString(R.string.clear_selection, selected)
-            } else {
-                activity.getString(R.string.parent)
-            }
-        path.text = current.ifEmpty { activity.getString(R.string.root) }
         entries?.update(window, reduced)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
         val saved = restore
@@ -357,7 +377,7 @@ internal class FolderBrowser(
         total: Int,
     ) {
         val expected = revision ?: return
-        if (!loading && visible > 0 && entries?.covers(first, visible + MIN_ROWS / 2) == false) {
+        if (!loading && visible > 0 && entries?.covers(first, visible + visible / 2) == false) {
             fetch(first, expected, forceReload = false)
         }
     }
@@ -371,12 +391,13 @@ internal class FolderBrowser(
         label: Int,
         action: Int,
         resolve: () -> Unit,
+        window: JSONObject? = null,
     ) {
-        canBack = false
+        location.render(window)
         revision = null
+        restore = null
         entries = null
         files.adapter = null
-        activity.findViewById<View>(R.id.location).show(false)
         activity.findViewById<View>(R.id.message).show(true)
         activity.findViewById<TextView>(R.id.info).setText(label)
         activity.findViewById<Button>(R.id.resolve).apply {
