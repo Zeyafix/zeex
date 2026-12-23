@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
     private val permissions = Permissions(this)
-    private val browser by lazy { FolderBrowser(this) }
+    private lateinit var browser: FolderBrowser
     private val service by lazy { Intent(this, PcAccessService::class.java) }
     private val access by lazy { findViewById<Button>(R.id.access) }
     private var pairing: AlertDialog? = null
@@ -26,12 +26,15 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main)
+        browser = FolderBrowser(this, lastNonConfigurationInstance as? FolderPosition)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
             if (!browser.back()) moveTaskToBack(true)
         }
         access.setOnClickListener { toggleAccess() }
         findViewById<Button>(R.id.pair).setOnClickListener { pair() }
     }
+
+    override fun onRetainNonConfigurationInstance(): Any? = browser.position
 
     override fun onResume() {
         super.onResume()

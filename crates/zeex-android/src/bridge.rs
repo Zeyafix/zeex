@@ -12,7 +12,7 @@ use zeex_core::{CoreCommand, ZeexError};
 
 use crate::phone::{Phone, internal};
 
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
 struct Process {
@@ -37,9 +37,10 @@ enum Request {
     Command {
         command: Box<CoreCommand>,
     },
+    Style,
     Folder {
-        #[serde(default)]
-        offset: u32,
+        first: u32,
+        visible: u32,
         revision: Option<String>,
     },
     Changed,
@@ -85,7 +86,12 @@ impl Process {
         match operation {
             Request::Command { command } => serde_json::to_value(phone.execute(*command).await?)
                 .map_err(|e| internal(&e.to_string())),
-            Request::Folder { offset, revision } => phone.folder(offset, revision).await,
+            Request::Folder {
+                first,
+                visible,
+                revision,
+            } => phone.folder(first, visible, revision).await,
+            Request::Style => Ok(json!(zeex_ui::ROW_STYLE)),
             Request::Changed => Ok(json!({"changed": phone.changed().await?})),
             Request::Network { key, ips } => {
                 phone.network(key, ips).await?;
@@ -154,11 +160,27 @@ mod tests {
             &json!({"op":"open","state":fixture.0.join("state"),"storage":storage}),
         )?;
         assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
+        let first = dispatch(VERSION, br#"{"op":"folder","first":0,"visible":1}"#)?;
+        assert_eq!(first.pointer("/rows/0/entry/selected"), Some(&json!(false)));
+        let toggle = first
+            .pointer("/rows/0/actions/toggle")
+            .ok_or("missing toggle")?;
+        let select = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":toggle}});
+        let refresh = json!({"op":"folder","first":0,"visible":1,"revision":first.get("revision")});
+        for selected in [true, false] {
+            dispatch(VERSION, &serde_json::to_vec(&select)?)?;
+            let page = dispatch(VERSION, &serde_json::to_vec(&refresh)?)?;
+            assert_eq!(
+                page.pointer("/rows/0/entry/selected"),
+                Some(&json!(selected))
+            );
+            assert_eq!(page.get("revision"), first.get("revision"));
+        }
         let action = json!({"op":"command","command":{"type":"session","sessionId":"android-main",
             "action":{"type":"navigate_to","path":"новая"}}});
         dispatch(VERSION, &serde_json::to_vec(&action)?)?;
         dispatch(VERSION, &open)?;
-        let page = br#"{"op":"folder"}"#;
+        let page = br#"{"op":"folder","first":0,"visible":16}"#;
         assert_eq!(dispatch(VERSION, page)?.get("path"), Some(&json!("новая")));
         let close = br#"{"op":"close"}"#;
         dispatch(VERSION, close)?;

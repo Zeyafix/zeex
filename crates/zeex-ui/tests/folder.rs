@@ -19,8 +19,31 @@ fn snapshot(event: CoreEvent) -> Result<SessionSnapshot> {
     }
 }
 
+fn check_selection(runtime: &mut CoreRuntime, view: FolderView<'_>) -> Result {
+    let paths = vec!["Работа".to_owned(), "Заявка.txt".to_owned()];
+    for (action, count) in [
+        (
+            SessionAction::SelectOnly {
+                path: paths.first().ok_or("missing path")?.clone(),
+            },
+            1,
+        ),
+        (SessionAction::SelectMany { paths }, 2),
+        (SessionAction::ClearSelection, 0),
+        (SessionAction::SelectAll, 2),
+        (SessionAction::Back, 0),
+    ] {
+        let state = snapshot(runtime.execute(view.action(action))?)?;
+        let tab = state.active_tab().ok_or("missing active tab")?;
+        assert_eq!(tab.selection.len(), count);
+        assert_eq!(tab.current_path, "");
+    }
+    Ok(())
+}
+
 fn check_session(runtime: &mut CoreRuntime, initial: &SessionSnapshot) -> Result {
     let view = FolderView::new(initial).ok_or("missing active tab")?;
+    check_selection(runtime, view)?;
     let request = view.first_page(1);
     let response = runtime.execute(request.clone())?;
     let page = view.page(&request, &response).ok_or("no first page")?;

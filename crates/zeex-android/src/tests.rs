@@ -121,7 +121,7 @@ async fn phone_and_https_client_exchange_changes_and_keep_independent_state() ->
     assert!(!phone.changed().await?);
     assert!(
         phone
-            .folder(0, None)
+            .folder(0, 16, None)
             .await?
             .to_string()
             .contains("remote.txt")
@@ -147,7 +147,7 @@ async fn phone_and_https_client_exchange_changes_and_keep_independent_state() ->
             .contains("local.txt")
     );
     assert!(local.clipboard.is_some());
-    assert!(phone.folder(0, None).await.is_ok());
+    assert!(phone.folder(0, 16, None).await.is_ok());
     phone.network("wifi".into(), addresses()).await?;
     assert_eq!(
         phone.status().await.get("sessions"),
@@ -252,7 +252,7 @@ async fn disable_invalidates_unclaimed_pairing_and_bad_network_stops_the_listene
         .await;
     assert!(phone.network("wifi".into(), vec![]).await.is_err());
     assert!(!phone.server.is_enabled().await);
-    assert!(phone.folder(0, None).await.is_ok());
+    assert!(phone.folder(0, 16, None).await.is_ok());
     Ok(())
 }
 
