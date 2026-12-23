@@ -18,6 +18,7 @@ internal class LanMonitor(
 ) : ConnectivityManager.NetworkCallback() {
     private val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
     private var current: Network? = null
+    private var properties: LinkProperties? = null
     private var lan = false
     private var last: String? = null
     private var watching = false
@@ -35,12 +36,15 @@ internal class LanMonitor(
             watching = false
             manager.unregisterNetworkCallback(this)
             current = null
+            properties = null
+            lan = false
             last = null
         }
     }
 
     override fun onAvailable(network: Network) {
         current = network
+        properties = null
         lan = false
     }
 
@@ -57,7 +61,11 @@ internal class LanMonitor(
                 networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
             lan = local && networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            if (!lan) onNetwork(null)
+            if (!lan) {
+                onNetwork(null)
+            } else {
+                publish()
+            }
         }
     }
 
@@ -65,13 +73,20 @@ internal class LanMonitor(
         network: Network,
         linkProperties: LinkProperties,
     ) {
-        if (watching && current == network && lan) {
-            val input = describe(network, linkProperties)
-            val identity = input?.toString()
-            if (identity == null || last != identity) {
-                last = identity
-                onNetwork(input)
-            }
+        if (watching && current == network) {
+            properties = linkProperties
+            if (lan) publish()
+        }
+    }
+
+    private fun publish() {
+        val network = current ?: return
+        val linkProperties = properties ?: return
+        val input = describe(network, linkProperties)
+        val identity = input?.toString()
+        if (identity == null || last != identity) {
+            last = identity
+            onNetwork(input)
         }
     }
 

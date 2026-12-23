@@ -255,3 +255,193 @@ async fn disable_invalidates_unclaimed_pairing_and_bad_network_stops_the_listene
     assert!(phone.folder(0, None).await.is_ok());
     Ok(())
 }
+
+#[tokio::test]
+async fn preconfigured_http_and_reenable_follow_network_and_disable_policies() -> Result {
+    let fixture = Fixture::new("http-reenable")?;
+    let mut phone = fixture.phone().await?;
+    let second_loopback = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    http(&phone, true, false).await?;
+    phone
+        .network("wifi-a".into(), vec![second_loopback])
+        .await?;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert_eq!(
+        phone.server.local_addr().await.map(|addr| addr.ip()),
+        Some(second_loopback)
+    );
+    phone.disable().await;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    phone
+        .network("wifi-a".into(), vec![second_loopback])
+        .await?;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    phone.disable().await;
+    phone.network("wifi-b".into(), addresses()).await?;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::Tls
+    );
+    assert_eq!(
+        phone.server.local_addr().await.map(|addr| addr.ip()),
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    );
+    assert!(
+        phone
+            .status()
+            .await
+            .get("fingerprint")
+            .is_some_and(serde_json::Value::is_string)
+    );
+    phone.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_primary_ip_transition_rebinds_refreshes_tls_and_updates_perimeter() -> Result {
+    let fixture = Fixture::new("live-ip")?;
+    let mut phone = fixture.phone().await?;
+    let ip_a = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let ip_b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let lan_a: IpAddr = "192.168.10.2".parse()?;
+    let lan_b: IpAddr = "192.168.20.2".parse()?;
+    let lan_c: IpAddr = "192.168.30.2".parse()?;
+
+    phone.network("wifi-a".into(), vec![ip_a, lan_a]).await?;
+    let fp_a = phone
+        .server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("no fp a")?;
+    let port = phone.server.local_addr().await.ok_or("no addr a")?.port();
+    let client_a = pair(&phone).await?;
+    client_a
+        .execute(&CoreCommand::CreateFile {
+            session_id: client_a.session_id().clone(),
+            path: "a.txt".into(),
+        })
+        .await?;
+
+    phone.network("wifi-b".into(), vec![ip_b, lan_b]).await?;
+    assert_eq!(
+        phone.server.local_addr().await.map(|addr| addr.ip()),
+        Some(ip_b)
+    );
+    let fp_b = phone
+        .server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("no fp b")?;
+    assert_ne!(fp_a, fp_b);
+    let perimeter_b = phone.server.perimeter_policy().await?;
+    perimeter_b.validate_host_header(Some(&format!("{lan_b}:{port}")))?;
+    assert!(
+        perimeter_b
+            .validate_host_header(Some(&format!("{lan_a}:{port}")))
+            .is_err()
+    );
+    let client_b = pair(&phone).await?;
+    client_b
+        .execute(&CoreCommand::CreateFile {
+            session_id: client_b.session_id().clone(),
+            path: "b.txt".into(),
+        })
+        .await?;
+    client_b.disconnect().await;
+    client_a.disconnect().await;
+
+    http(&phone, false, true).await?;
+    phone.network("wifi-c".into(), vec![ip_a, lan_c]).await?;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    assert_eq!(
+        phone.server.local_addr().await.map(|addr| addr.ip()),
+        Some(ip_a)
+    );
+    let perimeter_c = phone.server.perimeter_policy().await?;
+    perimeter_c.validate_host_header(Some(&format!("{lan_c}:{port}")))?;
+    assert!(
+        perimeter_c
+            .validate_host_header(Some(&format!("{lan_b}:{port}")))
+            .is_err()
+    );
+    let client_c = pair(&phone).await?;
+    client_c
+        .execute(&CoreCommand::CreateFile {
+            session_id: client_c.session_id().clone(),
+            path: "c.txt".into(),
+        })
+        .await?;
+    phone.disable().await;
+    timeout(Duration::from_secs(5), client_c.closed()).await?;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::Tls
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pairing_code_status_clears_after_fast_pair_and_disconnect_or_disable() -> Result {
+    let fixture = Fixture::new("pairing-status")?;
+    let mut phone = fixture.phone().await?;
+    phone.network("wifi".into(), addresses()).await?;
+    assert_eq!(
+        phone.status().await.get("pairingCodeActive"),
+        Some(&serde_json::json!(false))
+    );
+    let status = phone.status().await;
+    let endpoint = Endpoint::new(
+        status
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("no URL")?,
+        status
+            .get("fingerprint")
+            .and_then(serde_json::Value::as_str),
+    )?;
+    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = phone
+        .execute(CoreCommand::IssuePcPairingCode {
+            session_id: phone.session.clone(),
+        })
+        .await?
+    else {
+        return Err("no code".into());
+    };
+    assert_eq!(
+        phone.status().await.get("pairingCodeActive"),
+        Some(&serde_json::json!(true))
+    );
+    let client = endpoint.pair_with_code(pairing_code.code, None).await?;
+    client.disconnect().await;
+    assert_eq!(
+        phone.status().await.get("pairingCodeActive"),
+        Some(&serde_json::json!(false))
+    );
+    phone
+        .execute(CoreCommand::IssuePcPairingCode {
+            session_id: phone.session.clone(),
+        })
+        .await?;
+    assert_eq!(
+        phone.status().await.get("pairingCodeActive"),
+        Some(&serde_json::json!(true))
+    );
+    phone.disable().await;
+    assert_eq!(
+        phone.status().await.get("pairingCodeActive"),
+        Some(&serde_json::json!(false))
+    );
+    Ok(())
+}

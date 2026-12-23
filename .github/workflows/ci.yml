@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
       - name: Check Markdown policy, source comments and Kotlin tokens
         run: cargo run -p zeex-lint -- check
@@ -68,19 +68,25 @@ jobs:
       - name: Check JSON Schema contract drift
         run: cargo run -p zeex-core --bin zeex-contracts -- check
       - name: Check Android Rust target compilation
-        run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-ui -p zeex-server -p zeex-android --lib
+        run: |
+          cargo check --locked --target aarch64-linux-android -p zeex-core -p zeex-ui -p zeex-server -p zeex-android --lib
+          cargo check --locked --target armv7-linux-androideabi -p zeex-core -p zeex-ui -p zeex-server -p zeex-android --lib
 
   windows-client:
-    name: Windows client and CLI
+    name: Windows client, core, Impact and CLI
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check Markdown policy, source comments and Kotlin tokens
+        run: cargo run --locked -p zeex-lint -- check
+      - name: Verify deterministic Impact and behavioral fixtures
+        run: cargo xtask impact
       - name: Build without server fixtures
         run: cargo build --locked -p zeex-client -p zeex-cli -p zeex-ui
-      - name: Run client and CLI integration tests
-        run: cargo test --locked -p zeex-client -p zeex-cli -p zeex-protocol -p zeex-ui
+      - name: Run Windows workspace and client integration tests
+        run: cargo test --locked -p zeex-core -p zeex-protocol -p zeex-client -p zeex-cli -p zeex-ui -p zeex-lint -p xtask
 
   android:
     name: Android Kotlin lint, JNI and ARM APKs

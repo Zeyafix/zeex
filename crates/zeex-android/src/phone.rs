@@ -105,15 +105,21 @@ impl Phone {
             .local_addr()
             .await
             .map(|addr| format!("{scheme}://{addr}"));
-        let count = self
+        let (count, pairing_code_active) = self
             .server
             .with_auth(|auth| {
-                auth.list_active_sessions(PcAccessServer::now_unix_secs())
-                    .len()
+                let now = PcAccessServer::now_unix_secs();
+                (
+                    auth.list_active_sessions(now).len(),
+                    auth.has_active_pairing_code(now),
+                )
             })
             .await;
         json!({
-            "url": url, "sessions": count, "settings": settings,
+            "url": url,
+            "sessions": count,
+            "pairingCodeActive": pairing_code_active,
+            "settings": settings,
             "fingerprint": if tls { self.server.leaf_sha256_fingerprint().await } else { None },
         })
     }
@@ -148,7 +154,7 @@ impl Phone {
             .first()
             .ok_or_else(|| internal("missing LAN address"))?;
         let bind_host = ip.to_string();
-        if self.network.is_some() || self.server.settings().await.bind_host != bind_host {
+        if self.network.is_some() {
             self.server
                 .on_network_changed(network.clone())
                 .await

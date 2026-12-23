@@ -279,12 +279,15 @@ impl TransportController {
             };
 
         self.settings = new_settings;
-        if self.enabled && self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork
-        {
-            self.http_authorized_network = self
-                .active_network
-                .as_ref()
-                .map(NetworkFingerprint::from_identity);
+        if self.settings.security_mode == TransportSecurityMode::HttpTrustedNetwork {
+            if self.enabled {
+                self.http_authorized_network = self
+                    .active_network
+                    .as_ref()
+                    .map(NetworkFingerprint::from_identity);
+            } else if previous_mode != TransportSecurityMode::HttpTrustedNetwork {
+                self.http_authorized_network = None;
+            }
         } else {
             self.http_authorized_network = None;
         }

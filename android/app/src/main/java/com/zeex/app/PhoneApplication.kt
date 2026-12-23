@@ -87,6 +87,7 @@ internal data class Access(
     val url: String,
     val sessions: Int,
     val fingerprint: String?,
+    val pairingCodeActive: Boolean = false,
 ) {
     val label: String
         get() = if (fingerprint == null) "Trusted HTTP" else "TLS"
@@ -101,6 +102,7 @@ internal data class Access(
                     it.getString("url"),
                     it.getInt("sessions"),
                     it.opt("fingerprint") as? String,
+                    it.optBoolean("pairingCodeActive", false),
                 )
             }
     }
