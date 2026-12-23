@@ -1,8 +1,8 @@
 use std::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
 use zeex_client::{Client, Endpoint, RemoteFailure};
-use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionSnapshot, ZeexError};
-use zeex_ui::{FolderView, FolderWindow};
+use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionSnapshot};
+use zeex_ui::{AcceptOutcome, FolderWindow, PendingRequest, RecoveryAction, VirtualFolder};
 
 pub(super) struct Pairing {
     pub url: String,
@@ -15,8 +15,14 @@ pub(super) enum Input {
     Action(SessionAction),
 }
 
+pub(super) struct FolderUpdate {
+    pub window: FolderWindow,
+    pub scroll_to: Option<u32>,
+    pub revision_changed: bool,
+}
+
 pub(super) enum Update {
-    Folder(FolderWindow),
+    Folder(FolderUpdate),
     Rejected,
     Ended(String),
 }
@@ -30,7 +36,7 @@ pub(super) struct Connection {
 
 impl Connection {
     pub(super) fn start(pair: Pairing) -> std::io::Result<Self> {
-        let (input, mut incoming) = tokio::sync::mpsc::channel(16);
+        let (input, mut incoming) = tokio::sync::mpsc::channel(64);
         let (outgoing, updates) = mpsc::channel();
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -100,29 +106,50 @@ async fn session(client: &Client, action: SessionAction) -> Result<SessionSnapsh
     }
 }
 
-async fn window(
+async fn drive_request(
     client: &Client,
     snapshot: &SessionSnapshot,
-    first: u32,
-    visible: u32,
-    revision: Option<String>,
-) -> Result<FolderWindow, String> {
-    let view = FolderView::new(snapshot).ok_or("No active tab.")?;
-    let mut request = view.viewport(first, visible, revision);
-    let result = match client.execute(&request).await {
-        Err(RemoteFailure::Core(
-            ZeexError::StaleDirectory { .. } | ZeexError::InvalidDirectoryRange { .. },
-        )) => {
-            request = view.viewport(0, visible, None);
-            client.execute(&request).await
+    folder: &mut VirtualFolder,
+    initial: PendingRequest,
+) -> Result<FolderUpdate, String> {
+    let mut pending = Some(initial);
+    let mut final_scroll = None;
+    let mut any_revision_change = false;
+    while let Some(request) = pending.take() {
+        match client.execute(&request.command).await {
+            Ok(event) => {
+                match folder.accept_page(request.generation, &request.command, snapshot, &event) {
+                    AcceptOutcome::Accepted {
+                        revision_changed,
+                        scroll_to,
+                        follow_up,
+                    } => {
+                        any_revision_change |= revision_changed;
+                        if scroll_to.is_some() {
+                            final_scroll = scroll_to;
+                        }
+                        pending = follow_up;
+                    }
+                    AcceptOutcome::IgnoredStale => {
+                        return Err("Ignored stale directory page.".into());
+                    }
+                }
+            }
+            Err(RemoteFailure::Core(error)) => {
+                match folder.handle_error(request.generation, snapshot, &error) {
+                    Some(RecoveryAction::Retry(next)) => pending = Some(next),
+                    Some(RecoveryAction::Failed) | None => return Err(error.to_string()),
+                }
+            }
+            Err(error) => return Err(error.to_string()),
         }
-        other => other,
     }
-    .map_err(|e| e.to_string())?;
-    Ok(view
-        .page(&request, &result)
-        .ok_or("Invalid directory page.")?
-        .present())
+    let window = folder.window().cloned().ok_or("Missing folder window.")?;
+    Ok(FolderUpdate {
+        window,
+        scroll_to: final_scroll,
+        revision_changed: any_revision_change,
+    })
 }
 
 async fn browse(
@@ -132,37 +159,44 @@ async fn browse(
 ) -> Result<(), String> {
     let mut updates = client.subscribe().map_err(|e| e.message)?;
     let mut snapshot = session(client, SessionAction::GetSnapshot).await?;
-    let mut first = 0;
-    let mut visible = 32;
-    let mut revision = None;
+    let mut folder = VirtualFolder::new();
+    let mut visible = 32_u32;
+    let initial = folder
+        .sync_session(&snapshot, visible, false)
+        .ok_or("No active tab.")?;
+    let first_update = drive_request(client, &snapshot, &mut folder, initial).await?;
+    if output.send(Update::Folder(first_update)).is_err() {
+        return Ok(());
+    }
     loop {
-        let folder = window(client, &snapshot, first, visible, revision.take()).await?;
-        revision = Some(folder.revision.clone());
-        if output.send(Update::Folder(folder)).is_err() {
-            return Ok(());
-        }
-        tokio::select! {
+        let pending = tokio::select! {
             update = updates.recv() => {
                 update.map_err(|_| "Connection ended. Pair again to reconnect.")?;
-                snapshot=session(client,SessionAction::GetSnapshot).await?;
-                revision = None;
+                snapshot = session(client, SessionAction::GetSnapshot).await?;
+                folder.sync_session(&snapshot, visible, true)
             },
             value = input.recv() => match value {
                 None => return Ok(()),
-                Some(Input::Scroll(start,count)) => {first=start; visible=count;}
+                Some(Input::Scroll(start, count)) => {
+                    visible = count.max(1);
+                    folder.scroll_to(&snapshot, start, visible)
+                }
                 Some(Input::Action(action)) => {
-                    let next = if let Ok(next) = session(client, action).await {
-                        next
+                    let (next, force_reload) = if let Ok(next) = session(client, action).await {
+                        (next, false)
                     } else {
                         let _ = output.send(Update::Rejected);
-                        session(client, SessionAction::GetSnapshot).await?
+                        (session(client, SessionAction::GetSnapshot).await?, true)
                     };
-                    if next.active_tab_id != snapshot.active_tab_id || next.active_tab().map(|t|&t.current_path) != snapshot.active_tab().map(|t|&t.current_path) {
-                        first=0;
-                        revision=None;
-                    }
-                    snapshot=next;
+                    snapshot = next;
+                    folder.sync_session(&snapshot, visible, force_reload)
                 }
+            }
+        };
+        if let Some(request) = pending {
+            let next_update = drive_request(client, &snapshot, &mut folder, request).await?;
+            if output.send(Update::Folder(next_update)).is_err() {
+                return Ok(());
             }
         }
     }

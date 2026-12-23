@@ -1,3 +1,4 @@
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::{
     Direct2D::{
         Common::{D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
@@ -12,15 +13,17 @@ use windows::Win32::Graphics::{
         DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
     },
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+    Gdi::HDC,
 };
-use windows::Win32::UI::Controls::{CDIS_FOCUS, NMCUSTOMDRAW};
 use windows::core::{Result, w};
 use windows_numerics::Vector2;
-use zeex_ui::{Palette, ROW_STYLE, Row, Stroke};
+use zeex_ui::{DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, Stroke};
 
 pub(super) struct Drawing {
     dc: ID2D1DCRenderTarget,
+    write: IDWriteFactory,
     font: IDWriteTextFormat,
+    font_size: u16,
     brush: ID2D1SolidColorBrush,
 }
 
@@ -31,6 +34,44 @@ fn color(rgb: u32) -> D2D1_COLOR_F {
         g: f32::from(g) / 255.,
         b: f32::from(b) / 255.,
         a: 1.,
+    }
+}
+
+fn create_font(write: &IDWriteFactory, size: u16) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let font = write.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            f32::from(size.max(8)),
+            w!("en-US"),
+        )?;
+        font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let ellipsis = write.CreateEllipsisTrimmingSign(&font)?;
+        font.SetTrimming(
+            &DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            },
+            &ellipsis,
+        )?;
+        Ok(font)
+    }
+}
+
+fn dip(value: i32) -> f32 {
+    f32::from(i16::try_from(value).unwrap_or(i16::MAX))
+}
+
+fn to_d2d_rect(rect: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: dip(rect.x),
+        top: dip(rect.y),
+        right: dip(rect.right()),
+        bottom: dip(rect.bottom()),
     }
 }
 
@@ -47,119 +88,139 @@ impl Drawing {
             })?;
             let brush = dc.CreateSolidColorBrush(&color(0), None)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let font = write.CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                f32::from(ROW_STYLE.text),
-                w!("en-US"),
-            )?;
-            font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let ellipsis = write.CreateEllipsisTrimmingSign(&font)?;
-            font.SetTrimming(
-                &DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    ..Default::default()
-                },
-                &ellipsis,
-            )?;
-            Ok(Self { dc, font, brush })
+            let font_size = u16::from(ROW_STYLE.text);
+            let font = create_font(&write, font_size)?;
+            Ok(Self {
+                dc,
+                write,
+                font,
+                font_size,
+                brush,
+            })
         }
     }
 
-    fn icon(&self, path: Stroke, x: f32, y: f32, ink: u32, scale: f32) {
-        let half = f32::from(ROW_STYLE.icon) / 2.;
+    fn ensure_font(&mut self, size: u16) -> Result<()> {
+        let size = size.max(8);
+        if self.font_size != size {
+            self.font = create_font(&self.write, size)?;
+            self.font_size = size;
+        }
+        Ok(())
+    }
+
+    fn stroke_icon(&self, icon: IconKind, center: Point, size: u16, scale_permille: u16, ink: u32) {
+        let path: Stroke = ROW_STYLE.stroke(icon);
+        let scale =
+            f32::from(scale_permille) / 1000.0 * (f32::from(size) / f32::from(ROW_STYLE.icon));
+        let half = f32::from(ROW_STYLE.icon) / 2.0;
+        let cx = dip(center.x);
+        let cy = dip(center.y);
         let point = |(a, b): (u8, u8)| Vector2 {
-            X: x + (f32::from(a) - half) * scale,
-            Y: y + (f32::from(b) - half) * scale,
+            X: cx + (f32::from(a) - half) * scale,
+            Y: cy + (f32::from(b) - half) * scale,
         };
         unsafe {
             self.brush.SetColor(&color(ink));
             for (&a, &b) in path.iter().zip(path.iter().skip(1)) {
                 self.dc
-                    .DrawLine(point(a), point(b), &self.brush, 2. * scale, None);
+                    .DrawLine(point(a), point(b), &self.brush, 2.0 * scale.max(0.25), None);
             }
         }
     }
 
-    pub(super) fn row(
-        &self,
-        draw: &NMCUSTOMDRAW,
-        row: &Row,
-        palette: Palette,
+    pub(super) fn render_frame(
+        &mut self,
+        hdc: HDC,
+        bounds: &RECT,
         dpi: u16,
-        progress: f32,
+        palette: Palette,
+        commands: &[DrawCommand],
     ) -> Result<()> {
-        let dc = &self.dc;
-        let dpi = f32::from(dpi);
-        let width =
-            f32::from(i16::try_from(draw.rc.right - draw.rc.left).unwrap_or(i16::MAX)) * 96. / dpi;
-        let height =
-            f32::from(i16::try_from(draw.rc.bottom - draw.rc.top).unwrap_or(i16::MAX)) * 96. / dpi;
-        let middle = height / 2.;
-        let inset = f32::from(ROW_STYLE.target) / 2.;
-        let end = width - inset;
+        for command in commands {
+            if let DrawCommand::DrawText { size, .. } = command {
+                self.ensure_font(*size)?;
+            }
+        }
+        let dpi_f = f32::from(dpi.max(1));
         unsafe {
-            dc.BindDC(draw.hdc, &raw const draw.rc)?;
-            dc.SetDpi(dpi, dpi);
-            dc.BeginDraw();
-            dc.Clear(Some(&color(if row.selected {
-                palette.selected
-            } else {
-                palette.surface
-            })));
-            if row.folder {
-                self.icon(ROW_STYLE.folder, inset, middle, palette.folder, 1.);
-            } else {
-                self.icon(ROW_STYLE.file, inset, middle, palette.muted, 1.);
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(palette.surface)));
+            for command in commands {
+                match command {
+                    DrawCommand::FillRect { rect, color: role } => {
+                        self.brush.SetColor(&color(palette.resolve(*role)));
+                        self.dc.FillRectangle(&to_d2d_rect(*rect), &self.brush);
+                    }
+                    DrawCommand::StrokeRect {
+                        rect,
+                        color: role,
+                        stroke_width,
+                    } => {
+                        self.brush.SetColor(&color(palette.resolve(*role)));
+                        self.dc.DrawRectangle(
+                            &to_d2d_rect(*rect),
+                            &self.brush,
+                            f32::from(*stroke_width),
+                            None,
+                        );
+                    }
+                    DrawCommand::StrokeIcon {
+                        icon,
+                        center,
+                        size,
+                        scale_permille,
+                        color: role,
+                    } => {
+                        self.stroke_icon(
+                            *icon,
+                            *center,
+                            *size,
+                            *scale_permille,
+                            palette.resolve(*role),
+                        );
+                    }
+                    DrawCommand::FillCircle {
+                        center,
+                        radius_tenths,
+                        color: role,
+                    } => {
+                        self.brush.SetColor(&color(palette.resolve(*role)));
+                        let radius = f32::from(*radius_tenths) / 10.0;
+                        self.dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 {
+                                    X: dip(center.x),
+                                    Y: dip(center.y),
+                                },
+                                radiusX: radius,
+                                radiusY: radius,
+                            },
+                            &self.brush,
+                        );
+                    }
+                    DrawCommand::DrawText {
+                        rect,
+                        text,
+                        color: role,
+                        ..
+                    } => {
+                        self.brush.SetColor(&color(palette.resolve(*role)));
+                        let wide: Vec<u16> = text.encode_utf16().collect();
+                        self.dc.DrawText(
+                            &wide,
+                            &self.font,
+                            &to_d2d_rect(*rect),
+                            &self.brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
             }
-            if progress > 0. {
-                self.icon(ROW_STYLE.check, end, middle, palette.action, progress);
-            }
-            if progress < 1. {
-                self.brush.SetColor(&color(palette.muted));
-                let radius = f32::from(ROW_STYLE.dot) * (1. - progress);
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: end, Y: middle },
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &self.brush,
-                );
-            }
-            self.brush.SetColor(&color(palette.ink));
-            dc.DrawText(
-                &row.name.encode_utf16().collect::<Vec<_>>(),
-                &self.font,
-                &D2D_RECT_F {
-                    left: inset * 2.,
-                    top: 0.,
-                    right: width - inset * 2.,
-                    bottom: height,
-                },
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            if draw.uItemState.contains(CDIS_FOCUS) {
-                self.brush.SetColor(&color(palette.folder));
-                dc.DrawRectangle(
-                    &D2D_RECT_F {
-                        left: 1.,
-                        top: 1.,
-                        right: width - 1.,
-                        bottom: height - 1.,
-                    },
-                    &self.brush,
-                    1.,
-                    None,
-                );
-            }
-            dc.EndDraw(None, None)
+            self.dc.EndDraw(None, None)
         }
     }
 }

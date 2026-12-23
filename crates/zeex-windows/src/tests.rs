@@ -1,4 +1,4 @@
-use super::connection::{Connection, Input, Pairing, Update};
+use super::connection::{Connection, FolderUpdate, Input, Pairing, Update};
 use std::{
     fs,
     net::{Ipv4Addr, TcpListener},
@@ -16,7 +16,7 @@ use zeex_ui::FolderWindow;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-struct Root(PathBuf);
+pub(super) struct Root(pub(super) PathBuf);
 
 impl Drop for Root {
     fn drop(&mut self) {
@@ -24,7 +24,7 @@ impl Drop for Root {
     }
 }
 
-async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
+pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../temp")
         .join(format!("windows-{name}-{}", std::process::id()));
@@ -79,7 +79,7 @@ fn next(client: &Connection) -> Result<Update> {
     Ok(client.updates.recv_timeout(Duration::from_secs(10))?)
 }
 
-fn folder(client: &Connection) -> Result<FolderWindow> {
+fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     match next(client)? {
         Update::Folder(data) => Ok(data),
         Update::Rejected => Err("action rejected".into()),
@@ -87,9 +87,13 @@ fn folder(client: &Connection) -> Result<FolderWindow> {
     }
 }
 
+fn folder(client: &Connection) -> Result<FolderWindow> {
+    Ok(folder_update(client)?.window)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
-    let (_root, server, pair) = fixture("events").await?;
+    let (root, server, pair) = fixture("events").await?;
     let wrong = Connection::start(Pairing {
         url: pair.url.clone(),
         code: pair.code.clone(),
@@ -108,14 +112,17 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
             .folder_actions
             .contains(&FolderContextAction::CreateFile)
     );
-    let documents = first.rows.first().ok_or("missing documents")?;
+    let documents = first.rows.first().ok_or("missing documents")?.clone();
     assert_eq!(documents.name, "Documents");
     client.input.try_send(Input::Scroll(280, 16))?;
     let tail = folder(&client)?;
     assert_eq!(tail.offset, 264);
     assert_eq!(tail.rows.len(), 37);
     client.input.try_send(Input::Action(documents.toggle()))?;
-    let selected = folder(&client)?;
+    let selected_update = folder_update(&client)?;
+    assert!(!selected_update.revision_changed);
+    assert!(selected_update.scroll_to.is_none());
+    let selected = selected_update.window;
     assert_eq!(selected.revision, tail.revision);
     assert_eq!(selected.offset, tail.offset);
     assert_eq!(selected.selected, 1);
@@ -129,6 +136,23 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
     let cleared = folder(&client)?;
     assert_eq!(cleared.selected, 0);
     assert_eq!(cleared.actions.selection_actions, Vec::new());
+
+    for n in 20..300 {
+        fs::remove_file(root.0.join("storage").join(format!("Заявка-{n:03}.txt")))?;
+    }
+    server
+        .execute_phone_command(CoreCommand::CreateFile {
+            session_id: SessionId::new("phone")?,
+            path: "after-shrink.txt".into(),
+        })
+        .await?;
+    let shrunk_update = folder_update(&client)?;
+    assert!(shrunk_update.revision_changed);
+    assert!(shrunk_update.scroll_to.is_none());
+    let shrunk = shrunk_update.window;
+    assert_eq!(shrunk.total, 22);
+    assert_eq!(shrunk.offset, 0);
+
     client.input.try_send(Input::Action(documents.activate()))?;
     assert_eq!(folder(&client)?.total, 0);
     server

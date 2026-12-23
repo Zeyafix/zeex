@@ -209,6 +209,7 @@ fn directory(scratch: &Scratch, count: usize) -> Result<StorageRoot> {
 
 pub(crate) fn exercise() -> Result<String> {
     verify_clients()?;
+    crate::presentation::verify_fixtures()?;
     let scratch = Scratch::create()?;
     let root = directory(&scratch, 128)?;
     let entries = root.list_directory("files")?;

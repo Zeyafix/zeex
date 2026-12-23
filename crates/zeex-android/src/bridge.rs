@@ -9,8 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use zeex_core::{CoreCommand, ZeexError};
+use zeex_ui::{FocusKey, RowFocusPart};
 
-use crate::phone::{Phone, internal};
+use crate::phone::{FolderQuery, Phone, internal};
 
 const VERSION: i32 = 2;
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
@@ -42,6 +43,24 @@ enum Request {
         first: u32,
         visible: u32,
         revision: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default, rename = "fontScalePct")]
+        font_scale_pct: Option<u16>,
+        #[serde(default, rename = "reducedMotion")]
+        reduced_motion: Option<bool>,
+        #[serde(default, rename = "forceReload")]
+        force_reload: bool,
+    },
+    Focus {
+        #[serde(default)]
+        key: Option<FocusKey>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        part: Option<RowFocusPart>,
     },
     Changed,
     Network {
@@ -90,7 +109,26 @@ impl Process {
                 first,
                 visible,
                 revision,
-            } => phone.folder(first, visible, revision).await,
+                width,
+                height,
+                font_scale_pct,
+                reduced_motion,
+                force_reload,
+            } => {
+                phone
+                    .folder(FolderQuery {
+                        first,
+                        visible,
+                        revision,
+                        width,
+                        height,
+                        font_scale_pct,
+                        reduced_motion,
+                        force_reload,
+                    })
+                    .await
+            }
+            Request::Focus { key, path, part } => Ok(phone.focus(key, path.as_deref(), part)),
             Request::Style => Ok(json!(zeex_ui::ROW_STYLE)),
             Request::Changed => Ok(json!({"changed": phone.changed().await?})),
             Request::Network { key, ips } => {
@@ -151,23 +189,68 @@ mod tests {
     }
 
     #[test]
-    fn process_reopen_keeps_the_active_tab_until_storage_access_is_revoked()
+    fn process_reopen_keeps_the_active_tab_and_recovers_focus_across_revisions()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = crate::tests::Fixture::new("bridge")?;
         let storage = fixture.0.join("storage");
         std::fs::create_dir(storage.join("новая"))?;
+        for idx in 1..=25_u32 {
+            std::fs::write(storage.join(format!("item-{idx:02}.txt")), b"z")?;
+        }
         let open = serde_json::to_vec(
             &json!({"op":"open","state":fixture.0.join("state"),"storage":storage}),
         )?;
         assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
-        let first = dispatch(VERSION, br#"{"op":"folder","first":0,"visible":1}"#)?;
+        let first = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":8,"width":360,"height":640,"fontScalePct":150,"reducedMotion":true}"#,
+        )?;
         assert_eq!(first.pointer("/rows/0/entry/selected"), Some(&json!(false)));
         assert_eq!(first.pointer("/actions/selectionActions"), Some(&json!([])));
+        assert_eq!(first.pointer("/metrics/rowHeight"), Some(&json!(53)));
+        assert_eq!(first.pointer("/metrics/transitionMs"), Some(&json!(0)));
+        assert_eq!(
+            first.pointer("/rows/0/rowId/stableId"),
+            Some(&json!("row:новая"))
+        );
+        assert_eq!(
+            first.pointer("/rows/0/toggleId/stableId"),
+            Some(&json!("toggle:новая"))
+        );
+        assert_ne!(
+            first.pointer("/rows/0/rowId/virtualId"),
+            first.pointer("/rows/0/toggleId/virtualId")
+        );
+
+        let focus_move = dispatch(VERSION, br#"{"op":"focus","key":"down"}"#)?;
+        assert_eq!(
+            focus_move.pointer("/focus/path"),
+            Some(&json!("item-01.txt"))
+        );
+        let focus_toggle = dispatch(VERSION, br#"{"op":"focus","key":"right"}"#)?;
+        assert_eq!(focus_toggle.pointer("/focus/part"), Some(&json!("toggle")));
+
+        std::fs::write(storage.join("000-before.txt"), b"x")?;
+        let after_insert = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":8,"width":360,"height":640,"forceReload":true}"#,
+        )?;
+        assert_eq!(
+            after_insert.pointer("/focus/path"),
+            Some(&json!("item-01.txt"))
+        );
+        assert_eq!(after_insert.pointer("/focus/part"), Some(&json!("toggle")));
+        assert_eq!(
+            after_insert.pointer("/focus/fallbackIndex"),
+            Some(&json!(2))
+        );
+
         let toggle = first
             .pointer("/rows/0/actions/toggle")
             .ok_or("missing toggle")?;
         let select = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":toggle}});
-        let refresh = json!({"op":"folder","first":0,"visible":1,"revision":first.get("revision")});
+        let refresh =
+            json!({"op":"folder","first":0,"visible":8,"revision":after_insert.get("revision")});
         for selected in [true, false] {
             dispatch(VERSION, &serde_json::to_vec(&select)?)?;
             let page = dispatch(VERSION, &serde_json::to_vec(&refresh)?)?;
@@ -181,14 +264,18 @@ mod tests {
                     .is_some_and(|actions| !actions.is_empty()),
                 selected
             );
-            assert_eq!(page.get("revision"), first.get("revision"));
+            assert_eq!(page.get("revision"), after_insert.get("revision"));
         }
+
         let action = json!({"op":"command","command":{"type":"session","sessionId":"android-main",
             "action":{"type":"navigate_to","path":"новая"}}});
         dispatch(VERSION, &serde_json::to_vec(&action)?)?;
         dispatch(VERSION, &open)?;
         let page = br#"{"op":"folder","first":0,"visible":16}"#;
-        assert_eq!(dispatch(VERSION, page)?.get("path"), Some(&json!("новая")));
+        let nested = dispatch(VERSION, page)?;
+        assert_eq!(nested.get("path"), Some(&json!("новая")));
+        assert_eq!(nested.get("total"), Some(&json!(0)));
+        assert_eq!(nested.get("focus"), Some(&json!(null)));
         let close = br#"{"op":"close"}"#;
         dispatch(VERSION, close)?;
         assert!(dispatch(VERSION, page).is_err());

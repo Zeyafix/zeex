@@ -1,0 +1,332 @@
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    System::{
+        Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+        Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
+        Variant::{VARIANT, VT_BSTR},
+    },
+    UI::{
+        Accessibility::{
+            CUIAutomation, IRawElementProviderFragmentRoot, IRawElementProviderSimple,
+            IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+            IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, ToggleState_Off,
+            ToggleState_On, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+            UIA_CheckBoxControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+            UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_SelectionItemPatternId,
+            UIA_TogglePatternId,
+        },
+        Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE},
+        WindowsAndMessaging::{PostMessageW, WM_CLOSE, WM_KEYDOWN},
+    },
+};
+use windows::core::{BOOL, Interface};
+use zeex_core::{CoreCommand, SessionAction, SessionId};
+use zeex_server::server::PcAccessServer;
+
+use super::run_for_test;
+use super::uia::UiaBridge;
+use crate::connection::Input;
+use crate::tests::fixture;
+
+type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn read_runtime_id(element: &IUIAutomationElement) -> TestResult<Vec<i32>> {
+    unsafe {
+        let array = element.GetRuntimeId()?;
+        let lower = SafeArrayGetLBound(array, 1)?;
+        let upper = SafeArrayGetUBound(array, 1)?;
+        let mut out = Vec::new();
+        for idx in lower..=upper {
+            let mut val = 0_i32;
+            SafeArrayGetElement(array, &raw const idx, (&raw mut val).cast())?;
+            out.push(val);
+        }
+        Ok(out)
+    }
+}
+
+fn find_by_automation_id(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+    id: &str,
+) -> Option<IUIAutomationElement> {
+    unsafe {
+        let condition = uia
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id))
+            .ok()?;
+        root.FindFirst(TreeScope_Subtree, &condition).ok()
+    }
+}
+
+fn variant_string(value: &VARIANT) -> Option<String> {
+    unsafe {
+        if value.Anonymous.Anonymous.vt == VT_BSTR {
+            Some(value.Anonymous.Anonymous.Anonymous.bstrVal.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn focused_automation_id(bridge: &UiaBridge) -> Option<String> {
+    unsafe {
+        let root: IRawElementProviderFragmentRoot = bridge.root_provider().cast().ok()?;
+        let focused: IRawElementProviderSimple = root.GetFocus().ok()?.cast().ok()?;
+        let has_focus = focused
+            .GetPropertyValue(UIA_HasKeyboardFocusPropertyId)
+            .ok()?;
+        if !bool::try_from(&has_focus).unwrap_or(false) {
+            return None;
+        }
+        let id = focused.GetPropertyValue(UIA_AutomationIdPropertyId).ok()?;
+        variant_string(&id)
+    }
+}
+
+fn wait_until<T>(
+    label: &str,
+    timeout: Duration,
+    mut check: impl FnMut() -> Option<T>,
+) -> TestResult<T> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Some(value) = check() {
+            return Ok(value);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(format!("timed out waiting for UIA condition: {label}").into())
+}
+
+fn send_key(hwnd: HWND, key: u16) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(usize::from(key)), LPARAM(0));
+    }
+}
+
+fn verify_uia_toggle_roundtrip(uia: &IUIAutomation, list: &IUIAutomationElement) -> TestResult {
+    let file_row = wait_until("file_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:Заявка-000.txt")
+    })?;
+    let file_toggle = wait_until("file_toggle", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "toggle:Заявка-000.txt")
+    })?;
+    assert_eq!(
+        unsafe { file_row.CurrentName()? }.to_string(),
+        "File, Заявка-000.txt"
+    );
+    assert_eq!(
+        unsafe { file_toggle.CurrentName()? }.to_string(),
+        "Select Заявка-000.txt"
+    );
+    assert_ne!(read_runtime_id(&file_row)?, read_runtime_id(&file_toggle)?);
+
+    let toggle_pattern: IUIAutomationTogglePattern =
+        unsafe { file_toggle.GetCurrentPattern(UIA_TogglePatternId)? }.cast()?;
+    let select_pattern: IUIAutomationSelectionItemPattern =
+        unsafe { file_row.GetCurrentPattern(UIA_SelectionItemPatternId)? }.cast()?;
+    assert_eq!(
+        unsafe { toggle_pattern.CurrentToggleState()? },
+        ToggleState_Off
+    );
+    assert!(!unsafe { select_pattern.CurrentIsSelected()? }.as_bool());
+
+    unsafe { toggle_pattern.Toggle()? };
+    wait_until("toggle_on", Duration::from_secs(5), || {
+        let toggle_on = unsafe { toggle_pattern.CurrentToggleState() }.ok() == Some(ToggleState_On);
+        let row_sel = unsafe { select_pattern.CurrentIsSelected() }.is_ok_and(BOOL::as_bool);
+        (toggle_on && row_sel).then_some(())
+    })?;
+
+    unsafe { toggle_pattern.Toggle()? };
+    wait_until("toggle_off", Duration::from_secs(5), || {
+        let toggle_off =
+            unsafe { toggle_pattern.CurrentToggleState() }.ok() == Some(ToggleState_Off);
+        let row_unsel =
+            unsafe { select_pattern.CurrentIsSelected() }.is_ok_and(|value| !value.as_bool());
+        (toggle_off && row_unsel).then_some(())
+    })?;
+    Ok(())
+}
+
+async fn verify_selection_and_focus_recovery(
+    uia: &IUIAutomation,
+    list: &IUIAutomationElement,
+    bridge: &UiaBridge,
+    list_hwnd: HWND,
+    storage_dir: &Path,
+    server: &PcAccessServer,
+) -> TestResult {
+    verify_uia_toggle_roundtrip(uia, list)?;
+
+    let second_toggle = wait_until("second_toggle", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "toggle:Заявка-001.txt")
+    })?;
+    let second_toggle_rid = read_runtime_id(&second_toggle)?;
+    let second_pattern: IUIAutomationTogglePattern =
+        unsafe { second_toggle.GetCurrentPattern(UIA_TogglePatternId)? }.cast()?;
+
+    send_key(list_hwnd, VK_DOWN.0);
+    wait_until("focus_second_toggle", Duration::from_secs(5), || {
+        (focused_automation_id(bridge).as_deref() == Some("toggle:Заявка-001.txt")).then_some(())
+    })?;
+    send_key(list_hwnd, VK_LEFT.0);
+    wait_until("focus_second_row", Duration::from_secs(5), || {
+        (focused_automation_id(bridge).as_deref() == Some("row:Заявка-001.txt")).then_some(())
+    })?;
+    send_key(list_hwnd, VK_RIGHT.0);
+    wait_until("focus_second_toggle_again", Duration::from_secs(5), || {
+        (focused_automation_id(bridge).as_deref() == Some("toggle:Заявка-001.txt")).then_some(())
+    })?;
+
+    send_key(list_hwnd, VK_SPACE.0);
+    wait_until("space_toggle_on", Duration::from_secs(5), || {
+        (unsafe { second_pattern.CurrentToggleState() }.ok() == Some(ToggleState_On)).then_some(())
+    })?;
+    send_key(list_hwnd, VK_SPACE.0);
+    wait_until("space_toggle_off", Duration::from_secs(5), || {
+        (unsafe { second_pattern.CurrentToggleState() }.ok() == Some(ToggleState_Off)).then_some(())
+    })?;
+
+    if let Ok(guard) = bridge.actions.lock()
+        && let Some(sender) = guard.as_ref()
+    {
+        let _ = sender.try_send(Input::Action(SessionAction::NavigateTo {
+            path: "missing-folder".into(),
+        }));
+    }
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        focused_automation_id(bridge).as_deref(),
+        Some("toggle:Заявка-001.txt")
+    );
+
+    fs::write(storage_dir.join("000-inserted.txt"), b"x")?;
+    server
+        .execute_phone_command(CoreCommand::CreateFile {
+            session_id: SessionId::new("phone")?,
+            path: "001-live.txt".into(),
+        })
+        .await?;
+    let shifted_toggle = wait_until("focus_after_live_insert", Duration::from_secs(5), || {
+        let _ = find_by_automation_id(uia, list, "row:001-live.txt")?;
+        let node = find_by_automation_id(uia, list, "toggle:Заявка-001.txt")?;
+        (focused_automation_id(bridge).as_deref() == Some("toggle:Заявка-001.txt")).then_some(node)
+    })?;
+    assert_eq!(read_runtime_id(&shifted_toggle)?, second_toggle_rid);
+
+    send_key(list_hwnd, VK_END.0);
+    wait_until("focus_end_after_scroll", Duration::from_secs(5), || {
+        let _ = find_by_automation_id(uia, list, "toggle:Заявка-299.txt")?;
+        (focused_automation_id(bridge).as_deref() == Some("toggle:Заявка-299.txt")).then_some(())
+    })?;
+
+    send_key(list_hwnd, VK_HOME.0);
+    wait_until("focus_home_row", Duration::from_secs(5), || {
+        (focused_automation_id(bridge).as_deref() == Some("row:Documents")).then_some(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() -> TestResult {
+    let (root_dir, server, pair) = fixture("uia").await?;
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let gui_thread = thread::spawn(move || {
+        let _ = run_for_test(pair, ready_tx);
+    });
+    let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let root_hwnd = HWND(handle.root as *mut _);
+    let list_hwnd = HWND(handle.list as *mut _);
+
+    let result: TestResult = async {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let list = uia.ElementFromHandle(list_hwnd)?;
+            assert_eq!(list.CurrentControlType()?, UIA_ListControlTypeId);
+            assert_eq!(list.CurrentAutomationId()?.to_string(), "folder-list");
+
+            let docs_row = wait_until("docs_row", Duration::from_secs(10), || {
+                find_by_automation_id(&uia, &list, "row:Documents")
+            })?;
+            let docs_toggle = wait_until("docs_toggle", Duration::from_secs(5), || {
+                find_by_automation_id(&uia, &list, "toggle:Documents")
+            })?;
+            assert_eq!(docs_row.CurrentControlType()?, UIA_ListItemControlTypeId);
+            assert_eq!(docs_row.CurrentName()?.to_string(), "Folder, Documents");
+            assert_eq!(docs_toggle.CurrentControlType()?, UIA_CheckBoxControlTypeId);
+            assert_eq!(docs_toggle.CurrentName()?.to_string(), "Select Documents");
+
+            let row_rect = docs_row.CurrentBoundingRectangle()?;
+            let toggle_rect = docs_toggle.CurrentBoundingRectangle()?;
+            assert!(row_rect.right - row_rect.left > 0 && row_rect.bottom - row_rect.top >= 48);
+            assert!(
+                toggle_rect.right - toggle_rect.left >= 48
+                    && toggle_rect.bottom - toggle_rect.top >= 48
+            );
+            assert!(row_rect.right <= toggle_rect.left + 1);
+
+            let root_fragment: IRawElementProviderFragmentRoot =
+                handle.uia.root_provider().cast()?;
+            let hit_toggle: IRawElementProviderSimple = root_fragment
+                .ElementProviderFromPoint(
+                    f64::from(toggle_rect.left + 10),
+                    f64::from(toggle_rect.top + 10),
+                )?
+                .cast()?;
+            let hit_id = hit_toggle.GetPropertyValue(UIA_AutomationIdPropertyId)?;
+            assert_eq!(variant_string(&hit_id).as_deref(), Some("toggle:Documents"));
+
+            verify_selection_and_focus_recovery(
+                &uia,
+                &list,
+                &handle.uia,
+                list_hwnd,
+                &root_dir.0.join("storage"),
+                &server,
+            )
+            .await?;
+
+            let invoke_docs: IUIAutomationInvokePattern =
+                docs_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            invoke_docs.Invoke()?;
+            wait_until("docs_opened", Duration::from_secs(5), || {
+                find_by_automation_id(&uia, &list, "row:Documents")
+                    .is_none()
+                    .then_some(())
+            })?;
+
+            server
+                .execute_phone_command(CoreCommand::CreateFile {
+                    session_id: SessionId::new("phone")?,
+                    path: "Documents/inside.txt".into(),
+                })
+                .await?;
+            let inside = wait_until("inside_file", Duration::from_secs(5), || {
+                find_by_automation_id(&uia, &list, "row:Documents/inside.txt")
+            })?;
+            assert_eq!(inside.CurrentName()?.to_string(), "File, inside.txt");
+
+            CoUninitialize();
+            Ok(())
+        }
+    }
+    .await;
+
+    unsafe {
+        let _ = PostMessageW(Some(root_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = gui_thread.join();
+    server.disable().await;
+    result
+}

@@ -1,0 +1,23 @@
+initial_range_start: 10
+initial_range_end_exclusive: 210
+visible_rows: 16
+scroll_first: 120
+focus_path: file-0135.txt
+focus_part: toggle
+insert_before_files:
+  - file-0001.txt
+  - file-0002.txt
+keep_after_shrink_end_exclusive: 20
+expected:
+  initial_total: 200
+  max_materialized_rows: 48
+  stale_page_rejected: true
+  focus_after_insert_path: file-0135.txt
+  focus_after_insert_index: 127
+  focus_after_insert_part: toggle
+  focus_after_rejected_path: file-0135.txt
+  shrunk_total: 12
+  focus_after_shrink_path: file-0019.txt
+  focus_after_shrink_index: 11
+  empty_total: 0
+  empty_has_focus: false

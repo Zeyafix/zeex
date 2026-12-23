@@ -110,6 +110,7 @@ cargo_direct:
   - dev/zeex-server
   - normal/tokio
   - normal/windows
+  - normal/windows-core
   - normal/windows-numerics
   - normal/zeex-client
   - normal/zeex-core
