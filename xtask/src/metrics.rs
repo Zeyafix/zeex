@@ -380,22 +380,71 @@ fn contracts(protocol: &BTreeMap<&str, String>) -> Result<String> {
 }
 
 fn presentation() -> Result<String> {
-    use zeex_ui::{ROW_STYLE, Row, Viewport};
-    let rows = [("Documents", true, false), ("Заявка.txt", false, true)].map(
-        |(name, folder, selected)| {
-            let entry = Row {
-                path: name.into(),
-                name: name.into(),
-                folder,
-                selected,
-            };
-            json!({"entry":entry, "actions":entry.semantics()})
+    use zeex_core::SessionContextActions;
+    use zeex_ui::{
+        FocusTarget, FolderSemantics, FolderWindow, LayoutConfig, ROW_STYLE, Row, RowFocusPart,
+        SelectionTransition, Viewport,
+    };
+    let entries: Vec<Row> = [("Documents", true, false), ("Заявка.txt", false, true)]
+        .into_iter()
+        .map(|(name, folder, selected)| Row {
+            path: name.into(),
+            name: name.into(),
+            folder,
+            selected,
+        })
+        .collect();
+    let rows: Vec<Value> = entries
+        .iter()
+        .map(|entry| json!({"entry": entry, "actions": entry.semantics()}))
+        .collect();
+    let sample_window = FolderWindow {
+        path: String::new(),
+        selected: 1,
+        actions: SessionContextActions {
+            folder_actions: Vec::new(),
+            selection_actions: Vec::new(),
         },
-    );
+        revision: "fixture".into(),
+        offset: 0,
+        total: 2,
+        rows: entries,
+    };
+    let focus = FocusTarget {
+        path: "Заявка.txt".into(),
+        fallback_index: 1,
+        part: RowFocusPart::Toggle,
+    };
+    let phone_100 = LayoutConfig::new(360, 640, 100, false);
+    let phone_200 = LayoutConfig::new(360, 640, 200, true);
+    let desktop_100 = LayoutConfig::new(840, 650, 100, false);
+    let desktop_150 = LayoutConfig::new(840, 650, 150, true);
+    let layouts = [
+        ("phone_360_100", phone_100),
+        ("phone_360_200_reduced", phone_200),
+        ("desktop_840_100", desktop_100),
+        ("desktop_840_150_reduced", desktop_150),
+    ]
+    .into_iter()
+    .map(|(label, config)| {
+        let geometry = config.row_geometry(0);
+        let semantics = FolderSemantics::from_window(&sample_window, config, 0, Some(&focus));
+        (
+            label,
+            json!({
+                "metrics": config.metrics(),
+                "geometry": geometry,
+                "immediate_selected_progress": SelectionTransition::progress_permille(true, 0, config.reduced_motion),
+                "semantics": semantics,
+            }),
+        )
+    })
+    .collect::<BTreeMap<_, _>>();
     Ok(serde_yaml_ng::to_string(&json!({
-        "style":ROW_STYLE,
-        "rows":rows,
-        "ranges":[Viewport::new(0,16),Viewport::new(50000,32),Viewport::new(99999,128)]
+        "style": ROW_STYLE,
+        "rows": rows,
+        "ranges": [Viewport::new(0, 16), Viewport::new(50_000, 32), Viewport::new(99_999, 128)],
+        "layouts": layouts,
     }))?)
 }
 

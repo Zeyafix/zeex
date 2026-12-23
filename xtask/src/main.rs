@@ -2,6 +2,7 @@
 
 mod compare;
 mod metrics;
+mod presentation;
 mod scenarios;
 
 use std::collections::BTreeMap;
@@ -50,6 +51,17 @@ enum Action {
         #[arg(long)]
         mixed: bool,
     },
+    #[command(
+        about = "Measure virtualized scrolling, materialized rows, and bridge bytes in release"
+    )]
+    BenchVirtualization {
+        #[arg(long, value_parser=clap::value_parser!(u32).range(100..=100_000))]
+        entries: u32,
+        #[arg(long, default_value_t = 18, value_parser=clap::value_parser!(u32).range(1..=64))]
+        visible: u32,
+        #[arg(long, default_value_t = 360)]
+        width: u32,
+    },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
 }
@@ -70,7 +82,9 @@ fn main() -> Result {
             head,
             markdown,
         } => compare::run(&base, &head, markdown),
-        Action::Bench | Action::BenchListing { .. } if cfg!(debug_assertions) => {
+        Action::Bench | Action::BenchListing { .. } | Action::BenchVirtualization { .. }
+            if cfg!(debug_assertions) =>
+        {
             let status = Command::new("cargo")
                 .args(["run", "--locked", "--release", "-p", "xtask", "--"])
                 .args(env::args_os().skip(1))
@@ -87,6 +101,11 @@ fn main() -> Result {
             samples,
             mixed,
         } => scenarios::bench_listing(entries as usize, rows, samples, mixed),
+        Action::BenchVirtualization {
+            entries,
+            visible,
+            width,
+        } => presentation::bench_virtualization(entries as usize, visible, width),
     }
 }
 

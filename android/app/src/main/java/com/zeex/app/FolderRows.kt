@@ -6,13 +6,15 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.text.TextPaint
 import android.text.TextUtils
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.BaseAdapter
-import android.widget.LinearLayout
-import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -29,11 +31,112 @@ private fun JSONArray.stroke(): Path =
         }
     }
 
+internal data class RectDp(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+) {
+    fun contains(
+        dipX: Float,
+        dipY: Float,
+    ): Boolean = width > 0 && height > 0 && dipX >= x && dipX < x + width && dipY >= y && dipY < y + height
+
+    fun toPx(density: Float): Rect =
+        Rect(
+            (x * density).roundToInt(),
+            (y * density).roundToInt(),
+            ((x + width) * density).roundToInt(),
+            ((y + height) * density).roundToInt(),
+        )
+
+    fun toPxF(
+        density: Float,
+        insetDp: Float = 0f,
+    ): RectF =
+        RectF(
+            (x + insetDp) * density,
+            (y + insetDp) * density,
+            (x + width - insetDp) * density,
+            (y + height - insetDp) * density,
+        )
+
+    fun centerX(density: Float): Float = (x + width / HALF_DIVISOR) * density
+
+    fun centerY(density: Float): Float = (y + height / HALF_DIVISOR) * density
+
+    companion object {
+        private const val HALF_DIVISOR = 2f
+
+        fun from(data: JSONObject): RectDp =
+            RectDp(
+                data.getInt("x"),
+                data.getInt("y"),
+                data.getInt("width"),
+                data.getInt("height"),
+            )
+    }
+}
+
+internal data class RowGeometry(
+    val rowRect: RectDp,
+    val activateRect: RectDp,
+    val iconRect: RectDp,
+    val labelRect: RectDp,
+    val toggleRect: RectDp,
+    val textSize: Float,
+    val focusStrokeWidth: Float,
+) {
+    fun hitTest(
+        dipX: Float,
+        dipY: Float,
+    ): String? =
+        when {
+            toggleRect.contains(dipX, dipY) -> PART_TOGGLE
+            activateRect.contains(dipX, dipY) -> PART_ROW
+            else -> null
+        }
+
+    companion object {
+        const val PART_ROW = "row"
+        const val PART_TOGGLE = "toggle"
+
+        fun from(data: JSONObject): RowGeometry =
+            RowGeometry(
+                RectDp.from(data.getJSONObject("rowRect")),
+                RectDp.from(data.getJSONObject("activateRect")),
+                RectDp.from(data.getJSONObject("iconRect")),
+                RectDp.from(data.getJSONObject("labelRect")),
+                RectDp.from(data.getJSONObject("toggleRect")),
+                data.getInt("textSize").toFloat(),
+                data.getInt("focusStrokeWidth").toFloat(),
+            )
+    }
+}
+
+internal data class RowFocus(
+    val path: String,
+    val fallbackIndex: Int,
+    val part: String,
+) {
+    companion object {
+        fun from(data: JSONObject?): RowFocus? =
+            data?.let {
+                RowFocus(
+                    it.getString("path"),
+                    it.getInt("fallbackIndex"),
+                    it.getString("part"),
+                )
+            }
+    }
+}
+
 internal class RowStyle(
     context: Context,
     data: JSONObject,
 ) {
-    private val palette = data.getJSONObject(if (context.resources.configuration.isNightModeActive) "dark" else "light")
+    private val palette =
+        data.getJSONObject(if (context.resources.configuration.isNightModeActive) "dark" else "light")
     val density = context.resources.displayMetrics.density
     val ink = palette.color("ink")
     val folderColor = palette.color("folder")
@@ -46,40 +149,130 @@ internal class RowStyle(
     val check = data.getJSONArray("check").stroke()
     val dot = data.getInt("dot").toFloat()
     val target = (data.getInt("target") * density).roundToInt()
-    val gutter = (data.getInt("gutter") * density).roundToInt()
     val icon = data.getInt("icon").toFloat()
-    val text = data.getInt("text").toFloat()
     val duration = data.getLong("transition_ms")
 }
 
-private class Glyph(
+internal data class BoundRow(
+    val index: Int,
+    val path: String,
+    val name: String,
+    val folder: Boolean,
+    val selected: Boolean,
+    val label: String,
+    val toggleLabel: String,
+    val activate: JSONObject,
+    val toggle: JSONObject,
+    val rowStableId: String,
+    val rowVirtualId: Int,
+    val toggleStableId: String,
+    val toggleVirtualId: Int,
+) {
+    companion object {
+        fun from(
+            index: Int,
+            item: JSONObject,
+        ): BoundRow {
+            val entry = item.getJSONObject("entry")
+            val actions = item.getJSONObject("actions")
+            val rowId = item.getJSONObject("rowId")
+            val toggleId = item.getJSONObject("toggleId")
+            return BoundRow(
+                index = index,
+                path = entry.getString("path"),
+                name = entry.getString("name"),
+                folder = entry.getBoolean("folder"),
+                selected = entry.getBoolean("selected"),
+                label = actions.getString("label"),
+                toggleLabel = actions.getString("toggleLabel"),
+                activate = actions.getJSONObject("activate"),
+                toggle = actions.getJSONObject("toggle"),
+                rowStableId = rowId.getString("stableId"),
+                rowVirtualId = rowId.getInt("virtualId"),
+                toggleStableId = toggleId.getString("stableId"),
+                toggleVirtualId = toggleId.getInt("virtualId"),
+            )
+        }
+    }
+}
+
+private class EntryView(
     context: Context,
     private val style: RowStyle,
+    private val onAction: (String, String, JSONObject) -> Unit,
+    onFocusRequest: (String, String) -> Unit,
 ) : View(context) {
     private val paint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            strokeWidth = 2f
+            strokeWidth = STROKE_WIDTH
             strokeJoin = Paint.Join.ROUND
             strokeCap = Paint.Cap.ROUND
         }
-    private var folder: Boolean? = null
+    private val textPaint =
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = this@EntryView.style.ink
+        }
+    private var row: BoundRow? = null
+    private var geometry: RowGeometry? = null
+    private var focusedPart: String? = null
     private var progress = 0f
     private var identity: String? = null
     private var animation: ValueAnimator? = null
+    private val accessibilityProvider =
+        EntryAccessibilityProvider(
+            host = this,
+            style = style,
+            readState = {
+                val item = row
+                val layout = geometry
+                if (item != null && layout != null) {
+                    RowAccessibilityState(item, layout, focusedPart)
+                } else {
+                    null
+                }
+            },
+            onAction = onAction,
+            onFocusRequest = onFocusRequest,
+        )
 
-    fun icon(directory: Boolean) {
-        folder = directory
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    init {
+        isClickable = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+    }
+
+    fun bind(
+        item: BoundRow?,
+        layout: RowGeometry?,
+        focused: String?,
+        reducedMotion: Boolean,
+    ) {
+        val previousHeight = geometry?.rowRect?.height
+        row = item
+        geometry = layout
+        focusedPart = focused
+        if (item != null) {
+            updateSelectionProgress(item.path, item.selected, reducedMotion)
+        } else {
+            animation?.cancel()
+            identity = null
+            progress = 0f
+        }
+        if (previousHeight != layout?.rowRect?.height) {
+            requestLayout()
+        }
         invalidate()
     }
 
-    fun mark(
+    private fun updateSelectionProgress(
         path: String,
         selected: Boolean,
+        reducedMotion: Boolean,
     ) {
         val target = if (selected) 1f else 0f
-        val animate = path == identity && isSelected != selected && ValueAnimator.areAnimatorsEnabled()
-        if (path != identity || isSelected != selected) {
+        val wasSelected = progress >= HALF_PROGRESS
+        val changed = path == identity && wasSelected != selected
+        val animate = changed && !reducedMotion && ValueAnimator.areAnimatorsEnabled()
+        if (path != identity || wasSelected != selected) {
             animation?.cancel()
             if (animate) {
                 animation =
@@ -96,114 +289,174 @@ private class Glyph(
             }
         }
         identity = path
-        isSelected = selected
-        invalidate()
     }
 
-    @Suppress("DEPRECATION")
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        if (folder == null) {
-            info.className = "android.widget.CheckBox"
-            info.isCheckable = true
-            info.isChecked = isSelected
-        }
+    override fun onMeasure(
+        widthMeasureSpec: Int,
+        heightMeasureSpec: Int,
+    ) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val heightDp = geometry?.rowRect?.height
+        val height =
+            if (heightDp != null && heightDp > 0) {
+                (heightDp * style.density).roundToInt()
+            } else {
+                style.target
+            }
+        setMeasuredDimension(width, height)
     }
 
     override fun onDraw(canvas: Canvas) {
-        val half = style.icon / 2
-        canvas.save()
-        canvas.translate(width / 2f, height / 2f)
-        canvas.scale(style.density, style.density)
-        canvas.translate(-half, -half)
-        paint.style = Paint.Style.STROKE
-        when (folder) {
-            true -> {
-                paint.color = style.folderColor
-                canvas.drawPath(style.folder, paint)
-            }
-            false -> {
-                paint.color = style.muted
-                canvas.drawPath(style.file, paint)
-            }
-            null -> {
-                canvas.scale(progress, progress, half, half)
-                paint.color = style.action
-                canvas.drawPath(style.check, paint)
-            }
+        val item = row
+        val layout = geometry
+        if (item != null && layout != null) {
+            val density = style.density
+            canvas.drawColor(if (item.selected) style.selected else style.surface)
+            drawIconAndLabel(canvas, item, layout, density)
+            drawToggleAndFocus(canvas, layout, density)
         }
-        canvas.restore()
-        if (folder == null && progress < 1f) {
+    }
+
+    private fun drawIconAndLabel(
+        canvas: Canvas,
+        item: BoundRow,
+        layout: RowGeometry,
+        density: Float,
+    ) {
+        if (layout.iconRect.width >= style.icon) {
+            val half = style.icon / HALF_DIVISOR
+            canvas.save()
+            canvas.translate(layout.iconRect.centerX(density), layout.iconRect.centerY(density))
+            canvas.scale(density, density)
+            canvas.translate(-half, -half)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = STROKE_WIDTH
+            paint.color = if (item.folder) style.folderColor else style.muted
+            canvas.drawPath(if (item.folder) style.folder else style.file, paint)
+            canvas.restore()
+        }
+        if (layout.labelRect.width > 0) {
+            textPaint.textSize = layout.textSize * density
+            textPaint.color = style.ink
+            val availableWidth = layout.labelRect.width * density
+            val clipped = TextUtils.ellipsize(item.name, textPaint, availableWidth, TextUtils.TruncateAt.MIDDLE)
+            val metrics = textPaint.fontMetrics
+            val baseline = layout.labelRect.centerY(density) - (metrics.ascent + metrics.descent) / HALF_DIVISOR
+            canvas.drawText(clipped, 0, clipped.length, layout.labelRect.x * density, baseline, textPaint)
+        }
+    }
+
+    private fun drawToggleAndFocus(
+        canvas: Canvas,
+        layout: RowGeometry,
+        density: Float,
+    ) {
+        val cx = layout.toggleRect.centerX(density)
+        val cy = layout.toggleRect.centerY(density)
+        val half = style.icon / HALF_DIVISOR
+        if (progress > 0f) {
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.scale(density, density)
+            canvas.translate(-half, -half)
+            canvas.scale(progress, progress, half, half)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = STROKE_WIDTH
+            paint.color = style.action
+            canvas.drawPath(style.check, paint)
+            canvas.restore()
+        }
+        if (progress < 1f) {
             paint.style = Paint.Style.FILL
             paint.color = style.muted
-            canvas.drawCircle(width / 2f, height / 2f, style.dot * style.density * (1f - progress), paint)
+            canvas.drawCircle(cx, cy, style.dot * density * (1f - progress), paint)
         }
-    }
-}
-
-private class EntryView(
-    context: Context,
-    private val style: RowStyle,
-) : LinearLayout(context) {
-    private val glyph = Glyph(context, style)
-    private val label =
-        TextView(context).apply {
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.MIDDLE
-            textSize = style.text
-            setTextColor(style.ink)
-            gravity = android.view.Gravity.CENTER_VERTICAL
-            minimumHeight = style.target
-        }
-    private val mark = Glyph(context, style)
-
-    init {
-        setPadding(style.gutter / 2, 0, style.gutter, 0)
-        addView(glyph, style.target, LayoutParams.MATCH_PARENT)
-        addView(label, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        addView(mark, style.target, LayoutParams.MATCH_PARENT)
-        for (control in listOf(label, mark)) {
-            control.isFocusable = true
-            control.setBackgroundResource(android.R.drawable.list_selector_background)
+        val focusRect =
+            if (isInTouchMode) {
+                null
+            } else {
+                when (focusedPart) {
+                    RowGeometry.PART_ROW -> layout.activateRect
+                    RowGeometry.PART_TOGGLE -> layout.toggleRect
+                    else -> null
+                }
+            }
+        if (focusRect != null) {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = layout.focusStrokeWidth * density
+            paint.color = style.folderColor
+            canvas.drawRect(focusRect.toPxF(density, insetDp = 1f), paint)
         }
     }
 
-    fun bind(
-        row: JSONObject?,
-        actions: JSONObject?,
-        send: (JSONObject) -> Unit,
-    ) {
-        val selected = row?.getBoolean("selected") == true
-        setBackgroundColor(if (selected) style.selected else style.surface)
-        glyph.visibility = if (row == null) INVISIBLE else VISIBLE
-        mark.visibility = glyph.visibility
-        label.text = row?.getString("name")
-        label.contentDescription = actions?.getString("label")
-        label.isEnabled = row != null
-        label.isSelected = selected
-        if (row != null && actions != null) {
-            glyph.icon(row.getBoolean("folder"))
-            glyph.setOnClickListener { label.performClick() }
-            label.setOnClickListener { send(actions.getJSONObject("activate")) }
-            mark.contentDescription = actions.getString("toggleLabel")
-            mark.mark(row.getString("path"), selected)
-            mark.setOnClickListener { send(actions.getJSONObject("toggle")) }
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val item = row
+        val layout = geometry
+        val part = layout?.hitTest(event.x / style.density, event.y / style.density)
+        return when {
+            item == null || part == null -> false
+            event.actionMasked == MotionEvent.ACTION_DOWN -> true
+            event.actionMasked == MotionEvent.ACTION_UP -> {
+                performClick()
+                val action = if (part == RowGeometry.PART_TOGGLE) item.toggle else item.activate
+                onAction(item.path, part, action)
+                true
+            }
+            else -> false
         }
+    }
+
+    override fun performClick(): Boolean = super.performClick()
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean =
+        accessibilityProvider.dispatchHover(event) || super.dispatchHoverEvent(event)
+
+    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = accessibilityProvider
+
+    private companion object {
+        const val STROKE_WIDTH = 2f
+        const val HALF_DIVISOR = 2f
+        const val HALF_PROGRESS = 0.5f
     }
 }
 
 internal class Entries(
     private val style: RowStyle,
-    private val send: (JSONObject) -> Unit,
+    private val onAction: (String, String, JSONObject) -> Unit,
+    private val onFocusRequest: (String, String) -> Unit,
 ) : BaseAdapter() {
     private var rows = JSONArray()
     private var total = 0
     private var offset = 0
+    private var geometry: RowGeometry? = null
+    private var focus: RowFocus? = null
+    private var reducedMotion = false
 
-    fun update(window: JSONObject) {
+    val rowHeightPx: Int
+        get() {
+            val heightDp = geometry?.rowRect?.height
+            return if (heightDp != null && heightDp > 0) {
+                (heightDp * style.density).roundToInt()
+            } else {
+                style.target
+            }
+        }
+
+    fun update(
+        window: JSONObject,
+        reduced: Boolean,
+    ) {
         rows = window.getJSONArray("rows")
         total = window.getInt("total")
         offset = window.getInt("offset")
+        geometry = window.optJSONObject("geometry")?.let(RowGeometry::from)
+        focus = RowFocus.from(window.optJSONObject("focus"))
+        reducedMotion = reduced
+        notifyDataSetChanged()
+    }
+
+    fun updateFocus(next: RowFocus?) {
+        focus = next
         notifyDataSetChanged()
     }
 
@@ -223,8 +476,13 @@ internal class Entries(
         convertView: View?,
         parent: ViewGroup,
     ): View =
-        (convertView as? EntryView ?: EntryView(parent.context, style)).apply {
-            val row = getItem(position)
-            bind(row?.getJSONObject("entry"), row?.getJSONObject("actions"), send)
+        (convertView as? EntryView ?: EntryView(parent.context, style, onAction, onFocusRequest)).apply {
+            val raw = getItem(position)
+            val bound = raw?.let { BoundRow.from(position, it) }
+            val focusedPart =
+                bound?.let { item ->
+                    focus?.takeIf { it.path == item.path }?.part
+                }
+            bind(bound, geometry, focusedPart, reducedMotion)
         }
 }

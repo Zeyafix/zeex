@@ -1,7 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod layout;
 mod presentation;
+mod semantics;
+mod virtualization;
+
+pub use layout::*;
 pub use presentation::*;
+pub use semantics::*;
+pub use virtualization::*;
 
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS, SelectionState,

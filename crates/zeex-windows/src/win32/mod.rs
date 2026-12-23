@@ -1,6 +1,9 @@
 mod drawing;
 mod list;
 mod theme;
+mod uia;
+#[cfg(test)]
+mod uia_test;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -12,45 +15,32 @@ use windows::Win32::{
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{
-            CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT,
-            EM_SETLIMITTEXT, HIMAGELIST, ICC_LISTVIEW_CLASSES, ILC_COLOR32, INITCOMMONCONTROLSEX,
-            ImageList_Create, ImageList_Destroy, InitCommonControlsEx, LVCF_WIDTH, LVCOLUMNW,
-            LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE,
-            LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_SETBKCOLOR,
-            LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT,
-            LVM_SETITEMSTATE, LVM_SETUNICODEFORMAT, LVN_GETDISPINFOW, LVN_KEYDOWN, LVNI_FOCUSED,
-            LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOCOLUMNHEADER, LVS_OWNERDATA,
-            LVS_REPORT, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
-            NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLVDISPINFOW, NMLVKEYDOWN, WC_LISTVIEWW,
-        },
+        Controls::EM_SETLIMITTEXT,
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetProcessDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::{
-            EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE,
-            VK_RETURN, VK_SPACE,
-        },
+        Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL,
-            ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW,
-            IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-            SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetTimer, SetWindowPos,
-            SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_NOTIFY, WM_SETFONT, WM_SIZE,
-            WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-            WS_TABSTOP, WS_VSCROLL,
+            BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+            ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW, HMENU,
+            IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+            SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+            SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_SETFONT, WM_SETTINGCHANGE,
+            WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 use zeex_core::SessionAction;
-use zeex_ui::{FolderWindow, Palette, ROW_STYLE};
+use zeex_ui::{DEFAULT_FONT_SCALE_PCT, FocusTarget, FolderWindow, Palette, ROW_STYLE};
 
-use crate::connection::{Connection, Input, Pairing, Update};
+use crate::connection::{Connection, FolderUpdate, Input, Pairing, Update};
 use drawing::Drawing;
+use list::{LIST_CLASS, read_font_scale_pct, read_reduced_motion, register_list_class};
+use uia::UiaBridge;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -162,11 +152,17 @@ struct App {
     drawing: Drawing,
     palette: Palette,
     dpi: u16,
+    font_scale_pct: u16,
+    reduced_motion: bool,
     font: HFONT,
     connection: Option<Connection>,
     folder: Option<FolderWindow>,
+    first_visible: u32,
+    focus: Option<FocusTarget>,
+    list_focused: bool,
     requested: bool,
     transition: Option<(Instant, Vec<String>)>,
+    uia: UiaBridge,
 }
 
 impl App {
@@ -177,12 +173,18 @@ impl App {
                 w!("BUTTON"),
                 title,
                 id,
-                WS_TABSTOP
-                    | WINDOW_STYLE(
-                        windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW.unsigned_abs(),
-                    ),
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
             )
         };
+        let list_class = HSTRING::from(LIST_CLASS);
+        let list = control(
+            root,
+            PCWSTR(list_class.as_ptr()),
+            w!("Files"),
+            LIST,
+            WS_TABSTOP | WS_VSCROLL,
+        )?;
+        let uia = UiaBridge::new(list, 96);
         let app = Self {
             root,
             address: Field::new(root, w!("Phone address (https://host:port)"), false)?,
@@ -199,25 +201,22 @@ impl App {
                 0,
                 WINDOW_STYLE::default(),
             )?,
-            list: control(
-                root,
-                WC_LISTVIEWW,
-                w!("Files"),
-                LIST,
-                WS_TABSTOP
-                    | WS_VSCROLL
-                    | WINDOW_STYLE(LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER),
-            )?,
+            list,
             drawing: Drawing::new()?,
             palette: Palette::LIGHT,
             dpi: 96,
+            font_scale_pct: read_font_scale_pct(),
+            reduced_motion: read_reduced_motion(),
             font: HFONT::default(),
             connection: None,
             folder: None,
+            first_visible: 0,
+            focus: None,
+            list_focused: false,
             requested: false,
             transition: None,
+            uia,
         };
-        app.init_list();
         Ok(app)
     }
 
@@ -230,8 +229,11 @@ impl App {
             self.dpi = u16::try_from(GetDpiForWindow(self.root))
                 .unwrap_or(96)
                 .max(1);
+            let font_size = i32::from(ROW_STYLE.text)
+                * i32::from(self.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT))
+                / 100;
             let font = CreateFontW(
-                -self.scale(i32::from(ROW_STYLE.text)),
+                -self.scale(font_size),
                 0,
                 0,
                 0,
@@ -251,7 +253,9 @@ impl App {
             if !previous.is_invalid() {
                 let _ = DeleteObject(previous.into());
             }
-            self.resize_rows();
+            self.sync_scrollbar();
+            self.sync_uia();
+            invalidate(self.list);
         }
     }
 
@@ -315,7 +319,8 @@ impl App {
             rect.bottom - top - h,
             connected,
         );
-        self.column();
+        self.sync_scrollbar();
+        self.sync_uia();
     }
 
     fn submit(&self, action: SessionAction) {
@@ -326,14 +331,32 @@ impl App {
         }
     }
 
+    fn connect_with(&mut self, pair: Pairing) {
+        match Connection::start(pair) {
+            Ok(c) => {
+                self.uia.set_sender(Some(c.input.clone()));
+                self.connection = Some(c);
+                text(self.status, "Connecting to phone…");
+                text(self.pair, "Cancel");
+            }
+            Err(_) => text(self.status, "Cannot start connection. Try again."),
+        }
+    }
+
     fn end(&mut self, reason: &str) {
+        self.uia.set_sender(None);
         if let Some(connection) = self.connection.take() {
             connection.close();
         }
         self.folder = None;
+        self.first_visible = 0;
+        self.focus = None;
+        self.list_focused = false;
         self.transition = None;
         self.requested = false;
-        send(self.list, LVM_SETITEMCOUNT, 0, 0);
+        self.sync_scrollbar();
+        self.sync_uia();
+        self.uia.raise_structure_changed();
         text(self.status, reason);
         text(self.pair, "Connect");
         self.layout();
@@ -352,14 +375,7 @@ impl App {
                     code: read(self.code.input),
                 };
                 text(self.code.input, "");
-                match Connection::start(pair) {
-                    Ok(c) => {
-                        self.connection = Some(c);
-                        text(self.status, "Connecting to phone…");
-                        text(self.pair, "Cancel");
-                    }
-                    Err(_) => text(self.status, "Cannot start connection. Try again."),
-                }
+                self.connect_with(pair);
             }
             PAIR | EXIT => self.end("Disconnected. Enter a new one-time code."),
             BACK => self.submit(FolderWindow::back()),
@@ -401,6 +417,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.uia.set_sender(None);
         if let Some(c) = self.connection.take() {
             c.close();
         }
@@ -434,10 +451,13 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 );
                 app.resize();
             },
+            WM_SETTINGCHANGE => {
+                app.refresh_accessibility_settings();
+                app.resize();
+            }
             WM_SIZE => app.layout(),
             WM_TIMER => app.tick(),
             WM_COMMAND if w.0 <= u16::MAX.into() => app.click(w.0),
-            WM_NOTIFY if w.0 == LIST && l.0 != 0 => return app.notify(l),
             _ => return app.chrome(hwnd, msg, w, l),
         }
         Some(LRESULT(0))
@@ -445,15 +465,22 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
     result.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
 }
 
-pub(super) fn run() -> Result<()> {
+#[cfg(test)]
+struct TestWindowHandle {
+    root: isize,
+    list: isize,
+    uia: UiaBridge,
+}
+
+fn run_window(
+    initial_pair: Option<Pairing>,
+    #[cfg(test)] ready: Option<std::sync::mpsc::Sender<TestWindowHandle>>,
+    activate: bool,
+) -> Result<()> {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
-            dwSize: u32::try_from(size_of::<INITCOMMONCONTROLSEX>()).unwrap_or_default(),
-            dwICC: ICC_LISTVIEW_CLASSES,
-        })
-        .ok()?;
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        register_list_class(instance)?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
@@ -463,7 +490,10 @@ pub(super) fn run() -> Result<()> {
             ..Default::default()
         };
         if RegisterClassW(&raw const class) == 0 {
-            return Err(Error::from_thread());
+            let err = Error::from_thread();
+            if err.code().0 != -2_147_023_486_i32 {
+                return Err(err);
+            }
         }
         let root = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -481,11 +511,28 @@ pub(super) fn run() -> Result<()> {
         )?;
         let mut app = App::new(root)?;
         app.resize();
+        #[cfg(test)]
+        let test_handle = TestWindowHandle {
+            root: root.0 as isize,
+            list: app.list.0 as isize,
+            uia: app.uia.clone(),
+        };
         let first = app.address.input;
+        if let Some(pair) = initial_pair {
+            app.connect_with(pair);
+        }
         APP.with(|state| state.replace(Some(app)));
-        show(root, true);
-        let _ = SetFocus(Some(first));
+        if activate {
+            show(root, true);
+            let _ = SetFocus(Some(first));
+        } else {
+            let _ = ShowWindow(root, SW_SHOWNOACTIVATE);
+        }
         SetTimer(Some(root), 1, 32, None);
+        #[cfg(test)]
+        if let Some(tx) = ready {
+            let _ = tx.send(test_handle);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
             if !IsDialogMessageW(root, &raw const msg).as_bool() {
@@ -496,4 +543,20 @@ pub(super) fn run() -> Result<()> {
         APP.with(RefCell::take);
         Ok(())
     }
+}
+
+pub(super) fn run() -> Result<()> {
+    #[cfg(test)]
+    {
+        run_window(None, None, true)
+    }
+    #[cfg(not(test))]
+    {
+        run_window(None, true)
+    }
+}
+
+#[cfg(test)]
+fn run_for_test(pair: Pairing, ready: std::sync::mpsc::Sender<TestWindowHandle>) -> Result<()> {
+    run_window(Some(pair), Some(ready), false)
 }

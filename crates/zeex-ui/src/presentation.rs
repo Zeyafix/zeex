@@ -1,9 +1,36 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeex_core::{SessionAction, SessionContextActions, StorageEntryKind};
 
 use crate::{FolderPage, FolderView};
 
-#[derive(Debug, Copy, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorRole {
+    Surface,
+    SelectedSurface,
+    Ink,
+    Folder,
+    Action,
+    Muted,
+    Focus,
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IconKind {
+    Folder,
+    File,
+    Check,
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Palette {
     pub surface: u32,
     pub ink: u32,
@@ -30,6 +57,26 @@ impl Palette {
         muted: 0xb4_b4_bf,
         selected: 0x34_3c_2a,
     };
+
+    #[must_use]
+    pub const fn for_theme(theme: ThemeMode) -> Self {
+        match theme {
+            ThemeMode::Light => Self::LIGHT,
+            ThemeMode::Dark => Self::DARK,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolve(self, role: ColorRole) -> u32 {
+        match role {
+            ColorRole::Surface => self.surface,
+            ColorRole::SelectedSurface => self.selected,
+            ColorRole::Ink => self.ink,
+            ColorRole::Folder | ColorRole::Focus => self.folder,
+            ColorRole::Action => self.action,
+            ColorRole::Muted => self.muted,
+        }
+    }
 }
 
 pub type Stroke = &'static [(u8, u8)];
@@ -47,6 +94,17 @@ pub struct RowStyle {
     pub text: u8,
     pub dot: u8,
     pub transition_ms: u16,
+}
+
+impl RowStyle {
+    #[must_use]
+    pub const fn stroke(&self, icon: IconKind) -> Stroke {
+        match icon {
+            IconKind::Folder => self.folder,
+            IconKind::File => self.file,
+            IconKind::Check => self.check,
+        }
+    }
 }
 
 pub const ROW_STYLE: RowStyle = RowStyle {
@@ -89,7 +147,60 @@ pub const ROW_STYLE: RowStyle = RowStyle {
     transition_ms: 140,
 };
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SelectionTransition;
+
+impl SelectionTransition {
+    pub const MAX_PROGRESS_PERMILLE: u16 = 1000;
+
+    #[must_use]
+    pub const fn duration_ms(reduced_motion: bool) -> u16 {
+        if reduced_motion {
+            0
+        } else {
+            ROW_STYLE.transition_ms
+        }
+    }
+
+    #[must_use]
+    pub fn progress_permille(selected: bool, elapsed_ms: u32, reduced_motion: bool) -> u16 {
+        let end = if selected {
+            Self::MAX_PROGRESS_PERMILLE
+        } else {
+            0
+        };
+        let duration = u32::from(Self::duration_ms(reduced_motion));
+        if duration == 0 || elapsed_ms >= duration {
+            return end;
+        }
+        let step = u16::try_from(
+            elapsed_ms.saturating_mul(u32::from(Self::MAX_PROGRESS_PERMILLE)) / duration,
+        )
+        .unwrap_or(Self::MAX_PROGRESS_PERMILLE)
+        .min(Self::MAX_PROGRESS_PERMILLE);
+        if selected {
+            step
+        } else {
+            Self::MAX_PROGRESS_PERMILLE - step
+        }
+    }
+
+    #[must_use]
+    pub fn dot_radius_tenths(progress_permille: u16) -> u16 {
+        let remaining = u32::from(
+            Self::MAX_PROGRESS_PERMILLE
+                .saturating_sub(progress_permille.min(Self::MAX_PROGRESS_PERMILLE)),
+        );
+        let scaled = u32::from(ROW_STYLE.dot)
+            .saturating_mul(10)
+            .saturating_mul(remaining)
+            .saturating_add(500)
+            / u32::from(Self::MAX_PROGRESS_PERMILLE);
+        u16::try_from(scaled).unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RowSemantics {
     pub label: String,
@@ -98,7 +209,7 @@ pub struct RowSemantics {
     pub toggle: SessionAction,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Row {
     pub path: String,
     pub name: String,
@@ -139,17 +250,22 @@ impl Row {
     }
 
     #[must_use]
+    pub fn toggle_label(&self) -> String {
+        format!("Select {}", self.name)
+    }
+
+    #[must_use]
     pub fn semantics(&self) -> RowSemantics {
         RowSemantics {
             label: self.label(),
-            toggle_label: format!("Select {}", self.name),
+            toggle_label: self.toggle_label(),
             activate: self.activate(),
             toggle: self.toggle(),
         }
     }
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FolderWindow {
     pub path: String,
     pub selected: usize,
@@ -180,6 +296,33 @@ impl FolderWindow {
     pub fn select_many(paths: Vec<String>) -> SessionAction {
         SessionAction::SelectMany { paths }
     }
+
+    #[must_use]
+    pub fn row_at(&self, index: u32) -> Option<&Row> {
+        let relative = usize::try_from(index.checked_sub(self.offset)?).ok()?;
+        self.rows.get(relative)
+    }
+
+    #[must_use]
+    pub fn end_offset(&self) -> u32 {
+        self.offset
+            .saturating_add(u32::try_from(self.rows.len()).unwrap_or(u32::MAX))
+    }
+
+    #[must_use]
+    pub fn index_of_path(&self, path: &str) -> Option<u32> {
+        let pos = self.rows.iter().position(|row| row.path == path)?;
+        self.offset.checked_add(u32::try_from(pos).ok()?)
+    }
+
+    #[must_use]
+    pub fn covers(&self, first: u32, count: u32) -> bool {
+        if self.total == 0 {
+            return first == 0;
+        }
+        let end = first.saturating_add(count.max(1)).min(self.total);
+        first >= self.offset && end <= self.end_offset()
+    }
 }
 
 impl FolderPage<'_> {
@@ -205,7 +348,7 @@ impl FolderPage<'_> {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Viewport {
     pub offset: u32,
     pub limit: u32,
@@ -231,7 +374,7 @@ impl FolderView<'_> {
         visible: u32,
         revision: Option<String>,
     ) -> zeex_core::CoreCommand {
-        let range = Viewport::new(if revision.is_some() { first } else { 0 }, visible);
+        let range = Viewport::new(first, visible);
         self.request(range.offset, range.limit, revision)
     }
 }

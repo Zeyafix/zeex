@@ -16,7 +16,7 @@ use zeex_ui::FolderWindow;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-struct Root(PathBuf);
+pub(super) struct Root(pub(super) PathBuf);
 
 impl Drop for Root {
     fn drop(&mut self) {
@@ -24,7 +24,7 @@ impl Drop for Root {
     }
 }
 
-async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
+pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../temp")
         .join(format!("windows-{name}-{}", std::process::id()));
@@ -81,7 +81,7 @@ fn next(client: &Connection) -> Result<Update> {
 
 fn folder(client: &Connection) -> Result<FolderWindow> {
     match next(client)? {
-        Update::Folder(data) => Ok(data),
+        Update::Folder(data) => Ok(data.window),
         Update::Rejected => Err("action rejected".into()),
         Update::Ended(message) => Err(message.into()),
     }
@@ -89,7 +89,7 @@ fn folder(client: &Connection) -> Result<FolderWindow> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
-    let (_root, server, pair) = fixture("events").await?;
+    let (root, server, pair) = fixture("events").await?;
     let wrong = Connection::start(Pairing {
         url: pair.url.clone(),
         code: pair.code.clone(),
@@ -108,7 +108,7 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
             .folder_actions
             .contains(&FolderContextAction::CreateFile)
     );
-    let documents = first.rows.first().ok_or("missing documents")?;
+    let documents = first.rows.first().ok_or("missing documents")?.clone();
     assert_eq!(documents.name, "Documents");
     client.input.try_send(Input::Scroll(280, 16))?;
     let tail = folder(&client)?;
@@ -129,6 +129,20 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
     let cleared = folder(&client)?;
     assert_eq!(cleared.selected, 0);
     assert_eq!(cleared.actions.selection_actions, Vec::new());
+
+    for n in 20..300 {
+        fs::remove_file(root.0.join("storage").join(format!("Заявка-{n:03}.txt")))?;
+    }
+    server
+        .execute_phone_command(CoreCommand::CreateFile {
+            session_id: SessionId::new("phone")?,
+            path: "after-shrink.txt".into(),
+        })
+        .await?;
+    let shrunk = folder(&client)?;
+    assert_eq!(shrunk.total, 22);
+    assert_eq!(shrunk.offset, 0);
+
     client.input.try_send(Input::Action(documents.activate()))?;
     assert_eq!(folder(&client)?.total, 0);
     server

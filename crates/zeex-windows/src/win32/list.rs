@@ -1,99 +1,273 @@
-use super::{
-    App, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, Drawing,
-    EnableWindow, FolderWindow, GetKeyState, HIMAGELIST, ILC_COLOR32, ImageList_Create,
-    ImageList_Destroy, Input, Instant, LPARAM, LRESULT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT,
-    LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE, LVM_GETNEXTITEM,
-    LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVM_SETUNICODEFORMAT, LVN_GETDISPINFOW, LVN_KEYDOWN, LVNI_FOCUSED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
-    NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLVDISPINFOW, NMLVKEYDOWN, ROW_STYLE,
-    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetFocus,
-    SystemParametersInfoW, VIRTUAL_KEY, VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SPACE,
-    bounds, invalidate, send, text,
-};
-use zeex_ui::Row;
+use std::time::Instant;
 
-fn animations() -> bool {
-    let mut enabled = 0_i32;
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+    UI::{
+        Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId},
+        Controls::SetScrollInfo,
+        Input::KeyboardAndMouse::{
+            EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_CONTROL, VK_DOWN,
+            VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+            VK_TAB, VK_UP,
+        },
+        WindowsAndMessaging::{
+            CS_DBLCLKS, DLGC_WANTALLKEYS, DLGC_WANTARROWS, DefWindowProcW, GetScrollInfo,
+            RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
+            SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE,
+            SIF_POS, SIF_RANGE, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT,
+            WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
+            WM_SETFOCUS, WM_SIZE, WM_VSCROLL, WNDCLASSW,
+        },
+    },
+};
+use windows::core::{Error, HSTRING, Result, w};
+use zeex_ui::{
+    DEFAULT_FONT_SCALE_PCT, FocusKey, FocusTarget, FolderSemantics, FolderWindow, LayoutConfig,
+    MAX_FONT_SCALE_PCT, MIN_FONT_SCALE_PCT, ROW_STYLE, RowFocusPart, SelectionTransition,
+    reconcile_focus,
+};
+
+use super::uia::WM_APP_UIA_FOCUS;
+use super::{APP, App, Drawing, FolderUpdate, Input, bounds, invalidate, text};
+
+pub(super) const LIST_CLASS: &str = "ZeExFolderList";
+
+pub(super) fn read_reduced_motion() -> bool {
+    let mut enabled = 1_i32;
     unsafe {
-        SystemParametersInfoW(
+        if SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
             0,
             Some((&raw mut enabled).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
         )
         .is_ok()
-            && enabled != 0
-    }
-}
-
-fn item_at(folder: &FolderWindow, index: u32) -> Option<&Row> {
-    folder
-        .rows
-        .get(usize::try_from(index.checked_sub(folder.offset)?).ok()?)
-}
-
-fn fill_name(item: &mut LVITEMW, name: &str) {
-    if !item.mask.contains(LVIF_TEXT) || item.pszText.is_null() || item.cchTextMax <= 0 {
-        return;
-    }
-    let count = usize::try_from(item.cchTextMax).unwrap_or_default();
-    let name = name.encode_utf16().take(count.saturating_sub(1)).chain([0]);
-    for (index, value) in name.enumerate() {
-        unsafe {
-            item.pszText.0.add(index).write(value);
+        {
+            enabled == 0
+        } else {
+            false
         }
     }
+}
+
+pub(super) fn read_font_scale_pct() -> u16 {
+    let mut value = 0_u32;
+    let mut size = u32::try_from(size_of::<u32>()).unwrap_or(4);
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Accessibility"),
+            w!("TextScaleFactor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    if status.is_ok() && value > 0 {
+        u16::try_from(value)
+            .unwrap_or(DEFAULT_FONT_SCALE_PCT)
+            .clamp(MIN_FONT_SCALE_PCT, MAX_FONT_SCALE_PCT)
+    } else {
+        DEFAULT_FONT_SCALE_PCT
+    }
+}
+
+pub(super) fn register_list_class(instance: windows::Win32::Foundation::HINSTANCE) -> Result<()> {
+    let name = HSTRING::from(LIST_CLASS);
+    let class = WNDCLASSW {
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(list_procedure),
+        hInstance: instance,
+        lpszClassName: windows::core::PCWSTR(name.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        if RegisterClassW(&raw const class) == 0 {
+            let err = Error::from_thread();
+            if err.code().0 != -2_147_023_486_i32 {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_GETDLGCODE {
+        let key = u16::try_from(w.0 & 0xffff).unwrap_or_default();
+        if VIRTUAL_KEY(key) == VK_TAB {
+            return LRESULT(0);
+        }
+        return LRESULT(isize::try_from(DLGC_WANTARROWS | DLGC_WANTALLKEYS).unwrap_or_default());
+    }
+    if msg == WM_DESTROY {
+        unsafe {
+            let _ = UiaReturnRawElementProvider(hwnd, WPARAM(0), LPARAM(0), None);
+        }
+        return LRESULT(0);
+    }
+    let handled = APP.with(|state| {
+        let mut state = state.try_borrow_mut().ok()?;
+        let app = state.as_mut()?;
+        match msg {
+            WM_GETOBJECT => {
+                let obj_id = i32::try_from(l.0).unwrap_or_default();
+                if obj_id == UiaRootObjectId {
+                    let provider = app.uia.root_provider();
+                    return Some(unsafe { UiaReturnRawElementProvider(hwnd, w, l, &provider) });
+                }
+                return None;
+            }
+            WM_PAINT => {
+                app.paint_list(hwnd);
+            }
+            WM_SIZE => {
+                app.sync_scrollbar();
+                app.sync_uia();
+                invalidate(hwnd);
+            }
+            WM_VSCROLL => {
+                app.on_vscroll(w);
+            }
+            WM_MOUSEWHEEL => {
+                app.on_mouse_wheel(w);
+            }
+            WM_LBUTTONDOWN => {
+                app.on_pointer(l, false);
+            }
+            WM_LBUTTONDBLCLK => {
+                app.on_pointer(l, true);
+            }
+            WM_KEYDOWN => {
+                let code = u16::try_from(w.0 & 0xffff).unwrap_or_default();
+                app.on_key_down(code);
+            }
+            WM_SETFOCUS => {
+                app.list_focused = true;
+                app.sync_uia();
+                app.raise_current_focus();
+                invalidate(hwnd);
+            }
+            WM_KILLFOCUS => {
+                app.list_focused = false;
+                app.sync_uia();
+                invalidate(hwnd);
+            }
+            WM_APP_UIA_FOCUS => {
+                if let Some((path, part)) = app.uia.take_pending_focus() {
+                    app.apply_uia_focus(&path, part);
+                }
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    });
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
+}
+
+fn signed_low_word(value: isize) -> i32 {
+    let bits = u16::try_from(value & 0xffff).unwrap_or_default();
+    i32::from(i16::from_ne_bytes(bits.to_ne_bytes()))
+}
+
+fn signed_high_word(value: isize) -> i32 {
+    let bits = u16::try_from((value >> 16) & 0xffff).unwrap_or_default();
+    i32::from(i16::from_ne_bytes(bits.to_ne_bytes()))
 }
 
 impl App {
-    pub(super) fn init_list(&self) {
-        send(self.list, LVM_SETUNICODEFORMAT, 1, 0);
-        let column = LVCOLUMNW {
-            mask: LVCF_WIDTH,
-            cx: 1,
-            ..Default::default()
-        };
-        send(self.list, LVM_INSERTCOLUMNW, 0, &raw const column as isize);
-        send(
-            self.list,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            0,
-            isize::try_from(LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER).unwrap_or_default(),
-        );
-        self.background();
+    pub(super) fn layout_config(&self) -> LayoutConfig {
+        let rect = bounds(self.list);
+        let dpi = u32::from(self.dpi.max(1));
+        let width_px = u32::try_from((rect.right - rect.left).max(1)).unwrap_or(1);
+        let height_px = u32::try_from((rect.bottom - rect.top).max(1)).unwrap_or(1);
+        let width_dip = width_px.saturating_mul(96).div_ceil(dpi).max(1);
+        let height_dip = height_px.saturating_mul(96).div_ceil(dpi).max(1);
+        LayoutConfig::new(
+            width_dip,
+            height_dip,
+            self.font_scale_pct,
+            self.reduced_motion,
+        )
     }
 
-    pub(super) fn resize_rows(&self) {
-        unsafe {
-            let size = self.scale(i32::from(ROW_STYLE.target));
-            let images = ImageList_Create(1, size, ILC_COLOR32, 1, 1);
-            let previous = send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images.0);
-            if previous != 0 {
-                let _ = ImageList_Destroy(Some(HIMAGELIST(previous)));
-            }
+    pub(super) fn refresh_accessibility_settings(&mut self) {
+        self.reduced_motion = read_reduced_motion();
+        self.font_scale_pct = read_font_scale_pct();
+        if self.reduced_motion {
+            self.transition = None;
         }
-        self.column();
     }
 
-    pub(super) fn column(&self) {
-        send(
-            self.list,
-            LVM_SETCOLUMNWIDTH,
-            0,
-            isize::try_from(bounds(self.list).right.max(1)).unwrap_or(1),
-        );
+    pub(super) fn sync_uia(&self) {
+        let semantics = self.folder.as_ref().map(|folder| {
+            FolderSemantics::from_window(
+                folder,
+                self.layout_config(),
+                self.first_visible,
+                self.focus.as_ref(),
+            )
+        });
+        self.uia.update(self.dpi, self.list_focused, semantics);
+    }
+
+    pub(super) fn raise_current_focus(&self) {
+        if !self.list_focused {
+            return;
+        }
+        let target = self
+            .focus
+            .as_ref()
+            .map(|focus| (focus.path.as_str(), focus.part));
+        self.uia.raise_focus(target);
+    }
+
+    fn apply_uia_focus(&mut self, path: &str, part: RowFocusPart) {
+        unsafe {
+            let _ = SetFocus(Some(self.list));
+        }
+        self.list_focused = true;
+        if let Some(folder) = self.folder.as_ref()
+            && let Some(index) = folder.index_of_path(path)
+        {
+            self.focus = Some(FocusTarget {
+                path: path.to_owned(),
+                fallback_index: index,
+                part,
+            });
+            self.ensure_index_visible(index);
+            self.sync_uia();
+            self.raise_current_focus();
+            invalidate(self.list);
+        }
+    }
+
+    pub(super) fn sync_scrollbar(&self) {
+        let total = self.folder.as_ref().map_or(0, |folder| folder.total);
+        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let max_pos = total.saturating_sub(1);
+        let info = SCROLLINFO {
+            cbSize: u32::try_from(size_of::<SCROLLINFO>()).unwrap_or_default(),
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMin: 0,
+            nMax: i32::try_from(max_pos).unwrap_or(i32::MAX),
+            nPage: visible,
+            nPos: i32::try_from(self.first_visible.min(max_pos)).unwrap_or(0),
+            nTrackPos: 0,
+        };
+        unsafe {
+            let _ = SetScrollInfo(self.list, SB_VERT, &raw const info, true);
+        }
     }
 
     pub(super) fn background(&self) {
-        let color = super::theme::bgr(self.palette.surface);
-        send(
-            self.list,
-            LVM_SETBKCOLOR,
-            0,
-            isize::try_from(color.0).unwrap_or_default(),
-        );
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.root), None, true);
         }
@@ -108,14 +282,81 @@ impl App {
         }
     }
 
-    pub(super) fn display(&mut self, folder: FolderWindow) {
+    fn ensure_index_visible(&mut self, index: u32) {
+        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let end = self.first_visible.saturating_add(visible);
+        if index < self.first_visible {
+            self.set_first_visible(index);
+        } else if index >= end {
+            self.set_first_visible(index.saturating_sub(visible.saturating_sub(1)));
+        }
+    }
+
+    fn set_first_visible(&mut self, next: u32) {
+        let total = self.folder.as_ref().map_or(0, |folder| folder.total);
+        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let max_first = total.saturating_sub(visible);
+        let clamped = if total == 0 { 0 } else { next.min(max_first) };
+        if clamped != self.first_visible {
+            self.first_visible = clamped;
+            self.sync_scrollbar();
+            self.sync_uia();
+            self.request_viewport_if_needed();
+            invalidate(self.list);
+        }
+    }
+
+    fn request_viewport_if_needed(&mut self) {
+        let (Some(folder), Some(connection)) = (&self.folder, &self.connection) else {
+            return;
+        };
+        if self.requested || folder.total == 0 {
+            return;
+        }
+        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let lookahead = visible / 2;
+        if !folder.covers(self.first_visible, visible.saturating_add(lookahead)) {
+            self.requested = connection
+                .input
+                .try_send(Input::Scroll(self.first_visible, visible))
+                .is_ok();
+        }
+    }
+
+    pub(super) fn display(&mut self, update: FolderUpdate) {
         let initial = self.folder.is_none();
-        let previous = self.folder.replace(folder);
+        let previous = self.folder.replace(update.window);
+        let old_focus = self.focus.clone();
         let Some(folder) = self.folder.as_ref() else {
             return;
         };
-        let changed = previous.as_ref().is_none_or(|old| old.path != folder.path);
+        let path_changed = previous.as_ref().is_none_or(|old| old.path != folder.path);
         self.requested = false;
+        if path_changed {
+            self.first_visible = 0;
+        } else if let Some(target) = update.scroll_to {
+            self.first_visible = target;
+        }
+        if folder.total == 0 {
+            self.first_visible = 0;
+        } else {
+            let max_first = folder.total.saturating_sub(1);
+            if self.first_visible > max_first {
+                let visible = self.layout_config().metrics().visible_rows.max(1);
+                self.first_visible = folder.total.saturating_sub(visible);
+            }
+        }
+        let focus_scroll = reconcile_focus(&mut self.focus, folder, path_changed);
+        if let Some(target_index) = focus_scroll {
+            let visible = self.layout_config().metrics().visible_rows.max(1);
+            let viewport_end = self.first_visible.saturating_add(visible);
+            if target_index < self.first_visible {
+                self.first_visible = target_index;
+            } else if target_index >= viewport_end {
+                self.first_visible = target_index.saturating_sub(visible.saturating_sub(1));
+            }
+        }
+
         let path = if folder.path.is_empty() {
             "Internal storage"
         } else {
@@ -146,155 +387,284 @@ impl App {
             unsafe {
                 let _ = SetFocus(Some(self.list));
             }
+            self.list_focused = true;
         }
-        let flags = if changed { 0 } else { LVSICF_NOSCROLL };
-        send(
-            self.list,
-            LVM_SETITEMCOUNT,
-            folder.total as usize,
-            isize::try_from(flags).unwrap_or_default(),
-        );
-        if changed && folder.total > 0 {
-            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
-        }
-        self.column();
+
         self.transition = None;
-        if let Some(old) = previous.filter(|_| !changed && animations()) {
-            let paths = folder
-                .rows
-                .iter()
-                .filter(|r| {
-                    old.rows
-                        .iter()
-                        .any(|p| p.path == r.path && p.selected != r.selected)
-                })
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>();
-            if !paths.is_empty() {
+        let mut selection_deltas = Vec::new();
+        if let Some(old) = previous.as_ref().filter(|_| !path_changed) {
+            for row in &folder.rows {
+                if let Some(prev) = old.rows.iter().find(|item| item.path == row.path)
+                    && prev.selected != row.selected
+                {
+                    selection_deltas.push((row.path.clone(), prev.selected, row.selected));
+                }
+            }
+            if !selection_deltas.is_empty() && !self.reduced_motion {
+                let paths = selection_deltas
+                    .iter()
+                    .map(|(path, _, _)| path.clone())
+                    .collect();
                 self.transition = Some((Instant::now(), paths));
             }
         }
-        let mut state = LVITEMW {
-            stateMask: LVIS_SELECTED,
-            ..Default::default()
-        };
-        send(
-            self.list,
-            LVM_SETITEMSTATE,
-            usize::MAX,
-            &raw const state as isize,
-        );
-        state.state = LVIS_SELECTED;
-        for (i, _) in folder.rows.iter().enumerate().filter(|(_, r)| r.selected) {
-            send(
-                self.list,
-                LVM_SETITEMSTATE,
-                folder.offset as usize + i,
-                &raw const state as isize,
-            );
+
+        self.sync_scrollbar();
+        self.sync_uia();
+        if path_changed || update.revision_changed {
+            self.uia.raise_structure_changed();
         }
+        for (changed_path, old_selected, new_selected) in selection_deltas {
+            self.uia
+                .raise_selection_changed(&changed_path, old_selected, new_selected);
+        }
+        if self.list_focused && (initial || old_focus != self.focus || path_changed) {
+            self.raise_current_focus();
+        }
+        self.request_viewport_if_needed();
         invalidate(self.list);
     }
 
     pub(super) fn refresh(&mut self) {
         if let Some((start, _)) = &self.transition {
-            if start.elapsed().as_millis() >= u128::from(ROW_STYLE.transition_ms) {
+            let duration = u128::from(SelectionTransition::duration_ms(self.reduced_motion));
+            if duration == 0 || start.elapsed().as_millis() >= duration {
                 self.transition = None;
             }
             invalidate(self.list);
         }
-        let (Some(folder), Some(c)) = (&self.folder, &self.connection) else {
-            return;
-        };
-        if self.requested || folder.total == 0 {
-            return;
-        }
-        let first = u32::try_from(send(self.list, LVM_GETTOPINDEX, 0, 0)).unwrap_or_default();
-        let visible = u32::try_from(send(self.list, LVM_GETCOUNTPERPAGE, 0, 0))
-            .unwrap_or_default()
-            .saturating_add(2)
-            .min(zeex_core::MAX_DIRECTORY_ROWS);
-        let last = first
-            .saturating_add(
-                visible + (visible / 2).min((zeex_core::MAX_DIRECTORY_ROWS - visible) / 2),
-            )
-            .min(folder.total)
-            .saturating_sub(1);
-        if item_at(folder, first).is_none() || item_at(folder, last).is_none() {
-            self.requested = c.input.try_send(Input::Scroll(first, visible)).is_ok();
-        }
+        self.request_viewport_if_needed();
     }
 
-    fn paint(&mut self, draw: &NMCUSTOMDRAW) -> Option<LRESULT> {
-        if draw.dwDrawStage == CDDS_PREPAINT {
-            return Some(LRESULT(
-                isize::try_from(CDRF_NOTIFYITEMDRAW).unwrap_or_default(),
-            ));
+    fn paint_list(&mut self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
+        let rect = bounds(hwnd);
+        let config = self.layout_config();
+        let metrics = config.metrics();
+        let base_geom = config.row_geometry(0);
+        let mut commands = Vec::new();
+
+        if let Some(folder) = self.folder.as_ref() {
+            let count = metrics
+                .visible_rows
+                .min(folder.total.saturating_sub(self.first_visible));
+            for slot in 0..count {
+                let index = self.first_visible.saturating_add(slot);
+                let Some(row) = folder.row_at(index) else {
+                    continue;
+                };
+                let y = i32::try_from(slot.saturating_mul(metrics.row_height)).unwrap_or(i32::MAX);
+                let focused_part = self
+                    .focus
+                    .as_ref()
+                    .filter(|target| self.list_focused && target.path == row.path)
+                    .map(|target| target.part);
+                let elapsed_ms = self
+                    .transition
+                    .as_ref()
+                    .filter(|(_, paths)| paths.contains(&row.path))
+                    .map_or(u32::from(ROW_STYLE.transition_ms), |(start, _)| {
+                        u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)
+                    });
+                let progress = SelectionTransition::progress_permille(
+                    row.selected,
+                    elapsed_ms,
+                    self.reduced_motion,
+                );
+                commands.extend(base_geom.at_y(y).draw_commands(row, focused_part, progress));
+            }
         }
-        if draw.dwDrawStage != CDDS_ITEMPREPAINT {
-            return None;
-        }
-        let folder = self.folder.as_ref()?;
-        let row = item_at(folder, u32::try_from(draw.dwItemSpec).ok()?)?;
-        let mut draw = *draw;
-        if send(
-            self.list,
-            windows::Win32::UI::Controls::LVM_GETITEMRECT,
-            draw.dwItemSpec,
-            &raw mut draw.rc as isize,
-        ) == 0
-        {
-            return None;
-        }
-        draw.rc.right = bounds(self.list).right;
-        let remaining = self
-            .transition
-            .as_ref()
-            .filter(|(_, paths)| paths.contains(&row.path))
-            .map_or(0., |(start, _)| {
-                (1. - start.elapsed().as_secs_f32() * 1000. / f32::from(ROW_STYLE.transition_ms))
-                    .max(0.)
-            });
-        let progress = if row.selected {
-            1. - remaining
-        } else {
-            remaining
-        };
+
         if self
             .drawing
-            .row(&draw, row, self.palette, self.dpi, progress)
+            .render_frame(hdc, &rect, self.dpi, self.palette, &commands)
             .is_err()
+            && let Ok(rebuilt) = Drawing::new()
         {
-            self.drawing = Drawing::new().ok()?;
-            return None;
+            self.drawing = rebuilt;
+            let _ = self
+                .drawing
+                .render_frame(hdc, &rect, self.dpi, self.palette, &commands);
         }
-        Some(LRESULT(
-            isize::try_from(CDRF_SKIPDEFAULT).unwrap_or_default(),
-        ))
+        unsafe {
+            let _ = EndPaint(hwnd, &raw const ps);
+        }
     }
 
-    fn key(&self, key: u16) {
-        let index = send(
-            self.list,
-            LVM_GETNEXTITEM,
-            usize::MAX,
-            isize::try_from(LVNI_FOCUSED).unwrap_or_default(),
-        );
-        let row = self
+    fn on_vscroll(&mut self, w: WPARAM) {
+        let code = u32::try_from(w.0 & 0xffff).unwrap_or_default();
+        let total = self.folder.as_ref().map_or(0, |folder| folder.total);
+        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let mut info = SCROLLINFO {
+            cbSize: u32::try_from(size_of::<SCROLLINFO>()).unwrap_or_default(),
+            fMask: SIF_ALL,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = GetScrollInfo(self.list, SB_VERT, &raw mut info);
+        }
+        let next = match windows::Win32::UI::WindowsAndMessaging::SCROLLBAR_COMMAND(
+            i32::try_from(code).unwrap_or_default(),
+        ) {
+            SB_LINEUP => self.first_visible.saturating_sub(1),
+            SB_LINEDOWN => self.first_visible.saturating_add(1),
+            SB_PAGEUP => self.first_visible.saturating_sub(visible),
+            SB_PAGEDOWN => self.first_visible.saturating_add(visible),
+            SB_TOP => 0,
+            SB_BOTTOM => total.saturating_sub(visible),
+            SB_THUMBTRACK | SB_THUMBPOSITION => u32::try_from(info.nTrackPos.max(0)).unwrap_or(0),
+            _ => return,
+        };
+        self.set_first_visible(next);
+    }
+
+    fn on_mouse_wheel(&mut self, w: WPARAM) {
+        let delta = signed_high_word(w.0.cast_signed());
+        let steps = (delta / 120).clamp(-10, 10) * 3;
+        if steps > 0 {
+            self.set_first_visible(
+                self.first_visible
+                    .saturating_sub(u32::try_from(steps).unwrap_or(0)),
+            );
+        } else if steps < 0 {
+            self.set_first_visible(self.first_visible.saturating_add(steps.unsigned_abs()));
+        }
+    }
+
+    fn on_pointer(&mut self, l: LPARAM, double_click: bool) {
+        unsafe {
+            let _ = SetFocus(Some(self.list));
+        }
+        self.list_focused = true;
+        let x_px = signed_low_word(l.0);
+        let y_px = signed_high_word(l.0);
+        let dpi = i32::from(self.dpi.max(1));
+        let x_dip = x_px.saturating_mul(96) / dpi;
+        let y_dip = y_px.saturating_mul(96) / dpi;
+        if y_dip < 0 {
+            return;
+        }
+        let config = self.layout_config();
+        let row_height = i32::try_from(config.metrics().row_height)
+            .unwrap_or(48)
+            .max(1);
+        let slot = u32::try_from(y_dip / row_height).unwrap_or(0);
+        let local_y = y_dip % row_height;
+        let index = self.first_visible.saturating_add(slot);
+        let Some(part) = config.row_geometry(0).hit_test(x_dip, local_y) else {
+            return;
+        };
+        let Some(row) = self
             .folder
             .as_ref()
-            .and_then(|f| item_at(f, u32::try_from(index).ok()?));
+            .and_then(|folder| folder.row_at(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.focus = Some(FocusTarget {
+            path: row.path.clone(),
+            fallback_index: index,
+            part,
+        });
+        self.sync_uia();
+        self.raise_current_focus();
+        invalidate(self.list);
+        match part {
+            RowFocusPart::Toggle => self.submit(row.toggle()),
+            RowFocusPart::Row => {
+                if double_click {
+                    if row.folder {
+                        self.submit(row.activate());
+                    }
+                } else if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 {
+                    self.submit(row.toggle());
+                } else {
+                    self.submit(row.select());
+                }
+            }
+        }
+    }
+
+    fn move_focus_by_key(&mut self, key: FocusKey) {
+        let Some(folder) = self.folder.as_ref() else {
+            return;
+        };
+        if folder.total == 0 {
+            self.focus = None;
+            return;
+        }
+        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let last_index = folder.total.saturating_sub(1);
+        let current_index = self.focus.as_ref().map_or(self.first_visible, |target| {
+            target.fallback_index.min(last_index)
+        });
+        let current_part = self
+            .focus
+            .as_ref()
+            .map_or(RowFocusPart::Row, |target| target.part);
+        let (next_index, next_part) = match key {
+            FocusKey::Left => (current_index, RowFocusPart::Row),
+            FocusKey::Right => (current_index, RowFocusPart::Toggle),
+            FocusKey::Up => (current_index.saturating_sub(1), current_part),
+            FocusKey::Down => (
+                current_index.saturating_add(1).min(last_index),
+                current_part,
+            ),
+            FocusKey::PageUp => (current_index.saturating_sub(visible), current_part),
+            FocusKey::PageDown => (
+                current_index.saturating_add(visible).min(last_index),
+                current_part,
+            ),
+            FocusKey::Home => (0, RowFocusPart::Row),
+            FocusKey::End => (last_index, current_part),
+        };
+        let next_path = folder.row_at(next_index).map_or_else(
+            || {
+                self.focus
+                    .as_ref()
+                    .filter(|target| target.fallback_index == next_index)
+                    .map(|target| target.path.clone())
+                    .unwrap_or_default()
+            },
+            |row| row.path.clone(),
+        );
+        self.focus = Some(FocusTarget {
+            path: next_path,
+            fallback_index: next_index,
+            part: next_part,
+        });
+        self.ensure_index_visible(next_index);
+        self.sync_uia();
+        self.raise_current_focus();
+        invalidate(self.list);
+    }
+
+    fn on_key_down(&mut self, key: u16) {
         match VIRTUAL_KEY(key) {
+            VK_UP => self.move_focus_by_key(FocusKey::Up),
+            VK_DOWN => self.move_focus_by_key(FocusKey::Down),
+            VK_LEFT => self.move_focus_by_key(FocusKey::Left),
+            VK_RIGHT => self.move_focus_by_key(FocusKey::Right),
+            VK_PRIOR => self.move_focus_by_key(FocusKey::PageUp),
+            VK_NEXT => self.move_focus_by_key(FocusKey::PageDown),
+            VK_HOME => self.move_focus_by_key(FocusKey::Home),
+            VK_END => self.move_focus_by_key(FocusKey::End),
             VK_BACK => self.submit(FolderWindow::back()),
             VK_ESCAPE => self.submit(FolderWindow::clear_selection()),
             VK_SPACE => {
-                if let Some(row) = row {
+                if let Some((row, _)) = self.focused_row() {
                     self.submit(row.toggle());
                 }
             }
             VK_RETURN => {
-                if let Some(row) = row {
-                    self.submit(row.activate());
+                if let Some((row, part)) = self.focused_row() {
+                    let action = match part {
+                        RowFocusPart::Row => row.activate(),
+                        RowFocusPart::Toggle => row.toggle(),
+                    };
+                    self.submit(action);
                 }
             }
             VK_A if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
@@ -304,52 +674,13 @@ impl App {
         }
     }
 
-    fn mouse(&self, hit: &NMITEMACTIVATE, double: bool) {
-        let Some(folder) = self.folder.as_ref() else {
-            return;
-        };
-        let Ok(index) = u32::try_from(hit.iItem) else {
-            return;
-        };
-        let Some(row) = item_at(folder, index) else {
-            return;
-        };
-        let toggle =
-            hit.ptAction.x >= bounds(self.list).right - self.scale(i32::from(ROW_STYLE.target));
-        if double {
-            if !toggle && row.folder {
-                self.submit(row.activate());
-            }
-        } else if toggle || unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 {
-            self.submit(row.toggle());
-        } else {
-            self.submit(row.select());
-        }
-    }
-
-    pub(super) fn notify(&mut self, l: LPARAM) -> Option<LRESULT> {
-        let ptr = l.0 as *mut NMHDR;
-        unsafe {
-            if (*ptr).hwndFrom != self.list {
-                return None;
-            }
-            match (*ptr).code {
-                NM_CUSTOMDRAW => return self.paint(&*ptr.cast::<NMCUSTOMDRAW>()),
-                LVN_GETDISPINFOW => {
-                    let item = &mut (*ptr.cast::<NMLVDISPINFOW>()).item;
-                    let row = self
-                        .folder
-                        .as_ref()
-                        .and_then(|f| item_at(f, u32::try_from(item.iItem).ok()?));
-                    fill_name(item, &row.map_or_else(String::new, Row::label));
-                }
-                NM_CLICK | NM_DBLCLK => {
-                    self.mouse(&*ptr.cast::<NMITEMACTIVATE>(), (*ptr).code == NM_DBLCLK);
-                }
-                LVN_KEYDOWN => self.key((*ptr.cast::<NMLVKEYDOWN>()).wVKey),
-                _ => return None,
-            }
-        }
-        Some(LRESULT(0))
+    fn focused_row(&self) -> Option<(zeex_ui::Row, RowFocusPart)> {
+        let folder = self.folder.as_ref()?;
+        let target = self.focus.as_ref()?;
+        let row = folder
+            .index_of_path(&target.path)
+            .and_then(|idx| folder.row_at(idx))
+            .or_else(|| folder.row_at(target.fallback_index))?;
+        Some((row.clone(), target.part))
     }
 }

@@ -3,16 +3,48 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, SessionId, TransportSecurityMode, ZeexError,
+    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, SessionId,
+    SessionSnapshot, TransportSecurityMode, ZeexError,
 };
 use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
 use zeex_server::transport::NetworkIdentity;
-use zeex_ui::FolderView;
+use zeex_ui::{
+    AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, LayoutConfig, PendingRequest, RecoveryAction,
+    RowFocusPart, VirtualFolder, stable_node_id, virtual_node_id,
+};
+
+pub(crate) struct FolderQuery {
+    pub(crate) first: u32,
+    pub(crate) visible: u32,
+    pub(crate) revision: Option<String>,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) font_scale_pct: Option<u16>,
+    pub(crate) reduced_motion: Option<bool>,
+    pub(crate) force_reload: bool,
+}
+
+impl FolderQuery {
+    #[cfg(test)]
+    pub(crate) fn simple(first: u32, visible: u32) -> Self {
+        Self {
+            first,
+            visible,
+            revision: None,
+            width: None,
+            height: None,
+            font_scale_pct: None,
+            reduced_motion: None,
+            force_reload: false,
+        }
+    }
+}
 
 pub(crate) struct Phone {
     pub(crate) server: PcAccessServer,
     pub(crate) session: SessionId,
     network: Option<NetworkIdentity>,
+    folder: VirtualFolder,
 }
 
 pub(crate) fn internal(error: &str) -> ZeexError {
@@ -34,6 +66,7 @@ impl Phone {
             server: PcAccessServer::new(coordinator, runtime),
             session,
             network: None,
+            folder: VirtualFolder::new(),
         })
     }
 
@@ -55,27 +88,82 @@ impl Phone {
         self.server.execute_phone_command(command).await
     }
 
-    pub(crate) async fn folder(
+    async fn drive_folder(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        initial: PendingRequest,
+    ) -> Result<Option<u32>, ZeexError> {
+        let mut pending = Some(initial);
+        let mut final_scroll = None;
+        while let Some(request) = pending.take() {
+            match self.execute(request.command.clone()).await {
+                Ok(response) => match self.folder.accept_page(
+                    request.generation,
+                    &request.command,
+                    snapshot,
+                    &response,
+                ) {
+                    AcceptOutcome::Accepted {
+                        scroll_to,
+                        follow_up,
+                        ..
+                    } => {
+                        if scroll_to.is_some() {
+                            final_scroll = scroll_to;
+                        }
+                        pending = follow_up;
+                    }
+                    AcceptOutcome::IgnoredStale => {
+                        return Err(internal("ignored stale folder page"));
+                    }
+                },
+                Err(error) => match self
+                    .folder
+                    .handle_error(request.generation, snapshot, &error)
+                {
+                    Some(RecoveryAction::Retry(next)) => pending = Some(next),
+                    Some(RecoveryAction::Failed) | None => return Err(error),
+                },
+            }
+        }
+        Ok(final_scroll)
+    }
+
+    fn serialize_folder_response(
         &self,
-        first: u32,
-        visible: u32,
-        revision: Option<String>,
+        metrics: zeex_ui::RowMetrics,
+        geometry: zeex_ui::RowGeometry,
+        scroll_to: Option<u32>,
     ) -> Result<Value, ZeexError> {
-        let snapshot = self
-            .server
-            .with_runtime(|core| core.sessions().session_snapshot(&self.session))
-            .await?;
-        let view = FolderView::new(&snapshot).ok_or_else(|| internal("missing tab"))?;
-        let request = view.viewport(first, visible, revision);
-        let response = self.execute(request.clone()).await?;
-        let window = view
-            .page(&request, &response)
-            .ok_or_else(|| internal("invalid folder page"))?
-            .present();
+        let window = self
+            .folder
+            .window()
+            .ok_or_else(|| internal("missing folder window"))?;
+        let focus = self.folder.focus();
         let rows = window
             .rows
             .iter()
-            .map(|row| json!({"entry":row,"actions":row.semantics()}))
+            .enumerate()
+            .map(|(idx, row)| {
+                let row_index = window
+                    .offset
+                    .saturating_add(u32::try_from(idx).unwrap_or(0));
+                let row_order = row_index.saturating_mul(2);
+                json!({
+                    "entry": row,
+                    "actions": row.semantics(),
+                    "rowId": {
+                        "stableId": stable_node_id(&row.path, RowFocusPart::Row),
+                        "virtualId": virtual_node_id(&row.path, RowFocusPart::Row),
+                        "focusOrder": row_order,
+                    },
+                    "toggleId": {
+                        "stableId": stable_node_id(&row.path, RowFocusPart::Toggle),
+                        "virtualId": virtual_node_id(&row.path, RowFocusPart::Toggle),
+                        "focusOrder": row_order.saturating_add(1),
+                    },
+                })
+            })
             .collect::<Vec<_>>();
         Ok(json!({
             "path": window.path,
@@ -84,8 +172,113 @@ impl Phone {
             "offset": window.offset,
             "selected": window.selected,
             "actions": window.actions,
+            "metrics": metrics,
+            "geometry": geometry,
+            "focus": focus,
+            "scrollTo": scroll_to,
             "rows": rows,
         }))
+    }
+
+    pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
+        let snapshot = self
+            .server
+            .with_runtime(|core| core.sessions().session_snapshot(&self.session))
+            .await?;
+        let config = LayoutConfig::new(
+            query.width.unwrap_or(360),
+            query.height.unwrap_or(640),
+            query.font_scale_pct.unwrap_or(DEFAULT_FONT_SCALE_PCT),
+            query.reduced_motion.unwrap_or(false),
+        );
+        let metrics = config.metrics();
+        let geometry = config.row_geometry(0);
+        let effective_visible = if query.height.is_some() {
+            metrics.visible_rows
+        } else {
+            query.visible.clamp(1, MAX_DIRECTORY_ROWS)
+        };
+        let pending = self.plan_folder_request(&snapshot, &query, effective_visible);
+        let scroll_to = if let Some(request) = pending {
+            self.drive_folder(&snapshot, request).await?
+        } else {
+            None
+        };
+        self.serialize_folder_response(metrics, geometry, scroll_to)
+    }
+
+    fn plan_folder_request(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        query: &FolderQuery,
+        effective_visible: u32,
+    ) -> Option<PendingRequest> {
+        let same_location = self.folder.window().is_some_and(|window| {
+            snapshot
+                .active_tab()
+                .is_some_and(|tab| tab.current_path == window.path)
+        });
+        let revision_matches = query
+            .revision
+            .as_deref()
+            .zip(self.folder.window())
+            .is_some_and(|(rev, window)| rev == window.revision);
+
+        if !same_location || query.force_reload {
+            if same_location {
+                let _ = self
+                    .folder
+                    .scroll_to(snapshot, query.first, effective_visible);
+            }
+            self.folder
+                .sync_session(snapshot, effective_visible, query.force_reload)
+        } else if revision_matches {
+            if self.folder.window().is_some_and(|window| {
+                query.first != self.folder.first_visible()
+                    && !window.covers(query.first, effective_visible)
+            }) {
+                self.folder
+                    .scroll_to(snapshot, query.first, effective_visible)
+            } else {
+                let _ = self
+                    .folder
+                    .scroll_to(snapshot, query.first, effective_visible);
+                self.folder.sync_session(snapshot, effective_visible, false)
+            }
+        } else if query.revision.is_some() {
+            self.folder
+                .scroll_to(snapshot, query.first, effective_visible)
+                .or_else(|| self.folder.sync_session(snapshot, effective_visible, true))
+        } else {
+            let _ = self
+                .folder
+                .scroll_to(snapshot, query.first, effective_visible);
+            self.folder.sync_session(snapshot, effective_visible, true)
+        }
+    }
+
+    pub(crate) fn focus(
+        &mut self,
+        key: Option<FocusKey>,
+        path: Option<&str>,
+        part: Option<RowFocusPart>,
+    ) -> Value {
+        let scroll_to = if let Some(direction) = key {
+            self.folder.move_focus(direction)
+        } else if let Some(target_path) = path {
+            let _ = self
+                .folder
+                .set_focus_by_path(target_path, part.unwrap_or(RowFocusPart::Row));
+            None
+        } else {
+            None
+        };
+        json!({
+            "focus": self.folder.focus(),
+            "scrollTo": scroll_to,
+            "activateAction": self.folder.focused_activate_action(),
+            "toggleAction": self.folder.focused_toggle_action(),
+        })
     }
 
     pub(crate) async fn changed(&self) -> Result<bool, ZeexError> {
