@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:orientation="horizontal">
+    <Button
+        android:id="@+id/open_tab"
+        style="@style/Action"
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="wrap_content"
+        android:gravity="start|center_vertical"
+        android:ellipsize="end"
+        android:maxLines="3"
+        android:minHeight="88dp" />
+    <Button
+        android:id="@+id/close_tab"
+        style="@style/Action"
+        android:layout_width="@dimen/target"
+        android:layout_height="wrap_content"
+        android:padding="0dp"
+        android:text="@string/close_symbol"
+        android:textSize="20sp" />
+</LinearLayout>

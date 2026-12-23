@@ -207,14 +207,18 @@ impl App {
     }
 
     pub(super) fn sync_uia(&self) {
-        let semantics = self.folder.as_ref().map(|folder| {
-            FolderSemantics::from_window(
-                folder,
-                self.layout_config(),
-                self.first_visible,
-                self.focus.as_ref(),
-            )
-        });
+        let semantics = self
+            .folder
+            .as_ref()
+            .filter(|_| !self.tabs.open)
+            .map(|folder| {
+                FolderSemantics::from_window(
+                    folder,
+                    self.layout_config(),
+                    self.first_visible,
+                    self.focus.as_ref(),
+                )
+            });
         self.uia.update(self.dpi, self.list_focused, semantics);
     }
 
@@ -325,15 +329,17 @@ impl App {
 
     pub(super) fn display(&mut self, update: FolderUpdate) {
         let initial = self.folder.is_none();
+        let changed = self.tabs.data.as_ref() != Some(&update.navigation);
+        let switched = self.tabs.update(update.navigation);
         let previous = self.folder.replace(update.window);
         let old_focus = self.focus.clone();
         let Some(folder) = self.folder.as_ref() else {
             return;
         };
-        let path_changed = previous.as_ref().is_none_or(|old| old.path != folder.path);
+        let path_changed = switched || previous.as_ref().is_none_or(|old| old.path != folder.path);
         self.requested = false;
         if path_changed {
-            self.first_visible = 0;
+            self.first_visible = update.first;
         } else if let Some(target) = update.scroll_to {
             self.first_visible = target;
         }
@@ -346,7 +352,8 @@ impl App {
                 self.first_visible = folder.total.saturating_sub(visible);
             }
         }
-        let focus_scroll = reconcile_focus(&mut self.focus, folder, path_changed);
+        let focus_scroll =
+            reconcile_focus(&mut self.focus, folder, path_changed, self.first_visible);
         if let Some(target_index) = focus_scroll {
             let visible = self.layout_config().metrics().visible_rows.max(1);
             let viewport_end = self.first_visible.saturating_add(visible);
@@ -357,17 +364,14 @@ impl App {
             }
         }
 
-        let path = if folder.path.is_empty() {
-            "Internal storage"
-        } else {
-            &folder.path
-        };
         let status = if folder.total == 0 {
-            format!("{path}   ·   Empty folder")
+            "Empty folder".to_owned()
         } else if folder.selected > 0 {
-            format!("{path}   ·   {} selected", folder.selected)
+            format!("{} selected", folder.selected)
+        } else if folder.total == 1 {
+            "1 item".to_owned()
         } else {
-            path.to_owned()
+            format!("{} items", folder.total)
         };
         text(self.status, &status);
         text(
@@ -381,9 +385,11 @@ impl App {
         unsafe {
             let _ = EnableWindow(self.back, folder.selected > 0 || !folder.path.is_empty());
         }
-        if initial {
+        if changed {
             self.layout();
             self.background();
+        }
+        if initial {
             unsafe {
                 let _ = SetFocus(Some(self.list));
             }

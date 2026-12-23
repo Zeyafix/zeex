@@ -81,7 +81,7 @@ fn next(client: &Connection) -> Result<Update> {
 
 fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     match next(client)? {
-        Update::Folder(data) => Ok(data),
+        Update::Folder(data) => Ok(*data),
         Update::Rejected => Err("action rejected".into()),
         Update::Ended(message) => Err(message.into()),
     }
@@ -172,6 +172,74 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
     assert_eq!(folder(&client)?.path, "Documents");
     server.disable().await;
     assert!(matches!(next(&client)?, Update::Ended(_)));
+    client.close();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll() -> Result {
+    use zeex_ui::NavigationAction as Nav;
+    let (_root, server, pair) = fixture("tabs").await?;
+    let client = Connection::start(pair)?;
+    let initial = folder_update(&client)?;
+    let original = initial.navigation.active;
+    let docs = initial.window.rows.first().ok_or("Documents")?;
+    client.input.try_send(Input::Action(docs.toggle()))?;
+    assert_eq!(folder(&client)?.selected, 1);
+    let act = |action, first| -> Result<FolderUpdate> {
+        client.input.try_send(Input::Navigate(action, first))?;
+        folder_update(&client)
+    };
+    let second = act(Nav::New, 123)?;
+    assert_eq!(second.navigation.tabs.len(), 2);
+    assert_eq!(second.window.selected, 0);
+    assert_eq!(second.first, 0);
+    client.input.try_send(Input::Action(docs.activate()))?;
+    let inner = folder_update(&client)?;
+    assert_eq!(
+        inner.navigation.breadcrumbs,
+        ["Internal storage", "Documents"]
+    );
+    let returned = act(
+        Nav::Switch {
+            id: original.clone(),
+        },
+        0,
+    )?;
+    assert_eq!(returned.first, 123);
+    assert_eq!(returned.window.selected, 1);
+    assert_eq!(act(Nav::Next, 123)?.window.path, "Documents");
+    let closed = act(
+        Nav::Close {
+            id: second.navigation.active,
+        },
+        0,
+    )?;
+    assert_eq!(closed.navigation.active, original);
+    assert!(closed.navigation.can_restore);
+    let restored = act(Nav::Restore, 123)?;
+    assert_eq!(restored.window.path, "Documents");
+    assert!(!restored.navigation.can_restore);
+    assert_eq!(act(Nav::Breadcrumb { index: 0 }, 0)?.window.path, "");
+    assert_eq!(act(Nav::Previous, 0)?.window.selected, 1);
+    act(Nav::Close { id: original }, 123)?;
+    let last = act(
+        Nav::Close {
+            id: restored.navigation.active,
+        },
+        0,
+    )?;
+    assert_eq!(last.navigation.tabs.len(), 1);
+    assert_eq!(last.window.path, "");
+    assert_eq!(act(Nav::Restore, 0)?.navigation.tabs.len(), 2);
+    let phone = server
+        .with_runtime(|runtime| {
+            runtime
+                .sessions()
+                .session_snapshot(&SessionId::new("phone")?)
+        })
+        .await?;
+    assert_eq!(phone.tabs.len(), 1);
     client.close();
     Ok(())
 }

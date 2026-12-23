@@ -1,5 +1,6 @@
 mod drawing;
 mod list;
+mod navigation;
 mod theme;
 mod uia;
 #[cfg(test)]
@@ -149,6 +150,7 @@ struct App {
     disconnect: HWND,
     status: HWND,
     list: HWND,
+    tabs: navigation::TabBar,
     drawing: Drawing,
     palette: Palette,
     dpi: u16,
@@ -202,6 +204,7 @@ impl App {
                 WINDOW_STYLE::default(),
             )?,
             list,
+            tabs: navigation::TabBar::new(root)?,
             drawing: Drawing::new()?,
             palette: Palette::LIGHT,
             dpi: 96,
@@ -263,7 +266,7 @@ impl App {
         let rect = bounds(self.root);
         let pad = self.scale(i32::from(ROW_STYLE.gutter));
         let width = rect.right - pad * 2;
-        let button = self.scale(120);
+        let button = self.scale(120).min((width - pad) / 4);
         let h = self.scale(36);
         let connected = self.folder.is_some();
         let place = |item: HWND, x: i32, y: i32, w: i32, height: i32, visible: bool| unsafe {
@@ -278,6 +281,9 @@ impl App {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             show(item, visible);
+            if visible {
+                invalidate(item);
+            }
         };
         let form = width.min(self.scale(580));
         let left = (rect.right - form) / 2;
@@ -304,20 +310,28 @@ impl App {
             h,
             connected,
         );
-        place(self.back, pad, pad, button, h, connected);
+        self.tabs.place([pad, width, h, button], place);
+        place(
+            self.back,
+            pad + button,
+            pad,
+            button,
+            h,
+            connected && !self.tabs.open,
+        );
         let top = h + 2 * pad;
         if connected {
-            place(self.status, pad, top, width, h, true);
+            place(self.status, pad, top + h, width, h, !self.tabs.open);
         } else {
             place(self.status, left, y + h + pad, form, h * 2, true);
         }
         place(
             self.list,
             0,
-            top + h,
+            top + 2 * h,
             rect.right,
-            rect.bottom - top - h,
-            connected,
+            rect.bottom - top - 2 * h,
+            connected && !self.tabs.open,
         );
         self.sync_scrollbar();
         self.sync_uia();
@@ -348,6 +362,7 @@ impl App {
         if let Some(connection) = self.connection.take() {
             connection.close();
         }
+        self.tabs.reset();
         self.folder = None;
         self.first_visible = 0;
         self.focus = None;
@@ -393,9 +408,10 @@ impl App {
                         "Light theme"
                     },
                 );
+                self.layout();
                 self.background();
             }
-            _ => {}
+            _ => self.tab_click(id),
         }
     }
 
@@ -406,11 +422,12 @@ impl App {
             .and_then(|c| c.updates.try_recv().ok())
         {
             match update {
-                Update::Folder(folder) => self.display(folder),
+                Update::Folder(folder) => self.display(*folder),
                 Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
                 Update::Ended(reason) => self.end(&reason),
             }
         }
+        self.animate_tabs();
         self.refresh();
     }
 }
@@ -535,6 +552,18 @@ fn run_window(
         }
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
+            if matches!(
+                msg.message,
+                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+                    | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
+            ) && APP.with(|state| {
+                state
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|app| app.shortcut(&msg))
+            }) {
+                continue;
+            }
             if !IsDialogMessageW(root, &raw const msg).as_bool() {
                 let _ = TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);

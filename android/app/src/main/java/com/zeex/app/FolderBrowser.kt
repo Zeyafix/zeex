@@ -124,43 +124,12 @@ private class FolderKeyboard(
     }
 }
 
-private class FolderLocation(
-    private val activity: Activity,
-    onBack: () -> Boolean,
-) {
-    private val container = activity.findViewById<View>(R.id.location)
-    private val path = activity.findViewById<TextView>(R.id.path)
-    private val up = activity.findViewById<Button>(R.id.up)
-    var canBack = false
-        private set
-
-    init {
-        up.setOnClickListener { onBack() }
-        container.show(false)
-    }
-
-    fun render(window: JSONObject?) {
-        container.show(window != null)
-        val current = window?.getString("path").orEmpty()
-        val selected = window?.getInt("selected") ?: 0
-        canBack = current.isNotEmpty() || selected > 0
-        up.show(canBack)
-        up.text =
-            if (selected > 0) {
-                activity.getString(R.string.clear_selection, selected)
-            } else {
-                activity.getString(R.string.parent)
-            }
-        path.text = current.ifEmpty { activity.getString(R.string.root) }
-    }
-}
-
 internal class FolderBrowser(
     private val activity: Activity,
     private var restore: FolderPosition?,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
-    private val location = FolderLocation(activity, ::back)
+    private val location = FolderLocation(activity, ::back, ::navigate)
     private val theme = activity.findViewById<Button>(R.id.theme)
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
@@ -169,6 +138,7 @@ internal class FolderBrowser(
     private var revision: String? = null
     private var entries: Entries? = null
     private var folder: String? = null
+    private var activeTab: String? = null
     private var rowHeight = 1
     private var lastViewportDp: Pair<Int, Int>? = null
 
@@ -223,6 +193,7 @@ internal class FolderBrowser(
         }
 
     fun back(): Boolean {
+        if (location.dismiss()) return true
         if (location.canBack) navigate(JSONObject().put("type", "back"))
         return location.canBack
     }
@@ -255,17 +226,27 @@ internal class FolderBrowser(
         val current = ++generation
         loading = true
         val kind = action.getString("type")
-        activity.phone.submit(command("session") { put("action", action) }) { response ->
+        val first = files.firstVisiblePosition.coerceAtLeast(0)
+        val input =
+            if (kind in NAVIGATION) {
+                request("navigate").put("action", action).put("first", first)
+            } else {
+                command("session") { put("action", action) }
+            }
+        activity.phone.submit(input) { response ->
             if (current == generation) {
+                if (response != null && kind != "close") location.dismiss()
                 if (entries == null) {
                     load()
                 } else if (response == null) {
                     Toast.makeText(activity, R.string.action_failed, Toast.LENGTH_SHORT).show()
                     fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true)
-                } else if (kind in SELECTION_ACTIONS) {
+                } else if (kind in SELECTION_ACTIONS ||
+                    response.optJSONObject("outcome")?.optString("status") == "selection_cleared"
+                ) {
                     fetch(files.firstVisiblePosition.coerceAtLeast(0), revision, forceReload = false)
                 } else {
-                    fetch(0, null, forceReload = true)
+                    fetch(if (kind == "close") first else 0, null, forceReload = true)
                 }
             }
         }
@@ -280,6 +261,7 @@ internal class FolderBrowser(
                         message(R.string.failed, R.string.retry, ::load)
                     } else {
                         val style = RowStyle(activity, data)
+                        location.applyStyle(style)
                         rowHeight = style.target
                         entries =
                             Entries(
@@ -347,6 +329,7 @@ internal class FolderBrowser(
     ) {
         location.render(window)
         val current = window.getString("path")
+        val tab = window.getJSONObject("navigation").getString("active")
         revision = window.getString("revision")
         entries?.update(window, reduced)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
@@ -357,14 +340,15 @@ internal class FolderBrowser(
             saved != null && saved.path == current && saved.revision == revision -> {
                 files.setSelectionFromTop(saved.first, saved.top)
             }
-            folder != current -> {
-                files.setSelection(0)
+            folder != current || activeTab != tab -> {
+                files.setSelection(window.getInt("first"))
             }
             scrollTo != null -> {
                 files.setSelection(scrollTo)
             }
         }
         folder = current
+        activeTab = tab
         activity.findViewById<View>(R.id.message).show(window.getInt("total") == 0)
         activity.findViewById<TextView>(R.id.info).setText(R.string.empty)
         activity.findViewById<View>(R.id.resolve).show(false)
@@ -411,6 +395,7 @@ internal class FolderBrowser(
         const val REFRESH_INTERVAL = 1000L
         const val MIN_ROWS = 16
         const val SCALE_PERCENT = 100f
+        val NAVIGATION = setOf("new", "switch", "close", "restore", "next", "previous", "breadcrumb")
         val SELECTION_ACTIONS =
             setOf("toggle_selection", "select_only", "select_many", "select_all", "clear_selection")
     }

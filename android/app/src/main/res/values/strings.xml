@@ -22,4 +22,13 @@
     <string name="dark_theme">Dark theme</string>
     <string name="action_failed">Could not complete this action. The folder has been refreshed.</string>
     <string name="code_failed">Cannot issue a code. Try again later.</string>
+    <string name="tab_count">Tabs (%1$d)</string>
+    <string name="new_tab">New tab</string>
+    <string name="restore_tab">Reopen tab</string>
+    <string name="close_symbol">×</string>
+    <string name="close_tab">Close tab %1$d, %2$s</string>
+    <string name="tab_name">Tab %1$d, %2$s</string>
+    <string name="tab_selection">%1$s, %2$d selected</string>
+    <string name="tile_title">%1$d  ·  %2$s</string>
+    <string name="separator">›</string>
 </resources>
