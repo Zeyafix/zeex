@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::{sleep, timeout};
@@ -20,6 +21,7 @@ use zeex_server::server::PcAccessServer;
 use zeex_server::transport::NetworkIdentity;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     server: PcAccessServer,
@@ -45,8 +47,9 @@ impl Fixture {
         } else {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp")
         };
+        let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = temp.join(format!(
-            "client-{label}-{}-{}",
+            "client-{label}-{}-{}-{sequence}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         ));

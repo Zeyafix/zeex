@@ -24,7 +24,7 @@ zeex-cli:
   unsafe_exports: 0
 zeex-client:
   rust_files: 6
-  rust_lines_including_tests: 4178
+  rust_lines_including_tests: 4181
   test_functions: 34
   ignored_tests: 5
   unsafe_blocks: 0
