@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ZeEx" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorAccent">@color/action</item>
+        <item name="android:windowBackground">@color/surface</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+    </style>
+    <color name="ink">#F3F3F7</color>
+    <color name="surface">#202026</color>
+    <color name="action">#C1D39C</color>
+    <color name="folder">#AECDED</color>
+    <color name="muted">#C5C5CE</color>
+</resources>

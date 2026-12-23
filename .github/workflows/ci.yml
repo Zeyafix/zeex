@@ -63,16 +63,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build zeex-uniffi library
-        run: cargo build -p zeex-uniffi --lib
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Check JSON Schema contract drift
         run: cargo run -p zeex-core --bin zeex-contracts -- check
-      - name: Check Kotlin UniFFI binding drift
-        run: cargo run -p zeex-uniffi --bin uniffi-bindgen -- check
       - name: Check Android Rust target compilation
-        run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-ui -p zeex-server -p zeex-uniffi --lib
+        run: cargo check --target aarch64-linux-android -p zeex-core -p zeex-ui -p zeex-server -p zeex-android --lib
 
   windows-client:
     name: Windows client and CLI
@@ -87,7 +83,7 @@ jobs:
         run: cargo test --locked -p zeex-client -p zeex-cli -p zeex-protocol -p zeex-ui
 
   android:
-    name: Android Kotlin lint and debug build
+    name: Android Kotlin lint, JNI and ARM APKs
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -96,7 +92,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-java@v4
         with:
@@ -118,13 +114,23 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
-      - name: Run ktlint, detekt, and debug APK build
-        run: ./gradlew :app:ktlintCheck :app:detektDebug :app:assembleDebug --no-daemon
-      - name: Verify packaged native Rust library in debug APK
+      - name: Run ktlint, detekt and assemble ARM APKs
+        run: ./gradlew :app:ktlintCheck :app:detektDebug :app:assembleDebug :app:assembleRelease --no-daemon
+      - name: Verify JNI signature and packaged libraries
         run: |
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-          test -f "${APK_PATH}"
-          unzip -l "${APK_PATH}" | grep -q "lib/arm64-v8a/libzeex_uniffi.so"
+          set -euo pipefail
+          for variant in debug release; do
+            class_file="$(find app/build/intermediates/built_in_kotlinc/"$variant" -name NativeBridge.class -print -quit)"
+            javap -private -s "$class_file" | grep -F -A1 'native byte[] exchange(int, byte[]);' | grep -F 'descriptor: (I[B)[B'
+            apk="$(find app/build/outputs/apk/"$variant" -name '*.apk' -print -quit)"
+            test -f "$apk"
+            test "$(unzip -Z1 "$apk" | grep -c '^lib/.*\.so$')" -eq 2
+            for abi in arm64-v8a armeabi-v7a; do
+              lib="$RUNNER_TEMP/$variant-$abi.so"
+              unzip -p "$apk" "lib/$abi/libzeex_android.so" > "$lib"
+              readelf --dyn-syms --wide "$lib" | grep -E 'GLOBAL +DEFAULT +[0-9]+ +Java_com_zeex_app_NativeBridge_exchange__I_3B$'
+            done
+          done
 
   pr-impact:
     name: Publish PR Impact comment

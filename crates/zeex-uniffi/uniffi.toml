@@ -1,3 +1,0 @@
-[bindings.kotlin]
-package_name = "com.zeex.core.uniffi"
-cdylib_name = "zeex_uniffi"

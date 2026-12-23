@@ -13,9 +13,6 @@ const MAX_TRASH_ITEM_ID_LEN: usize = 128;
 )]
 pub struct TrashItemId(String);
 
-#[cfg(feature = "uniffi")]
-uniffi::custom_newtype!(TrashItemId, String);
-
 impl TrashItemId {
     pub fn new(value: impl Into<String>) -> Result<Self, ZeexError> {
         let candidate = value.into();
@@ -68,7 +65,6 @@ impl fmt::Display for TrashItemId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum TrashReason {
     Deleted,
@@ -78,7 +74,6 @@ pub enum TrashReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TrashItemMetadata {
     pub id: TrashItemId,
@@ -91,7 +86,6 @@ pub struct TrashItemMetadata {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictOperation {
     Copy,
@@ -100,7 +94,6 @@ pub enum ConflictOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictPrompt {
     pub operation: ConflictOperation,
@@ -131,7 +124,6 @@ impl ConflictActionInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RestoreEntryOutcome {
     #[serde(rename_all = "camelCase")]
@@ -149,7 +141,6 @@ pub enum RestoreEntryOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RestoreOutcome {
     #[serde(rename_all = "camelCase")]
@@ -189,7 +180,6 @@ impl TransferItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TransferEntryOutcome {
     #[serde(rename_all = "camelCase")]

@@ -37,6 +37,7 @@ struct Quality {
     test_functions: usize,
     ignored_tests: usize,
     unsafe_blocks: usize,
+    unsafe_exports: usize,
 }
 
 impl<'ast> Visit<'ast> for Quality {
@@ -50,6 +51,9 @@ impl<'ast> Visit<'ast> for Quality {
             if node.attrs.iter().any(|a| a.path().is_ident("ignore")) {
                 self.ignored_tests += 1;
             }
+        }
+        if node.attrs.iter().any(|attr| attr.path().is_ident("unsafe")) {
+            self.unsafe_exports += 1;
         }
         visit::visit_item_fn(self, node);
     }
@@ -115,7 +119,8 @@ fn check_layer(package: &str, dependency: &str, kind: &str) -> Result {
         "zeex-cli" | "zeex-client" if dependency == "zeex-server" => kind == "dev",
         "zeex-client" => matches!(dependency, "zeex-core" | "zeex-protocol"),
         "zeex-cli" => matches!(dependency, "zeex-core" | "zeex-client" | "zeex-protocol"),
-        "zeex-uniffi" => matches!(dependency, "zeex-core" | "zeex-server"),
+        "zeex-android" if dependency == "zeex-client" => kind == "dev",
+        "zeex-android" => matches!(dependency, "zeex-core" | "zeex-server" | "zeex-ui"),
         "xtask" => matches!(dependency, "zeex-core" | "zeex-lint" | "zeex-protocol"),
         _ => false,
     };
@@ -231,7 +236,7 @@ mod tests {
             "zeex-client",
             "zeex-server",
             "zeex-cli",
-            "zeex-uniffi",
+            "zeex-android",
             "xtask",
         ] {
             assert!(check_layer("zeex-core", name, "normal").is_err());
@@ -248,10 +253,20 @@ mod tests {
             "zeex-client",
             "zeex-server",
             "zeex-cli",
-            "zeex-uniffi",
+            "zeex-android",
         ] {
             assert!(check_layer("zeex-ui", dependency, "normal").is_err());
         }
+    }
+
+    #[test]
+    fn android_owns_the_server_and_only_uses_remote_clients_in_tests() {
+        for dependency in ["zeex-ui", "zeex-server", "zeex-core"] {
+            assert!(check_layer("zeex-android", dependency, "normal").is_ok());
+        }
+        assert!(check_layer("zeex-android", "zeex-client", "normal").is_err());
+        assert!(check_layer("zeex-android", "zeex-client", "dev").is_ok());
+        assert!(check_layer("zeex-android", "zeex-cli", "normal").is_err());
     }
 
     #[test]
@@ -263,7 +278,7 @@ mod tests {
             assert!(check_layer(package, "zeex-server", "dev").is_ok());
             assert!(check_layer(package, "zeex-protocol", "normal").is_ok());
         }
-        for package in ["zeex-client", "zeex-cli", "zeex-server", "zeex-uniffi"] {
+        for package in ["zeex-client", "zeex-cli", "zeex-server", "zeex-android"] {
             assert!(check_layer("zeex-protocol", package, "normal").is_err());
         }
         assert!(check_layer("zeex-server", "zeex-client", "normal").is_err());

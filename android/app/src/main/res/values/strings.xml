@@ -1,4 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">ZeEx</string>
+    <string name="access">PC access</string>
+    <string name="stop">Stop access</string>
+    <string name="connecting">Connecting…</string>
+    <string name="no_network">Connect to a local Wi-Fi or Ethernet network to use PC access.</string>
+    <string name="access_failed">PC access stopped. Check permissions and the local network.</string>
+    <string name="pair">Pair PC</string>
+    <string name="pairing_code">One-time code</string>
+    <string name="allow">Allow file access</string>
+    <string name="storage_info">Allow ZeEx to manage files to browse internal storage.</string>
+    <string name="notifications_info">Enable notifications to see connected PCs and stop access from the notification.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="root">Internal storage</string>
+    <string name="parent">Up</string>
+    <string name="empty">Empty folder</string>
+    <string name="failed">Cannot open this folder. Check file access and try again.</string>
+    <string name="retry">Try again</string>
+    <string name="previous">Previous</string>
+    <string name="next">Next</string>
+    <string name="range">%1$d–%2$d of %3$d</string>
+    <string name="code_failed">Cannot issue a code. Try again later.</string>
+    <string name="folder_label">Folder, %1$s</string>
+    <string name="file_label">File, %1$s</string>
 </resources>

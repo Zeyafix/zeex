@@ -1,4 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.ZeEx" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.ZeEx" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/action</item>
+        <item name="android:windowBackground">@color/surface</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <color name="ink">#393941</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="action">#535F32</color>
+    <color name="folder">#365B7E</color>
+    <color name="muted">#62626B</color>
+    <dimen name="gutter">16dp</dimen>
+    <dimen name="gap">8dp</dimen>
+    <dimen name="target">48dp</dimen>
+    <style name="Label" parent="@android:style/Widget.TextView">
+        <item name="android:textColor">@color/ink</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:gravity">center_vertical</item>
+    </style>
+    <style name="Action" parent="@android:style/Widget.Material.Button.Borderless">
+        <item name="android:minHeight">@dimen/target</item>
+        <item name="android:minWidth">@dimen/target</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">@color/action</item>
+    </style>
 </resources>

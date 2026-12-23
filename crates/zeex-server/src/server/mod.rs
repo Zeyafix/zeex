@@ -768,6 +768,7 @@ impl PcAccessServer {
         let (transition, remaining_revoked) = {
             let mut coordinator = self.coordinator.write().await;
             let transition = coordinator.disable();
+            coordinator.auth_mut().cancel_pairing();
             let remaining_revoked = coordinator.auth_mut().revoke_all_sessions();
             (transition, remaining_revoked)
         };

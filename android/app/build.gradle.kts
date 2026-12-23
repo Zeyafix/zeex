@@ -19,12 +19,11 @@ import javax.inject.Inject
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ktlint)
     alias(libs.plugins.detekt)
 }
 
-abstract class BuildRustUniffiTask : DefaultTask() {
+abstract class BuildRustAndroidTask : DefaultTask() {
     data class RustAndroidTarget(
         val abi: String,
         val rustTriple: String,
@@ -235,8 +234,9 @@ abstract class BuildRustUniffiTask : DefaultTask() {
             val cargoArgs =
                 mutableListOf(
                     "build",
+                    "--locked",
                     "-p",
-                    "zeex-uniffi",
+                    "zeex-android",
                     "--lib",
                     "--target",
                     target.rustTriple,
@@ -256,7 +256,7 @@ abstract class BuildRustUniffiTask : DefaultTask() {
             }
 
             val builtLibrary =
-                File(repoRoot, "target/${target.rustTriple}/$profileDir/libzeex_uniffi.so")
+                File(repoRoot, "target/${target.rustTriple}/$profileDir/libzeex_android.so")
             if (!builtLibrary.isFile) {
                 throw GradleException(
                     "Expected Rust Android library missing at ${builtLibrary.absolutePath}.",
@@ -265,19 +265,19 @@ abstract class BuildRustUniffiTask : DefaultTask() {
 
             val abiOutputDir = File(outputRoot, target.abi)
             abiOutputDir.mkdirs()
-            builtLibrary.copyTo(File(abiOutputDir, "libzeex_uniffi.so"), overwrite = true)
+            builtLibrary.copyTo(File(abiOutputDir, "libzeex_android.so"), overwrite = true)
         }
     }
 }
 
 val configuredRustAbis: List<String> =
-    (providers.gradleProperty("zeexRustAbis").orNull ?: "arm64-v8a")
+    (providers.gradleProperty("zeexRustAbis").orNull ?: "arm64-v8a,armeabi-v7a")
         .split(",")
         .map(String::trim)
         .filter(String::isNotEmpty)
         .onEach { abi ->
-            if (!BuildRustUniffiTask.supportedTargets.containsKey(abi)) {
-                val allowed = BuildRustUniffiTask.supportedTargets.keys.joinToString(", ")
+            if (!BuildRustAndroidTask.supportedTargets.containsKey(abi)) {
+                val allowed = BuildRustAndroidTask.supportedTargets.keys.joinToString(", ")
                 throw GradleException(
                     "Unsupported ABI '$abi' in zeexRustAbis; supported ABIs: $allowed",
                 )
@@ -299,8 +299,19 @@ android {
         }
     }
 
+    val signingFile = providers.environmentVariable("ZEEX_KEYSTORE").orNull
+    if (signingFile != null) {
+        signingConfigs.create("distribution") {
+            storeFile = file(signingFile)
+            storePassword = providers.environmentVariable("ZEEX_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("ZEEX_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("ZEEX_KEY_PASSWORD").get()
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("distribution")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -313,10 +324,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-
-    buildFeatures {
-        compose = true
-    }
 }
 
 val rustWorkspaceRoot = rootProject.layout.projectDirectory.dir("..")
@@ -324,14 +331,10 @@ val rustNativeInputs =
     files(
         rustWorkspaceRoot.file("Cargo.toml"),
         rustWorkspaceRoot.file("Cargo.lock"),
-        fileTree(rustWorkspaceRoot.dir("crates/zeex-core")) {
-            include("Cargo.toml", "uniffi.toml", "src/**")
-        },
-        fileTree(rustWorkspaceRoot.dir("crates/zeex-server")) {
-            include("Cargo.toml", "src/**")
-        },
-        fileTree(rustWorkspaceRoot.dir("crates/zeex-uniffi")) {
-            include("Cargo.toml", "uniffi.toml", "src/**")
+        fileTree(rustWorkspaceRoot.dir("crates")) {
+            for (crate in listOf("zeex-core", "zeex-protocol", "zeex-ui", "zeex-server", "zeex-android")) {
+                include("$crate/Cargo.toml", "$crate/src/**")
+            }
         },
     )
 
@@ -342,7 +345,7 @@ androidComponents {
                 if (ch.isLowerCase()) ch.titlecase() else ch.toString()
             }
         val buildRustTask =
-            tasks.register<BuildRustUniffiTask>("buildRustUniffi$capitalizedVariant") {
+            tasks.register<BuildRustAndroidTask>("buildRustAndroid$capitalizedVariant") {
                 abis.set(configuredRustAbis)
                 apiLevel.set(33)
                 releaseBuild.set(variant.buildType == "release")
@@ -355,7 +358,7 @@ androidComponents {
             }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(
             buildRustTask,
-            BuildRustUniffiTask::outputJniLibsDir,
+            BuildRustAndroidTask::outputJniLibsDir,
         )
     }
 }
@@ -369,28 +372,10 @@ kotlin {
 
 ktlint {
     android.set(true)
-    filter {
-        exclude { element ->
-            element.file.invariantSeparatorsPath.contains("/com/zeex/core/uniffi/")
-        }
-    }
 }
 
 detekt {
     buildUponDefaultConfig.set(true)
     config.setFrom(rootProject.file("detekt.yml"))
     failOnSeverity.set(FailOnSeverity.Warning)
-}
-
-dependencies {
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.activity.compose)
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.compose.ui)
-    implementation(libs.androidx.compose.material3)
-    implementation(libs.jna) {
-        artifact {
-            type = "aar"
-        }
-    }
 }

@@ -24,7 +24,6 @@ use crate::trash::{
 pub const MAX_DIRECTORY_ROWS: u32 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryRange {
     pub offset: u32,
@@ -41,7 +40,6 @@ impl DirectoryRange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryPage {
     pub offset: u32,
@@ -59,7 +57,6 @@ pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ContractVersion {
     pub major: u32,
@@ -82,9 +79,6 @@ impl fmt::Display for ContractVersion {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct SessionId(String);
-
-#[cfg(feature = "uniffi")]
-uniffi::custom_newtype!(SessionId, String);
 
 impl SessionId {
     pub fn new(value: impl Into<String>) -> Result<Self, ZeexError> {
@@ -118,9 +112,6 @@ impl fmt::Display for SessionId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct TabId(String);
 
-#[cfg(feature = "uniffi")]
-uniffi::custom_newtype!(TabId, String);
-
 impl TabId {
     pub fn new(value: impl Into<String>) -> Result<Self, ZeexError> {
         let candidate = value.into();
@@ -151,7 +142,6 @@ impl fmt::Display for TabId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum StorageEntryKind {
     File,
@@ -160,7 +150,6 @@ pub enum StorageEntryKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
     Overwrite,
@@ -169,7 +158,6 @@ pub enum ConflictPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictResolution {
     pub policy: ConflictPolicy,
@@ -177,7 +165,6 @@ pub struct ConflictResolution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum TransportSecurityMode {
     Tls,
@@ -185,7 +172,6 @@ pub enum TransportSecurityMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PcAccessTransportSettings {
     pub security_mode: TransportSecurityMode,
@@ -237,7 +223,6 @@ impl PcAccessTransportSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ContextAction {
     Open,
@@ -255,7 +240,6 @@ pub enum ContextAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Error)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Error))]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ZeexError {
     #[error("invalid identifier for {field}: {reason}")]
@@ -350,7 +334,6 @@ pub enum ZeexError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionAction {
     GetSnapshot,
@@ -385,7 +368,6 @@ pub enum SessionAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
     GetContractVersion,
@@ -738,7 +720,6 @@ impl CoreCommand {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PcPairingCodeSnapshot {
     pub code: String,
@@ -758,7 +739,6 @@ impl fmt::Debug for PcPairingCodeSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct PcSessionInfo {
     pub session_id: SessionId,
@@ -770,7 +750,6 @@ pub struct PcSessionInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
     #[serde(rename_all = "camelCase")]

@@ -8,7 +8,6 @@ use crate::contracts::ZeexError;
 use crate::text::revision::TextRevision;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConflictActualState {
     Deleted,

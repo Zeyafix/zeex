@@ -8,12 +8,13 @@ use crate::{Result, git, revision};
 
 pub(crate) const MARKER: &str = "<!-- zeex-pr-impact -->";
 const MAX_COMMENT_BYTES: usize = 60_000;
-const QUALITY_METRICS: [(&str, &str); 5] = [
+const QUALITY_METRICS: [(&str, &str); 6] = [
     ("rust_files", "Rust files"),
     ("rust_lines_including_tests", "Rust lines (incl. tests)"),
     ("test_functions", "Test functions"),
     ("ignored_tests", "Ignored tests"),
     ("unsafe_blocks", "Unsafe blocks"),
+    ("unsafe_exports", "Unsafe exports"),
 ];
 
 #[derive(Default)]
@@ -424,7 +425,8 @@ fn write_quality_row(
     previous: Option<i64>,
     current: Option<i64>,
 ) -> Result {
-    let warn = matches!(key, "ignored_tests" | "unsafe_blocks") && current.is_some_and(|v| v > 0);
+    let warn = matches!(key, "ignored_tests" | "unsafe_blocks" | "unsafe_exports")
+        && current.is_some_and(|v| v > 0);
     let suffix = if warn { " (!)" } else { "" };
     match (previous, current) {
         (Some(prev), Some(curr)) => writeln!(

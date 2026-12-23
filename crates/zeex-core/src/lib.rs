@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "uniffi")]
-uniffi::setup_scaffolding!();
-
 pub mod contract_export;
 pub mod contracts;
 pub mod fs;
