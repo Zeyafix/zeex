@@ -1,4 +1,4 @@
-use super::connection::{Connection, Input, Pairing, Update};
+use super::connection::{Connection, FolderUpdate, Input, Pairing, Update};
 use std::{
     fs,
     net::{Ipv4Addr, TcpListener},
@@ -79,12 +79,16 @@ fn next(client: &Connection) -> Result<Update> {
     Ok(client.updates.recv_timeout(Duration::from_secs(10))?)
 }
 
-fn folder(client: &Connection) -> Result<FolderWindow> {
+fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     match next(client)? {
-        Update::Folder(data) => Ok(data.window),
+        Update::Folder(data) => Ok(data),
         Update::Rejected => Err("action rejected".into()),
         Update::Ended(message) => Err(message.into()),
     }
+}
+
+fn folder(client: &Connection) -> Result<FolderWindow> {
+    Ok(folder_update(client)?.window)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -115,7 +119,10 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
     assert_eq!(tail.offset, 264);
     assert_eq!(tail.rows.len(), 37);
     client.input.try_send(Input::Action(documents.toggle()))?;
-    let selected = folder(&client)?;
+    let selected_update = folder_update(&client)?;
+    assert!(!selected_update.revision_changed);
+    assert!(selected_update.scroll_to.is_none());
+    let selected = selected_update.window;
     assert_eq!(selected.revision, tail.revision);
     assert_eq!(selected.offset, tail.offset);
     assert_eq!(selected.selected, 1);
@@ -139,7 +146,10 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
             path: "after-shrink.txt".into(),
         })
         .await?;
-    let shrunk = folder(&client)?;
+    let shrunk_update = folder_update(&client)?;
+    assert!(shrunk_update.revision_changed);
+    assert!(shrunk_update.scroll_to.is_none());
+    let shrunk = shrunk_update.window;
     assert_eq!(shrunk.total, 22);
     assert_eq!(shrunk.offset, 0);
 
