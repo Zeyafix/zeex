@@ -1,5 +1,5 @@
 use serde::Serialize;
-use zeex_core::{SessionAction, StorageEntryKind};
+use zeex_core::{SessionAction, SessionContextActions, StorageEntryKind};
 
 use crate::{FolderPage, FolderView};
 
@@ -149,23 +149,46 @@ impl Row {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct FolderWindow {
     pub path: String,
     pub selected: usize,
+    pub actions: SessionContextActions,
     pub revision: String,
     pub offset: u32,
     pub total: u32,
     pub rows: Vec<Row>,
 }
 
+impl FolderWindow {
+    #[must_use]
+    pub const fn back() -> SessionAction {
+        SessionAction::Back
+    }
+
+    #[must_use]
+    pub const fn select_all() -> SessionAction {
+        SessionAction::SelectAll
+    }
+
+    #[must_use]
+    pub const fn clear_selection() -> SessionAction {
+        SessionAction::ClearSelection
+    }
+
+    #[must_use]
+    pub fn select_many(paths: Vec<String>) -> SessionAction {
+        SessionAction::SelectMany { paths }
+    }
+}
+
 impl FolderPage<'_> {
     #[must_use]
     pub fn present(self) -> FolderWindow {
-        let tab = self.view.active_tab();
         FolderWindow {
-            path: tab.current_path.clone(),
-            selected: tab.selection.len(),
+            path: self.view.current_path().to_owned(),
+            selected: self.view.selection().len(),
+            actions: self.view.available_actions().clone(),
             revision: self.data.revision.clone(),
             offset: self.data.offset,
             total: self.total(),

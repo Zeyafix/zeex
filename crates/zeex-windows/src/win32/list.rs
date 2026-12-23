@@ -8,7 +8,7 @@ use super::{
     LVM_SETUNICODEFORMAT, LVN_GETDISPINFOW, LVN_KEYDOWN, LVNI_FOCUSED, LVS_EX_DOUBLEBUFFER,
     LVS_EX_FULLROWSELECT, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
     NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLVDISPINFOW, NMLVKEYDOWN, ROW_STYLE,
-    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SessionAction, SetFocus,
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetFocus,
     SystemParametersInfoW, VIRTUAL_KEY, VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SPACE,
     bounds, invalidate, send, text,
 };
@@ -285,8 +285,8 @@ impl App {
             .as_ref()
             .and_then(|f| item_at(f, u32::try_from(index).ok()?));
         match VIRTUAL_KEY(key) {
-            VK_BACK => self.submit(SessionAction::Back),
-            VK_ESCAPE => self.submit(SessionAction::ClearSelection),
+            VK_BACK => self.submit(FolderWindow::back()),
+            VK_ESCAPE => self.submit(FolderWindow::clear_selection()),
             VK_SPACE => {
                 if let Some(row) = row {
                     self.submit(row.toggle());
@@ -298,7 +298,7 @@ impl App {
                 }
             }
             VK_A if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.submit(SessionAction::SelectAll);
+                self.submit(FolderWindow::select_all());
             }
             _ => {}
         }
