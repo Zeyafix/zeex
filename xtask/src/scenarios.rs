@@ -345,9 +345,97 @@ pub(crate) fn bench() -> Result {
     Ok(())
 }
 
-pub(crate) fn bench_listing(count: usize, rows: Option<u32>, samples: u32) -> Result {
+#[derive(Eq, PartialEq)]
+struct OrderedEntry {
+    name: String,
+    is_dir: bool,
+}
+
+impl Ord for OrderedEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .is_dir
+            .cmp(&self.is_dir)
+            .then_with(|| {
+                self.name
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .cmp(other.name.chars().flat_map(char::to_lowercase))
+            })
+            .then_with(|| self.name.cmp(&other.name))
+    }
+}
+
+impl PartialOrd for OrderedEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn mixed_directory(
+    scratch: &Scratch,
+    count: usize,
+    keep_expected: usize,
+) -> Result<(StorageRoot, Vec<(String, bool)>)> {
+    let root = StorageRoot::new(&scratch.0)?;
+    root.create_directory("files")?;
+    let prefixes = [
+        "alpha",
+        "Report_Mix",
+        "Фото",
+        "Документ",
+        "東京_file",
+        "Äpfel",
+        "äpfel",
+        "straße",
+    ];
+    let mut heap = std::collections::BinaryHeap::with_capacity(keep_expected.saturating_add(1));
+    for i in 0..count {
+        let prefix = prefixes
+            .get(i % prefixes.len())
+            .copied()
+            .ok_or("missing prefix")?;
+        let is_dir = i % 20 == 0;
+        let name = if is_dir {
+            format!("{prefix}_{i:05}_dir")
+        } else {
+            format!("{prefix}_{i:05}.txt")
+        };
+        let target = scratch.0.join("files").join(&name);
+        if is_dir {
+            fs::create_dir(target)?;
+        } else {
+            fs::write(target, b"zeex")?;
+        }
+        if keep_expected > 0 {
+            let item = OrderedEntry { name, is_dir };
+            if heap.len() < keep_expected {
+                heap.push(item);
+            } else if let Some(worst) = heap.peek()
+                && item < *worst
+            {
+                let _ = heap.pop();
+                heap.push(item);
+            }
+        }
+    }
+    let expected = heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|entry| (entry.name, entry.is_dir))
+        .collect();
+    Ok((root, expected))
+}
+
+pub(crate) fn bench_listing(count: usize, rows: Option<u32>, samples: u32, mixed: bool) -> Result {
     let scratch = Scratch::create()?;
-    let root = directory(&scratch, count)?;
+    let keep_expected = rows.map_or(count, |n| n as usize).min(count);
+    let (root, expected_order) = if mixed {
+        let (root, expected) = mixed_directory(&scratch, count, keep_expected)?;
+        (root, Some(expected))
+    } else {
+        (directory(&scratch, count)?, None)
+    };
     let (head, dirty) = if cfg!(target_os = "android") {
         (None, None)
     } else {
@@ -358,15 +446,17 @@ pub(crate) fn bench_listing(count: usize, rows: Option<u32>, samples: u32) -> Re
     };
     fs::create_dir_all("temp/reports")?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let kind = if mixed { "mixed" } else { "ascii" };
     for sample in 1..=samples {
-        let mut report = measure_listing(root.clone(), count, rows)?;
+        let mut report = measure_listing(root.clone(), count, rows, expected_order.as_deref())?;
         let fields = report
             .as_object_mut()
             .ok_or("missing listing measurements")?;
         fields.insert("head".into(), json!(head));
         fields.insert("dirty".into(), json!(dirty));
         fields.insert("sample".into(), json!(sample));
-        let path = format!("temp/reports/listing-{count}-{timestamp}-{sample}.json");
+        fields.insert("dataset".into(), json!(kind));
+        let path = format!("temp/reports/listing-{kind}-{count}-{timestamp}-{sample}.json");
         let content = serde_json::to_string_pretty(&report)?;
         fs::write(&path, &content)?;
         println!("{path}\n{content}");
@@ -378,6 +468,7 @@ fn measure_listing(
     root: StorageRoot,
     count: usize,
     rows: Option<u32>,
+    expected_order: Option<&[(String, bool)]>,
 ) -> Result<serde_json::Value> {
     use zeex_protocol::ApiEnvelope;
     let mut runtime = CoreRuntime::from_storage_root(root);
@@ -423,8 +514,23 @@ fn measure_listing(
     };
     let requested = rows.map_or(count, |n| n as usize);
     let expected = requested.min(count);
-    if entries.len() != expected
-        || entries.first().is_none_or(|e| e.name != "00000.txt")
+    if entries.len() != expected {
+        return Err("invalid listing length".into());
+    }
+    if let Some(order) = expected_order {
+        for (actual, (expected_name, expected_dir)) in
+            entries.iter().zip(order.iter().take(expected))
+        {
+            let actual_dir = actual.kind == zeex_core::StorageEntryKind::Directory;
+            if actual.name != *expected_name || actual_dir != *expected_dir {
+                return Err(format!(
+                    "unexpected mixed entry: got ({}, {actual_dir}), expected ({expected_name}, {expected_dir})",
+                    actual.name
+                )
+                .into());
+            }
+        }
+    } else if entries.first().is_none_or(|e| e.name != "00000.txt")
         || entries
             .last()
             .is_none_or(|e| e.name != format!("{:05}.txt", expected - 1))
