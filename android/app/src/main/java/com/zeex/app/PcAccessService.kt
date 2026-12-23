@@ -98,9 +98,12 @@ class PcAccessService : Service() {
                 Toast.makeText(this, R.string.access_failed, Toast.LENGTH_LONG).show()
                 stopAccess()
             } else {
-                if (phone.access != access) {
+                val previous = phone.access
+                if (previous != access) {
                     phone.publish(access)
-                    manager.notify(NOTICE, notification(access))
+                    if (previous?.summary != access.summary) {
+                        manager.notify(NOTICE, notification(access))
+                    }
                 }
                 main.postDelayed({ update(request("status"), current) }, STATUS_INTERVAL)
             }

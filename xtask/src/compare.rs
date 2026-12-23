@@ -8,12 +8,13 @@ use crate::{Result, git, revision};
 
 pub(crate) const MARKER: &str = "<!-- zeex-pr-impact -->";
 const MAX_COMMENT_BYTES: usize = 60_000;
-const QUALITY_METRICS: [(&str, &str); 6] = [
+const QUALITY_METRICS: [(&str, &str); 7] = [
     ("rust_files", "Rust files"),
     ("rust_lines_including_tests", "Rust lines (incl. tests)"),
     ("test_functions", "Test functions"),
     ("ignored_tests", "Ignored tests"),
     ("unsafe_blocks", "Unsafe blocks"),
+    ("unsafe_declarations", "Unsafe declarations"),
     ("unsafe_exports", "Unsafe exports"),
 ];
 
@@ -61,10 +62,22 @@ struct DependenciesSnapshot {
     platforms: PlatformDependencies,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 struct PlatformDependencies {
     #[serde(default)]
     android_library_catalog: BTreeSet<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    web_dependencies: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    web_dev_dependencies: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -425,8 +438,10 @@ fn write_quality_row(
     previous: Option<i64>,
     current: Option<i64>,
 ) -> Result {
-    let warn = matches!(key, "ignored_tests" | "unsafe_blocks" | "unsafe_exports")
-        && current.is_some_and(|v| v > 0);
+    let warn = matches!(
+        key,
+        "ignored_tests" | "unsafe_blocks" | "unsafe_declarations" | "unsafe_exports"
+    ) && current.is_some_and(|v| v > 0);
     let suffix = if warn { " (!)" } else { "" };
     match (previous, current) {
         (Some(prev), Some(curr)) => writeln!(
@@ -564,6 +579,30 @@ fn render_dependencies_markdown(
             &prev.platforms.android_library_catalog,
             &curr.platforms.android_library_catalog,
         )?;
+    }
+
+    let prev_web: BTreeSet<String> = prev.platforms.web_dependencies.keys().cloned().collect();
+    let curr_web: BTreeSet<String> = curr.platforms.web_dependencies.keys().cloned().collect();
+    if prev_web != curr_web {
+        any_line = true;
+        write_set_diff(out, "Web dependencies", &prev_web, &curr_web)?;
+    }
+
+    let prev_web_dev: BTreeSet<String> = prev
+        .platforms
+        .web_dev_dependencies
+        .keys()
+        .cloned()
+        .collect();
+    let curr_web_dev: BTreeSet<String> = curr
+        .platforms
+        .web_dev_dependencies
+        .keys()
+        .cloned()
+        .collect();
+    if prev_web_dev != curr_web_dev {
+        any_line = true;
+        write_set_diff(out, "Web dev dependencies", &prev_web_dev, &curr_web_dev)?;
     }
 
     if !any_line {
@@ -745,6 +784,7 @@ mod tests {
                 )]),
                 platforms: PlatformDependencies {
                     android_library_catalog: BTreeSet::from(["androidx.core:core-ktx".to_owned()]),
+                    ..PlatformDependencies::default()
                 },
             }),
             perf_counters: BTreeMap::from([(
@@ -765,6 +805,7 @@ mod tests {
                         "androidx.core:core-ktx".to_owned(),
                         "androidx.compose.ui:ui".to_owned(),
                     ]),
+                    ..PlatformDependencies::default()
                 },
             }),
             perf_counters: BTreeMap::from([(
@@ -805,6 +846,71 @@ mod tests {
         assert!(rendered.len() <= MAX_COMMENT_BYTES);
         assert!(rendered.contains("diff truncated to fit GitHub comment size limits"));
         assert!(rendered.ends_with("````\n</details>\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_compares_legacy_pre_migration_workspace_snapshot() -> Result {
+        let legacy_deps: DependenciesSnapshot = serde_yaml_ng::from_str(concat!(
+            "cargo_direct:\n",
+            "  zeex-core:\n",
+            "  - normal/ts-rs\n",
+            "  - normal/uniffi\n",
+            "  zeex-uniffi:\n",
+            "  - normal/uniffi\n",
+            "platforms:\n",
+            "  android_library_catalog:\n",
+            "  - net.java.dev.jna:jna\n",
+            "  web_dependencies: null\n",
+            "  web_dev_dependencies:\n",
+            "    esbuild: 0.28.2\n",
+            "    typescript: 6.0.3\n",
+        ))?;
+        let native_deps: DependenciesSnapshot = serde_yaml_ng::from_str(concat!(
+            "cargo_direct:\n",
+            "  zeex-android:\n",
+            "  - normal/jni\n",
+            "  zeex-core:\n",
+            "  - normal/serde\n",
+            "platforms:\n",
+            "  android_library_catalog: []\n",
+        ))?;
+        let before = SnapshotState {
+            quality: sample_quality(1000, 20, 0),
+            dependencies: Some(legacy_deps),
+            ..SnapshotState::default()
+        };
+        let mut after_quality = sample_quality(1100, 25, 0);
+        after_quality.insert(
+            "zeex-android".to_owned(),
+            BTreeMap::from([
+                ("rust_files".to_owned(), 4),
+                ("rust_lines_including_tests".to_owned(), 600),
+                ("test_functions".to_owned(), 5),
+                ("ignored_tests".to_owned(), 0),
+                ("unsafe_blocks".to_owned(), 0),
+                ("unsafe_declarations".to_owned(), 0),
+                ("unsafe_exports".to_owned(), 1),
+            ]),
+        );
+        let after = SnapshotState {
+            quality: after_quality,
+            dependencies: Some(native_deps),
+            ..SnapshotState::default()
+        };
+        let rendered = render_markdown(
+            "d3d857c000",
+            "9acd0a5000",
+            &before,
+            &after,
+            &[],
+            "diff --git a/impact/dependencies.yaml b/impact/dependencies.yaml\n",
+        )?;
+        assert!(rendered.contains("Added workspace crates: `zeex-android`"));
+        assert!(rendered.contains("Removed crate `zeex-uniffi`."));
+        assert!(rendered.contains("Android catalog removed (1): `net.java.dev.jna:jna`"));
+        assert!(rendered.contains("Web dev dependencies removed (2): `esbuild`, `typescript`"));
+        assert!(rendered.contains("| Unsafe exports | - | 1 (!) | - |"));
         Ok(())
     }
 }

@@ -20,6 +20,7 @@ class MainActivity : Activity() {
     private val service by lazy { Intent(this, PcAccessService::class.java) }
     private val access by lazy { findViewById<Button>(R.id.access) }
     private var pairing: AlertDialog? = null
+    private var pairingEndpoint: Pair<String, String?>? = null
     private var visible = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,9 +50,15 @@ class MainActivity : Activity() {
     override fun onPause() {
         visible = false
         phone.observer = null
-        pairing?.dismiss()
+        dismissPairing()
         browser.stop()
         super.onPause()
+    }
+
+    private fun dismissPairing() {
+        pairing?.dismiss()
+        pairing = null
+        pairingEndpoint = null
     }
 
     private fun renderAccess(value: Access?) {
@@ -61,7 +68,11 @@ class MainActivity : Activity() {
         findViewById<View>(R.id.connection).show(allowed && value != null)
         findViewById<TextView>(R.id.address).text = value?.summary
         browser.observe(allowed && value != null)
-        pairing?.dismiss()
+        val activePairing = allowed && value?.pairingCodeActive == true
+        val sameEndpoint = value != null && pairingEndpoint == (value.url to value.fingerprint)
+        if (!activePairing || !sameEndpoint) {
+            dismissPairing()
+        }
     }
 
     private fun toggleAccess() {
@@ -96,9 +107,12 @@ class MainActivity : Activity() {
         val current = phone.access ?: return
         phone.submit(command("issue_pc_pairing_code")) { result ->
             val issued = result?.optJSONObject("pairingCode")
-            if (visible && current == phone.access) {
+            val active = phone.access
+            val sameEndpoint =
+                active != null && active.url == current.url && active.fingerprint == current.fingerprint
+            if (visible && sameEndpoint) {
                 if (issued != null) {
-                    showCode(current, issued.getString("code"), issued.getLong("expiresAtUnixSecs"))
+                    showCode(active, issued.getString("code"), issued.getLong("expiresAtUnixSecs"))
                 } else {
                     Toast.makeText(this, R.string.code_failed, Toast.LENGTH_LONG).show()
                 }
@@ -111,6 +125,9 @@ class MainActivity : Activity() {
         code: String,
         expiresAt: Long,
     ) {
+        dismissPairing()
+        pairingEndpoint = current.url to current.fingerprint
+        phone.publish(current.copy(pairingCodeActive = true))
         val details = listOfNotNull(current.url, current.fingerprint).joinToString("\n\n")
         pairing =
             AlertDialog

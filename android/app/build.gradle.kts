@@ -299,7 +299,7 @@ android {
         }
     }
 
-    val signingFile = providers.environmentVariable("ZEEX_KEYSTORE").orNull
+    val signingFile = providers.environmentVariable("ZEEX_KEYSTORE").orNull?.takeIf(String::isNotBlank)
     if (signingFile != null) {
         signingConfigs.create("distribution") {
             storeFile = file(signingFile)

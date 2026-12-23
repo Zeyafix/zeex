@@ -158,6 +158,26 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
         ],
         repo_root,
         &[],
+    )?;
+    run_command(
+        "Rust armv7-linux-androideabi check",
+        cargo,
+        &[
+            "check",
+            "--target",
+            "armv7-linux-androideabi",
+            "-p",
+            "zeex-core",
+            "-p",
+            "zeex-ui",
+            "-p",
+            "zeex-server",
+            "-p",
+            "zeex-android",
+            "--lib",
+        ],
+        repo_root,
+        &[],
     )
 }
 
