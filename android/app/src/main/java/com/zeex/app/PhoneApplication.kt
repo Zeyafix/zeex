@@ -1,0 +1,107 @@
+package com.zeex.app
+
+import android.app.Application
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+internal object NativeBridge {
+    private const val VERSION = 1
+
+    init {
+        System.loadLibrary("zeex_android")
+    }
+
+    private external fun exchange(
+        version: Int,
+        bytes: ByteArray,
+    ): ByteArray?
+
+    fun call(request: JSONObject): JSONObject {
+        val response = checkNotNull(exchange(VERSION, request.toString().encodeToByteArray()))
+        return JSONObject(response.decodeToString())
+    }
+
+    fun open(state: String) {
+        val storage = Environment.getExternalStorageDirectory().absolutePath
+        val response = call(request("open").put("state", state).put("storage", storage))
+        check(response.optInt("version") == VERSION)
+    }
+}
+
+internal fun request(operation: String): JSONObject = JSONObject().put("op", operation)
+
+internal fun command(
+    type: String,
+    configure: JSONObject.() -> Unit = {},
+): JSONObject {
+    val body = JSONObject().put("sessionId", "android-main").put("type", type)
+    return request("command").put("command", body.apply(configure))
+}
+
+class PhoneApplication : Application() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    private var opened = false
+
+    internal var access: Access? = null
+        private set
+
+    internal var observer: ((Access?) -> Unit)? = null
+
+    internal fun publish(value: Access?) {
+        if (access != value) {
+            access = value
+            observer?.invoke(value)
+        }
+    }
+
+    internal fun submit(
+        input: JSONObject,
+        complete: (JSONObject?) -> Unit = {},
+    ) {
+        worker.execute {
+            val result = runCatching { execute(input) }
+            main.post { complete(result.getOrNull()) }
+        }
+    }
+
+    private fun execute(input: JSONObject): JSONObject? {
+        val operation = input.getString("op")
+        if (operation == "close" || !Environment.isExternalStorageManager()) {
+            if (opened) NativeBridge.call(request("close"))
+            opened = false
+            return null
+        }
+        if (!opened && operation != "disable") {
+            NativeBridge.open(noBackupFilesDir.absolutePath)
+            opened = true
+        }
+        return if (opened) NativeBridge.call(input).takeUnless { it.has("error") } else null
+    }
+}
+
+internal data class Access(
+    val url: String,
+    val sessions: Int,
+    val fingerprint: String?,
+) {
+    val label: String
+        get() = if (fingerprint == null) "Trusted HTTP" else "TLS"
+
+    val summary: String
+        get() = "$label · $sessions connected\n$url"
+
+    companion object {
+        fun from(value: JSONObject?): Access? =
+            value?.takeUnless { it.isNull("url") }?.let {
+                Access(
+                    it.getString("url"),
+                    it.getInt("sessions"),
+                    it.opt("fingerprint") as? String,
+                )
+            }
+    }
+}

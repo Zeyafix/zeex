@@ -301,6 +301,11 @@ impl PcAuthManager {
         self.pairing_codes.clear_code()
     }
 
+    pub(crate) fn cancel_pairing(&mut self) {
+        self.clear_pairing_code();
+        self.qr_challenges = QrChallengeStore::default();
+    }
+
     #[must_use]
     pub fn has_active_pairing_code(&self, now_unix_secs: u64) -> bool {
         self.pairing_codes.has_active_code(now_unix_secs)

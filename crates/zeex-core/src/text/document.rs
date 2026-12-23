@@ -50,7 +50,6 @@ pub struct TextDocument {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct ReadOnlyTextDocument {
     pub relative_path: String,
@@ -71,7 +70,6 @@ pub enum TextOpenOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TextWindow {
     pub relative_path: String,
@@ -86,7 +84,6 @@ pub struct TextWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum OpenedTextDocument {
     #[serde(rename_all = "camelCase")]
@@ -102,7 +99,6 @@ pub enum OpenedTextDocument {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum TextDocumentSaveMode {
     StrictRevision,
@@ -130,7 +126,6 @@ pub struct TextSaveRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct TextSaveReport {
     pub relative_path: String,

@@ -17,7 +17,6 @@ use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments, valid
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct CopyReport {
     pub source_relative_path: String,
@@ -28,7 +27,6 @@ pub struct CopyReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[serde(rename_all = "camelCase")]
 pub struct MoveReport {
     pub source_relative_path: String,

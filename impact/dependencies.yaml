@@ -10,6 +10,15 @@ cargo_direct:
   - normal/zeex-core
   - normal/zeex-lint
   - normal/zeex-protocol
+  zeex-android:
+  - dev/zeex-client
+  - normal/jni
+  - normal/serde
+  - normal/serde_json
+  - normal/tokio
+  - normal/zeex-core
+  - normal/zeex-server
+  - normal/zeex-ui
   zeex-cli:
   - dev/futures-util
   - dev/http
@@ -57,7 +66,6 @@ cargo_direct:
   - normal/serde
   - normal/serde_json
   - normal/thiserror
-  - normal/uniffi
   zeex-lint:
   - normal/clap
   - normal/serde
@@ -96,24 +104,5 @@ cargo_direct:
   - normal/zeex-protocol
   zeex-ui:
   - normal/zeex-core
-  zeex-uniffi:
-  - dev/jpeg-encoder
-  - dev/png
-  - dev/rustls
-  - dev/rustls-pki-types
-  - dev/serde
-  - dev/serde_json
-  - normal/camino
-  - normal/thiserror
-  - normal/tokio
-  - normal/uniffi
-  - normal/zeex-core
-  - normal/zeex-server
 platforms:
-  android_library_catalog:
-  - androidx.activity:activity-compose
-  - androidx.compose.material3:material3
-  - androidx.compose.ui:ui
-  - androidx.compose:compose-bom
-  - androidx.core:core-ktx
-  - net.java.dev.jna:jna
+  android_library_catalog: []

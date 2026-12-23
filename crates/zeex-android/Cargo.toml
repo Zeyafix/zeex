@@ -1,0 +1,36 @@
+[package]
+name = "zeex-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21.1"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeex-core.workspace = true
+zeex-server.workspace = true
+zeex-ui = { path = "../zeex-ui" }
+
+[dev-dependencies]
+zeex-client.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
