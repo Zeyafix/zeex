@@ -16,8 +16,16 @@ internal fun View.show(visible: Boolean) {
     visibility = if (visible) View.VISIBLE else View.GONE
 }
 
+internal data class FolderPosition(
+    val path: String,
+    val revision: String,
+    val first: Int,
+    val top: Int,
+)
+
 internal class FolderBrowser(
     private val activity: Activity,
+    private var restore: FolderPosition?,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
     private val path = activity.findViewById<TextView>(R.id.path)
@@ -44,6 +52,18 @@ internal class FolderBrowser(
             manager.setApplicationNightMode(if (dark) UiModeManager.MODE_NIGHT_NO else UiModeManager.MODE_NIGHT_YES)
         }
     }
+
+    val position: FolderPosition?
+        get() {
+            val first = files.getChildAt(0)
+            val path = folder
+            val version = revision
+            return if (first != null && path != null && version != null) {
+                FolderPosition(path, version, files.firstVisiblePosition, first.top)
+            } else {
+                restore
+            }
+        }
 
     fun back(): Boolean {
         if (canBack) navigate(JSONObject().put("type", "back"))
@@ -100,7 +120,7 @@ internal class FolderBrowser(
                         entries = Entries(style, ::navigate)
                         files.adapter = entries
                         theme.show(true)
-                        fetch(0, null)
+                        fetch(restore?.first ?: 0, restore?.revision)
                     }
                 }
             }
@@ -144,7 +164,13 @@ internal class FolderBrowser(
             }
         path.text = current.ifEmpty { activity.getString(R.string.root) }
         entries?.update(window)
-        if (folder != current) files.setSelection(0)
+        val saved = restore
+        restore = null
+        if (saved != null && saved.path == current && saved.revision == revision) {
+            files.setSelectionFromTop(saved.first, saved.top)
+        } else if (folder != current) {
+            files.setSelection(0)
+        }
         folder = current
         activity.findViewById<View>(R.id.message).show(window.getInt("total") == 0)
         activity.findViewById<TextView>(R.id.info).setText(R.string.empty)
