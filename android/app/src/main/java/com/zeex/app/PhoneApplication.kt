@@ -8,7 +8,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 internal object NativeBridge {
-    private const val VERSION = 2
+    private const val VERSION = 3
 
     init {
         System.loadLibrary("zeex_android")

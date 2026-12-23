@@ -13,7 +13,7 @@ use zeex_ui::{FocusKey, RowFocusPart};
 
 use crate::phone::{FolderQuery, Phone, internal};
 
-const VERSION: i32 = 2;
+const VERSION: i32 = 3;
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
 struct Process {
@@ -37,6 +37,10 @@ enum Request {
     Close,
     Command {
         command: Box<CoreCommand>,
+    },
+    Navigate {
+        action: zeex_ui::NavigationAction,
+        first: u32,
     },
     Style,
     Folder {
@@ -129,6 +133,7 @@ impl Process {
                     .await
             }
             Request::Focus { key, path, part } => Ok(phone.focus(key, path.as_deref(), part)),
+            Request::Navigate { action, first } => phone.navigate(action, first).await,
             Request::Style => Ok(json!(zeex_ui::ROW_STYLE)),
             Request::Changed => Ok(json!({"changed": phone.changed().await?})),
             Request::Network { key, ips } => {
@@ -186,6 +191,37 @@ mod tests {
         assert!(dispatch(VERSION + 1, br#"{"op":"close"}"#).is_err());
         assert!(dispatch(VERSION, br#"{"op":"network","key":"wifi","ips":["bad"]}"#).is_err());
         assert!(serde_json::from_slice::<Request>(br#"{"op":"unexpected"}"#).is_err());
+    }
+
+    fn verify_tab_navigation(page: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        let navigate = |action: Value| -> Result<Value, Box<dyn std::error::Error>> {
+            let request = json!({"op":"navigate","action":action,"first":0});
+            dispatch(VERSION, &serde_json::to_vec(&request)?)?;
+            Ok(dispatch(VERSION, page)?)
+        };
+        let root = navigate(json!({"type":"new"}))?;
+        assert_eq!(root.get("path"), Some(&json!("")));
+        let tabs = root
+            .pointer("/navigation/tabs")
+            .and_then(Value::as_array)
+            .ok_or("missing tabs")?;
+        assert_eq!(tabs.len(), 2);
+        let id = tabs
+            .first()
+            .and_then(|tab| tab.get("id"))
+            .ok_or("missing tab id")?;
+        let nested = navigate(json!({"type":"switch","id":id}))?;
+        assert_eq!(
+            nested.pointer("/navigation/breadcrumbs"),
+            Some(&json!(["Internal storage", "новая"]))
+        );
+        let closed = navigate(json!({"type":"close","id":id}))?;
+        assert_eq!(closed.pointer("/navigation/canRestore"), Some(&json!(true)));
+        let restored = navigate(json!({"type":"restore"}))?;
+        assert_eq!(restored.get("path"), Some(&json!("новая")));
+        let parent = navigate(json!({"type":"breadcrumb","index":0}))?;
+        assert_eq!(parent.get("path"), Some(&json!("")));
+        Ok(())
     }
 
     #[test]
@@ -276,6 +312,7 @@ mod tests {
         assert_eq!(nested.get("path"), Some(&json!("новая")));
         assert_eq!(nested.get("total"), Some(&json!(0)));
         assert_eq!(nested.get("focus"), Some(&json!(null)));
+        verify_tab_navigation(page)?;
         let close = br#"{"op":"close"}"#;
         dispatch(VERSION, close)?;
         assert!(dispatch(VERSION, page).is_err());

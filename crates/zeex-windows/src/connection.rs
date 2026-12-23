@@ -2,7 +2,10 @@ use std::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
 use zeex_client::{Client, Endpoint, RemoteFailure};
 use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionSnapshot};
-use zeex_ui::{AcceptOutcome, FolderWindow, PendingRequest, RecoveryAction, VirtualFolder};
+use zeex_ui::{
+    AcceptOutcome, FolderWindow, Navigation, NavigationAction, PendingRequest, RecoveryAction,
+    VirtualFolder,
+};
 
 pub(super) struct Pairing {
     pub url: String,
@@ -13,16 +16,19 @@ pub(super) struct Pairing {
 pub(super) enum Input {
     Scroll(u32, u32),
     Action(SessionAction),
+    Navigate(NavigationAction, u32),
 }
 
 pub(super) struct FolderUpdate {
     pub window: FolderWindow,
+    pub navigation: Navigation,
+    pub first: u32,
     pub scroll_to: Option<u32>,
     pub revision_changed: bool,
 }
 
 pub(super) enum Update {
-    Folder(FolderUpdate),
+    Folder(Box<FolderUpdate>),
     Rejected,
     Ended(String),
 }
@@ -146,6 +152,8 @@ async fn drive_request(
     }
     let window = folder.window().cloned().ok_or("Missing folder window.")?;
     Ok(FolderUpdate {
+        navigation: Navigation::from_session(snapshot).ok_or("Missing navigation.")?,
+        first: folder.first_visible(),
         window,
         scroll_to: final_scroll,
         revision_changed: any_revision_change,
@@ -165,7 +173,7 @@ async fn browse(
         .sync_session(&snapshot, visible, false)
         .ok_or("No active tab.")?;
     let first_update = drive_request(client, &snapshot, &mut folder, initial).await?;
-    if output.send(Update::Folder(first_update)).is_err() {
+    if output.send(Update::Folder(Box::new(first_update))).is_err() {
         return Ok(());
     }
     loop {
@@ -181,6 +189,20 @@ async fn browse(
                     visible = count.max(1);
                     folder.scroll_to(&snapshot, start, visible)
                 }
+                Some(Input::Navigate(action, first)) => {
+                    folder.remember_position(first);
+                    let next = client.execute(&action.command(client.session_id())).await;
+                    snapshot = match next {
+                        Ok(CoreEvent::SessionState { snapshot }) => snapshot,
+                        other => {
+                            if other.is_err() {
+                                let _ = output.send(Update::Rejected);
+                            }
+                            session(client, SessionAction::GetSnapshot).await?
+                        }
+                    };
+                    folder.sync_session(&snapshot, visible, true)
+                }
                 Some(Input::Action(action)) => {
                     let (next, force_reload) = if let Ok(next) = session(client, action).await {
                         (next, false)
@@ -195,7 +217,7 @@ async fn browse(
         };
         if let Some(request) = pending {
             let next_update = drive_request(client, &snapshot, &mut folder, request).await?;
-            if output.send(Update::Folder(next_update)).is_err() {
+            if output.send(Update::Folder(Box::new(next_update))).is_err() {
                 return Ok(());
             }
         }

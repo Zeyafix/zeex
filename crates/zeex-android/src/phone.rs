@@ -129,8 +129,19 @@ impl Phone {
         Ok(final_scroll)
     }
 
+    pub(crate) async fn navigate(
+        &mut self,
+        action: zeex_ui::NavigationAction,
+        first: u32,
+    ) -> Result<Value, ZeexError> {
+        self.folder.remember_position(first);
+        self.execute(action.command(&self.session)).await?;
+        Ok(json!({}))
+    }
+
     fn serialize_folder_response(
         &self,
+        navigation: &zeex_ui::Navigation,
         metrics: zeex_ui::RowMetrics,
         geometry: zeex_ui::RowGeometry,
         scroll_to: Option<u32>,
@@ -166,6 +177,8 @@ impl Phone {
             })
             .collect::<Vec<_>>();
         Ok(json!({
+            "navigation": navigation,
+            "first": self.folder.first_visible(),
             "path": window.path,
             "revision": window.revision,
             "total": window.total,
@@ -185,6 +198,8 @@ impl Phone {
             .server
             .with_runtime(|core| core.sessions().session_snapshot(&self.session))
             .await?;
+        let navigation = zeex_ui::Navigation::from_session(&snapshot)
+            .ok_or_else(|| internal("missing active tab"))?;
         let config = LayoutConfig::new(
             query.width.unwrap_or(360),
             query.height.unwrap_or(640),
@@ -208,6 +223,7 @@ impl Phone {
                     };
                     return Ok(json!({
                         "error": error,
+                        "navigation": navigation,
                         "path": tab.current_path,
                         "selected": tab.selection.len(),
                     }));
@@ -216,7 +232,7 @@ impl Phone {
         } else {
             None
         };
-        self.serialize_folder_response(metrics, geometry, scroll_to)
+        self.serialize_folder_response(&navigation, metrics, geometry, scroll_to)
     }
 
     fn plan_folder_request(
@@ -225,11 +241,12 @@ impl Phone {
         query: &FolderQuery,
         effective_visible: u32,
     ) -> Option<PendingRequest> {
-        let same_location = self.folder.window().is_some_and(|window| {
-            snapshot
-                .active_tab()
-                .is_some_and(|tab| tab.current_path == window.path)
-        });
+        let same_location = self.folder.active_tab() == Some(&snapshot.active_tab_id)
+            && self.folder.window().is_some_and(|window| {
+                snapshot
+                    .active_tab()
+                    .is_some_and(|tab| tab.current_path == window.path)
+            });
         let revision_matches = query
             .revision
             .as_deref()

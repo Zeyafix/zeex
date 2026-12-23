@@ -1,9 +1,10 @@
-use super::{App, PAIR, bounds, read};
+use super::{App, PAIR, bounds, navigation, read};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
-        DC_BRUSH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawFocusRect, DrawTextW, FillRect,
-        GetStockObject, HBRUSH, HDC, SetBkColor, SetDCBrushColor, SetTextColor,
+        DC_BRUSH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+        DrawFocusRect, DrawTextW, FillRect, GetStockObject, HBRUSH, HDC, SetBkColor,
+        SetDCBrushColor, SetTextColor,
     },
     UI::{
         Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
@@ -28,12 +29,18 @@ fn brush(dc: HDC, background: u32, foreground: u32) -> HBRUSH {
     }
 }
 
-fn button(item: &DRAWITEMSTRUCT, theme: Palette) {
+fn button(item: &DRAWITEMSTRUCT, theme: Palette, tabs: &navigation::TabBar) {
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+    let id = item.CtlID as usize;
+    let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
     let (background, foreground) = if item.itemState.0 & ODS_SELECTED.0 != 0 {
         (theme.folder, theme.surface)
     } else if item.CtlID as usize == PAIR {
         (theme.action, theme.surface)
+    } else if crumb && tabs.is_current(id) {
+        (theme.surface, theme.folder)
+    } else if id >= navigation::TILE && tabs.is_current(id) {
+        (theme.selected, theme.ink)
     } else if disabled {
         (theme.surface, theme.muted)
     } else {
@@ -41,14 +48,22 @@ fn button(item: &DRAWITEMSTRUCT, theme: Palette) {
     };
     let mut rect = item.rcItem;
     let dc = item.hDC;
-    let mut label = read(item.hwndItem).encode_utf16().collect::<Vec<_>>();
+    let align = if crumb { DT_LEFT } else { DT_CENTER };
+    let caption = match id {
+        _ if crumb && id != navigation::CRUMB => format!("›   {}", read(item.hwndItem)),
+        navigation::CLOSE.. => "×".to_owned(),
+        navigation::EARLIER => "‹".to_owned(),
+        navigation::LATER => "›".to_owned(),
+        _ => read(item.hwndItem),
+    };
+    let mut label = caption.encode_utf16().collect::<Vec<_>>();
     unsafe {
         FillRect(dc, &raw const rect, brush(dc, background, foreground));
         DrawTextW(
             dc,
             &mut label,
             &raw mut rect,
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+            align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
         if item.itemState.0 & ODS_FOCUS.0 != 0 {
             let _ = DrawFocusRect(dc, &raw const rect);
@@ -82,7 +97,7 @@ impl App {
                 return Some(LRESULT(brush(dc, palette.surface, color).0 as isize));
             }
             WM_DRAWITEM if l.0 != 0 => unsafe {
-                button(&*(l.0 as *const DRAWITEMSTRUCT), palette);
+                button(&*(l.0 as *const DRAWITEMSTRUCT), palette, &self.tabs);
             },
             _ => return None,
         }

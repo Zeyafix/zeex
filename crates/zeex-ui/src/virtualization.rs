@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use zeex_core::{
     CoreCommand, CoreEvent, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot, TabId, ZeexError,
 };
@@ -58,19 +59,24 @@ pub fn reconcile_focus(
     focus: &mut Option<FocusTarget>,
     window: &FolderWindow,
     path_changed: bool,
+    first_visible: u32,
 ) -> Option<u32> {
     if window.total == 0 {
         *focus = None;
         return None;
     }
     if path_changed {
-        let first = window.rows.first()?;
+        let index = first_visible.clamp(
+            window.offset,
+            window.end_offset().saturating_sub(1).max(window.offset),
+        );
+        let first = window.row_at(index)?;
         *focus = Some(FocusTarget {
             path: first.path.clone(),
-            fallback_index: window.offset,
+            fallback_index: index,
             part: RowFocusPart::Row,
         });
-        return Some(window.offset);
+        return Some(index);
     }
     if let Some(target) = focus.as_mut() {
         if let Some(found_index) = window.index_of_path(&target.path) {
@@ -101,6 +107,7 @@ pub fn reconcile_focus(
 
 #[derive(Debug, Default, Clone)]
 pub struct VirtualFolder {
+    positions: HashMap<TabId, (String, u32)>,
     tab_id: Option<TabId>,
     path: Option<String>,
     window: Option<FolderWindow>,
@@ -117,6 +124,11 @@ impl VirtualFolder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn active_tab(&self) -> Option<&TabId> {
+        self.tab_id.as_ref()
     }
 
     #[must_use]
@@ -172,6 +184,13 @@ impl VirtualFolder {
         pending
     }
 
+    pub fn remember_position(&mut self, first: u32) {
+        if let (Some(id), Some(path)) = (&self.tab_id, &self.path) {
+            self.first_visible = first;
+            self.positions.insert(id.clone(), (path.clone(), first));
+        }
+    }
+
     #[must_use]
     pub fn sync_session(
         &mut self,
@@ -185,14 +204,21 @@ impl VirtualFolder {
         let location_changed =
             self.tab_id.as_ref() != Some(&tab_id) || self.path.as_deref() != Some(&current_path);
         if location_changed {
+            let open: HashSet<_> = session.tabs.iter().map(|tab| &tab.tab_id).collect();
+            self.positions.retain(|id, _| open.contains(id));
+            let first = self
+                .positions
+                .remove(&tab_id)
+                .filter(|(path, _)| path == &current_path)
+                .map_or(0, |(_, position)| position);
             self.tab_id = Some(tab_id);
             self.path = Some(current_path);
             self.window = None;
-            self.first_visible = 0;
+            self.first_visible = first;
             self.focus = None;
             self.pending_target_first = None;
             self.stale_retries = 0;
-            return Some(self.issue(view, 0, visible_rows, None));
+            return Some(self.issue(view, first, visible_rows, None));
         }
         self.stale_retries = 0;
         let revision = if force_reload {
@@ -300,7 +326,8 @@ impl VirtualFolder {
             }
         }
 
-        let mut scroll_to = reconcile_focus(&mut self.focus, &window, path_changed);
+        let mut scroll_to =
+            reconcile_focus(&mut self.focus, &window, path_changed, self.first_visible);
         if let Some(target_index) = scroll_to
             && window.row_at(target_index).is_none()
             && window.total > 0

@@ -25,7 +25,7 @@ use windows::Win32::{
             UIA_TogglePatternId,
         },
         Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE},
-        WindowsAndMessaging::{PostMessageW, WM_CLOSE, WM_KEYDOWN},
+        WindowsAndMessaging::{GetDlgItem, IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN},
     },
 };
 use windows::core::{BOOL, Interface};
@@ -111,6 +111,43 @@ fn send_key(hwnd: HWND, key: u16) {
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(usize::from(key)), LPARAM(0));
     }
+}
+
+fn verify_tab_controls(uia: &IUIAutomation, root: HWND, list: &IUIAutomationElement) -> TestResult {
+    use super::navigation::{CLOSE, CRUMB, NEW, RESTORE, TABS, TILE};
+    let invoke = |id: usize, label: &str| -> TestResult {
+        let button = wait_until(label, Duration::from_secs(5), || unsafe {
+            let hwnd = GetDlgItem(Some(root), i32::try_from(id).ok()?).ok()?;
+            if !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let control = uia.ElementFromHandle(hwnd).ok()?;
+            (control.CurrentName().ok()? == label).then_some(control)
+        })?;
+        unsafe {
+            let pattern: IUIAutomationInvokePattern =
+                button.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            pattern.Invoke()?;
+        }
+        Ok(())
+    };
+    invoke(TABS, "Tabs (1)")?;
+    invoke(NEW, "New tab")?;
+    invoke(TABS, "Tabs (2)")?;
+    invoke(TILE, "Tab 1 · Documents")?;
+    wait_until("switch to Documents", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:Documents/inside.txt")
+    })?;
+    invoke(CRUMB, "Internal storage")?;
+    wait_until("breadcrumb to root", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:Documents")
+    })?;
+    invoke(TABS, "Tabs (2)")?;
+    invoke(CLOSE + 1, "Close tab 2 · Internal storage")?;
+    invoke(RESTORE, "Reopen tab")?;
+    invoke(TABS, "Tabs (2)")?;
+    invoke(TILE + 1, "Active tab 2 · Internal storage")?;
+    Ok(())
 }
 
 fn verify_uia_toggle_roundtrip(uia: &IUIAutomation, list: &IUIAutomationElement) -> TestResult {
@@ -317,6 +354,7 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
             })?;
             assert_eq!(inside.CurrentName()?.to_string(), "File, inside.txt");
 
+            verify_tab_controls(&uia, root_hwnd, &list)?;
             CoUninitialize();
             Ok(())
         }
