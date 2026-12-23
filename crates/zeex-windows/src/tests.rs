@@ -5,7 +5,9 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-use zeex_core::{CoreCommand, CoreEvent, CoreRuntime, SessionAction, SessionId};
+use zeex_core::{
+    CoreCommand, CoreEvent, CoreRuntime, FolderContextAction, SelectionContextAction, SessionId,
+};
 use zeex_server::{
     server::{PcAccessCoordinator, PcAccessServer},
     transport::NetworkIdentity,
@@ -99,6 +101,13 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
     let first = folder(&client)?;
     assert_eq!(first.total, 301);
     assert_eq!(first.rows.len(), 96);
+    assert_eq!(first.actions.selection_actions, Vec::new());
+    assert!(
+        first
+            .actions
+            .folder_actions
+            .contains(&FolderContextAction::CreateFile)
+    );
     let documents = first.rows.first().ok_or("missing documents")?;
     assert_eq!(documents.name, "Documents");
     client.input.try_send(Input::Scroll(280, 16))?;
@@ -110,8 +119,16 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
     assert_eq!(selected.revision, tail.revision);
     assert_eq!(selected.offset, tail.offset);
     assert_eq!(selected.selected, 1);
-    client.input.try_send(Input::Action(SessionAction::Back))?;
-    assert_eq!(folder(&client)?.selected, 0);
+    assert!(
+        selected
+            .actions
+            .selection_actions
+            .contains(&SelectionContextAction::Rename)
+    );
+    client.input.try_send(Input::Action(FolderWindow::back()))?;
+    let cleared = folder(&client)?;
+    assert_eq!(cleared.selected, 0);
+    assert_eq!(cleared.actions.selection_actions, Vec::new());
     client.input.try_send(Input::Action(documents.activate()))?;
     assert_eq!(folder(&client)?.total, 0);
     server
@@ -124,7 +141,7 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
     assert_eq!(changed.rows.first().ok_or("missing edit")?.name, "note.txt");
     client
         .input
-        .try_send(Input::Action(SessionAction::NavigateTo {
+        .try_send(Input::Action(zeex_core::SessionAction::NavigateTo {
             path: "missing".into(),
         }))?;
     assert!(matches!(next(&client)?, Update::Rejected));

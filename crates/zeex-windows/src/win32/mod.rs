@@ -362,7 +362,7 @@ impl App {
                 }
             }
             PAIR | EXIT => self.end("Disconnected. Enter a new one-time code."),
-            BACK => self.submit(SessionAction::Back),
+            BACK => self.submit(FolderWindow::back()),
             THEME => {
                 self.palette = if self.palette == Palette::LIGHT {
                     Palette::DARK

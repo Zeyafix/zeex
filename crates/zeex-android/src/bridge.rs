@@ -162,6 +162,7 @@ mod tests {
         assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
         let first = dispatch(VERSION, br#"{"op":"folder","first":0,"visible":1}"#)?;
         assert_eq!(first.pointer("/rows/0/entry/selected"), Some(&json!(false)));
+        assert_eq!(first.pointer("/actions/selectionActions"), Some(&json!([])));
         let toggle = first
             .pointer("/rows/0/actions/toggle")
             .ok_or("missing toggle")?;
@@ -173,6 +174,12 @@ mod tests {
             assert_eq!(
                 page.pointer("/rows/0/entry/selected"),
                 Some(&json!(selected))
+            );
+            assert_eq!(
+                page.pointer("/actions/selectionActions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|actions| !actions.is_empty()),
+                selected
             );
             assert_eq!(page.get("revision"), first.get("revision"));
         }

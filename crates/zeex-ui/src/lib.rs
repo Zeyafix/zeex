@@ -4,8 +4,9 @@ mod presentation;
 pub use presentation::*;
 
 use zeex_core::{
-    CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS, SessionAction,
-    SessionSnapshot, StorageEntryKind, StorageEntryMetadata, TabSnapshot,
+    CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS, SelectionState,
+    SessionAction, SessionContextActions, SessionSnapshot, StorageEntryKind, StorageEntryMetadata,
+    TabSnapshot,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -34,11 +35,61 @@ impl<'a> FolderView<'a> {
     }
 
     #[must_use]
+    pub fn current_path(self) -> &'a str {
+        &self.tab.current_path
+    }
+
+    #[must_use]
+    pub fn selection(self) -> &'a SelectionState {
+        &self.tab.selection
+    }
+
+    #[must_use]
+    pub fn available_actions(self) -> &'a SessionContextActions {
+        &self.session.context_actions
+    }
+
+    #[must_use]
     pub fn action(self, action: SessionAction) -> CoreCommand {
         CoreCommand::Session {
             session_id: self.session.session_id.clone(),
             action,
         }
+    }
+
+    #[must_use]
+    pub fn open(self, path: impl Into<String>) -> CoreCommand {
+        self.action(SessionAction::NavigateTo { path: path.into() })
+    }
+
+    #[must_use]
+    pub fn back(self) -> CoreCommand {
+        self.action(SessionAction::Back)
+    }
+
+    #[must_use]
+    pub fn toggle_selection(self, path: impl Into<String>) -> CoreCommand {
+        self.action(SessionAction::ToggleSelection { path: path.into() })
+    }
+
+    #[must_use]
+    pub fn select_only(self, path: impl Into<String>) -> CoreCommand {
+        self.action(SessionAction::SelectOnly { path: path.into() })
+    }
+
+    #[must_use]
+    pub fn select_many(self, paths: Vec<String>) -> CoreCommand {
+        self.action(SessionAction::SelectMany { paths })
+    }
+
+    #[must_use]
+    pub fn select_all(self) -> CoreCommand {
+        self.action(SessionAction::SelectAll)
+    }
+
+    #[must_use]
+    pub fn clear_selection(self) -> CoreCommand {
+        self.action(SessionAction::ClearSelection)
     }
 
     #[must_use]
@@ -129,17 +180,17 @@ impl FolderRow<'_> {
 
     #[must_use]
     pub fn toggle_selection(self) -> CoreCommand {
-        self.view.action(SessionAction::ToggleSelection {
-            path: self.entry.relative_path.clone(),
-        })
+        self.view.toggle_selection(self.entry.relative_path.clone())
+    }
+
+    #[must_use]
+    pub fn select_only(self) -> CoreCommand {
+        self.view.select_only(self.entry.relative_path.clone())
     }
 
     #[must_use]
     pub fn open_folder(self) -> Option<CoreCommand> {
-        (self.entry.kind == StorageEntryKind::Directory).then(|| {
-            self.view.action(SessionAction::NavigateTo {
-                path: self.entry.relative_path.clone(),
-            })
-        })
+        (self.entry.kind == StorageEntryKind::Directory)
+            .then(|| self.view.open(self.entry.relative_path.clone()))
     }
 }

@@ -77,10 +77,15 @@ impl Phone {
             .iter()
             .map(|row| json!({"entry":row,"actions":row.semantics()}))
             .collect::<Vec<_>>();
-        Ok(
-            json!({"path":window.path,"revision":window.revision,"total":window.total,
-            "offset":window.offset,"selected":window.selected,"rows":rows}),
-        )
+        Ok(json!({
+            "path": window.path,
+            "revision": window.revision,
+            "total": window.total,
+            "offset": window.offset,
+            "selected": window.selected,
+            "actions": window.actions,
+            "rows": rows,
+        }))
     }
 
     pub(crate) async fn changed(&self) -> Result<bool, ZeexError> {
