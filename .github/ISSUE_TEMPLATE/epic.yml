@@ -1,0 +1,41 @@
+name: Epic
+description: Track a multi-issue initiative using native GitHub Sub-issues and end-to-end acceptance criteria.
+title: "[Epic] "
+labels:
+  - epic
+body:
+  - type: input
+    id: references
+    attributes:
+      label: References
+      description: Optional parent epic or related consumer epics.
+      placeholder: "Parent epic: #51. Consumers: #5, #6."
+    validations:
+      required: false
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Why this epic exists and what end state it achieves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Context and boundaries
+      description: Optional architectural invariants, platform ownership, and ordering notes. Link child tasks via native GitHub Sub-issues instead of listing checklists here.
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: End-to-end completion criteria verified across child Sub-issues, written as plain bullets (- ...), never checkboxes (- [ ]).
+      placeholder: |
+        - Verify end-to-end outcomes across Android, Windows, and CLI within each permission boundary.
+        - Record deterministic Impact checks and any skipped device or platform checks.
+    validations:
+      required: true

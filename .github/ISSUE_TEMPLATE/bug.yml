@@ -1,0 +1,48 @@
+name: Bug / Performance
+description: Report a defect or performance bottleneck with reproducible steps and acceptance criteria.
+labels:
+  - bug
+body:
+  - type: input
+    id: references
+    attributes:
+      label: References
+      description: Optional related Issue references.
+      placeholder: "Follow-up to #56. Related to #22."
+    validations:
+      required: false
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Observed defect or measured bottleneck, including exact errors, numbers, OS/device, and revision when known.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal, repeatable steps, commands, dataset, and environment needed to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Verifiable fix, regression test, and measurement expectations written as plain bullets (- ...), never checkboxes (- [ ]).
+      placeholder: |
+        - Reproduce and fix the root cause without weakening safety or storage boundaries.
+        - Add cross-platform regression tests and keep raw measurements under temp/reports/.
+    validations:
+      required: true
+
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Boundary
+      description: Optional constraints or out-of-scope follow-ups.
+    validations:
+      required: false
