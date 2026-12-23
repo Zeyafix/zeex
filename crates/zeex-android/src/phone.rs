@@ -200,7 +200,19 @@ impl Phone {
         };
         let pending = self.plan_folder_request(&snapshot, &query, effective_visible);
         let scroll_to = if let Some(request) = pending {
-            self.drive_folder(&snapshot, request).await?
+            match self.drive_folder(&snapshot, request).await {
+                Ok(scroll_to) => scroll_to,
+                Err(error) => {
+                    let Some(tab) = snapshot.active_tab() else {
+                        return Err(error);
+                    };
+                    return Ok(json!({
+                        "error": error,
+                        "path": tab.current_path,
+                        "selected": tab.selection.len(),
+                    }));
+                }
+            }
         } else {
             None
         };

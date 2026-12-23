@@ -79,7 +79,13 @@ class PhoneApplication : Application() {
             NativeBridge.open(noBackupFilesDir.absolutePath)
             opened = true
         }
-        return if (opened) NativeBridge.call(input).takeUnless { it.has("error") } else null
+        return if (opened) {
+            val response = NativeBridge.call(input)
+            val folderFailure = operation == "folder" && response.has("path")
+            response.takeUnless { it.has("error") && !folderFailure }
+        } else {
+            null
+        }
     }
 }
 

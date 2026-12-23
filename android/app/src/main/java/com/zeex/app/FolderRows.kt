@@ -216,7 +216,7 @@ private class EntryView(
     private var geometry: RowGeometry? = null
     private var focusedPart: String? = null
     private var progress = 0f
-    private var identity: String? = null
+    private var pressedPart: String? = null
     private var animation: ValueAnimator? = null
     private val accessibilityProvider =
         EntryAccessibilityProvider(
@@ -247,16 +247,11 @@ private class EntryView(
         reducedMotion: Boolean,
     ) {
         val previousHeight = geometry?.rowRect?.height
+        if (row?.path != item?.path || geometry != layout) pressedPart = null
+        updateSelectionProgress(item, reducedMotion)
         row = item
         geometry = layout
         focusedPart = focused
-        if (item != null) {
-            updateSelectionProgress(item.path, item.selected, reducedMotion)
-        } else {
-            animation?.cancel()
-            identity = null
-            progress = 0f
-        }
         if (previousHeight != layout?.rowRect?.height) {
             requestLayout()
         }
@@ -264,31 +259,27 @@ private class EntryView(
     }
 
     private fun updateSelectionProgress(
-        path: String,
-        selected: Boolean,
+        item: BoundRow?,
         reducedMotion: Boolean,
     ) {
-        val target = if (selected) 1f else 0f
-        val wasSelected = progress >= HALF_PROGRESS
-        val changed = path == identity && wasSelected != selected
-        val animate = changed && !reducedMotion && ValueAnimator.areAnimatorsEnabled()
-        if (path != identity || wasSelected != selected) {
+        val target = if (item?.selected == true) 1f else 0f
+        val animate = !reducedMotion && ValueAnimator.areAnimatorsEnabled()
+        if (item == null || item.path != row?.path || !animate) {
             animation?.cancel()
-            if (animate) {
-                animation =
-                    ValueAnimator.ofFloat(progress, target).apply {
-                        duration = style.duration
-                        addUpdateListener {
-                            progress = it.animatedValue as Float
-                            invalidate()
-                        }
-                        start()
+            animation = null
+            progress = target
+        } else if (item.selected != row?.selected) {
+            animation?.cancel()
+            animation =
+                ValueAnimator.ofFloat(progress, target).apply {
+                    duration = style.duration
+                    addUpdateListener {
+                        progress = it.animatedValue as Float
+                        invalidate()
                     }
-            } else {
-                progress = target
-            }
+                    start()
+                }
         }
-        identity = path
     }
 
     override fun onMeasure(
@@ -390,20 +381,23 @@ private class EntryView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val item = row
-        val layout = geometry
-        val part = layout?.hitTest(event.x / style.density, event.y / style.density)
-        return when {
-            item == null || part == null -> false
-            event.actionMasked == MotionEvent.ACTION_DOWN -> true
-            event.actionMasked == MotionEvent.ACTION_UP -> {
-                performClick()
-                val action = if (part == RowGeometry.PART_TOGGLE) item.toggle else item.activate
-                onAction(item.path, part, action)
-                true
+        val part = geometry?.hitTest(event.x / style.density, event.y / style.density)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> pressedPart = part.takeIf { row != null }
+            MotionEvent.ACTION_MOVE -> if (part != pressedPart) pressedPart = null
+            MotionEvent.ACTION_UP -> {
+                val item = row
+                val pressed = pressedPart
+                pressedPart = null
+                if (item != null && pressed != null && pressed == part) {
+                    performClick()
+                    val action = if (pressed == RowGeometry.PART_TOGGLE) item.toggle else item.activate
+                    onAction(item.path, pressed, action)
+                }
             }
-            else -> false
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> pressedPart = null
         }
+        return event.actionMasked != MotionEvent.ACTION_DOWN || pressedPart != null
     }
 
     override fun performClick(): Boolean = super.performClick()
@@ -416,7 +410,6 @@ private class EntryView(
     private companion object {
         const val STROKE_WIDTH = 2f
         const val HALF_DIVISOR = 2f
-        const val HALF_PROGRESS = 0.5f
     }
 }
 
