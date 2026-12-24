@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use zeex_core::{CoreCommand, RotationDirection, ZeexError};
-use zeex_ui::{FocusKey, RowFocusPart, text_error_message};
+use zeex_ui::{FocusKey, RowFocusPart, image_error_message, text_error_message};
 
 use crate::phone::{FolderQuery, Phone, internal};
 
@@ -23,7 +23,7 @@ enum BridgePayload {
 }
 
 fn error_payload(error: &ZeexError) -> Value {
-    match text_error_message(error) {
+    match text_error_message(error).or_else(|| image_error_message(error)) {
         Some(message) => json!({ "error": error, "message": message }),
         None => json!({ "error": error }),
     }
@@ -852,6 +852,32 @@ mod tests {
         let (left_meta, _) = decode_binary_frame(&left_frame)?;
         assert_eq!(left_meta.get("width"), Some(&json!(4)));
         assert_eq!(left_meta.get("height"), Some(&json!(2)));
+
+        std::fs::write(storage.join("corrupt.png"), b"not-a-png")?;
+        let corrupt_err = dispatch_payload(
+            VERSION,
+            br#"{"op":"image_preview","path":"corrupt.png","maxWidth":512,"maxHeight":512}"#,
+        );
+        assert!(corrupt_err.is_err());
+        if let Err(err) = corrupt_err {
+            assert!(
+                error_payload(&err)
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|msg| msg.contains("damaged or unreadable"))
+            );
+        }
+        let limit_payload = error_payload(&ZeexError::ImageMemoryLimitExceeded {
+            path: "photo-48mp.png".to_owned(),
+            required_bytes: 192 * 1024 * 1024,
+            limit_bytes: 64 * 1024 * 1024,
+        });
+        assert!(
+            limit_payload
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|msg| msg.contains("64.0 MB"))
+        );
 
         dispatch(VERSION, br#"{"op":"close"}"#)?;
         Ok(())

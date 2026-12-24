@@ -1044,6 +1044,20 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         }
     }
 
+    fs::write(storage.join("corrupt.png"), b"not-a-png")?;
+    client.input.try_send(Input::OpenImage {
+        path: "corrupt.png".into(),
+        max_width: 800,
+        max_height: 600,
+    })?;
+    loop {
+        if let Update::ImageError { file_name, message } = next(&client)? {
+            assert_eq!(file_name, "corrupt.png");
+            assert!(message.contains("damaged or unreadable"));
+            break;
+        }
+    }
+
     client.close();
     server.disable().await;
     Ok(())

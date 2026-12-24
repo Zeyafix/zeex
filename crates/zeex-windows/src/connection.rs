@@ -17,11 +17,11 @@ use zeex_ui::{
     Navigation, NavigationAction, PendingRequest, RecoveryAction, TextEditorMetaView,
     TrashEntryView, VirtualFolder, cancel_conflict_command, clear_clipboard_command,
     close_text_command, create_directory_command, create_file_command, delete_trash_item_command,
-    empty_trash_command, entry_name, format_byte_size, inspect_image_command, list_trash_command,
-    load_image_preview_command, move_to_trash_command, open_text_command, paste_command,
-    read_text_window_command, redo_text_command, rename_command, resolve_conflict_command,
-    restore_from_trash_command, rotate_image_command, save_text_command, text_error_message,
-    undo_text_command, update_text_command, viewer_preview_request,
+    empty_trash_command, entry_name, format_byte_size, image_error_message, inspect_image_command,
+    list_trash_command, load_image_preview_command, move_to_trash_command, open_text_command,
+    paste_command, read_text_window_command, redo_text_command, rename_command,
+    resolve_conflict_command, restore_from_trash_command, rotate_image_command, save_text_command,
+    text_error_message, undo_text_command, update_text_command, viewer_preview_request,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1499,9 +1499,9 @@ impl BrowseState<'_> {
 
 fn describe_editor_error(error: &RemoteFailure) -> String {
     match error {
-        RemoteFailure::Core(core_err) => {
-            text_error_message(core_err).unwrap_or_else(|| core_err.to_string())
-        }
+        RemoteFailure::Core(core_err) => text_error_message(core_err)
+            .or_else(|| image_error_message(core_err))
+            .unwrap_or_else(|| core_err.to_string()),
         RemoteFailure::Api { error, .. } => error.message.clone(),
         RemoteFailure::Transport(err) => err.message.clone(),
     }
