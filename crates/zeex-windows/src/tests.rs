@@ -7,8 +7,8 @@ use std::{
     time::Duration,
 };
 use zeex_core::{
-    CoreCommand, CoreEvent, CoreRuntime, FolderContextAction, SelectionContextAction, SessionId,
-    TransportSecurityMode,
+    ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, CoreRuntime, FolderContextAction,
+    SelectionContextAction, SessionAction, SessionId, TransportSecurityMode,
 };
 use zeex_server::{
     auth::QrPairingPayload,
@@ -88,11 +88,19 @@ fn next(client: &Connection) -> Result<Update> {
 }
 
 fn folder_update(client: &Connection) -> Result<FolderUpdate> {
-    match next(client)? {
-        Update::Folder(data) => Ok(*data),
-        Update::QrChallenge(_) => Err("unexpected qr challenge".into()),
-        Update::Rejected => Err("action rejected".into()),
-        Update::Ended(message) => Err(message.into()),
+    loop {
+        match next(client)? {
+            Update::Folder(data) => return Ok(*data),
+            Update::Notice(_)
+            | Update::TransferProgress { .. }
+            | Update::TransferFinished(_)
+            | Update::UndoAvailable { .. } => {}
+            Update::Trash(_) => return Err("unexpected trash update".into()),
+            Update::Conflict(_) => return Err("unexpected conflict".into()),
+            Update::QrChallenge(_) => return Err("unexpected qr challenge".into()),
+            Update::Rejected => return Err("action rejected".into()),
+            Update::Ended(message) => return Err(message.into()),
+        }
     }
 }
 
@@ -378,6 +386,339 @@ async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() 
     ))?;
     assert_eq!(folder(&reconnected)?.total, 301);
     reconnected.close();
+    server.disable().await;
+    Ok(())
+}
+
+fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
+    client.input.try_send(Input::Paste)?;
+    assert!(matches!(next(client)?, Update::Conflict(_)));
+    client
+        .input
+        .try_send(Input::ResolveConflict(ConflictResolution {
+            policy: ConflictPolicy::Overwrite,
+            apply_to_all: false,
+        }))?;
+    let mut saw_undo = false;
+    loop {
+        match next(client)? {
+            Update::UndoAvailable { message, item_ids } => {
+                assert_ne!(message, "");
+                assert_eq!(item_ids.len(), 1);
+                saw_undo = true;
+            }
+            Update::Folder(_) => break,
+            _ => {}
+        }
+    }
+    assert!(saw_undo);
+
+    client
+        .input
+        .try_send(Input::Action(SessionAction::NavigateUp))?;
+    assert_eq!(folder(client)?.total, 5);
+    client
+        .input
+        .try_send(Input::Action(SessionAction::SelectOnly {
+            path: "Work/note.txt".into(),
+        }))?;
+    let _ = folder(client)?;
+
+    client.input.try_send(Input::DeleteSelected)?;
+    let mut deleted_ids = Vec::new();
+    loop {
+        match next(client)? {
+            Update::UndoAvailable { item_ids, .. } => deleted_ids = item_ids,
+            Update::Folder(data) => {
+                assert_eq!(data.window.total, 4);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(deleted_ids.len(), 1);
+
+    client.input.try_send(Input::ListTrash)?;
+    let Update::Trash(items) = next(client)? else {
+        return Err("expected trash list".into());
+    };
+    assert_eq!(items.len(), 2);
+    let permanent_id = items
+        .iter()
+        .find(|item| !deleted_ids.contains(&item.id))
+        .ok_or("missing overwritten trash item")?
+        .id
+        .clone();
+
+    client.input.try_send(Input::RestoreTrash(deleted_ids))?;
+    loop {
+        match next(client)? {
+            Update::Folder(data) => {
+                assert_eq!(data.window.total, 5);
+                break;
+            }
+            Update::Trash(_) => {}
+            Update::Notice(msg) => assert_ne!(msg, ""),
+            _ => return Err("unexpected restore event".into()),
+        }
+    }
+
+    client
+        .input
+        .try_send(Input::DeleteTrashPermanent(permanent_id))?;
+    loop {
+        match next(client)? {
+            Update::Trash(after_delete) => {
+                assert_eq!(after_delete.len(), 0);
+                break;
+            }
+            Update::Notice(msg) => assert_ne!(msg, ""),
+            _ => return Err("unexpected permanent delete response".into()),
+        }
+    }
+
+    client.input.try_send(Input::EmptyTrash)?;
+    loop {
+        match next(client)? {
+            Update::Trash(after_empty) => {
+                assert_eq!(after_empty.len(), 0);
+                break;
+            }
+            Update::Notice(msg) => assert_ne!(msg, ""),
+            _ => return Err("unexpected empty trash response".into()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Result {
+    let (_root, server, pair) = fixture("ops").await?;
+    let client = Connection::start(pair)?;
+    let _ = folder(&client)?;
+
+    client.input.try_send(Input::CreateFolder("Work".into()))?;
+    let _ = folder(&client)?;
+    client
+        .input
+        .try_send(Input::Action(SessionAction::NavigateTo {
+            path: "Work".into(),
+        }))?;
+    assert_eq!(folder(&client)?.total, 0);
+
+    for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+        client.input.try_send(Input::CreateFile(name.into()))?;
+        let _ = folder(&client)?;
+    }
+
+    client.input.try_send(Input::SelectRange(0, 2))?;
+    let ranged = folder_update(&client)?;
+    assert_eq!(ranged.window.selected, 3);
+    assert_eq!(ranged.toolbar.selected_paths.len(), 3);
+
+    client
+        .input
+        .try_send(Input::Action(SessionAction::SelectOnly {
+            path: "Work/alpha.txt".into(),
+        }))?;
+    let _ = folder(&client)?;
+    client.input.try_send(Input::Rename {
+        from_path: "Work/alpha.txt".into(),
+        new_name: "note.txt".into(),
+    })?;
+    let renamed = folder_update(&client)?;
+    assert!(renamed.window.rows.iter().any(|r| r.name == "note.txt"));
+
+    client
+        .input
+        .try_send(Input::Action(SessionAction::CopySelected))?;
+    assert_eq!(folder_update(&client)?.toolbar.clipboard_count, 1);
+
+    client.input.try_send(Input::ClearClipboard)?;
+    assert_eq!(folder_update(&client)?.toolbar.clipboard_count, 0);
+
+    client
+        .input
+        .try_send(Input::Action(SessionAction::CopySelected))?;
+    let _ = folder(&client)?;
+
+    client.input.try_send(Input::Paste)?;
+    let Update::Conflict(conflict_one) = next(&client)? else {
+        return Err("expected paste conflict".into());
+    };
+    assert_eq!(
+        conflict_one.suggested_rename.as_deref(),
+        Some("note (1).txt")
+    );
+    client.input.try_send(Input::CancelConflict)?;
+    assert_eq!(folder(&client)?.total, 3);
+
+    client.input.try_send(Input::Paste)?;
+    assert!(matches!(next(&client)?, Update::Conflict(_)));
+    client
+        .input
+        .try_send(Input::ResolveConflict(ConflictResolution {
+            policy: ConflictPolicy::Rename,
+            apply_to_all: false,
+        }))?;
+    assert_eq!(folder(&client)?.total, 4);
+
+    client
+        .input
+        .try_send(Input::CreateFolder("Target".into()))?;
+    let _ = folder(&client)?;
+    client
+        .input
+        .try_send(Input::Action(SessionAction::NavigateTo {
+            path: "Work/Target".into(),
+        }))?;
+    assert_eq!(folder(&client)?.total, 0);
+    client
+        .input
+        .try_send(Input::CreateFile("note.txt".into()))?;
+    let _ = folder(&client)?;
+
+    verify_overwrite_and_trash_cycle(&client)?;
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+fn verify_downloads_and_cancel(
+    client: &Connection,
+    storage_dir: &std::path::Path,
+    dl_dir: &std::path::Path,
+    long_name: &str,
+) -> Result {
+    let dl_file = dl_dir.join("downloaded.txt");
+    client.input.try_send(Input::DownloadEntry {
+        remote_path: long_name.to_owned(),
+        folder: false,
+        local_destination: dl_file.clone(),
+    })?;
+    loop {
+        match next(client)? {
+            Update::TransferFinished(msg) => {
+                assert!(msg.contains("Saved"));
+                break;
+            }
+            Update::TransferProgress { .. } | Update::Folder(_) => {}
+            _ => return Err("expected file download finish".into()),
+        }
+    }
+    assert_eq!(fs::read(&dl_file)?, b"hello from windows long file");
+
+    let dl_zip = dl_dir.join("Bundle.zip");
+    client.input.try_send(Input::DownloadEntry {
+        remote_path: "Bundle".into(),
+        folder: true,
+        local_destination: dl_zip.clone(),
+    })?;
+    loop {
+        match next(client)? {
+            Update::TransferFinished(msg) => {
+                assert!(msg.contains("Saved"));
+                break;
+            }
+            Update::TransferProgress { .. } | Update::Folder(_) => {}
+            _ => return Err("expected zip download finish".into()),
+        }
+    }
+    let zip_bytes = fs::read(&dl_zip)?;
+    assert_eq!(zip_bytes.get(..4), Some(b"PK\x03\x04".as_slice()));
+
+    fs::write(storage_dir.join("big.bin"), vec![0x5a_u8; 4 * 1024 * 1024])?;
+    client.input.try_send(Input::DownloadEntry {
+        remote_path: "big.bin".into(),
+        folder: false,
+        local_destination: dl_dir.join("cancelled.bin"),
+    })?;
+    client.cancel_active_transfer();
+    loop {
+        if let Update::TransferFinished(msg) = next(client)? {
+            assert!(msg.contains("cancelled") || msg.contains("Saved"));
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uploads_downloads_streaming_zip_conflicts_cancellation_and_long_paths() -> Result {
+    let (root, server, pair) = fixture("transfers").await?;
+    let client = Connection::start(pair)?;
+    let _ = folder(&client)?;
+
+    let local_dir = root.0.join("local");
+    fs::create_dir(&local_dir)?;
+    let long_name = format!("{}.txt", "long_transfer_segment_".repeat(6));
+    let long_file = local_dir.join(&long_name);
+    fs::write(&long_file, b"hello from windows long file")?;
+    let nested_dir = local_dir.join("Bundle");
+    fs::create_dir(&nested_dir)?;
+    fs::write(nested_dir.join("inside.txt"), b"nested folder payload")?;
+
+    client
+        .input
+        .try_send(Input::UploadPaths(vec![long_file.clone(), nested_dir]))?;
+    let mut saw_progress = false;
+    let mut saw_finished = false;
+    loop {
+        match next(&client)? {
+            Update::TransferProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => {
+                assert_ne!(label, "");
+                assert!(total_bytes == 0 || done_bytes <= total_bytes);
+                saw_progress = true;
+            }
+            Update::TransferFinished(msg) => {
+                assert!(msg.contains("Uploaded 2"));
+                saw_finished = true;
+            }
+            Update::Folder(_) if saw_finished => break,
+            _ => {}
+        }
+    }
+    assert!(saw_progress);
+    assert!(root.0.join("storage").join(&long_name).is_file());
+    assert!(root.0.join("storage/Bundle/inside.txt").is_file());
+
+    client.input.try_send(Input::UploadPaths(vec![long_file]))?;
+    loop {
+        match next(&client)? {
+            Update::Conflict(view) => {
+                assert!(view.title.contains("Upload"));
+                break;
+            }
+            Update::TransferProgress { .. } | Update::Folder(_) => {}
+            _ => return Err("expected upload conflict".into()),
+        }
+    }
+    client
+        .input
+        .try_send(Input::ResolveConflict(ConflictResolution {
+            policy: ConflictPolicy::Rename,
+            apply_to_all: true,
+        }))?;
+    loop {
+        match next(&client)? {
+            Update::TransferFinished(msg) => {
+                assert!(msg.contains("Uploaded 1"));
+                break;
+            }
+            Update::TransferProgress { .. } | Update::Folder(_) => {}
+            _ => return Err("expected upload finish after rename".into()),
+        }
+    }
+    let _ = folder(&client)?;
+
+    let dl_dir = root.0.join("downloads");
+    fs::create_dir(&dl_dir)?;
+    verify_downloads_and_cancel(&client, &root.0.join("storage"), &dl_dir, &long_name)?;
+    client.close();
     server.disable().await;
     Ok(())
 }

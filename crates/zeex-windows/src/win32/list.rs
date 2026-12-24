@@ -8,18 +8,18 @@ use windows::Win32::{
         Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId},
         Controls::SetScrollInfo,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_CONTROL, VK_DOWN,
-            VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
-            VK_TAB, VK_UP,
+            EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL,
+            VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_N, VK_NEXT,
+            VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X, VK_Z,
         },
         WindowsAndMessaging::{
             CS_DBLCLKS, DLGC_WANTALLKEYS, DLGC_WANTARROWS, DefWindowProcW, GetScrollInfo,
             RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
             SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE,
             SIF_POS, SIF_RANGE, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-            SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT,
-            WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
-            WM_SETFOCUS, WM_SIZE, WM_VSCROLL, WNDCLASSW,
+            SystemParametersInfoW, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE,
+            WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+            WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WM_VSCROLL, WNDCLASSW,
         },
     },
 };
@@ -145,6 +145,12 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_LBUTTONDBLCLK => {
                 app.on_pointer(l, true);
             }
+            WM_RBUTTONDOWN => {
+                app.on_right_down(l);
+            }
+            WM_CONTEXTMENU => {
+                app.on_context_menu(l);
+            }
             WM_KEYDOWN => {
                 let code = u16::try_from(w.0 & 0xffff).unwrap_or_default();
                 app.on_key_down(code);
@@ -210,7 +216,7 @@ impl App {
         let semantics = self
             .folder
             .as_ref()
-            .filter(|_| !self.tabs.open)
+            .filter(|_| !self.tabs.open && !self.ops.overlay_active())
             .map(|folder| {
                 FolderSemantics::from_window(
                     folder,
@@ -288,6 +294,7 @@ impl App {
         ] {
             invalidate(control);
         }
+        self.ops.invalidate_all();
     }
 
     fn ensure_index_visible(&mut self, index: u32) {
@@ -331,9 +338,41 @@ impl App {
         }
     }
 
+    fn apply_selection_transitions(
+        &mut self,
+        previous: Option<&FolderWindow>,
+        path_changed: bool,
+    ) -> Vec<(String, bool, bool)> {
+        self.transition = None;
+        let mut selection_deltas = Vec::new();
+        if let (Some(folder), Some(old)) =
+            (self.folder.as_ref(), previous.filter(|_| !path_changed))
+        {
+            for row in &folder.rows {
+                if let Some(prev) = old.rows.iter().find(|item| item.path == row.path)
+                    && prev.selected != row.selected
+                {
+                    selection_deltas.push((row.path.clone(), prev.selected, row.selected));
+                }
+            }
+            if !selection_deltas.is_empty() && !self.reduced_motion {
+                let paths = selection_deltas
+                    .iter()
+                    .map(|(path, _, _)| path.clone())
+                    .collect();
+                self.transition = Some((Instant::now(), paths));
+            }
+        }
+        selection_deltas
+    }
+
     pub(super) fn display(&mut self, update: FolderUpdate) {
         let initial = self.folder.is_none();
-        let changed = self.tabs.data.as_ref() != Some(&update.navigation);
+        let prev_clip = self.toolbar.as_ref().map_or(0, |bar| bar.clipboard_count);
+        let next_clip = update.toolbar.clipboard_count;
+        self.toolbar = Some(update.toolbar);
+        let changed = self.tabs.data.as_ref() != Some(&update.navigation)
+            || (prev_clip == 0) != (next_clip == 0);
         let switched = self.tabs.update(update.navigation);
         let previous = self.folder.replace(update.window);
         let old_focus = self.focus.clone();
@@ -341,6 +380,9 @@ impl App {
             return;
         };
         let path_changed = switched || previous.as_ref().is_none_or(|old| old.path != folder.path);
+        if path_changed {
+            self.selection_anchor = None;
+        }
         self.requested = false;
         if path_changed {
             self.first_visible = update.first;
@@ -349,16 +391,13 @@ impl App {
         }
         if folder.total == 0 {
             self.first_visible = 0;
-        } else {
-            let max_first = folder.total.saturating_sub(1);
-            if self.first_visible > max_first {
-                let visible = self.layout_config().metrics().visible_rows.max(1);
-                self.first_visible = folder.total.saturating_sub(visible);
-            }
+        } else if self.first_visible > folder.total.saturating_sub(1) {
+            let visible = self.layout_config().metrics().visible_rows.max(1);
+            self.first_visible = folder.total.saturating_sub(visible);
         }
-        let focus_scroll =
-            reconcile_focus(&mut self.focus, folder, path_changed, self.first_visible);
-        if let Some(target_index) = focus_scroll {
+        if let Some(target_index) =
+            reconcile_focus(&mut self.focus, folder, path_changed, self.first_visible)
+        {
             let visible = self.layout_config().metrics().visible_rows.max(1);
             let viewport_end = self.first_visible.saturating_add(visible);
             if target_index < self.first_visible {
@@ -400,25 +439,7 @@ impl App {
             self.list_focused = true;
         }
 
-        self.transition = None;
-        let mut selection_deltas = Vec::new();
-        if let Some(old) = previous.as_ref().filter(|_| !path_changed) {
-            for row in &folder.rows {
-                if let Some(prev) = old.rows.iter().find(|item| item.path == row.path)
-                    && prev.selected != row.selected
-                {
-                    selection_deltas.push((row.path.clone(), prev.selected, row.selected));
-                }
-            }
-            if !selection_deltas.is_empty() && !self.reduced_motion {
-                let paths = selection_deltas
-                    .iter()
-                    .map(|(path, _, _)| path.clone())
-                    .collect();
-                self.transition = Some((Instant::now(), paths));
-            }
-        }
-
+        let selection_deltas = self.apply_selection_transitions(previous.as_ref(), path_changed);
         self.sync_scrollbar();
         self.sync_uia();
         if path_changed || update.revision_changed {
@@ -542,18 +563,12 @@ impl App {
         }
     }
 
-    fn on_pointer(&mut self, l: LPARAM, double_click: bool) {
-        unsafe {
-            let _ = SetFocus(Some(self.list));
-        }
-        self.list_focused = true;
-        let x_px = signed_low_word(l.0);
-        let y_px = signed_high_word(l.0);
+    fn hit_row_at_client(&self, x_px: i32, y_px: i32) -> Option<(u32, zeex_ui::Row, RowFocusPart)> {
         let dpi = i32::from(self.dpi.max(1));
         let x_dip = x_px.saturating_mul(96) / dpi;
         let y_dip = y_px.saturating_mul(96) / dpi;
         if y_dip < 0 {
-            return;
+            return None;
         }
         let config = self.layout_config();
         let row_height = i32::try_from(config.metrics().row_height)
@@ -562,15 +577,22 @@ impl App {
         let slot = u32::try_from(y_dip / row_height).unwrap_or(0);
         let local_y = y_dip % row_height;
         let index = self.first_visible.saturating_add(slot);
-        let Some(part) = config.row_geometry(0).hit_test(x_dip, local_y) else {
-            return;
-        };
-        let Some(row) = self
-            .folder
-            .as_ref()
-            .and_then(|folder| folder.row_at(index))
-            .cloned()
-        else {
+        let part = config.row_geometry(0).hit_test(x_dip, local_y)?;
+        let row = self.folder.as_ref()?.row_at(index)?.clone();
+        Some((index, row, part))
+    }
+
+    fn on_pointer(&mut self, l: LPARAM, double_click: bool) {
+        unsafe {
+            let _ = SetFocus(Some(self.list));
+        }
+        self.list_focused = true;
+        let x_px = signed_low_word(l.0);
+        let y_px = signed_high_word(l.0);
+        let Some((index, row, part)) = self.hit_row_at_client(x_px, y_px) else {
+            if !double_click && self.folder.as_ref().is_some_and(|w| w.selected > 0) {
+                self.submit(FolderWindow::clear_selection());
+            }
             return;
         };
         self.focus = Some(FocusTarget {
@@ -582,19 +604,82 @@ impl App {
         self.raise_current_focus();
         invalidate(self.list);
         match part {
-            RowFocusPart::Toggle => self.submit(row.toggle()),
+            RowFocusPart::Toggle => {
+                self.selection_anchor = Some(index);
+                self.submit(row.toggle());
+            }
             RowFocusPart::Row => {
                 if double_click {
                     if row.folder {
                         self.submit(row.activate());
                     }
+                } else if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
+                    let anchor = self.selection_anchor.unwrap_or(index);
+                    self.send_input(Input::SelectRange(anchor, index));
                 } else if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 {
+                    self.selection_anchor = Some(index);
                     self.submit(row.toggle());
                 } else {
+                    self.selection_anchor = Some(index);
                     self.submit(row.select());
                 }
             }
         }
+    }
+
+    fn on_right_down(&mut self, l: LPARAM) {
+        unsafe {
+            let _ = SetFocus(Some(self.list));
+        }
+        self.list_focused = true;
+        let x_px = signed_low_word(l.0);
+        let y_px = signed_high_word(l.0);
+        if let Some((index, row, part)) = self.hit_row_at_client(x_px, y_px) {
+            self.focus = Some(FocusTarget {
+                path: row.path.clone(),
+                fallback_index: index,
+                part,
+            });
+            self.selection_anchor = Some(index);
+            if !row.selected {
+                self.submit(row.select());
+                if let Some(window) = self.folder.as_mut() {
+                    window.selected = 1;
+                    window.actions.selection_actions = vec![
+                        zeex_core::SelectionContextAction::Open,
+                        zeex_core::SelectionContextAction::Copy,
+                        zeex_core::SelectionContextAction::Cut,
+                        zeex_core::SelectionContextAction::Rename,
+                        zeex_core::SelectionContextAction::Delete,
+                    ];
+                }
+                if let Some(bar) = self.toolbar.as_mut() {
+                    bar.selected_paths = vec![row.path];
+                }
+            }
+            self.sync_uia();
+            invalidate(self.list);
+        }
+    }
+
+    fn on_context_menu(&mut self, l: LPARAM) {
+        if self.folder.is_none() || self.tabs.open || self.ops.overlay_active() {
+            return;
+        }
+        let raw_x = signed_low_word(l.0);
+        let raw_y = signed_high_word(l.0);
+        if raw_x == -1 && raw_y == -1 {
+            let (ax, ay) = self.context_menu_anchor();
+            let on_item = self.folder.as_ref().is_some_and(|w| w.selected > 0);
+            self.show_list_context_menu(ax, ay, on_item);
+            return;
+        }
+        let mut pt = windows::Win32::Foundation::POINT { x: raw_x, y: raw_y };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.list, &raw mut pt);
+        }
+        let on_item = self.hit_row_at_client(pt.x, pt.y).is_some();
+        self.show_list_context_menu(raw_x, raw_y, on_item);
     }
 
     fn move_focus_by_key(&mut self, key: FocusKey) {
@@ -680,11 +765,45 @@ impl App {
             VK_A if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
                 self.submit(FolderWindow::select_all());
             }
+            VK_C if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                self.submit(zeex_core::SessionAction::CopySelected);
+            }
+            VK_X if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                self.submit(zeex_core::SessionAction::CutSelected);
+            }
+            VK_V if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                self.send_input(Input::Paste);
+            }
+            VK_Z if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                self.trigger_undo();
+            }
+            VK_N if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                let is_folder = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+                self.open_prompt(if is_folder {
+                    super::operations::PromptKind::CreateFolder
+                } else {
+                    super::operations::PromptKind::CreateFile
+                });
+            }
+            VK_DELETE => {
+                self.send_input(Input::DeleteSelected);
+            }
+            VK_F2 => {
+                if let Some(from_path) = self
+                    .toolbar
+                    .as_ref()
+                    .filter(|bar| bar.selected_paths.len() == 1)
+                    .and_then(|bar| bar.selected_paths.first())
+                    .cloned()
+                {
+                    self.open_prompt(super::operations::PromptKind::Rename { from_path });
+                }
+            }
             _ => {}
         }
     }
 
-    fn focused_row(&self) -> Option<(zeex_ui::Row, RowFocusPart)> {
+    pub(super) fn focused_row(&self) -> Option<(zeex_ui::Row, RowFocusPart)> {
         let folder = self.folder.as_ref()?;
         let target = self.focus.as_ref()?;
         let row = folder

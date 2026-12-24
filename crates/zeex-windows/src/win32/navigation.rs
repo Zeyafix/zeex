@@ -4,8 +4,8 @@ use windows::Win32::{
     Foundation::HWND,
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_MENU, VK_SHIFT,
-            VK_T, VK_TAB, VK_W,
+            GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN,
+            VK_SHIFT, VK_T, VK_TAB, VK_W,
         },
         WindowsAndMessaging::{
             BS_OWNERDRAW, MSG, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_TABSTOP,
@@ -317,7 +317,32 @@ impl App {
         };
         let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
         let key = VIRTUAL_KEY(u16::try_from(msg.wParam.0).unwrap_or_default());
+        if self.ops.prompt.is_some() {
+            if msg.message == WM_KEYDOWN && key == VK_RETURN {
+                self.submit_prompt();
+                return true;
+            }
+            if msg.message == WM_KEYDOWN && key == VK_ESCAPE {
+                self.cancel_prompt();
+                return true;
+            }
+            return false;
+        }
+        if self.ops.conflict.is_some() {
+            if msg.message == WM_KEYDOWN && key == VK_ESCAPE {
+                self.cancel_conflict_panel();
+                return true;
+            }
+            return false;
+        }
+        if msg.message == WM_KEYDOWN && self.ops.trash_open && key == VK_ESCAPE {
+            self.toggle_trash(false);
+            return true;
+        }
         if msg.message == WM_SYSKEYDOWN && key == VK_LEFT && down(VK_MENU) {
+            if self.ops.trash_open {
+                self.toggle_trash(false);
+            }
             if self.tabs.open {
                 self.show_tabs(false);
             }

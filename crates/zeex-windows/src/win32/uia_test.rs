@@ -24,7 +24,9 @@ use windows::Win32::{
             UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_SelectionItemPatternId,
             UIA_TogglePatternId,
         },
-        Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE},
+        Input::KeyboardAndMouse::{
+            VK_DELETE, VK_DOWN, VK_END, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE,
+        },
         WindowsAndMessaging::{GetDlgItem, IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN},
     },
 };
@@ -32,6 +34,10 @@ use windows::core::{BOOL, Interface};
 use zeex_core::{CoreCommand, SessionAction, SessionId};
 use zeex_server::server::PcAccessServer;
 
+use super::operations::{
+    CONFLICT_CANCEL, CONFLICT_OVERWRITE, PROMPT_INPUT, PROMPT_OK, TRASH_BACK, TRASH_OPEN,
+    TRASH_RESTORE, UNDO_BTN,
+};
 use super::uia::UiaBridge;
 use super::{
     ADDRESS_INPUT, CODE_INPUT, EXIT, FINGERPRINT_INPUT, PAIR, PAIR_QR, QR_VIEW, TRANSPORT_LABEL,
@@ -466,6 +472,149 @@ async fn windows_uia_pairing_displays_transport_mode_qr_challenge_and_connects()
                 IsWindowVisible(address_hwnd).as_bool().then_some(())
             })?;
 
+            CoUninitialize();
+            Ok(())
+        }
+    }
+    .await;
+
+    unsafe {
+        let _ = PostMessageW(Some(root_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = gui_thread.join();
+    server.disable().await;
+    result
+}
+
+fn verify_uia_trash_restore(
+    uia: &IUIAutomation,
+    root_hwnd: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    unsafe {
+        let trash_open = GetDlgItem(Some(root_hwnd), i32::try_from(TRASH_OPEN)?)?;
+        let trash_btn = uia.ElementFromHandle(trash_open)?;
+        let invoke_trash: IUIAutomationInvokePattern =
+            trash_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_trash.Invoke()?;
+
+        let restore_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(TRASH_RESTORE)?)?;
+        wait_until("trash_item_visible", Duration::from_secs(5), || {
+            IsWindowVisible(restore_hwnd).as_bool().then_some(())
+        })?;
+        let restore_btn = uia.ElementFromHandle(restore_hwnd)?;
+        assert!(
+            restore_btn
+                .CurrentName()?
+                .to_string()
+                .contains("000-renamed.txt")
+        );
+        let invoke_restore: IUIAutomationInvokePattern =
+            restore_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_restore.Invoke()?;
+        wait_until("trash_empty_after_restore", Duration::from_secs(5), || {
+            (!IsWindowVisible(restore_hwnd).as_bool()).then_some(())
+        })?;
+
+        let back_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(TRASH_BACK)?)?;
+        let back_btn = uia.ElementFromHandle(back_hwnd)?;
+        let invoke_back: IUIAutomationInvokePattern =
+            back_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_back.Invoke()?;
+
+        wait_until("restored_back_in_list", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "row:000-renamed.txt")
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_uia_file_operations_trash_undo_and_focus_restoration() -> TestResult {
+    let _guard = UIA_TEST_LOCK.lock().await;
+    let (_root_dir, server, pair) = fixture("uia-ops").await?;
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let gui_thread = thread::spawn(move || {
+        let _ = run_for_test(Some(pair), ready_tx);
+    });
+    let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let root_hwnd = HWND(handle.root as *mut _);
+    let list_hwnd = HWND(handle.list as *mut _);
+
+    let result: TestResult = async {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let list = uia.ElementFromHandle(list_hwnd)?;
+            let _ = wait_until("initial_docs", Duration::from_secs(10), || {
+                find_by_automation_id(&uia, &list, "row:Documents")
+            })?;
+
+            if let Ok(guard) = handle.uia.actions.lock()
+                && let Some(sender) = guard.as_ref()
+            {
+                let _ = sender.try_send(Input::CreateFile("000-win-ops.txt".into()));
+            }
+            let created = wait_until("created_file", Duration::from_secs(5), || {
+                find_by_automation_id(&uia, &list, "row:000-win-ops.txt")
+            })?;
+            let select_created: IUIAutomationSelectionItemPattern = created
+                .GetCurrentPattern(UIA_SelectionItemPatternId)?
+                .cast()?;
+            select_created.Select()?;
+            let _ = wait_until("selected_created", Duration::from_secs(5), || {
+                select_created
+                    .CurrentIsSelected()
+                    .ok()
+                    .filter(|b| b.as_bool())
+            })?;
+
+            send_key(list_hwnd, VK_F2.0);
+            let prompt_input = GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_INPUT)?)?;
+            let prompt_ok = GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_OK)?)?;
+            wait_until("rename_prompt_visible", Duration::from_secs(5), || {
+                IsWindowVisible(prompt_input).as_bool().then_some(())
+            })?;
+            text(prompt_input, "000-renamed.txt");
+            let ok_btn = uia.ElementFromHandle(prompt_ok)?;
+            let invoke_ok: IUIAutomationInvokePattern =
+                ok_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            invoke_ok.Invoke()?;
+            wait_until("renamed_in_list", Duration::from_secs(5), || {
+                find_by_automation_id(&uia, &list, "row:000-renamed.txt")
+            })?;
+
+            if let Ok(guard) = handle.uia.actions.lock()
+                && let Some(sender) = guard.as_ref()
+            {
+                let _ = sender.try_send(Input::Action(SessionAction::CopySelected));
+                let _ = sender.try_send(Input::Paste);
+            }
+            let conflict_ow = GetDlgItem(Some(root_hwnd), i32::try_from(CONFLICT_OVERWRITE)?)?;
+            let conflict_cancel = GetDlgItem(Some(root_hwnd), i32::try_from(CONFLICT_CANCEL)?)?;
+            wait_until("conflict_visible", Duration::from_secs(5), || {
+                IsWindowVisible(conflict_ow).as_bool().then_some(())
+            })?;
+            let cancel_btn = uia.ElementFromHandle(conflict_cancel)?;
+            let invoke_cancel: IUIAutomationInvokePattern =
+                cancel_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            invoke_cancel.Invoke()?;
+            wait_until("conflict_closed", Duration::from_secs(5), || {
+                (!IsWindowVisible(conflict_ow).as_bool()).then_some(())
+            })?;
+
+            send_key(list_hwnd, VK_DELETE.0);
+            let undo_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(UNDO_BTN)?)?;
+            wait_until("undo_visible", Duration::from_secs(5), || {
+                IsWindowVisible(undo_hwnd).as_bool().then_some(())
+            })?;
+            wait_until("removed_from_list", Duration::from_secs(5), || {
+                find_by_automation_id(&uia, &list, "row:000-renamed.txt")
+                    .is_none()
+                    .then_some(())
+            })?;
+
+            verify_uia_trash_restore(&uia, root_hwnd, &list)?;
             CoUninitialize();
             Ok(())
         }
