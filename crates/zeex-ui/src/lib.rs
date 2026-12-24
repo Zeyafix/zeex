@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod editors;
 mod icons;
 mod layout;
 mod navigation;
@@ -8,6 +9,7 @@ mod presentation;
 mod semantics;
 mod virtualization;
 
+pub use editors::*;
 pub use icons::*;
 pub use layout::*;
 pub use navigation::*;

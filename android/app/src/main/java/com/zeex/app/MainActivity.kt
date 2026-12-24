@@ -14,9 +14,77 @@ import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import java.util.concurrent.TimeUnit
 
+private data class RetainedState(
+    val folder: FolderPosition?,
+    val openText: OpenTextState?,
+    val openImagePath: String?,
+)
+
+private class FileOverlays(
+    activity: Activity,
+    private val browserRoot: View,
+    retained: RetainedState?,
+    private val onVisibility: (Boolean, Boolean) -> Unit,
+) {
+    private val textEditor = TextEditorPanel(activity, ::onChanged)
+    private val imageViewer = ImageViewerPanel(activity, ::onChanged)
+    private var pendingText: OpenTextState? = retained?.openText
+    private var pendingImage: String? = retained?.openImagePath
+
+    val isOpen: Boolean
+        get() = textEditor.isOpen || imageViewer.isOpen
+
+    fun applyStyle(style: RowStyle) {
+        textEditor.applyStyle(style)
+        imageViewer.applyStyle(style)
+        val savedText = pendingText
+        val savedImage = pendingImage
+        pendingText = null
+        pendingImage = null
+        when {
+            savedText != null -> textEditor.restore(savedText)
+            savedImage != null -> imageViewer.open(savedImage)
+        }
+    }
+
+    fun open(
+        path: String,
+        kind: String,
+    ) {
+        when (kind) {
+            "text" -> textEditor.open(path)
+            "image" -> imageViewer.open(path)
+        }
+    }
+
+    fun handleBack(): Boolean = textEditor.handleBack() || imageViewer.handleBack()
+
+    fun capture(folder: FolderPosition?): RetainedState =
+        RetainedState(
+            folder = folder,
+            openText = textEditor.captureState(),
+            openImagePath = imageViewer.capturePath(),
+        )
+
+    fun release(closeNativeDocument: Boolean) {
+        textEditor.release(closeNativeDocument)
+        imageViewer.release()
+        browserRoot.show(true)
+    }
+
+    private fun onChanged(
+        open: Boolean,
+        refreshFolder: Boolean,
+    ) {
+        browserRoot.show(!open)
+        onVisibility(open, refreshFolder)
+    }
+}
+
 class MainActivity : Activity() {
     private val permissions = Permissions(this)
     private lateinit var browser: FolderBrowser
+    private lateinit var overlays: FileOverlays
     private val service by lazy { Intent(this, PcAccessService::class.java) }
     private val access by lazy { findViewById<Button>(R.id.access) }
     private var pairing: AlertDialog? = null
@@ -26,23 +94,49 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main)
-        browser = FolderBrowser(this, lastNonConfigurationInstance as? FolderPosition)
+        val retained = lastNonConfigurationInstance as? RetainedState
+        overlays =
+            FileOverlays(
+                activity = this,
+                browserRoot = findViewById(R.id.browser_root),
+                retained = retained,
+            ) { open, refreshFolder ->
+                browser.observe(!open && Environment.isExternalStorageManager() && phone.access != null)
+                if (!open && refreshFolder && Environment.isExternalStorageManager()) {
+                    browser.load()
+                }
+            }
+        browser =
+            FolderBrowser(
+                activity = this,
+                restore = retained?.folder,
+                onOpenFile = overlays::open,
+                onStyleReady = overlays::applyStyle,
+            )
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
-            if (!browser.back()) moveTaskToBack(true)
+            if (!overlays.handleBack() && !browser.back()) moveTaskToBack(true)
         }
         access.setOnClickListener { toggleAccess() }
         findViewById<Button>(R.id.pair).setOnClickListener { pair() }
     }
 
-    override fun onRetainNonConfigurationInstance(): Any? = browser.position
+    override fun onRetainNonConfigurationInstance(): Any = overlays.capture(browser.position)
+
+    override fun onDestroy() {
+        overlays.release(closeNativeDocument = !isChangingConfigurations)
+        super.onDestroy()
+    }
 
     override fun onResume() {
         super.onResume()
         visible = true
         phone.observer = ::renderAccess
         if (Environment.isExternalStorageManager()) {
-            browser.load()
+            if (!overlays.isOpen) {
+                browser.load()
+            }
         } else {
+            overlays.release(closeNativeDocument = true)
             stopService(service)
             phone.submit(request("close"))
             browser.message(R.string.storage_info, R.string.allow, permissions::storage)
@@ -70,7 +164,7 @@ class MainActivity : Activity() {
         access.setText(if (value == null) R.string.access else R.string.stop)
         findViewById<View>(R.id.connection).show(allowed && value != null)
         findViewById<TextView>(R.id.address).text = value?.summary
-        browser.observe(allowed && value != null)
+        browser.observe(allowed && value != null && !overlays.isOpen)
         val activePairing = allowed && value?.pairingCodeActive == true
         val sameEndpoint = value != null && pairingEndpoint == (value.url to value.fingerprint)
         if (!activePairing || !sameEndpoint) {

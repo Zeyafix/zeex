@@ -42,6 +42,7 @@ private class FolderKeyboard(
     private val activity: Activity,
     private val onMoveResult: (RowFocus?, Int?) -> Unit,
     private val onNavigate: (JSONObject) -> Unit,
+    private val onOpenFile: (String, String) -> Unit,
     private val onBack: () -> Boolean,
 ) : View.OnKeyListener {
     override fun onKey(
@@ -118,8 +119,19 @@ private class FolderKeyboard(
 
     private fun triggerFocused(field: String) {
         activity.phone.submit(request("focus")) { result ->
-            val action = result?.optJSONObject(field)
-            if (action != null) onNavigate(action)
+            val viewer =
+                if (field == "activateAction" && result != null && !result.isNull("focusedViewer")) {
+                    result.optString("focusedViewer", "").ifEmpty { null }
+                } else {
+                    null
+                }
+            val focusedPath = result?.optJSONObject("focus")?.optString("path", "").orEmpty()
+            if (viewer != null && focusedPath.isNotEmpty()) {
+                onOpenFile(focusedPath, viewer)
+            } else {
+                val action = result?.optJSONObject(field)
+                if (action != null) onNavigate(action)
+            }
         }
     }
 }
@@ -127,6 +139,8 @@ private class FolderKeyboard(
 internal class FolderBrowser(
     private val activity: Activity,
     private var restore: FolderPosition?,
+    private val onOpenFile: (String, String) -> Unit,
+    private val onStyleReady: (RowStyle) -> Unit,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
     private val location = FolderLocation(activity, ::back, ::navigate)
@@ -141,6 +155,7 @@ internal class FolderBrowser(
         FolderOperations(
             activity = activity,
             onRefreshFolder = { fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true) },
+            onOpenFile = onOpenFile,
             onOpenStateChanged = { trashOpen ->
                 if (trashOpen) location.dismiss()
                 location.setSwipeBlocked(trashOpen)
@@ -177,6 +192,7 @@ internal class FolderBrowser(
                     }
                 },
                 onNavigate = ::navigate,
+                onOpenFile = onOpenFile,
                 onBack = ::back,
             ),
         )
@@ -287,17 +303,22 @@ internal class FolderBrowser(
                         message(R.string.failed, R.string.retry, ::load)
                     } else {
                         val style = RowStyle(activity, data)
+                        onStyleReady(style)
                         location.applyStyle(style)
                         toolbar.applyStyle(style)
                         rowHeight = style.target
                         entries =
                             Entries(
                                 style = style,
-                                onAction = { itemPath, part, action ->
-                                    activity.phone.submit(request("focus").put("path", itemPath).put("part", part)) {
+                                onAction = { item, part, action ->
+                                    activity.phone.submit(request("focus").put("path", item.path).put("part", part)) {
                                         entries?.updateFocus(RowFocus.from(it?.optJSONObject("focus")))
                                     }
-                                    navigate(action)
+                                    if (part == RowGeometry.PART_ROW && item.viewerKind != null) {
+                                        onOpenFile(item.path, item.viewerKind)
+                                    } else {
+                                        navigate(action)
+                                    }
                                 },
                                 onFocusRequest = { itemPath, part ->
                                     activity.phone.submit(request("focus").put("path", itemPath).put("part", part)) {

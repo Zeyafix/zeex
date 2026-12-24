@@ -21,7 +21,7 @@ internal class EntryAccessibilityProvider(
     private val host: View,
     private val style: RowStyle,
     private val readState: () -> RowAccessibilityState?,
-    private val onAction: (String, String, JSONObject) -> Unit,
+    private val onAction: (BoundRow, String, JSONObject) -> Unit,
     private val onFocusRequest: (String, String) -> Unit,
 ) : AccessibilityNodeProvider() {
     private var hoveredVirtualId = HOST_VIEW_ID
@@ -189,7 +189,7 @@ internal class EntryAccessibilityProvider(
         when (action) {
             AccessibilityNodeInfo.ACTION_CLICK -> {
                 val payload = if (part == RowGeometry.PART_TOGGLE) item.toggle else item.activate
-                onAction(item.path, part, payload)
+                onAction(item, part, payload)
                 sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
                 true
             }

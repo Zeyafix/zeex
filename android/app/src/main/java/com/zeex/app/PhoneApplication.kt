@@ -5,10 +5,20 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import org.json.JSONObject
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+
+internal class NativeBinaryResponse(
+    val json: JSONObject,
+    val bytes: ByteArray?,
+    val offset: Int,
+    val length: Int,
+)
 
 internal object NativeBridge {
     private const val VERSION = 4
+    private const val BINARY_MAGIC: Byte = 0
+    private const val HEADER_PREFIX_BYTES = 5
 
     init {
         System.loadLibrary("zeex_android")
@@ -22,6 +32,18 @@ internal object NativeBridge {
     fun call(request: JSONObject): JSONObject {
         val response = checkNotNull(exchange(VERSION, request.toString().encodeToByteArray()))
         return JSONObject(response.decodeToString())
+    }
+
+    fun callBinary(request: JSONObject): NativeBinaryResponse {
+        val raw = checkNotNull(exchange(VERSION, request.toString().encodeToByteArray()))
+        if (raw.size >= HEADER_PREFIX_BYTES && raw[0] == BINARY_MAGIC) {
+            val metaLen = ByteBuffer.wrap(raw, 1, HEADER_PREFIX_BYTES - 1).int
+            val metaEnd = HEADER_PREFIX_BYTES + metaLen
+            check(metaLen >= 0 && metaEnd <= raw.size)
+            val meta = JSONObject(raw.decodeToString(HEADER_PREFIX_BYTES, metaEnd))
+            return NativeBinaryResponse(meta, raw, metaEnd, raw.size - metaEnd)
+        }
+        return NativeBinaryResponse(JSONObject(raw.decodeToString()), null, 0, 0)
     }
 
     fun open(state: String) {
@@ -76,6 +98,29 @@ class PhoneApplication : Application() {
             val result = runCatching { execute(input, preserveErrors = true) }
             main.post { complete(result.getOrNull()) }
         }
+    }
+
+    internal fun submitBinary(
+        input: JSONObject,
+        complete: (NativeBinaryResponse?) -> Unit = {},
+    ) {
+        worker.execute {
+            val result = runCatching { executeBinary(input) }
+            main.post { complete(result.getOrNull()) }
+        }
+    }
+
+    private fun executeBinary(input: JSONObject): NativeBinaryResponse? {
+        if (!Environment.isExternalStorageManager()) {
+            if (opened) NativeBridge.call(request("close"))
+            opened = false
+            return null
+        }
+        if (!opened) {
+            NativeBridge.open(noBackupFilesDir.absolutePath)
+            opened = true
+        }
+        return NativeBridge.callBinary(input)
     }
 
     private fun execute(

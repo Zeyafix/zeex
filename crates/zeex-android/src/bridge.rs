@@ -8,13 +8,47 @@ use jni::sys::{jbyteArray, jint};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
-use zeex_core::{CoreCommand, ZeexError};
-use zeex_ui::{FocusKey, RowFocusPart};
+use zeex_core::{CoreCommand, RotationDirection, ZeexError};
+use zeex_ui::{FocusKey, RowFocusPart, text_error_message};
 
 use crate::phone::{FolderQuery, Phone, internal};
 
 const VERSION: i32 = 4;
+const BINARY_FRAME_MAGIC: u8 = 0;
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
+
+enum BridgePayload {
+    Json(Value),
+    Binary { header: Value, bytes: Vec<u8> },
+}
+
+fn error_payload(error: &ZeexError) -> Value {
+    match text_error_message(error) {
+        Some(message) => json!({ "error": error, "message": message }),
+        None => json!({ "error": error }),
+    }
+}
+
+fn encode_payload(payload: BridgePayload) -> Option<Vec<u8>> {
+    match payload {
+        BridgePayload::Json(value) => serde_json::to_vec(&value).ok(),
+        BridgePayload::Binary { header, bytes } => {
+            let meta = serde_json::to_vec(&header).ok()?;
+            let meta_len = u32::try_from(meta.len()).ok()?;
+            let mut out = Vec::with_capacity(
+                1_usize
+                    .saturating_add(4)
+                    .saturating_add(meta.len())
+                    .saturating_add(bytes.len()),
+            );
+            out.push(BINARY_FRAME_MAGIC);
+            out.extend_from_slice(&meta_len.to_be_bytes());
+            out.extend_from_slice(&meta);
+            out.extend_from_slice(&bytes);
+            Some(out)
+        }
+    }
+}
 
 struct Process {
     phone: Phone,
@@ -44,6 +78,31 @@ enum Request {
     },
     Style,
     Trash,
+    OpenText {
+        path: String,
+    },
+    TextWindow {
+        path: String,
+        #[serde(rename = "offsetBytes")]
+        offset_bytes: u64,
+        #[serde(default, rename = "maxBytes")]
+        max_bytes: Option<u64>,
+    },
+    ImagePreview {
+        path: String,
+        #[serde(rename = "maxWidth")]
+        max_width: u32,
+        #[serde(rename = "maxHeight")]
+        max_height: u32,
+    },
+    RotateImage {
+        path: String,
+        direction: RotationDirection,
+        #[serde(rename = "maxWidth")]
+        max_width: u32,
+        #[serde(rename = "maxHeight")]
+        max_height: u32,
+    },
     Folder {
         first: u32,
         visible: u32,
@@ -77,7 +136,7 @@ enum Request {
 }
 
 impl Process {
-    fn dispatch(slot: &mut Option<Self>, request: Request) -> Result<Value, ZeexError> {
+    fn dispatch(slot: &mut Option<Self>, request: Request) -> Result<BridgePayload, ZeexError> {
         match request {
             Request::Open { state, storage } => {
                 if slot.is_none() {
@@ -91,11 +150,11 @@ impl Process {
                         runtime,
                     });
                 }
-                Ok(json!({"version": VERSION}))
+                Ok(BridgePayload::Json(json!({"version": VERSION})))
             }
             Request::Close => {
                 *slot = None;
-                Ok(json!({}))
+                Ok(BridgePayload::Json(json!({})))
             }
             operation => {
                 let process = slot.as_mut().ok_or_else(|| internal("phone is closed"))?;
@@ -106,9 +165,10 @@ impl Process {
         }
     }
 
-    async fn run(phone: &mut Phone, operation: Request) -> Result<Value, ZeexError> {
+    async fn run(phone: &mut Phone, operation: Request) -> Result<BridgePayload, ZeexError> {
         match operation {
             Request::Command { command } => serde_json::to_value(phone.execute(*command).await?)
+                .map(BridgePayload::Json)
                 .map_err(|e| internal(&e.to_string())),
             Request::Folder {
                 first,
@@ -119,41 +179,74 @@ impl Process {
                 font_scale_pct,
                 reduced_motion,
                 force_reload,
-            } => {
-                phone
-                    .folder(FolderQuery {
-                        first,
-                        visible,
-                        revision,
-                        width,
-                        height,
-                        font_scale_pct,
-                        reduced_motion,
-                        force_reload,
-                    })
-                    .await
+            } => phone
+                .folder(FolderQuery {
+                    first,
+                    visible,
+                    revision,
+                    width,
+                    height,
+                    font_scale_pct,
+                    reduced_motion,
+                    force_reload,
+                })
+                .await
+                .map(BridgePayload::Json),
+            Request::Focus { key, path, part } => {
+                Ok(BridgePayload::Json(phone.focus(key, path.as_deref(), part)))
             }
-            Request::Focus { key, path, part } => Ok(phone.focus(key, path.as_deref(), part)),
-            Request::Navigate { action, first } => phone.navigate(action, first).await,
+            Request::Navigate { action, first } => {
+                phone.navigate(action, first).await.map(BridgePayload::Json)
+            }
             Request::Style => {
                 let mut value = serde_json::to_value(&zeex_ui::ROW_STYLE)
                     .map_err(|e| internal(&e.to_string()))?;
                 if let Some(map) = value.as_object_mut() {
                     map.insert("actionIcons".into(), json!(zeex_ui::ACTION_ICONS));
                 }
-                Ok(value)
+                Ok(BridgePayload::Json(value))
             }
-            Request::Trash => phone.trash().await,
-            Request::Changed => Ok(json!({"changed": phone.changed().await?})),
+            Request::Trash => phone.trash().await.map(BridgePayload::Json),
+            Request::OpenText { path } => phone.open_text(path).await.map(BridgePayload::Json),
+            Request::TextWindow {
+                path,
+                offset_bytes,
+                max_bytes,
+            } => phone
+                .text_window(path, offset_bytes, max_bytes)
+                .await
+                .map(BridgePayload::Json),
+            Request::ImagePreview {
+                path,
+                max_width,
+                max_height,
+            } => {
+                let (header, bytes) = phone.image_preview(path, max_width, max_height).await?;
+                Ok(BridgePayload::Binary { header, bytes })
+            }
+            Request::RotateImage {
+                path,
+                direction,
+                max_width,
+                max_height,
+            } => {
+                let (header, bytes) = phone
+                    .rotate_image(path, direction, max_width, max_height)
+                    .await?;
+                Ok(BridgePayload::Binary { header, bytes })
+            }
+            Request::Changed => Ok(BridgePayload::Json(
+                json!({"changed": phone.changed().await?}),
+            )),
             Request::Network { key, ips } => {
                 phone.network(key, ips).await?;
-                Ok(phone.status().await)
+                Ok(BridgePayload::Json(phone.status().await))
             }
             Request::Disable => {
                 phone.disable().await;
-                Ok(phone.status().await)
+                Ok(BridgePayload::Json(phone.status().await))
             }
-            Request::Status => Ok(phone.status().await),
+            Request::Status => Ok(BridgePayload::Json(phone.status().await)),
             Request::Open { .. } | Request::Close => {
                 Err(internal("unexpected lifecycle operation"))
             }
@@ -161,7 +254,7 @@ impl Process {
     }
 }
 
-fn dispatch(version: i32, input: &[u8]) -> Result<Value, ZeexError> {
+fn dispatch_payload(version: i32, input: &[u8]) -> Result<BridgePayload, ZeexError> {
     if version != VERSION {
         return Err(internal("incompatible Android binding"));
     }
@@ -170,6 +263,14 @@ fn dispatch(version: i32, input: &[u8]) -> Result<Value, ZeexError> {
         .lock()
         .map_err(|_| internal("phone lock poisoned"))?;
     Process::dispatch(&mut slot, request)
+}
+
+#[cfg(test)]
+fn dispatch(version: i32, input: &[u8]) -> Result<Value, ZeexError> {
+    match dispatch_payload(version, input)? {
+        BridgePayload::Json(value) => Ok(value),
+        BridgePayload::Binary { .. } => Err(internal("unexpected binary payload")),
+    }
 }
 
 #[allow(unsafe_code)]
@@ -182,8 +283,9 @@ extern "system" fn Java_com_zeex_app_NativeBridge_exchange__I_3B(
 ) -> jbyteArray {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let input = env.convert_byte_array(bytes).ok()?;
-        let response = dispatch(version, &input).unwrap_or_else(|error| json!({"error": error}));
-        let output = serde_json::to_vec(&response).ok()?;
+        let payload = dispatch_payload(version, &input)
+            .unwrap_or_else(|error| BridgePayload::Json(error_payload(&error)));
+        let output = encode_payload(payload)?;
         Some(env.byte_array_from_slice(&output).ok()?.into_raw())
     }))
     .ok()
@@ -407,6 +509,278 @@ mod tests {
 
         let close = br#"{"op":"close"}"#;
         dispatch(VERSION, close)?;
+        Ok(())
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        const MOD: u32 = 65_521;
+        let mut s1 = 1_u32;
+        let mut s2 = 0_u32;
+        for &byte in bytes {
+            s1 = (s1 + u32::from(byte)) % MOD;
+            s2 = (s2 + s1) % MOD;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+        let len = u32::try_from(data.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_be_bytes());
+        let crc_start = out.len();
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(data);
+        let checksum = crc32(out.get(crc_start..).unwrap_or(&[]));
+        out.extend_from_slice(&checksum.to_be_bytes());
+    }
+
+    fn make_rgb_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_png_chunk(&mut out, *b"IHDR", &ihdr);
+
+        let mut raw = Vec::new();
+        for y in 0..height {
+            raw.push(0);
+            for x in 0..width {
+                raw.push(u8::try_from((x * 40) % 256).unwrap_or(0));
+                raw.push(u8::try_from((y * 60) % 256).unwrap_or(0));
+                raw.push(180);
+            }
+        }
+        let raw_len = u16::try_from(raw.len()).unwrap_or(0);
+        let mut zlib = Vec::with_capacity(raw.len() + 11);
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+        zlib.extend_from_slice(&raw_len.to_le_bytes());
+        zlib.extend_from_slice(&(!raw_len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        push_png_chunk(&mut out, *b"IDAT", &zlib);
+        push_png_chunk(&mut out, *b"IEND", &[]);
+        out
+    }
+
+    fn decode_binary_frame(frame: &[u8]) -> Result<(Value, &[u8]), Box<dyn std::error::Error>> {
+        assert_eq!(frame.first().copied(), Some(BINARY_FRAME_MAGIC));
+        let len_bytes: [u8; 4] = frame
+            .get(1..5)
+            .ok_or("missing binary frame header length")?
+            .try_into()?;
+        let meta_len = usize::try_from(u32::from_be_bytes(len_bytes))?;
+        let meta_end = 5 + meta_len;
+        let meta = serde_json::from_slice(frame.get(5..meta_end).ok_or("truncated metadata")?)?;
+        let bytes = frame.get(meta_end..).ok_or("missing binary payload")?;
+        Ok((meta, bytes))
+    }
+
+    fn verify_text_edit_and_conflict(
+        storage: &std::path::Path,
+        doc_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let update = json!({"op":"command","command":{"type":"update_text_document","sessionId":"android-main","documentId":doc_id,"content":"first\nupdated"}});
+        let updated = dispatch(VERSION, &serde_json::to_vec(&update)?)?;
+        assert_eq!(updated.pointer("/snapshot/isDirty"), Some(&json!(true)));
+        assert_eq!(updated.pointer("/snapshot/canUndo"), Some(&json!(true)));
+
+        let undo = json!({"op":"command","command":{"type":"undo_text_document","sessionId":"android-main","documentId":doc_id}});
+        let undone = dispatch(VERSION, &serde_json::to_vec(&undo)?)?;
+        assert_eq!(
+            undone.pointer("/snapshot/content"),
+            Some(&json!("first\nsecond"))
+        );
+        assert_eq!(undone.pointer("/snapshot/canRedo"), Some(&json!(true)));
+
+        let redo = json!({"op":"command","command":{"type":"redo_text_document","sessionId":"android-main","documentId":doc_id}});
+        let redone = dispatch(VERSION, &serde_json::to_vec(&redo)?)?;
+        assert_eq!(
+            redone.pointer("/snapshot/content"),
+            Some(&json!("first\nupdated"))
+        );
+
+        let save = json!({"op":"command","command":{"type":"save_text_document","sessionId":"android-main","documentId":doc_id,"mode":"strict_revision"}});
+        let saved = dispatch(VERSION, &serde_json::to_vec(&save)?)?;
+        assert_eq!(saved.get("type"), Some(&json!("text_document_saved")));
+        assert_eq!(
+            std::fs::read(storage.join("notes.txt"))?,
+            b"first\r\nupdated"
+        );
+
+        std::fs::write(storage.join("notes.txt"), b"external\r\nchange")?;
+        let conflicting_edit = json!({"op":"command","command":{"type":"update_text_document","sessionId":"android-main","documentId":doc_id,"content":"local\nwin"}});
+        dispatch(VERSION, &serde_json::to_vec(&conflicting_edit)?)?;
+        let conflict = dispatch(VERSION, &serde_json::to_vec(&save)?)?;
+        assert_eq!(
+            conflict.get("type"),
+            Some(&json!("text_document_external_conflict"))
+        );
+        let force_save = json!({"op":"command","command":{"type":"save_text_document","sessionId":"android-main","documentId":doc_id,"mode":"force_overwrite"}});
+        let forced = dispatch(VERSION, &serde_json::to_vec(&force_save)?)?;
+        assert_eq!(forced.get("type"), Some(&json!("text_document_saved")));
+        assert_eq!(std::fs::read(storage.join("notes.txt"))?, b"local\r\nwin");
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_edits_text_files_and_handles_binary_oversized_and_conflicts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::tests::Fixture::new("text-editors")?;
+        let storage = fixture.0.join("storage");
+        std::fs::write(storage.join("notes.txt"), b"first\r\nsecond")?;
+        std::fs::write(storage.join("binary.txt"), b"bad\0data")?;
+        std::fs::write(
+            storage.join("oversized.txt"),
+            vec![b'a'; 2 * 1024 * 1024 + 128],
+        )?;
+
+        let open = serde_json::to_vec(
+            &json!({"op":"open","state":fixture.0.join("state"),"storage":storage}),
+        )?;
+        assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
+
+        let folder = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#,
+        )?;
+        let rows = folder
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or("missing rows")?;
+        assert!(rows.iter().any(|row| {
+            row.pointer("/entry/name") == Some(&json!("notes.txt"))
+                && row.get("viewer") == Some(&json!("text"))
+        }));
+
+        let select_txt = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"select_only","path":"notes.txt"}}});
+        dispatch(VERSION, &serde_json::to_vec(&select_txt)?)?;
+        let with_selection = dispatch(VERSION, br#"{"op":"folder","first":0,"visible":16}"#)?;
+        assert!(
+            with_selection
+                .pointer("/toolbar/primary")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items
+                    .iter()
+                    .any(|item| item.get("id") == Some(&json!("edit_text"))))
+        );
+
+        let opened = dispatch(VERSION, br#"{"op":"open_text","path":"notes.txt"}"#)?;
+        assert_eq!(opened.get("mode"), Some(&json!("editable")));
+        assert_eq!(
+            opened.pointer("/meta/lineEndingLabel"),
+            Some(&json!("CRLF"))
+        );
+        let doc_id = opened
+            .get("documentId")
+            .and_then(Value::as_str)
+            .ok_or("missing documentId")?
+            .to_owned();
+        verify_text_edit_and_conflict(&storage, &doc_id)?;
+
+        let close_doc = json!({"op":"command","command":{"type":"close_text_document","sessionId":"android-main","documentId":doc_id}});
+        dispatch(VERSION, &serde_json::to_vec(&close_doc)?)?;
+
+        let binary_err = dispatch(VERSION, br#"{"op":"open_text","path":"binary.txt"}"#);
+        assert!(binary_err.is_err());
+        if let Err(err) = binary_err {
+            assert!(error_payload(&err).get("message").is_some());
+        }
+
+        let oversized = dispatch(VERSION, br#"{"op":"open_text","path":"oversized.txt"}"#)?;
+        assert_eq!(oversized.get("mode"), Some(&json!("read_only_too_large")));
+        let next_offset = oversized
+            .pointer("/window/nextByteOffset")
+            .and_then(Value::as_u64)
+            .ok_or("missing nextByteOffset")?;
+        let page2 = dispatch(
+            VERSION,
+            &serde_json::to_vec(
+                &json!({"op":"text_window","path":"oversized.txt","offsetBytes":next_offset}),
+            )?,
+        )?;
+        assert_eq!(
+            page2.pointer("/window/byteOffset"),
+            Some(&json!(next_offset))
+        );
+
+        dispatch(VERSION, br#"{"op":"close"}"#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_renders_and_rotates_images_in_binary_frames() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::tests::Fixture::new("image-viewer")?;
+        let storage = fixture.0.join("storage");
+        std::fs::write(storage.join("photo.png"), make_rgb_png(4, 2))?;
+
+        let open = serde_json::to_vec(
+            &json!({"op":"open","state":fixture.0.join("state"),"storage":storage}),
+        )?;
+        assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
+
+        let folder = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#,
+        )?;
+        assert!(
+            folder
+                .get("rows")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|row| {
+                    row.pointer("/entry/name") == Some(&json!("photo.png"))
+                        && row.get("viewer") == Some(&json!("image"))
+                }))
+        );
+
+        let preview_payload = dispatch_payload(
+            VERSION,
+            br#"{"op":"image_preview","path":"photo.png","maxWidth":512,"maxHeight":512}"#,
+        )?;
+        let preview_frame = encode_payload(preview_payload).ok_or("encode preview failed")?;
+        let (meta, rgba) = decode_binary_frame(&preview_frame)?;
+        assert_eq!(meta.get("width"), Some(&json!(4)));
+        assert_eq!(meta.get("height"), Some(&json!(2)));
+        assert_eq!(rgba.len(), 4 * 2 * 4);
+
+        let rot_right = dispatch_payload(
+            VERSION,
+            br#"{"op":"rotate_image","path":"photo.png","direction":"right90","maxWidth":512,"maxHeight":512}"#,
+        )?;
+        let right_frame = encode_payload(rot_right).ok_or("encode right failed")?;
+        let (right_meta, right_rgba) = decode_binary_frame(&right_frame)?;
+        assert_eq!(right_meta.get("width"), Some(&json!(2)));
+        assert_eq!(right_meta.get("height"), Some(&json!(4)));
+        assert_eq!(right_rgba.len(), 2 * 4 * 4);
+
+        let rot_left = dispatch_payload(
+            VERSION,
+            br#"{"op":"rotate_image","path":"photo.png","direction":"left90","maxWidth":512,"maxHeight":512}"#,
+        )?;
+        let left_frame = encode_payload(rot_left).ok_or("encode left failed")?;
+        let (left_meta, _) = decode_binary_frame(&left_frame)?;
+        assert_eq!(left_meta.get("width"), Some(&json!(4)));
+        assert_eq!(left_meta.get("height"), Some(&json!(2)));
+
+        dispatch(VERSION, br#"{"op":"close"}"#)?;
         Ok(())
     }
 }

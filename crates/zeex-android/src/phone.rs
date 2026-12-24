@@ -3,14 +3,17 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, SessionId,
-    SessionSnapshot, TransportSecurityMode, ZeexError,
+    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, OpenedTextDocument,
+    RotationDirection, SessionId, SessionSnapshot, TransportSecurityMode, ZeexError,
 };
 use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
 use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
-    AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, LayoutConfig, PendingRequest,
-    RecoveryAction, RowFocusPart, TrashEntryView, VirtualFolder, stable_node_id, virtual_node_id,
+    AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, ImageViewerMetaView,
+    LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, TextEditorMetaView, TrashEntryView,
+    VirtualFolder, file_viewer_kind, format_byte_size, inspect_image_command,
+    load_image_preview_command, open_text_command, read_text_window_command, rotate_image_command,
+    stable_node_id, viewer_preview_request, virtual_node_id,
 };
 
 pub(crate) struct FolderQuery {
@@ -165,6 +168,7 @@ impl Phone {
                 let row_order = row_index.saturating_mul(2);
                 json!({
                     "entry": row,
+                    "viewer": (!row.folder).then(|| file_viewer_kind(&row.name)).flatten(),
                     "actions": row.semantics(),
                     "rowId": {
                         "stableId": stable_node_id(&row.path, RowFocusPart::Row),
@@ -208,6 +212,127 @@ impl Phone {
         };
         let views: Vec<TrashEntryView> = items.iter().map(TrashEntryView::from_metadata).collect();
         Ok(json!({ "items": views }))
+    }
+
+    pub(crate) async fn open_text(&self, path: String) -> Result<Value, ZeexError> {
+        let event = self
+            .execute(open_text_command(&self.session, &path, None, None))
+            .await?;
+        let CoreEvent::TextDocumentOpened { outcome, .. } = event else {
+            return Err(internal("unexpected open text response"));
+        };
+        match outcome {
+            OpenedTextDocument::Editable {
+                document_id,
+                snapshot,
+            } => {
+                let meta = TextEditorMetaView::from_editable(&snapshot);
+                Ok(json!({
+                    "mode": "editable",
+                    "documentId": document_id,
+                    "snapshot": snapshot,
+                    "meta": meta,
+                }))
+            }
+            OpenedTextDocument::ReadOnlyTooLarge {
+                document,
+                initial_window,
+            } => {
+                let meta = TextEditorMetaView::from_read_only(&document, &initial_window);
+                Ok(json!({
+                    "mode": "read_only_too_large",
+                    "document": document,
+                    "window": initial_window,
+                    "meta": meta,
+                }))
+            }
+        }
+    }
+
+    pub(crate) async fn text_window(
+        &self,
+        path: String,
+        offset_bytes: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<Value, ZeexError> {
+        let event = self
+            .execute(read_text_window_command(
+                &self.session,
+                &path,
+                offset_bytes,
+                max_bytes,
+            ))
+            .await?;
+        let CoreEvent::TextWindowRead { window, .. } = event else {
+            return Err(internal("unexpected text window response"));
+        };
+        let window_label = format!(
+            "Showing {}–{} of {}",
+            format_byte_size(window.byte_offset),
+            format_byte_size(window.next_byte_offset),
+            format_byte_size(window.total_bytes),
+        );
+        Ok(json!({
+            "window": window,
+            "windowLabel": window_label,
+        }))
+    }
+
+    pub(crate) async fn image_preview(
+        &self,
+        path: String,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(Value, Vec<u8>), ZeexError> {
+        let inspect = self
+            .execute(inspect_image_command(&self.session, &path))
+            .await?;
+        let CoreEvent::ImageInspected { metadata, .. } = inspect else {
+            return Err(internal("unexpected image inspection response"));
+        };
+        let request = viewer_preview_request(max_width, max_height);
+        let loaded = self
+            .execute(load_image_preview_command(&self.session, &path, request))
+            .await?;
+        let CoreEvent::ImagePreviewLoaded {
+            preview, cache_hit, ..
+        } = loaded
+        else {
+            return Err(internal("unexpected image preview response"));
+        };
+        let meta = ImageViewerMetaView::from_metadata(&metadata);
+        let header = json!({
+            "meta": meta,
+            "width": preview.width,
+            "height": preview.height,
+            "sourceWidth": preview.source_width,
+            "sourceHeight": preview.source_height,
+            "format": preview.format,
+            "fileSizeBytes": metadata.file_size_bytes,
+            "revision": preview.revision,
+            "cacheHit": cache_hit,
+        });
+        Ok((header, preview.rgba_bytes))
+    }
+
+    pub(crate) async fn rotate_image(
+        &self,
+        path: String,
+        direction: RotationDirection,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(Value, Vec<u8>), ZeexError> {
+        let rotated = self
+            .execute(rotate_image_command(&self.session, &path, direction))
+            .await?;
+        let CoreEvent::ImageRotated { report, .. } = rotated else {
+            return Err(internal("unexpected image rotation response"));
+        };
+        let (mut header, rgba) = self.image_preview(path, max_width, max_height).await?;
+        if let Some(map) = header.as_object_mut() {
+            map.insert("rotationReport".into(), json!(report));
+        }
+        Ok((header, rgba))
     }
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
@@ -320,9 +445,20 @@ impl Phone {
         } else {
             None
         };
+        let focus = self.folder.focus();
+        let focused_viewer = focus
+            .as_ref()
+            .filter(|target| target.part == RowFocusPart::Row)
+            .and_then(|target| {
+                let window = self.folder.window()?;
+                let index = window.index_of_path(&target.path)?;
+                let row = window.row_at(index)?;
+                (!row.folder).then(|| file_viewer_kind(&row.name)).flatten()
+            });
         json!({
-            "focus": self.folder.focus(),
+            "focus": focus,
             "scrollTo": scroll_to,
+            "focusedViewer": focused_viewer,
             "activateAction": self.folder.focused_activate_action(),
             "toggleAction": self.folder.focused_toggle_action(),
         })
