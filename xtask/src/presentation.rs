@@ -16,6 +16,7 @@ use zeex_ui::{
 };
 
 use crate::Result;
+use crate::memory::current_process_memory_kib;
 use crate::scenarios::Scratch;
 
 #[derive(Deserialize)]
@@ -396,18 +397,6 @@ fn measure_scroll_step(
     })
 }
 
-fn read_proc_kib(prefix: &str) -> Option<u64> {
-    fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-        s.lines().find_map(|line| {
-            line.strip_prefix(prefix)?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-    })
-}
-
 pub(crate) fn bench_virtualization(entries: usize, visible: u32, width: u32) -> Result {
     let scratch = Scratch::create()?;
     let root = StorageRoot::new(&scratch.0)?;
@@ -465,6 +454,7 @@ pub(crate) fn bench_virtualization(entries: usize, visible: u32, width: u32) -> 
             Some(!crate::git(&["status", "--porcelain"])?.is_empty()),
         )
     };
+    let memory = current_process_memory_kib();
     let report = json!({
         "head": head,
         "dirty": dirty,
@@ -481,8 +471,8 @@ pub(crate) fn bench_virtualization(entries: usize, visible: u32, width: u32) -> 
         "total_request_bytes": total_request_bytes,
         "total_response_bytes": total_response_bytes,
         "max_response_bytes": max_response_bytes,
-        "peak_rss_kib": read_proc_kib("VmHWM:"),
-        "current_rss_kib": read_proc_kib("VmRSS:"),
+        "peak_rss_kib": memory.peak_rss_kib,
+        "current_rss_kib": memory.current_rss_kib,
         "steps": steps,
     });
     fs::create_dir_all("temp/reports")?;

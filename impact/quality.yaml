@@ -1,7 +1,7 @@
 xtask:
-  rust_files: 6
-  rust_lines_including_tests: 3589
-  test_functions: 20
+  rust_files: 7
+  rust_lines_including_tests: 3709
+  test_functions: 23
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0

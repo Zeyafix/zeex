@@ -12,6 +12,7 @@ use zeex_core::{
 };
 
 use crate::Result;
+use crate::memory::current_process_memory_kib;
 
 pub(crate) struct Scratch(pub(crate) PathBuf);
 
@@ -538,19 +539,12 @@ fn measure_listing(
     {
         return Err("invalid listing".into());
     }
-    let peak_kib = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-        s.lines().find_map(|line| {
-            line.strip_prefix("VmHWM:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-    });
+    let memory = current_process_memory_kib();
     let stats = runtime.sessions().directory_listing_stats();
     let phases = rows.map(|_| stats.last_read);
     Ok(json!({
-        "peak_rss_kib": peak_kib,
+        "peak_rss_kib": memory.peak_rss_kib,
+        "current_rss_kib": memory.current_rss_kib,
         "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "profile": "release",
         "command": if rows.is_some() { "list_directory_range" } else { "list_directory" },
         "files": count, "calls": 1, "rows_requested": requested,
