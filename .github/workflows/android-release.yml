@@ -127,8 +127,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          (cd release-assets && sha256sum -c ./*.sha256)
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
-          else
-            gh release create "${TAG}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"
+          elif ! gh release create "${TAG}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"; then
+            gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
           fi

@@ -4,11 +4,12 @@ mod compare;
 mod metrics;
 mod presentation;
 mod scenarios;
+mod windows_release;
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
@@ -62,6 +63,12 @@ enum Action {
         #[arg(long, default_value_t = 360)]
         width: u32,
     },
+    #[command(about = "Verify portable Windows x64 GUI PE executable and optional SHA-256 output")]
+    VerifyWindowsExe {
+        path: PathBuf,
+        #[arg(long)]
+        write_sha256: Option<PathBuf>,
+    },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
 }
@@ -106,6 +113,9 @@ fn main() -> Result {
             visible,
             width,
         } => presentation::bench_virtualization(entries as usize, visible, width),
+        Action::VerifyWindowsExe { path, write_sha256 } => {
+            windows_release::verify_windows_exe(&path, write_sha256.as_deref())
+        }
     }
 }
 
