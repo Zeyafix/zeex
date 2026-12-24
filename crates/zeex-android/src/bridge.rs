@@ -133,6 +133,22 @@ enum Request {
     },
     Disable,
     Status,
+    ConfirmQrPairing {
+        #[serde(rename = "challengeId")]
+        challenge_id: String,
+        approve: bool,
+    },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum BinaryRequest {
+    ScanQrFrame {
+        width: usize,
+        height: usize,
+        #[serde(rename = "rowStride")]
+        row_stride: usize,
+    },
 }
 
 impl Process {
@@ -169,6 +185,28 @@ impl Process {
                 process
                     .runtime
                     .block_on(Self::run(&mut process.phone, operation))
+            }
+        }
+    }
+
+    fn dispatch_binary(
+        slot: &mut Option<Self>,
+        request: BinaryRequest,
+        payload: &[u8],
+    ) -> Result<BridgePayload, ZeexError> {
+        let process = slot.as_mut().ok_or_else(|| internal("phone is closed"))?;
+        match request {
+            BinaryRequest::ScanQrFrame {
+                width,
+                height,
+                row_stride,
+            } => {
+                let value = process.runtime.block_on(
+                    process
+                        .phone
+                        .scan_qr_frame(width, height, row_stride, payload),
+                );
+                Ok(BridgePayload::Json(value))
             }
         }
     }
@@ -247,6 +285,13 @@ impl Process {
                 Ok(BridgePayload::Json(phone.status().await))
             }
             Request::Status => Ok(BridgePayload::Json(phone.status().await)),
+            Request::ConfirmQrPairing {
+                challenge_id,
+                approve,
+            } => phone
+                .confirm_qr_pairing(challenge_id, approve)
+                .await
+                .map(BridgePayload::Json),
             Request::Open { .. } | Request::Close | Request::Style => {
                 Err(internal("unexpected lifecycle operation"))
             }
@@ -257,6 +302,30 @@ impl Process {
 fn dispatch_payload(version: i32, input: &[u8]) -> Result<BridgePayload, ZeexError> {
     if version != VERSION {
         return Err(internal("incompatible Android binding"));
+    }
+    if input.first() == Some(&BINARY_FRAME_MAGIC) {
+        let len_bytes: [u8; 4] = input
+            .get(1..5)
+            .ok_or_else(|| internal("truncated binary request header"))?
+            .try_into()
+            .map_err(|_| internal("invalid binary request header length"))?;
+        let meta_len = usize::try_from(u32::from_be_bytes(len_bytes))
+            .map_err(|_| internal("binary request header too large"))?;
+        let meta_end = 5_usize
+            .checked_add(meta_len)
+            .ok_or_else(|| internal("binary request header overflow"))?;
+        let meta_bytes = input
+            .get(5..meta_end)
+            .ok_or_else(|| internal("truncated binary request metadata"))?;
+        let payload = input
+            .get(meta_end..)
+            .ok_or_else(|| internal("missing binary request payload"))?;
+        let request: BinaryRequest =
+            serde_json::from_slice(meta_bytes).map_err(|e| internal(&e.to_string()))?;
+        let mut slot = PROCESS
+            .lock()
+            .map_err(|_| internal("phone lock poisoned"))?;
+        return Process::dispatch_binary(&mut slot, request, payload);
     }
     let request = serde_json::from_slice(input).map_err(|e| internal(&e.to_string()))?;
     let mut slot = PROCESS
@@ -783,6 +852,153 @@ mod tests {
         let (left_meta, _) = decode_binary_frame(&left_frame)?;
         assert_eq!(left_meta.get("width"), Some(&json!(4)));
         assert_eq!(left_meta.get("height"), Some(&json!(2)));
+
+        dispatch(VERSION, br#"{"op":"close"}"#)?;
+        Ok(())
+    }
+
+    fn encode_binary_request(
+        header: &Value,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let meta = serde_json::to_vec(header)?;
+        let meta_len = u32::try_from(meta.len())?;
+        let mut out = Vec::with_capacity(5 + meta.len() + payload.len());
+        out.push(BINARY_FRAME_MAGIC);
+        out.extend_from_slice(&meta_len.to_be_bytes());
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(payload);
+        Ok(out)
+    }
+
+    fn scan_rendered_qr(
+        qr: &qrcodegen::QrCode,
+        padding: usize,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let (w, h, stride, pixels) =
+            crate::qr_decode::test_support::render_qr_grayscale(qr, 6, 4, padding);
+        let req = encode_binary_request(
+            &json!({"op":"scan_qr_frame","width":w,"height":h,"rowStride":stride}),
+            &pixels,
+        )?;
+        Ok(dispatch(VERSION, &req)?)
+    }
+
+    fn start_tls_pc_access() -> Result<zeex_client::Endpoint, Box<dyn std::error::Error>> {
+        let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        let update_port = json!({
+            "op":"command",
+            "command":{
+                "type":"update_pc_access_transport",
+                "sessionId":"android-main",
+                "settings":{
+                    "securityMode":"tls",
+                    "bindHost":"127.0.0.1",
+                    "port":port,
+                    "allowHttpOverrideAcknowledged":false,
+                    "autoResetHttpToTlsOnDisable":true,
+                    "autoResetHttpToTlsOnNetworkChange":true
+                }
+            }
+        });
+        dispatch(VERSION, &serde_json::to_vec(&update_port)?)?;
+        let status = dispatch(
+            VERSION,
+            br#"{"op":"network","key":"wifi-qr","ips":["127.0.0.1"]}"#,
+        )?;
+        let url = status
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("missing url")?;
+        let fp = status
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .ok_or("missing fingerprint")?;
+        Ok(zeex_client::Endpoint::new(url, Some(fp))?)
+    }
+
+    #[test]
+    fn bridge_scans_qr_frames_without_leaking_secrets_and_requires_confirmation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::tests::Fixture::new("qr-bridge")?;
+        let storage = fixture.0.join("storage");
+        let open = serde_json::to_vec(
+            &json!({"op":"open","state":fixture.0.join("state"),"storage":storage}),
+        )?;
+        assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
+
+        let blank_frame = encode_binary_request(
+            &json!({"op":"scan_qr_frame","width":64,"height":64,"rowStride":64}),
+            &vec![240_u8; 64 * 64],
+        )?;
+        assert_eq!(
+            dispatch(VERSION, &blank_frame)?,
+            json!({"status":"pc_access_disabled"})
+        );
+
+        let endpoint = start_tls_pc_access()?;
+        let rt = Builder::new_current_thread().enable_all().build()?;
+
+        let challenge_reject = rt.block_on(endpoint.create_challenge(Some("Desk PC".into())))?;
+        let qr_reject =
+            crate::qr_decode::test_support::encode_windows_style_qr(&challenge_reject.qr_payload)
+                .ok_or("encode qr reject")?;
+        let scanned_reject = scan_rendered_qr(&qr_reject, 16)?;
+        let serialized_reject = serde_json::to_string(&scanned_reject)?;
+        assert!(!serialized_reject.contains("nonce"));
+        assert!(!serialized_reject.contains("zeex-pair://"));
+        assert!(!serialized_reject.contains(&challenge_reject.claim_secret));
+        assert_eq!(
+            scanned_reject.get("status"),
+            Some(&json!("pending_challenge"))
+        );
+        assert_eq!(scanned_reject.get("clientLabel"), Some(&json!("Desk PC")));
+        assert_eq!(scanned_reject.get("transportMode"), Some(&json!("tls")));
+        assert_eq!(
+            scanned_reject.get("challengeId"),
+            Some(&json!(challenge_reject.challenge_id))
+        );
+        assert!(
+            rt.block_on(endpoint.claim_challenge(&challenge_reject))?
+                .is_none()
+        );
+
+        let reject_cmd = json!({
+            "op":"confirm_qr_pairing",
+            "challengeId":challenge_reject.challenge_id,
+            "approve":false
+        });
+        let rejected = dispatch(VERSION, &serde_json::to_vec(&reject_cmd)?)?;
+        assert_eq!(rejected.get("type"), Some(&json!("pc_qr_pairing_rejected")));
+        assert!(
+            rt.block_on(endpoint.claim_challenge(&challenge_reject))
+                .is_err()
+        );
+
+        let challenge_ok = rt.block_on(endpoint.create_challenge(Some("Workstation".into())))?;
+        let qr_ok = crate::qr_decode::test_support::encode_cli_qr(&challenge_ok.qr_payload)
+            .ok_or("encode qr ok")?;
+        let scanned_ok = scan_rendered_qr(&qr_ok, 24)?;
+        assert_eq!(scanned_ok.get("status"), Some(&json!("pending_challenge")));
+        assert_eq!(scanned_ok.get("clientLabel"), Some(&json!("Workstation")));
+
+        let approve_cmd = json!({
+            "op":"confirm_qr_pairing",
+            "challengeId":challenge_ok.challenge_id,
+            "approve":true
+        });
+        let approved = dispatch(VERSION, &serde_json::to_vec(&approve_cmd)?)?;
+        assert_eq!(approved.get("type"), Some(&json!("pc_qr_pairing_approved")));
+        let client = rt
+            .block_on(endpoint.claim_challenge(&challenge_ok))?
+            .ok_or("expected approved client")?;
+        rt.block_on(client.execute(&CoreCommand::GetContractVersion))?;
+        rt.block_on(client.disconnect());
 
         dispatch(VERSION, br#"{"op":"close"}"#)?;
         Ok(())

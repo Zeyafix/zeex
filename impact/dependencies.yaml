@@ -12,6 +12,7 @@ cargo_direct:
   - normal/zeex-protocol
   - normal/zeex-ui
   zeex-android:
+  - dev/qrcodegen
   - dev/zeex-client
   - normal/jni
   - normal/serde

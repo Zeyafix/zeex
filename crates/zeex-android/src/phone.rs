@@ -7,6 +7,7 @@ use zeex_core::{
     PcAccessTransportSettings, RotationDirection, SessionId, SessionSnapshot,
     TransportSecurityMode, ZeexError,
 };
+use zeex_server::auth::{AuthError, QrChallengeStatus, QrPairingPayload};
 use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
 use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
@@ -16,6 +17,8 @@ use zeex_ui::{
     load_image_preview_command, open_text_command, read_text_window_command, rotate_image_command,
     stable_node_id, viewer_preview_request, virtual_node_id,
 };
+
+use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
 
 pub(crate) struct FolderQuery {
     pub(crate) first: u32,
@@ -49,6 +52,7 @@ pub(crate) struct Phone {
     pub(crate) session: SessionId,
     network: Option<NetworkIdentity>,
     folder: VirtualFolder,
+    pending_qr: Option<QrPairingPayload>,
 }
 
 pub(crate) fn internal(error: &str) -> ZeexError {
@@ -71,6 +75,7 @@ impl Phone {
             session,
             network: None,
             folder: VirtualFolder::new(),
+            pending_qr: None,
         })
     }
 
@@ -521,7 +526,86 @@ impl Phone {
         })
     }
 
+    pub(crate) async fn scan_qr_frame(
+        &mut self,
+        width: usize,
+        height: usize,
+        row_stride: usize,
+        pixels: &[u8],
+    ) -> Value {
+        if !self.server.is_enabled().await {
+            self.pending_qr = None;
+            return json!({ "status": "pc_access_disabled" });
+        }
+        let Some(raw) = decode_grayscale(GrayscaleFrame {
+            width,
+            height,
+            row_stride,
+            pixels,
+        }) else {
+            return json!({ "status": "no_qr" });
+        };
+        let Ok(payload) = QrPairingPayload::parse(&raw) else {
+            return json!({ "status": "invalid_qr" });
+        };
+        let now = PcAccessServer::now_unix_secs();
+        let inspected = self
+            .server
+            .with_auth(|auth| {
+                auth.inspect_qr_challenge(&payload.challenge_id, &payload.verification_nonce, now)
+            })
+            .await;
+        match inspected {
+            Ok(details) => {
+                if details.status != QrChallengeStatus::Pending {
+                    return json!({ "status": "challenge_already_finalized" });
+                }
+                self.pending_qr = Some(payload);
+                json!({
+                    "status": "pending_challenge",
+                    "challengeId": details.challenge_id,
+                    "clientLabel": details.client_label,
+                    "transportMode": details.transport_mode,
+                    "expiresAtUnixSecs": details.expires_at_unix_secs,
+                })
+            }
+            Err(AuthError::ChallengeExpired) => json!({ "status": "challenge_expired" }),
+            Err(AuthError::ChallengeNotFound) => json!({ "status": "challenge_not_found" }),
+            Err(AuthError::ChallengeAlreadyFinalized) => {
+                json!({ "status": "challenge_already_finalized" })
+            }
+            Err(_) => json!({ "status": "challenge_invalid" }),
+        }
+    }
+
+    pub(crate) async fn confirm_qr_pairing(
+        &mut self,
+        challenge_id: String,
+        approve: bool,
+    ) -> Result<Value, ZeexError> {
+        let pending = self.pending_qr.take();
+        let command = if approve {
+            let Some(payload) = pending.filter(|item| item.challenge_id == challenge_id) else {
+                return Err(ZeexError::NotFound { path: challenge_id });
+            };
+            CoreCommand::ApprovePcQrPairing {
+                session_id: self.session.clone(),
+                challenge_id: payload.challenge_id,
+                verification_nonce: payload.verification_nonce,
+                client_label: None,
+            }
+        } else {
+            CoreCommand::RejectPcQrPairing {
+                session_id: self.session.clone(),
+                challenge_id,
+            }
+        };
+        let event = self.execute(command).await?;
+        serde_json::to_value(event).map_err(|e| internal(&e.to_string()))
+    }
+
     pub(crate) async fn disable(&mut self) {
+        self.pending_qr = None;
         self.network = None;
         self.server.disable().await;
     }

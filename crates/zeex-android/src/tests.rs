@@ -585,3 +585,104 @@ async fn transport_reset_and_session_revocation_commands_work_for_settings_scree
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn qr_pairing_works_alongside_one_time_code_transport_toggle_and_revocation() -> Result {
+    let fixture = Fixture::new("qr-end-to-end")?;
+    let mut phone = fixture.phone().await?;
+    phone.network("wifi".into(), addresses()).await?;
+
+    let status = phone.status().await;
+    let tls_endpoint = Endpoint::new(
+        status
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing tls url")?,
+        status
+            .get("fingerprint")
+            .and_then(serde_json::Value::as_str),
+    )?;
+
+    let code_client = pair(&phone).await?;
+    let challenge = tls_endpoint
+        .create_challenge(Some("Windows Companion".into()))
+        .await?;
+    let qr = crate::qr_decode::test_support::encode_windows_style_qr(&challenge.qr_payload)
+        .ok_or("encode qr")?;
+    let (w, h, stride, pixels) = crate::qr_decode::test_support::render_qr_grayscale(&qr, 6, 4, 20);
+
+    let scan = phone.scan_qr_frame(w, h, stride, &pixels).await;
+    assert_eq!(scan.get("status"), Some(&json!("pending_challenge")));
+    assert_eq!(scan.get("clientLabel"), Some(&json!("Windows Companion")));
+    assert_eq!(scan.get("transportMode"), Some(&json!("tls")));
+    assert!(tls_endpoint.claim_challenge(&challenge).await?.is_none());
+
+    let approved = phone
+        .confirm_qr_pairing(challenge.challenge_id.clone(), true)
+        .await?;
+    assert_eq!(approved.get("type"), Some(&json!("pc_qr_pairing_approved")));
+    let qr_client = tls_endpoint
+        .claim_challenge(&challenge)
+        .await?
+        .ok_or("expected claimed tls client")?;
+    assert_eq!(phone.status().await.get("sessions"), Some(&json!(2)));
+
+    qr_client
+        .execute(&CoreCommand::CreateFile {
+            session_id: qr_client.session_id().clone(),
+            path: "from-qr.txt".into(),
+        })
+        .await?;
+    assert!(phone.changed().await?);
+
+    phone
+        .execute(CoreCommand::RevokePcSession {
+            session_id: phone.session.clone(),
+            target_session_id: qr_client.session_id().clone(),
+        })
+        .await?;
+    timeout(Duration::from_secs(5), qr_client.closed()).await?;
+    assert_eq!(phone.status().await.get("sessions"), Some(&json!(1)));
+    code_client.disconnect().await;
+
+    http(&phone, true, true).await?;
+    let http_status = phone.status().await;
+    let http_endpoint = Endpoint::new(
+        http_status
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing http url")?,
+        None,
+    )?;
+    let http_challenge = http_endpoint
+        .create_challenge(Some("ZeEx CLI".into()))
+        .await?;
+    let http_qr = crate::qr_decode::test_support::encode_cli_qr(&http_challenge.qr_payload)
+        .ok_or("encode http qr")?;
+    let (hw, hh, hstride, hpixels) =
+        crate::qr_decode::test_support::render_qr_grayscale(&http_qr, 6, 4, 12);
+    let http_scan = phone.scan_qr_frame(hw, hh, hstride, &hpixels).await;
+    assert_eq!(http_scan.get("status"), Some(&json!("pending_challenge")));
+    assert_eq!(
+        http_scan.get("transportMode"),
+        Some(&json!("http_trusted_network"))
+    );
+    phone
+        .confirm_qr_pairing(http_challenge.challenge_id.clone(), true)
+        .await?;
+    let http_client = http_endpoint
+        .claim_challenge(&http_challenge)
+        .await?
+        .ok_or("expected claimed http client")?;
+    http_client
+        .execute(&CoreCommand::GetContractVersion)
+        .await?;
+
+    phone.disable().await;
+    timeout(Duration::from_secs(5), http_client.closed()).await?;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::Tls
+    );
+    Ok(())
+}

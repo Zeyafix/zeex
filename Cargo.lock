@@ -2431,6 +2431,7 @@ name = "zeex-android"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "qrcodegen",
  "serde",
  "serde_json",
  "tokio",

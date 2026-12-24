@@ -140,18 +140,6 @@ private class SettingsDialogs(
                 .setNegativeButton(R.string.cancel_action, null)
                 .show()
     }
-
-    fun showQrPending(onUseOneTimeCode: () -> Unit) {
-        dismissDialog()
-        active =
-            AlertDialog
-                .Builder(activity)
-                .setTitle(R.string.qr_scanner_pending_title)
-                .setMessage(R.string.qr_scanner_pending_body)
-                .setPositiveButton(R.string.issue_one_time_code) { _, _ -> onUseOneTimeCode() }
-                .setNegativeButton(R.string.cancel_action, null)
-                .show()
-    }
 }
 
 private class SessionListSection(
@@ -384,7 +372,7 @@ internal class SettingsPanel(
     private val onOpenQrScanner: () -> Unit,
     private val onVisibilityChanged: (Boolean) -> Unit,
 ) {
-    private val panel: View = activity.findViewById(R.id.settings_panel)
+    internal val panel: View = activity.findViewById(R.id.settings_panel)
     private val backSlot: FrameLayout = activity.findViewById(R.id.settings_back_slot)
     private val darkThemeSwitch: Switch = activity.findViewById(R.id.settings_dark_theme)
     private val pcAccessSwitch: Switch = activity.findViewById(R.id.settings_pc_access)
@@ -465,9 +453,9 @@ internal class SettingsPanel(
         panel.show(false)
     }
 
-    fun showQrPendingPrompt() {
-        dialogs.showQrPending(::issueOneTimeCode)
-    }
+    fun triggerOneTimeCode() = issueOneTimeCode()
+
+    fun refreshAfterPairing() = syncAfterMutation()
 
     fun renderAccess(
         allowed: Boolean,

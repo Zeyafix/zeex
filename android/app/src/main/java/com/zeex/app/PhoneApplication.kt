@@ -46,6 +46,21 @@ internal object NativeBridge {
         return NativeBinaryResponse(JSONObject(raw.decodeToString()), null, 0, 0)
     }
 
+    fun callWithBinary(
+        header: JSONObject,
+        payload: ByteArray,
+        payloadLength: Int,
+    ): JSONObject {
+        val meta = header.toString().encodeToByteArray()
+        val frame = ByteArray(HEADER_PREFIX_BYTES + meta.size + payloadLength)
+        frame[0] = BINARY_MAGIC
+        ByteBuffer.wrap(frame, 1, HEADER_PREFIX_BYTES - 1).putInt(meta.size)
+        System.arraycopy(meta, 0, frame, HEADER_PREFIX_BYTES, meta.size)
+        System.arraycopy(payload, 0, frame, HEADER_PREFIX_BYTES + meta.size, payloadLength)
+        val response = checkNotNull(exchange(VERSION, frame))
+        return JSONObject(response.decodeToString())
+    }
+
     fun open(state: String) {
         val storage = Environment.getExternalStorageDirectory().absolutePath
         val response = call(request("open").put("state", state).put("storage", storage))
@@ -223,6 +238,29 @@ class PhoneApplication : Application() {
     ) {
         worker.execute {
             val result = runCatching { executeBinary(input) }
+            main.post { complete(result.getOrNull()) }
+        }
+    }
+
+    internal fun submitFrame(
+        header: JSONObject,
+        payload: ByteArray,
+        payloadLength: Int,
+        complete: (JSONObject?) -> Unit,
+    ) {
+        worker.execute {
+            val result =
+                runCatching {
+                    if (!Environment.isExternalStorageManager()) {
+                        null
+                    } else {
+                        if (!opened) {
+                            NativeBridge.open(noBackupFilesDir.absolutePath)
+                            opened = true
+                        }
+                        NativeBridge.callWithBinary(header, payload, payloadLength)
+                    }
+                }
             main.post { complete(result.getOrNull()) }
         }
     }
