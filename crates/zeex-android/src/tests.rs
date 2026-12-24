@@ -496,3 +496,92 @@ async fn pairing_code_status_clears_after_fast_pair_and_disconnect_or_disable() 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn transport_reset_and_session_revocation_commands_work_for_settings_screen() -> Result {
+    let fixture = Fixture::new("settings-transport-sessions")?;
+    let mut phone = fixture.phone().await?;
+    let id = phone.session.clone();
+    phone.network("wifi".into(), addresses()).await?;
+    let initial_addr = phone.server.local_addr().await.ok_or("no initial addr")?;
+
+    let first = pair(&phone).await?;
+    let second = pair(&phone).await?;
+    let CoreEvent::PcSessionsListed { sessions, .. } = phone
+        .execute(CoreCommand::ListPcSessions {
+            session_id: id.clone(),
+        })
+        .await?
+    else {
+        return Err("expected listed sessions".into());
+    };
+    assert_eq!(sessions.len(), 2);
+
+    let CoreEvent::PcSessionRevoked { revoked, .. } = phone
+        .execute(CoreCommand::RevokePcSession {
+            session_id: id.clone(),
+            target_session_id: first.session_id().clone(),
+        })
+        .await?
+    else {
+        return Err("expected single session revoke".into());
+    };
+    assert!(revoked);
+    timeout(Duration::from_secs(5), first.closed()).await?;
+    assert_eq!(phone.status().await.get("sessions"), Some(&json!(1)));
+
+    let CoreEvent::AllPcSessionsRevoked {
+        revoked_session_ids,
+        ..
+    } = phone
+        .execute(CoreCommand::RevokeAllPcSessions {
+            session_id: id.clone(),
+        })
+        .await?
+    else {
+        return Err("expected revoke all".into());
+    };
+    assert_eq!(revoked_session_ids.len(), 1);
+    timeout(Duration::from_secs(5), second.closed()).await?;
+    assert_eq!(phone.status().await.get("sessions"), Some(&json!(0)));
+
+    http(&phone, false, false).await?;
+    assert_eq!(
+        phone.server.effective_mode().await,
+        TransportSecurityMode::HttpTrustedNetwork
+    );
+    let http_client = pair(&phone).await?;
+    let CoreEvent::PcAccessTransportUpdated { settings, .. } = phone
+        .execute(CoreCommand::ResetPcAccessTransport {
+            session_id: id.clone(),
+        })
+        .await?
+    else {
+        return Err("expected transport updated".into());
+    };
+    assert_eq!(settings.security_mode, TransportSecurityMode::Tls);
+    assert!(!settings.allow_http_override_acknowledged);
+    assert!(settings.auto_reset_http_to_tls_on_disable);
+    assert!(settings.auto_reset_http_to_tls_on_network_change);
+    assert_eq!(phone.server.local_addr().await, Some(initial_addr));
+    timeout(Duration::from_secs(5), http_client.closed()).await?;
+
+    phone.disable().await;
+    assert_eq!(phone.status().await.get("enabled"), Some(&json!(false)));
+    http(&phone, false, false).await?;
+    phone
+        .execute(CoreCommand::ResetPcAccessTransport { session_id: id })
+        .await?;
+    assert_eq!(
+        phone.server.settings().await.security_mode,
+        TransportSecurityMode::Tls
+    );
+    assert!(
+        phone
+            .server
+            .settings()
+            .await
+            .auto_reset_http_to_tls_on_disable
+    );
+    Ok(())
+}

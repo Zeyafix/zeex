@@ -63,6 +63,83 @@ internal fun command(
     return request("command").put("command", body.apply(configure))
 }
 
+internal data class TransportSettings(
+    val securityMode: String = MODE_TLS,
+    val bindHost: String = DEFAULT_BIND_HOST,
+    val port: Int = DEFAULT_PORT,
+    val allowHttpOverrideAcknowledged: Boolean = false,
+    val autoResetHttpToTlsOnDisable: Boolean = true,
+    val autoResetHttpToTlsOnNetworkChange: Boolean = true,
+) {
+    val isHttp: Boolean
+        get() = securityMode == MODE_HTTP
+
+    val isSecureDefault: Boolean
+        get() =
+            !isHttp &&
+                !allowHttpOverrideAcknowledged &&
+                autoResetHttpToTlsOnDisable &&
+                autoResetHttpToTlsOnNetworkChange
+
+    fun toJson(): JSONObject =
+        JSONObject()
+            .put("securityMode", securityMode)
+            .put("bindHost", bindHost)
+            .put("port", port)
+            .put("allowHttpOverrideAcknowledged", allowHttpOverrideAcknowledged)
+            .put("autoResetHttpToTlsOnDisable", autoResetHttpToTlsOnDisable)
+            .put("autoResetHttpToTlsOnNetworkChange", autoResetHttpToTlsOnNetworkChange)
+
+    companion object {
+        const val MODE_TLS = "tls"
+        const val MODE_HTTP = "http_trusted_network"
+        private const val DEFAULT_BIND_HOST = "127.0.0.1"
+        private const val DEFAULT_PORT = 8443
+
+        fun from(value: JSONObject?): TransportSettings? =
+            value?.let {
+                TransportSettings(
+                    securityMode = it.optString("securityMode", MODE_TLS),
+                    bindHost = it.optString("bindHost", DEFAULT_BIND_HOST),
+                    port = it.optInt("port", DEFAULT_PORT),
+                    allowHttpOverrideAcknowledged = it.optBoolean("allowHttpOverrideAcknowledged", false),
+                    autoResetHttpToTlsOnDisable = it.optBoolean("autoResetHttpToTlsOnDisable", true),
+                    autoResetHttpToTlsOnNetworkChange = it.optBoolean("autoResetHttpToTlsOnNetworkChange", true),
+                )
+            }
+    }
+}
+
+internal data class Access(
+    val url: String,
+    val sessions: Int,
+    val fingerprint: String?,
+    val pairingCodeActive: Boolean = false,
+    val settings: TransportSettings = TransportSettings(),
+) {
+    val isHttp: Boolean
+        get() = settings.isHttp || fingerprint == null
+
+    val label: String
+        get() = if (isHttp) "Trusted HTTP" else "TLS"
+
+    val summary: String
+        get() = "$label · $sessions connected\n$url"
+
+    companion object {
+        fun from(value: JSONObject?): Access? =
+            value?.takeUnless { it.isNull("url") }?.let {
+                Access(
+                    url = it.getString("url"),
+                    sessions = it.getInt("sessions"),
+                    fingerprint = it.opt("fingerprint") as? String,
+                    pairingCodeActive = it.optBoolean("pairingCodeActive", false),
+                    settings = TransportSettings.from(it.optJSONObject("settings")) ?: TransportSettings(),
+                )
+            }
+    }
+}
+
 class PhoneApplication : Application() {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -71,12 +148,52 @@ class PhoneApplication : Application() {
     internal var access: Access? = null
         private set
 
+    internal var transportSettings: TransportSettings = TransportSettings()
+        private set
+
     internal var observer: ((Access?) -> Unit)? = null
+    internal var serviceObserver: ((Access?) -> Unit)? = null
 
     internal fun publish(value: Access?) {
-        if (access != value) {
-            access = value
+        val nextSettings = value?.settings ?: transportSettings
+        val changed = access != value || transportSettings != nextSettings
+        access = value
+        transportSettings = nextSettings
+        if (changed) {
             observer?.invoke(value)
+            serviceObserver?.invoke(value)
+        }
+    }
+
+    internal fun publishStatus(result: JSONObject?) {
+        val nextSettings = TransportSettings.from(result?.optJSONObject("settings")) ?: transportSettings
+        val nextAccess = Access.from(result)
+        val changed = access != nextAccess || transportSettings != nextSettings
+        access = nextAccess
+        transportSettings = nextSettings
+        if (changed) {
+            observer?.invoke(nextAccess)
+            serviceObserver?.invoke(nextAccess)
+        }
+    }
+
+    internal fun publishTransportSettings(settings: TransportSettings) {
+        val updatedAccess = access?.copy(settings = settings)
+        val changed = transportSettings != settings || access != updatedAccess
+        transportSettings = settings
+        access = updatedAccess
+        if (changed) {
+            observer?.invoke(updatedAccess)
+            serviceObserver?.invoke(updatedAccess)
+        }
+    }
+
+    internal fun refreshStatus(complete: (() -> Unit)? = null) {
+        submit(request("status")) { result ->
+            if (result != null) {
+                publishStatus(result)
+            }
+            complete?.invoke()
         }
     }
 
@@ -128,46 +245,27 @@ class PhoneApplication : Application() {
         preserveErrors: Boolean,
     ): JSONObject? {
         val operation = input.getString("op")
-        if (operation == "close" || !Environment.isExternalStorageManager()) {
-            if (opened) NativeBridge.call(request("close"))
-            opened = false
-            return null
-        }
-        if (!opened && operation != "disable") {
-            NativeBridge.open(noBackupFilesDir.absolutePath)
-            opened = true
-        }
-        return if (opened) {
-            val response = NativeBridge.call(input)
-            val folderFailure = operation == "folder" && response.has("path")
-            response.takeUnless { !preserveErrors && it.has("error") && !folderFailure }
-        } else {
-            null
-        }
-    }
-}
-
-internal data class Access(
-    val url: String,
-    val sessions: Int,
-    val fingerprint: String?,
-    val pairingCodeActive: Boolean = false,
-) {
-    val label: String
-        get() = if (fingerprint == null) "Trusted HTTP" else "TLS"
-
-    val summary: String
-        get() = "$label · $sessions connected\n$url"
-
-    companion object {
-        fun from(value: JSONObject?): Access? =
-            value?.takeUnless { it.isNull("url") }?.let {
-                Access(
-                    it.getString("url"),
-                    it.getInt("sessions"),
-                    it.opt("fingerprint") as? String,
-                    it.optBoolean("pairingCodeActive", false),
-                )
+        return when {
+            operation == "style" ->
+                NativeBridge.call(input).takeUnless { !preserveErrors && it.has("error") }
+            operation == "close" || !Environment.isExternalStorageManager() -> {
+                if (opened) NativeBridge.call(request("close"))
+                opened = false
+                null
             }
+            else -> {
+                if (!opened && operation != "disable") {
+                    NativeBridge.open(noBackupFilesDir.absolutePath)
+                    opened = true
+                }
+                if (opened) {
+                    val response = NativeBridge.call(input)
+                    val folderFailure = operation == "folder" && response.has("path")
+                    response.takeUnless { !preserveErrors && it.has("error") && !folderFailure }
+                } else {
+                    null
+                }
+            }
+        }
     }
 }

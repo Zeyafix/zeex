@@ -4,7 +4,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 use zeex_core::{
     ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, OpenedTextDocument,
-    RotationDirection, SessionId, SessionSnapshot, TransportSecurityMode, ZeexError,
+    PcAccessTransportSettings, RotationDirection, SessionId, SessionSnapshot,
+    TransportSecurityMode, ZeexError,
 };
 use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
 use zeex_server::transport::NetworkIdentity;
@@ -87,6 +88,25 @@ impl Phone {
             return Err(ZeexError::PermissionDenied {
                 path: "pc_access".into(),
             });
+        }
+        if let CoreCommand::ResetPcAccessTransport { session_id } = command {
+            if self.network.is_some() {
+                let current = self.server.settings().await;
+                let mut restored = PcAccessTransportSettings::secure_default();
+                restored.bind_host = current.bind_host;
+                restored.port = current.port;
+                return self
+                    .server
+                    .execute_phone_command(CoreCommand::UpdatePcAccessTransport {
+                        session_id,
+                        settings: restored,
+                    })
+                    .await;
+            }
+            return self
+                .server
+                .execute_phone_command(CoreCommand::ResetPcAccessTransport { session_id })
+                .await;
         }
         self.server.execute_phone_command(command).await
     }
@@ -492,6 +512,7 @@ impl Phone {
             })
             .await;
         json!({
+            "enabled": self.server.is_enabled().await,
             "url": url,
             "sessions": count,
             "pairingCodeActive": pairing_code_active,
