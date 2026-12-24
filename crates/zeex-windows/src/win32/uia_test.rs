@@ -32,12 +32,17 @@ use windows::core::{BOOL, Interface};
 use zeex_core::{CoreCommand, SessionAction, SessionId};
 use zeex_server::server::PcAccessServer;
 
-use super::run_for_test;
 use super::uia::UiaBridge;
-use crate::connection::Input;
-use crate::tests::fixture;
+use super::{
+    ADDRESS_INPUT, CODE_INPUT, EXIT, FINGERPRINT_INPUT, PAIR, PAIR_QR, QR_VIEW, TRANSPORT_LABEL,
+    run_for_test, text,
+};
+use crate::connection::{Input, Pairing};
+use crate::tests::{fixture, issue_code};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+static UIA_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn read_runtime_id(element: &IUIAutomationElement) -> TestResult<Vec<i32>> {
     unsafe {
@@ -276,10 +281,11 @@ async fn verify_selection_and_focus_recovery(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() -> TestResult {
+    let _guard = UIA_TEST_LOCK.lock().await;
     let (root_dir, server, pair) = fixture("uia").await?;
     let (ready_tx, ready_rx) = mpsc::channel();
     let gui_thread = thread::spawn(move || {
-        let _ = run_for_test(pair, ready_tx);
+        let _ = run_for_test(Some(pair), ready_tx);
     });
     let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
     let root_hwnd = HWND(handle.root as *mut _);
@@ -355,6 +361,111 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
             assert_eq!(inside.CurrentName()?.to_string(), "File, inside.txt");
 
             verify_tab_controls(&uia, root_hwnd, &list)?;
+            CoUninitialize();
+            Ok(())
+        }
+    }
+    .await;
+
+    unsafe {
+        let _ = PostMessageW(Some(root_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = gui_thread.join();
+    server.disable().await;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_uia_pairing_displays_transport_mode_qr_challenge_and_connects() -> TestResult {
+    let _guard = UIA_TEST_LOCK.lock().await;
+    let (_root_dir, server, pair) = fixture("uia-pair").await?;
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let gui_thread = thread::spawn(move || {
+        let _ = run_for_test(None, ready_tx);
+    });
+    let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let root_hwnd = HWND(handle.root as *mut _);
+    let list_hwnd = HWND(handle.list as *mut _);
+
+    let result: TestResult = async {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let address_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(ADDRESS_INPUT)?)?;
+            let fp_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(FINGERPRINT_INPUT)?)?;
+            let code_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(CODE_INPUT)?)?;
+            let transport_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(TRANSPORT_LABEL)?)?;
+            let qr_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(QR_VIEW)?)?;
+            let pair_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(PAIR)?)?;
+            let pair_qr_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(PAIR_QR)?)?;
+            let exit_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(EXIT)?)?;
+
+            text(address_hwnd, "http://127.0.0.1:8080");
+            wait_until("http_transport", Duration::from_secs(5), || {
+                let control = uia.ElementFromHandle(transport_hwnd).ok()?;
+                control
+                    .CurrentName()
+                    .ok()?
+                    .to_string()
+                    .contains("Trusted HTTP")
+                    .then_some(())
+            })?;
+
+            text(address_hwnd, &pair.url);
+            text(fp_hwnd, &pair.fingerprint);
+            wait_until("https_transport", Duration::from_secs(5), || {
+                let control = uia.ElementFromHandle(transport_hwnd).ok()?;
+                control
+                    .CurrentName()
+                    .ok()?
+                    .to_string()
+                    .contains("HTTPS")
+                    .then_some(())
+            })?;
+
+            let show_qr = uia.ElementFromHandle(pair_qr_hwnd)?;
+            let invoke_qr: IUIAutomationInvokePattern =
+                show_qr.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            invoke_qr.Invoke()?;
+            wait_until("qr_visible", Duration::from_secs(5), || {
+                IsWindowVisible(qr_hwnd).as_bool().then_some(())
+            })?;
+            let qr_control = uia.ElementFromHandle(qr_hwnd)?;
+            assert!(qr_control.CurrentName()?.to_string().contains("QR pairing"));
+
+            let cancel_btn = uia.ElementFromHandle(pair_hwnd)?;
+            let invoke_cancel: IUIAutomationInvokePattern =
+                cancel_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            invoke_cancel.Invoke()?;
+            wait_until("qr_hidden", Duration::from_secs(5), || {
+                (!IsWindowVisible(qr_hwnd).as_bool()).then_some(())
+            })?;
+
+            let fresh_code = issue_code(&server).await?;
+            let _ = Pairing::with_code(
+                pair.url.clone(),
+                pair.fingerprint.clone(),
+                fresh_code.clone(),
+            );
+            text(code_hwnd, &fresh_code);
+            let connect_btn = uia.ElementFromHandle(pair_hwnd)?;
+            let invoke_connect: IUIAutomationInvokePattern =
+                connect_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            invoke_connect.Invoke()?;
+
+            let list = uia.ElementFromHandle(list_hwnd)?;
+            wait_until("connected_folder", Duration::from_secs(10), || {
+                find_by_automation_id(&uia, &list, "row:Documents")
+            })?;
+
+            let exit_btn = uia.ElementFromHandle(exit_hwnd)?;
+            let invoke_exit: IUIAutomationInvokePattern =
+                exit_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+            invoke_exit.Invoke()?;
+            wait_until("returned_to_pairing", Duration::from_secs(5), || {
+                IsWindowVisible(address_hwnd).as_bool().then_some(())
+            })?;
+
             CoUninitialize();
             Ok(())
         }

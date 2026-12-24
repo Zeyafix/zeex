@@ -1,4 +1,4 @@
-use super::{App, PAIR, bounds, navigation, read};
+use super::{App, PAIR, PAIR_QR, bounds, navigation, read};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
@@ -9,7 +9,8 @@ use windows::Win32::{
     UI::{
         Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
         WindowsAndMessaging::{
-            MINMAXINFO, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
+            MINMAXINFO, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
+            WM_GETMINMAXINFO,
         },
     },
 };
@@ -35,14 +36,16 @@ fn button(item: &DRAWITEMSTRUCT, theme: Palette, tabs: &navigation::TabBar) {
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
     let (background, foreground) = if item.itemState.0 & ODS_SELECTED.0 != 0 {
         (theme.folder, theme.surface)
-    } else if item.CtlID as usize == PAIR {
+    } else if disabled {
+        (theme.surface, theme.muted)
+    } else if id == PAIR {
         (theme.action, theme.surface)
+    } else if id == PAIR_QR {
+        (theme.folder, theme.surface)
     } else if crumb && tabs.is_current(id) {
         (theme.surface, theme.folder)
     } else if id >= navigation::TILE && tabs.is_current(id) {
         (theme.selected, theme.ink)
-    } else if disabled {
-        (theme.surface, theme.muted)
     } else {
         (theme.surface, theme.action)
     };
@@ -74,11 +77,7 @@ fn button(item: &DRAWITEMSTRUCT, theme: Palette, tabs: &navigation::TabBar) {
 impl App {
     pub(super) fn chrome(&self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         let dc = HDC(w.0 as *mut _);
-        let palette = if self.folder.is_some() {
-            self.palette
-        } else {
-            Palette::LIGHT
-        };
+        let palette = self.palette;
         match msg {
             WM_GETMINMAXINFO if l.0 != 0 => unsafe {
                 let limits = &mut *(l.0 as *mut MINMAXINFO);
@@ -95,6 +94,9 @@ impl App {
                     palette.ink
                 };
                 return Some(LRESULT(brush(dc, palette.surface, color).0 as isize));
+            }
+            WM_CTLCOLOREDIT => {
+                return Some(LRESULT(brush(dc, palette.surface, palette.ink).0 as isize));
             }
             WM_DRAWITEM if l.0 != 0 => unsafe {
                 button(&*(l.0 as *const DRAWITEMSTRUCT), palette, &self.tabs);

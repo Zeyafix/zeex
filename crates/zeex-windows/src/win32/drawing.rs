@@ -19,6 +19,8 @@ use windows::core::{Result, w};
 use windows_numerics::Vector2;
 use zeex_ui::{DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, Stroke};
 
+use crate::qr::QrCode;
+
 pub(super) struct Drawing {
     dc: ID2D1DCRenderTarget,
     write: IDWriteFactory,
@@ -216,6 +218,65 @@ impl Drawing {
                             &self.brush,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+            self.dc.EndDraw(None, None)
+        }
+    }
+
+    pub(super) fn render_qr(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+        qr: &QrCode,
+    ) -> Result<()> {
+        let dpi_f = f32::from(dpi.max(1));
+        let width_px = (bounds.right - bounds.left).max(1);
+        let height_px = (bounds.bottom - bounds.top).max(1);
+        let width_dip = f32::from(u16::try_from(width_px).unwrap_or(u16::MAX)) * 96.0 / dpi_f;
+        let height_dip = f32::from(u16::try_from(height_px).unwrap_or(u16::MAX)) * 96.0 / dpi_f;
+        let side_dip = width_dip.min(height_dip);
+        let total_modules = u16::try_from(qr.size().saturating_add(8)).unwrap_or(u16::MAX);
+        let cell = (side_dip / f32::from(total_modules)).max(1.0);
+        let card = cell * f32::from(total_modules);
+        let origin_x = (width_dip - card) / 2.0;
+        let origin_y = (height_dip - card) / 2.0;
+        let quiet = cell * 4.0;
+        unsafe {
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(palette.surface)));
+            let card_rect = D2D_RECT_F {
+                left: origin_x,
+                top: origin_y,
+                right: origin_x + card,
+                bottom: origin_y + card,
+            };
+            self.brush.SetColor(&color(0xff_ff_ff));
+            self.dc.FillRectangle(&raw const card_rect, &self.brush);
+            self.brush.SetColor(&color(palette.muted));
+            self.dc
+                .DrawRectangle(&raw const card_rect, &self.brush, 1.0, None);
+            self.brush.SetColor(&color(0x0011_1116));
+            for row in 0..qr.size() {
+                let y = origin_y + quiet + f32::from(u16::try_from(row).unwrap_or(0)) * cell;
+                for col in 0..qr.size() {
+                    if qr.is_dark(row, col) {
+                        let x =
+                            origin_x + quiet + f32::from(u16::try_from(col).unwrap_or(0)) * cell;
+                        self.dc.FillRectangle(
+                            &D2D_RECT_F {
+                                left: x,
+                                top: y,
+                                right: x + cell,
+                                bottom: y + cell,
+                            },
+                            &self.brush,
                         );
                     }
                 }

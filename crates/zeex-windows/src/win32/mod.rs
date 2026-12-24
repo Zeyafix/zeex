@@ -7,12 +7,13 @@ mod uia;
 mod uia_test;
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET,
-        DeleteObject, GetSysColorBrush, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS,
+        BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW,
+        DEFAULT_CHARSET, DeleteObject, EndPaint, GetSysColorBrush, HFONT, InvalidateRect,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -21,16 +22,16 @@ use windows::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetProcessDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::SetFocus,
+        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
         WindowsAndMessaging::{
             BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-            ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW, HMENU,
-            IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+            EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW,
+            HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
             SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
             SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_SETFONT, WM_SETTINGCHANGE,
-            WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-            WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
+            WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT,
+            WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
+            WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
@@ -38,7 +39,10 @@ use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 use zeex_core::SessionAction;
 use zeex_ui::{DEFAULT_FONT_SCALE_PCT, FocusTarget, FolderWindow, Palette, ROW_STYLE};
 
-use crate::connection::{Connection, FolderUpdate, Input, Pairing, Update};
+use crate::connection::{
+    Connection, FolderUpdate, Input, Pairing, QrDisplay, TransportMode, Update,
+};
+use crate::qr::QrCode;
 use drawing::Drawing;
 use list::{LIST_CLASS, read_font_scale_pct, read_reduced_motion, register_list_class};
 use uia::UiaBridge;
@@ -48,10 +52,18 @@ thread_local! {
 }
 
 const LIST: usize = 100;
-const PAIR: usize = 101;
+pub(super) const PAIR: usize = 101;
 const BACK: usize = 102;
 const THEME: usize = 103;
 const EXIT: usize = 104;
+pub(super) const PAIR_QR: usize = 105;
+const ADDRESS_INPUT: usize = 106;
+const FINGERPRINT_INPUT: usize = 107;
+const CODE_INPUT: usize = 108;
+const TRANSPORT_LABEL: usize = 109;
+const QR_VIEW: usize = 117;
+const STATUS_LABEL: usize = 118;
+const QR_VIEW_CLASS: &str = "ZeExQrView";
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
@@ -118,20 +130,63 @@ fn control(
     }
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn register_qr_class(instance: HINSTANCE) -> Result<()> {
+    let name = HSTRING::from(QR_VIEW_CLASS);
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(qr_procedure),
+        hInstance: instance,
+        lpszClassName: PCWSTR(name.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        if RegisterClassW(&raw const class) == 0 {
+            let err = Error::from_thread();
+            if err.code().0 != -2_147_023_486_i32 {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+extern "system" fn qr_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_PAINT {
+        let painted = APP.with(|state| {
+            let mut state = state.try_borrow_mut().ok()?;
+            let app = state.as_mut()?;
+            app.paint_qr(hwnd);
+            Some(())
+        });
+        if painted.is_some() {
+            return LRESULT(0);
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
 struct Field {
     label: HWND,
     input: HWND,
 }
 
 impl Field {
-    fn new(parent: HWND, label: PCWSTR, secret: bool) -> Result<Self> {
+    fn new(parent: HWND, id: usize, label: PCWSTR, secret: bool) -> Result<Self> {
         let style = ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 };
         let label = control(parent, w!("STATIC"), label, 0, WINDOW_STYLE::default())?;
         let input = control(
             parent,
             w!("EDIT"),
             w!(""),
-            0,
+            id,
             WS_TABSTOP | WS_BORDER | WINDOW_STYLE(style.unsigned_abs()),
         )?;
         send(input, EM_SETLIMITTEXT, 500, 0);
@@ -139,12 +194,22 @@ impl Field {
     }
 }
 
+struct QrState {
+    code: QrCode,
+    expires_at_unix_secs: u64,
+    transport: TransportMode,
+    last_remaining: u64,
+}
+
 struct App {
     root: HWND,
     address: Field,
+    transport: HWND,
     fingerprint: Field,
     code: Field,
     pair: HWND,
+    pair_qr: HWND,
+    qr_view: HWND,
     back: HWND,
     theme: HWND,
     disconnect: HWND,
@@ -158,6 +223,7 @@ struct App {
     reduced_motion: bool,
     font: HFONT,
     connection: Option<Connection>,
+    qr: Option<QrState>,
     folder: Option<FolderWindow>,
     first_visible: u32,
     focus: Option<FocusTarget>,
@@ -186,21 +252,50 @@ impl App {
             LIST,
             WS_TABSTOP | WS_VSCROLL,
         )?;
+        let qr_class = HSTRING::from(QR_VIEW_CLASS);
+        let qr_view = control(
+            root,
+            PCWSTR(qr_class.as_ptr()),
+            w!("QR pairing code. Scan this code on your phone to confirm pairing."),
+            QR_VIEW,
+            WINDOW_STYLE::default(),
+        )?;
         let uia = UiaBridge::new(list, 96);
         let app = Self {
             root,
-            address: Field::new(root, w!("Phone address (https://host:port)"), false)?,
-            fingerprint: Field::new(root, w!("Certificate fingerprint (SHA-256)"), false)?,
-            code: Field::new(root, w!("One-time code"), true)?,
+            address: Field::new(
+                root,
+                ADDRESS_INPUT,
+                w!("Phone address (https://host:port or http://host:port)"),
+                false,
+            )?,
+            transport: control(
+                root,
+                w!("STATIC"),
+                w!("Transport: enter https://host:port or http://host:port"),
+                TRANSPORT_LABEL,
+                WINDOW_STYLE::default(),
+            )?,
+            fingerprint: Field::new(
+                root,
+                FINGERPRINT_INPUT,
+                w!("Certificate fingerprint (SHA-256)"),
+                false,
+            )?,
+            code: Field::new(root, CODE_INPUT, w!("One-time code"), true)?,
             pair: button(w!("Connect"), PAIR)?,
+            pair_qr: button(w!("Show QR code"), PAIR_QR)?,
+            qr_view,
             back: button(w!("Up"), BACK)?,
             theme: button(w!("Dark theme"), THEME)?,
             disconnect: button(w!("Disconnect"), EXIT)?,
             status: control(
                 root,
                 w!("STATIC"),
-                w!("Enter the details from Pair PC on your phone."),
-                0,
+                w!(
+                    "Enter the address from PC access on your phone, then use a one-time code or QR challenge."
+                ),
+                STATUS_LABEL,
                 WINDOW_STYLE::default(),
             )?,
             list,
@@ -212,6 +307,7 @@ impl App {
             reduced_motion: read_reduced_motion(),
             font: HFONT::default(),
             connection: None,
+            qr: None,
             folder: None,
             first_visible: 0,
             focus: None,
@@ -225,6 +321,38 @@ impl App {
 
     fn scale(&self, n: i32) -> i32 {
         n * i32::from(self.dpi) / 96
+    }
+
+    fn sync_transport_mode(&self) {
+        let mode = TransportMode::detect(&read(self.address.input));
+        text(self.transport, mode.label());
+        let need_fingerprint = mode != TransportMode::TrustedHttp;
+        unsafe {
+            let _ = EnableWindow(self.fingerprint.input, need_fingerprint);
+        }
+        invalidate(self.transport);
+        invalidate(self.fingerprint.input);
+    }
+
+    fn paint_qr(&mut self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
+        let rect = bounds(hwnd);
+        if let Some(qr) = self.qr.as_ref()
+            && self
+                .drawing
+                .render_qr(hdc, &rect, self.dpi, self.palette, &qr.code)
+                .is_err()
+            && let Ok(rebuilt) = Drawing::new()
+        {
+            self.drawing = rebuilt;
+            let _ = self
+                .drawing
+                .render_qr(hdc, &rect, self.dpi, self.palette, &qr.code);
+        }
+        unsafe {
+            let _ = EndPaint(hwnd, &raw const ps);
+        }
     }
 
     fn resize(&mut self) {
@@ -259,17 +387,12 @@ impl App {
             self.sync_scrollbar();
             self.sync_uia();
             invalidate(self.list);
+            invalidate(self.qr_view);
         }
     }
 
-    fn layout(&self) {
-        let rect = bounds(self.root);
-        let pad = self.scale(i32::from(ROW_STYLE.gutter));
-        let width = rect.right - pad * 2;
-        let button = self.scale(120).min((width - pad) / 4);
-        let h = self.scale(36);
-        let connected = self.folder.is_some();
-        let place = |item: HWND, x: i32, y: i32, w: i32, height: i32, visible: bool| unsafe {
+    fn place(&self, item: HWND, x: i32, y: i32, w: i32, height: i32, visible: bool) {
+        unsafe {
             send(item, WM_SETFONT, self.font.0 as usize, 1);
             let _ = SetWindowPos(
                 item,
@@ -284,34 +407,131 @@ impl App {
             if visible {
                 invalidate(item);
             }
-        };
+        }
+    }
+
+    fn layout_pairing(&self, rect: RECT, pad: i32, width: i32, h: i32) {
+        let showing_qr = self.qr.is_some();
+        let showing_form = !showing_qr;
         let form = width.min(self.scale(580));
         let left = (rect.right - form) / 2;
-        let mut y = pad * 2;
-        for field in [&self.address, &self.fingerprint, &self.code] {
-            place(field.label, left, y, form, h, !connected);
-            place(field.input, left, y + h - pad / 2, form, h, !connected);
-            y += h * 2 + pad;
+        let mut y = h + pad * 2;
+        self.place(self.address.label, left, y, form, h, showing_form);
+        self.place(
+            self.address.input,
+            left,
+            y + h - pad / 2,
+            form,
+            h,
+            showing_form,
+        );
+        y += h * 2;
+        if showing_form {
+            self.place(self.transport, left, y, form, h, true);
         }
-        place(self.pair, left, y, button, h, !connected);
-        place(
-            self.theme,
-            rect.right - 2 * button - 2 * pad,
-            pad,
-            button,
+        y += h + pad / 2;
+        self.place(self.fingerprint.label, left, y, form, h, showing_form);
+        self.place(
+            self.fingerprint.input,
+            left,
+            y + h - pad / 2,
+            form,
             h,
-            connected,
+            showing_form,
         );
-        place(
-            self.disconnect,
-            rect.right - button - pad,
-            pad,
-            button,
+        y += h * 2 + pad / 2;
+        self.place(self.code.label, left, y, form, h, showing_form);
+        self.place(
+            self.code.input,
+            left,
+            y + h - pad / 2,
+            form,
             h,
-            connected,
+            showing_form,
         );
-        self.tabs.place([pad, width, h, button], place);
-        place(
+        y += h * 2 + pad;
+
+        let pair_btn = self.scale(152).min((form - pad) / 2).max(self.scale(100));
+        if showing_qr {
+            let qr_top = h + pad * 2;
+            self.place(self.transport, left, qr_top, form, h, true);
+            let reserved = qr_top + h * 4 + pad * 4;
+            let qr_side = (rect.bottom - reserved)
+                .min(form)
+                .min(self.scale(280))
+                .max(self.scale(160));
+            let qr_y = qr_top + h + pad;
+            let qr_x = left + (form - qr_side) / 2;
+            self.place(self.qr_view, qr_x, qr_y, qr_side, qr_side, true);
+            let btn_y = qr_y + qr_side + pad;
+            self.place(self.pair, left, btn_y, pair_btn, h, true);
+            self.place(
+                self.pair_qr,
+                left + pair_btn + pad,
+                btn_y,
+                pair_btn,
+                h,
+                true,
+            );
+            self.place(self.status, left, btn_y + h + pad, form, h * 2, true);
+        } else {
+            self.place(self.qr_view, 0, 0, 1, 1, false);
+            self.place(self.pair, left, y, pair_btn, h, true);
+            self.place(self.pair_qr, left + pair_btn + pad, y, pair_btn, h, true);
+            self.place(self.status, left, y + h + pad, form, h * 2, true);
+        }
+    }
+
+    fn layout(&self) {
+        let rect = bounds(self.root);
+        let pad = self.scale(i32::from(ROW_STYLE.gutter));
+        let width = rect.right - pad * 2;
+        let button = self.scale(132).min((width - pad) / 4).max(self.scale(84));
+        let h = self.scale(34);
+        let connected = self.folder.is_some();
+
+        if connected {
+            self.place(
+                self.theme,
+                rect.right - 2 * button - 2 * pad,
+                pad,
+                button,
+                h,
+                true,
+            );
+            self.place(
+                self.disconnect,
+                rect.right - button - pad,
+                pad,
+                button,
+                h,
+                true,
+            );
+            for hidden in [
+                self.address.label,
+                self.address.input,
+                self.transport,
+                self.fingerprint.label,
+                self.fingerprint.input,
+                self.code.label,
+                self.code.input,
+                self.pair,
+                self.pair_qr,
+                self.qr_view,
+            ] {
+                self.place(hidden, 0, 0, 1, 1, false);
+            }
+        } else {
+            self.place(self.theme, rect.right - button - pad, pad, button, h, true);
+            self.place(self.disconnect, 0, 0, 1, 1, false);
+            self.layout_pairing(rect, pad, width, h);
+        }
+
+        self.tabs
+            .place([pad, width, h, button], |item, x, y, w, height, vis| {
+                self.place(item, x, y, w, height, vis);
+            });
+        self.place(
             self.back,
             pad + button,
             pad,
@@ -321,11 +541,9 @@ impl App {
         );
         let top = h + 2 * pad;
         if connected {
-            place(self.status, pad, top + h, width, h, !self.tabs.open);
-        } else {
-            place(self.status, left, y + h + pad, form, h * 2, true);
+            self.place(self.status, pad, top + h, width, h, !self.tabs.open);
         }
-        place(
+        self.place(
             self.list,
             0,
             top + 2 * h,
@@ -346,15 +564,53 @@ impl App {
     }
 
     fn connect_with(&mut self, pair: Pairing) {
+        let is_qr = matches!(pair.method, crate::connection::PairingMethod::Qr);
         match Connection::start(pair) {
             Ok(c) => {
                 self.uia.set_sender(Some(c.input.clone()));
                 self.connection = Some(c);
-                text(self.status, "Connecting to phone…");
+                text(
+                    self.status,
+                    if is_qr {
+                        "Requesting QR pairing challenge from phone…"
+                    } else {
+                        "Connecting to phone…"
+                    },
+                );
                 text(self.pair, "Cancel");
+                text(
+                    self.pair_qr,
+                    if is_qr { "New QR code" } else { "Show QR code" },
+                );
+                invalidate(self.pair);
+                invalidate(self.pair_qr);
             }
             Err(_) => text(self.status, "Cannot start connection. Try again."),
         }
+    }
+
+    fn show_qr(&mut self, display: &QrDisplay) {
+        let Some(code) = QrCode::encode(display.payload.as_bytes()) else {
+            self.end("Cannot render QR pairing payload from phone.");
+            return;
+        };
+        let remaining = display.expires_at_unix_secs.saturating_sub(now_unix_secs());
+        text(self.transport, display.transport.label());
+        text(
+            self.status,
+            &format!("Scan this QR code on your phone to confirm pairing · {remaining}s left"),
+        );
+        text(self.pair, "Cancel");
+        text(self.pair_qr, "New QR code");
+        self.qr = Some(QrState {
+            code,
+            expires_at_unix_secs: display.expires_at_unix_secs,
+            transport: display.transport,
+            last_remaining: remaining,
+        });
+        self.layout();
+        self.background();
+        invalidate(self.qr_view);
     }
 
     fn end(&mut self, reason: &str) {
@@ -362,6 +618,7 @@ impl App {
         if let Some(connection) = self.connection.take() {
             connection.close();
         }
+        self.qr = None;
         self.tabs.reset();
         self.folder = None;
         self.first_visible = 0;
@@ -374,6 +631,8 @@ impl App {
         self.uia.raise_structure_changed();
         text(self.status, reason);
         text(self.pair, "Connect");
+        text(self.pair_qr, "Show QR code");
+        self.sync_transport_mode();
         self.layout();
         self.background();
         unsafe {
@@ -381,18 +640,29 @@ impl App {
         }
     }
 
+    fn start_qr_pairing(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.uia.set_sender(None);
+            connection.close();
+        }
+        self.qr = None;
+        let pair = Pairing::with_qr(read(self.address.input), read(self.fingerprint.input));
+        self.connect_with(pair);
+    }
+
     fn click(&mut self, id: usize) {
         match id {
             PAIR if self.connection.is_none() => {
-                let pair = Pairing {
-                    url: read(self.address.input),
-                    fingerprint: read(self.fingerprint.input),
-                    code: read(self.code.input),
-                };
+                let pair = Pairing::with_code(
+                    read(self.address.input),
+                    read(self.fingerprint.input),
+                    read(self.code.input),
+                );
                 text(self.code.input, "");
                 self.connect_with(pair);
             }
-            PAIR | EXIT => self.end("Disconnected. Enter a new one-time code."),
+            PAIR_QR => self.start_qr_pairing(),
+            PAIR | EXIT => self.end("Disconnected. Pair again with a new code or QR challenge."),
             BACK => self.submit(FolderWindow::back()),
             THEME => {
                 self.palette = if self.palette == Palette::LIGHT {
@@ -410,8 +680,27 @@ impl App {
                 );
                 self.layout();
                 self.background();
+                invalidate(self.qr_view);
             }
             _ => self.tab_click(id),
+        }
+    }
+
+    fn update_qr_countdown(&mut self) {
+        if let Some(qr) = self.qr.as_mut() {
+            let remaining = qr.expires_at_unix_secs.saturating_sub(now_unix_secs());
+            if remaining != qr.last_remaining {
+                qr.last_remaining = remaining;
+                let message = if remaining == 0 {
+                    "QR pairing challenge expired. Request a new QR code.".to_owned()
+                } else {
+                    format!(
+                        "{} · Scan on your phone to confirm pairing ({remaining}s left)",
+                        qr.transport.label()
+                    )
+                };
+                text(self.status, &message);
+            }
         }
     }
 
@@ -422,11 +711,16 @@ impl App {
             .and_then(|c| c.updates.try_recv().ok())
         {
             match update {
-                Update::Folder(folder) => self.display(*folder),
+                Update::QrChallenge(display) => self.show_qr(&display),
+                Update::Folder(folder) => {
+                    self.qr = None;
+                    self.display(*folder);
+                }
                 Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
                 Update::Ended(reason) => self.end(&reason),
             }
         }
+        self.update_qr_countdown();
         self.animate_tabs();
         self.refresh();
     }
@@ -474,7 +768,19 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             WM_SIZE => app.layout(),
             WM_TIMER => app.tick(),
-            WM_COMMAND if w.0 <= u16::MAX.into() => app.click(w.0),
+            WM_COMMAND => {
+                let id = w.0 & 0xffff;
+                let notify = (w.0 >> 16) & 0xffff;
+                if notify == 0 {
+                    app.click(id);
+                } else if notify == usize::try_from(EN_CHANGE).unwrap_or(0x0300)
+                    && id == ADDRESS_INPUT
+                {
+                    app.sync_transport_mode();
+                } else {
+                    return None;
+                }
+            }
             _ => return app.chrome(hwnd, msg, w, l),
         }
         Some(LRESULT(0))
@@ -498,6 +804,7 @@ fn run_window(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         register_list_class(instance)?;
+        register_qr_class(instance)?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
@@ -536,6 +843,9 @@ fn run_window(
         };
         let first = app.address.input;
         if let Some(pair) = initial_pair {
+            text(app.address.input, &pair.url);
+            text(app.fingerprint.input, &pair.fingerprint);
+            app.sync_transport_mode();
             app.connect_with(pair);
         }
         APP.with(|state| state.replace(Some(app)));
@@ -586,6 +896,9 @@ pub(super) fn run() -> Result<()> {
 }
 
 #[cfg(test)]
-fn run_for_test(pair: Pairing, ready: std::sync::mpsc::Sender<TestWindowHandle>) -> Result<()> {
-    run_window(Some(pair), Some(ready), false)
+fn run_for_test(
+    pair: Option<Pairing>,
+    ready: std::sync::mpsc::Sender<TestWindowHandle>,
+) -> Result<()> {
+    run_window(pair, Some(ready), false)
 }

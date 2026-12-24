@@ -2,6 +2,8 @@
 
 #[cfg(any(windows, test))]
 mod connection;
+#[cfg(any(windows, test))]
+mod qr;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32;
