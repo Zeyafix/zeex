@@ -3,7 +3,6 @@ use std::io::{self, Write};
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::atomic::{PublishMode, StageDirGuard, stream_copy_with_buffer};
@@ -17,32 +16,24 @@ use crate::fs::metadata::{StorageEntryMetadata, metadata_for_entry_in_dir};
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments, validate_entry_name};
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CopyReport {
     pub source_relative_path: String,
     pub destination_relative_path: String,
-    #[ts(type = "number")]
     pub files_copied: u64,
-    #[ts(type = "number")]
     pub directories_created: u64,
-    #[ts(type = "number")]
     pub bytes_copied: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveReport {
     pub source_relative_path: String,
     pub destination_relative_path: String,
     pub used_streaming_fallback: bool,
-    #[ts(type = "number")]
     pub files_moved: u64,
-    #[ts(type = "number")]
     pub directories_created: u64,
-    #[ts(type = "number")]
     pub bytes_moved: u64,
 }
 
@@ -477,16 +468,7 @@ impl StorageRoot {
 
         let (publish_parent, publish_leaf) =
             open_parent_for_segments(self.root_dir(), &dest_refs, dest_relative)?;
-        ensure_target_slot_available(&publish_parent, &publish_leaf, dest_relative, false)?;
-
-        stage_guard
-            .temp_dir()
-            .rename(stage_guard.dir_name(), &publish_parent, &publish_leaf)
-            .map_err(|error| map_io_error(dest_relative, &error))?;
-        stage_guard.disarm();
-        sync_dir_handle(&publish_parent, dest_relative)?;
-        sync_dir_handle(stage_guard.temp_dir(), INTERNAL_TEMP_DIR_NAME)?;
-        Ok(())
+        stage_guard.publish_new(&publish_parent, &publish_leaf, dest_relative)
     }
 
     fn copy_directory_staged(

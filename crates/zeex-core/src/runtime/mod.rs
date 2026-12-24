@@ -1,7 +1,11 @@
 mod image;
 mod pending;
 mod persistence;
+mod session;
 mod text;
+mod upload;
+
+pub use upload::UploadOutcome;
 
 pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
 pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
@@ -36,6 +40,7 @@ pub struct CoreRuntime {
     next_conflict_sequence: u64,
     open_text_documents: BTreeMap<String, OpenTextDocumentEntry>,
     next_text_document_sequence: u64,
+    state_lock: Option<crate::fs::lock::FileLock>,
 }
 
 impl CoreRuntime {
@@ -62,6 +67,7 @@ impl CoreRuntime {
             next_conflict_sequence: 0,
             open_text_documents: BTreeMap::new(),
             next_text_document_sequence: 0,
+            state_lock: None,
         }
     }
 
@@ -99,7 +105,8 @@ impl CoreRuntime {
         &mut self,
         session_id: SessionId,
     ) -> Result<SessionSnapshot, ZeexError> {
-        self.sessions.create_session(session_id, ClientKind::PcWeb)
+        self.sessions
+            .create_session(session_id, ClientKind::PcNative)
     }
 
     pub fn destroy_session(&mut self, session_id: &SessionId) -> bool {
@@ -158,9 +165,30 @@ impl CoreRuntime {
             CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {
                 version: crate::contracts::ContractVersion::current(),
             }),
+            CoreCommand::Session { session_id, action } => {
+                self.execute_session_action(&session_id, action)
+            }
+            CoreCommand::DrainSessionEvents { session_id } => {
+                self.ensure_session(&session_id)?;
+                Ok(CoreEvent::SessionEvents {
+                    events: self.sessions.drain_events(&session_id)?,
+                    session_id,
+                })
+            }
             CoreCommand::OpenTab { session_id, path } => self.handle_open_tab(session_id, &path),
             CoreCommand::CloseTab { session_id, tab_id } => {
                 self.handle_close_tab(session_id, tab_id)
+            }
+            CoreCommand::ListDirectoryRange {
+                session_id,
+                tab_id,
+                path,
+                range,
+            } => {
+                let read = self
+                    .sessions
+                    .begin_directory_read(session_id, tab_id, path, range)?;
+                self.sessions.finish_directory_read(read.run(|| false)?)
             }
             CoreCommand::ListDirectory {
                 session_id,

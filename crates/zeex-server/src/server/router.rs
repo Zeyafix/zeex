@@ -7,9 +7,13 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
-use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
 use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
+use zeex_core::{DirectoryRange, DirectoryReadResult, TabId};
+use zeex_protocol::{
+    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
+    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+};
 
 use crate::api::{HealthSnapshot, dispatch_runtime_command};
 use crate::auth::{AuthError, AuthPolicy, PcSessionSummary, QrClaimOutcome};
@@ -22,9 +26,7 @@ use crate::server::guard::{
 };
 use crate::server::ws::{WsCloseReason, WsSessionHub, handle_ws_upgrade};
 
-const DEFAULT_PC_CLIENT_LABEL: &str = "PC Browser";
-
-pub const MAX_COMMANDS_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_PC_CLIENT_LABEL: &str = "ZeEx PC";
 
 const PREVIEW_ENVELOPE_OVERHEAD_BYTES: usize = 1024;
 
@@ -34,39 +36,57 @@ pub(crate) struct AppState {
     pub(crate) runtime: Arc<RwLock<CoreRuntime>>,
     pub(crate) ws_hub: Arc<WsSessionHub>,
     pub(crate) response_budget: ResponseMemoryBudget,
+    pub(crate) listing_slot: Arc<Semaphore>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateQrChallengeRequest {
-    pub client_label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaimQrChallengeRequest {
-    pub challenge_id: String,
-    pub claim_secret: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExchangePairingCodeRequest {
-    pub code: String,
-    pub client_label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IssueDownloadTokenRequest {
-    pub relative_path: String,
-    #[serde(default)]
-    pub is_directory: bool,
+impl AppState {
+    pub(super) async fn run_listing(
+        &self,
+        session: SessionId,
+        tab: TabId,
+        path: String,
+        range: DirectoryRange,
+    ) -> Result<(DirectoryReadResult, OwnedSemaphorePermit), ZeexError> {
+        let read = self
+            .runtime
+            .write()
+            .await
+            .sessions_mut()
+            .begin_directory_read(session, tab, path, range)?;
+        let stopped = || ZeexError::Internal {
+            detail: "directory worker stopped".into(),
+        };
+        let permit = self
+            .listing_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| stopped())?;
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = read.run(|| tx.is_closed());
+            let _ = tx.send(result.map(|page| (page, permit)));
+        });
+        rx.await.map_err(|_| stopped())?
+    }
 }
 
 pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(handle_health))
+        .route(zeex_protocol::FILE_UPLOAD_PATH, post(super::upload::file))
+        .route(
+            zeex_protocol::FOLDER_UPLOAD_PATH,
+            post(super::upload::folder),
+        )
+        .route(
+            zeex_protocol::FILE_DOWNLOAD_PATH,
+            get(super::download::entry),
+        )
+        .route(
+            zeex_protocol::FOLDER_DOWNLOAD_PATH,
+            get(super::download::entry),
+        )
         .route("/api/auth/qr/challenge", post(handle_qr_challenge))
         .route("/api/auth/qr/claim", post(handle_qr_claim))
         .route("/api/auth/code/exchange", post(handle_code_exchange))
@@ -345,7 +365,7 @@ async fn handle_issue_download_token(
     }
 }
 
-async fn authenticate_request(
+pub(super) async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
     context: ConnectionContext,
@@ -499,6 +519,25 @@ async fn handle_commands(
         return *response;
     }
 
+    let listing = match &command {
+        CoreCommand::ListDirectoryRange {
+            session_id,
+            tab_id,
+            path,
+            range,
+        } => Some(
+            state
+                .run_listing(
+                    session_id.clone(),
+                    tab_id.clone(),
+                    path.clone(),
+                    range.clone(),
+                )
+                .await,
+        ),
+        _ => None,
+    };
+
     let (result, reserved_permit) = {
         let coordinator = state.coordinator.read().await;
         let verified = match coordinator.authenticate_bound_session_for_transport(
@@ -517,7 +556,7 @@ async fn handle_commands(
         if command.session_id().is_some()
             && runtime
                 .sessions()
-                .session_snapshot(&verified.session_id)
+                .client_kind(&verified.session_id)
                 .is_err()
         {
             return json_error_response(
@@ -532,7 +571,13 @@ async fn handle_commands(
                 Ok(permit) => permit,
                 Err(response) => return *response,
             };
-        let dispatch_result = dispatch_runtime_command(&mut runtime, command);
+        let dispatch_result = if let Some(result) = listing {
+            result.and_then(|(page, _permit)| runtime.sessions_mut().finish_directory_read(page))
+        } else {
+            let result = dispatch_runtime_command(&mut runtime, command);
+            state.ws_hub.runtime_changed();
+            result
+        };
         (dispatch_result, reserved_permit)
     };
 
@@ -559,7 +604,7 @@ async fn handle_not_found() -> Response {
     )
 }
 
-fn auth_error_response(error: &AuthError) -> Response {
+pub(super) fn auth_error_response(error: &AuthError) -> Response {
     let (status, code) = match error {
         AuthError::InvalidConfig { .. } => (StatusCode::BAD_REQUEST, "invalid_config"),
         AuthError::InvalidInput { .. } => (StatusCode::BAD_REQUEST, "invalid_input"),
@@ -603,9 +648,10 @@ fn auth_error_response(error: &AuthError) -> Response {
     response
 }
 
-const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
+pub(super) const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
     match error {
-        ZeexError::InvalidIdentifier { .. }
+        ZeexError::InvalidDirectoryRange { .. }
+        | ZeexError::InvalidIdentifier { .. }
         | ZeexError::InvalidPath { .. }
         | ZeexError::UnsupportedAction { .. }
         | ZeexError::InvalidTextWindow { .. } => StatusCode::BAD_REQUEST,
@@ -618,7 +664,9 @@ const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
             StatusCode::PAYLOAD_TOO_LARGE
         }
         ZeexError::NotFound { .. } => StatusCode::NOT_FOUND,
-        ZeexError::AlreadyExists { .. } | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
+        ZeexError::StaleDirectory { .. }
+        | ZeexError::AlreadyExists { .. }
+        | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
         ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {
             StatusCode::FORBIDDEN
         }

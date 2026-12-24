@@ -177,93 +177,7 @@ fn kotlin_lexer_allows_strings_templates_raw_strings_and_catches_comments_and_ba
 }
 
 #[test]
-fn typescript_lexer_handles_strings_templates_regexes_and_division() {
-    let clean = concat!(
-        "const single = 'https://example.com/a//b/*ok*/';\n",
-        "const double = \"https://example.com/x//y\";\n",
-        "const tpl = `https://${double}/a//b/${`nested // ${single}`}`;\n",
-        "const urlRegex = /https?:\\/\\//g;\n",
-        "const slashClass = /[//]/;\n",
-        "const quoteRegex = /[\"']/;\n",
-        "const ratio = (10 + 20) / 5 / 2;\n",
-        "export { single, double, tpl, urlRegex, slashClass, quoteRegex, ratio };\n",
-    );
-    assert_eq!(scan_source(Language::TypeScript, clean), Vec::new());
-
-    let dirty = concat!(
-        "const ratio = 10 / 2; // division then comment\n",
-        "const tpl = `${ratio /* inline block */}`;\n",
-        "/** doc */\n",
-    );
-    assert_eq!(
-        scan_source(Language::TypeScript, dirty),
-        vec![
-            LexViolation {
-                kind: ViolationKind::LineComment,
-                line: 1,
-                column: 23,
-            },
-            LexViolation {
-                kind: ViolationKind::BlockComment,
-                line: 2,
-                column: 22,
-            },
-            LexViolation {
-                kind: ViolationKind::DocComment,
-                line: 3,
-                column: 1,
-            },
-        ]
-    );
-}
-
-#[test]
-fn css_html_and_xml_lexers_catch_comments_without_false_positives() {
-    let clean_css = concat!(
-        ":root { --accent: #1f5eff; }\n",
-        ".a::before { content: \"/* not a comment */\"; }\n",
-        ".b { background: url(https://example.com/bg.png); }\n",
-    );
-    assert_eq!(scan_source(Language::Css, clean_css), Vec::new());
-    assert_eq!(
-        scan_source(Language::Css, "body { /* bad */ color: #111; }\n"),
-        vec![LexViolation {
-            kind: ViolationKind::BlockComment,
-            line: 1,
-            column: 8,
-        }]
-    );
-
-    let clean_html = concat!(
-        "<!doctype html>\n",
-        "<a href=\"https://example.com\" data-raw=\"<!-- not -->\">link</a>\n",
-        "<script type=\"module\" src=\"./app.js\"></script>\n",
-    );
-    assert_eq!(scan_source(Language::Html, clean_html), Vec::new());
-    assert_eq!(
-        scan_source(
-            Language::Html,
-            "<!-- bad -->\n<script>\nconst x = 1; // js\n</script>\n<style>/* css */</style>\n"
-        ),
-        vec![
-            LexViolation {
-                kind: ViolationKind::MarkupComment,
-                line: 1,
-                column: 1,
-            },
-            LexViolation {
-                kind: ViolationKind::LineComment,
-                line: 3,
-                column: 14,
-            },
-            LexViolation {
-                kind: ViolationKind::BlockComment,
-                line: 5,
-                column: 8,
-            },
-        ]
-    );
-
+fn xml_lexer_catches_comments_without_false_positives() {
     let clean_xml =
         "<?xml version=\"1.0\"?><doc attr=\"<!-- ok -->\"><![CDATA[<!-- ok -->]]></doc>\n";
     assert_eq!(scan_source(Language::Xml, clean_xml), Vec::new());
@@ -360,13 +274,11 @@ fn repository_scan_skips_ignored_dirs_and_reports_exact_paths() -> TestResult {
     temp.write_file("src/bad.rs", "pub fn x() {\n    // bad\n}\n")?;
     temp.write_file("android/app/src/main/App.kt", "fun f(x: String?) = x!!\n")?;
     temp.write_file(
-        "web/app.ts",
-        "export const u = \"https://a//b\"; /* bad */\n",
+        "android/app/src/main/res/values/icons.xml",
+        "<a><!-- bad --></a>\n",
     )?;
     temp.write_file("target/generated.rs", "// ignored\n")?;
-    temp.write_file("temp/scratch.ts", "// ignored\n")?;
-    temp.write_file("node_modules/pkg/index.js", "// ignored\n")?;
-    temp.write_file("dist/bundle.js", "// ignored\n")?;
+    temp.write_file("temp/scratch.rs", "// ignored\n")?;
     temp.write_file("build/out.kt", "// ignored\n")?;
     temp.write_file(".gradle/cache.kts", "// ignored\n")?;
     temp.write_file("android/gradlew", "#!/bin/sh\n# upstream gradle wrapper\n")?;
@@ -381,10 +293,36 @@ fn repository_scan_skips_ignored_dirs_and_reports_exact_paths() -> TestResult {
         formatted,
         vec![
             "android/app/src/main/App.kt:1:22: forbidden Kotlin non-null assertion (!!)",
+            "android/app/src/main/res/values/icons.xml:1:4: forbidden markup comment",
             "src/bad.rs:2:5: forbidden line comment",
-            "web/app.ts:1:34: forbidden block comment",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn markdown_is_reserved_for_root_guidance_and_skills() -> TestResult {
+    let temp = TempTestDir::create("markdown")?;
+    for path in [
+        "README.md",
+        "AGENTS.md",
+        ".agents/skills/test/SKILL.md",
+        "temp/report.md",
+    ] {
+        temp.write_file(path, "allowed")?;
+    }
+    assert!(check_repository(temp.path())?.is_clean());
+    for path in [
+        "docs/README.md",
+        "src/AGENTS.md",
+        ".agents/skills-extra/note.MD",
+        "notes.markdown",
+    ] {
+        temp.write_file(path, "unexpected")?;
+        let result = check_repository(temp.path());
+        assert!(matches!(result, Err(error) if error.to_string().contains(path)));
+        fs::remove_file(temp.path().join(path))?;
+    }
     Ok(())
 }
 

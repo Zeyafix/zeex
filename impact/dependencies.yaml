@@ -1,0 +1,120 @@
+cargo_direct:
+  xtask:
+  - normal/clap
+  - normal/serde
+  - normal/serde_json
+  - normal/serde_yaml_ng
+  - normal/sha2
+  - normal/syn
+  - normal/toml
+  - normal/zeex-core
+  - normal/zeex-lint
+  - normal/zeex-protocol
+  - normal/zeex-ui
+  zeex-android:
+  - dev/qrcodegen
+  - dev/zeex-client
+  - normal/jni
+  - normal/serde
+  - normal/serde_json
+  - normal/tokio
+  - normal/zeex-core
+  - normal/zeex-server
+  - normal/zeex-ui
+  zeex-cli:
+  - dev/futures-util
+  - dev/http
+  - dev/jpeg-encoder
+  - dev/png
+  - dev/rustls
+  - dev/rustls-pki-types
+  - dev/tokio-rustls
+  - dev/tokio-tungstenite
+  - dev/zeex-server
+  - normal/clap
+  - normal/qrcodegen
+  - normal/serde
+  - normal/serde_json
+  - normal/tokio
+  - normal/zeex-client
+  - normal/zeex-core
+  - normal/zeex-protocol
+  zeex-client:
+  - dev/zeex-server
+  - normal/bytes
+  - normal/futures-util
+  - normal/http
+  - normal/http-body-util
+  - normal/hyper
+  - normal/hyper-util
+  - normal/rustls
+  - normal/rustls-pki-types
+  - normal/rustls-rustcrypto
+  - normal/serde
+  - normal/serde_json
+  - normal/sha2
+  - normal/tokio
+  - normal/tokio-rustls
+  - normal/tokio-tungstenite
+  - normal/zeex-core
+  - normal/zeex-protocol
+  zeex-core:
+  - dev/jpeg-encoder
+  - normal/cap-std
+  - normal/jpeg-decoder
+  - normal/png
+  - normal/rustix
+  - normal/schemars
+  - normal/serde
+  - normal/serde_json
+  - normal/thiserror
+  zeex-lint:
+  - normal/clap
+  - normal/serde
+  - normal/serde_json
+  - normal/thiserror
+  zeex-protocol:
+  - normal/schemars
+  - normal/serde
+  - normal/serde_json
+  - normal/zeex-core
+  zeex-server:
+  - dev/jpeg-encoder
+  - dev/png
+  - normal/axum
+  - normal/bytes
+  - normal/crc32fast
+  - normal/futures-util
+  - normal/getrandom
+  - normal/http
+  - normal/hyper
+  - normal/hyper-util
+  - normal/p256
+  - normal/rcgen
+  - normal/rustls
+  - normal/rustls-pki-types
+  - normal/rustls-rustcrypto
+  - normal/serde
+  - normal/serde_json
+  - normal/sha2
+  - normal/thiserror
+  - normal/time
+  - normal/tokio
+  - normal/tokio-rustls
+  - normal/tower
+  - normal/zeex-core
+  - normal/zeex-protocol
+  zeex-ui:
+  - normal/serde
+  - normal/zeex-core
+  zeex-windows:
+  - dev/zeex-server
+  - normal/tokio
+  - normal/windows
+  - normal/windows-core
+  - normal/windows-numerics
+  - normal/zeex-client
+  - normal/zeex-core
+  - normal/zeex-ui
+platforms:
+  android_library_catalog: []

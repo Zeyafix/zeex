@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{File as StdFile, TryLockError};
+use std::fs::File as StdFile;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -16,6 +16,7 @@ use crate::fs::confined::{
     remove_regular_entry_in_dir, sync_dir_handle,
 };
 use crate::fs::error::map_io_error;
+use crate::fs::lock::FileLock;
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
 use crate::fs::{
     INTERNAL_TEMP_DIR_NAME, STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES,
@@ -174,14 +175,8 @@ fn staging_coord_mutex_for_root(root_path: &Path) -> Arc<Mutex<()>> {
 
 #[derive(Debug)]
 struct StagingCoordLock<'a> {
-    os_lock_file: StdFile,
+    _lock: FileLock,
     _in_process_guard: MutexGuard<'a, ()>,
-}
-
-impl Drop for StagingCoordLock<'_> {
-    fn drop(&mut self) {
-        let _ = self.os_lock_file.unlock();
-    }
 }
 
 fn acquire_staging_coord_lock<'a>(
@@ -196,51 +191,12 @@ fn acquire_staging_coord_lock<'a>(
         Err(poisoned) => poisoned.into_inner(),
     };
 
-    match temp_dir.symlink_metadata(STAGING_COORD_LOCK_FILE_NAME) {
-        Ok(meta) => {
-            if is_symlink_or_reparse_point(&meta) {
-                return Err(ZeexError::InvalidPath {
-                    path: STAGING_COORD_LOCK_REPORTED_PATH.to_owned(),
-                    reason: String::from(
-                        "internal staging coordinator lock escapes storage root through symlink or mount",
-                    ),
-                });
-            }
-            if !meta.is_file() {
-                return Err(ZeexError::InvalidPath {
-                    path: STAGING_COORD_LOCK_REPORTED_PATH.to_owned(),
-                    reason: String::from(
-                        "internal staging coordinator lock path is not a regular file",
-                    ),
-                });
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(map_io_error(STAGING_COORD_LOCK_REPORTED_PATH, &error)),
-    }
-
-    let mut options = CapOpenOptions::new();
-    options.read(true).write(true).create(true);
-    let cap_file = temp_dir
-        .open_with(STAGING_COORD_LOCK_FILE_NAME, &options)
-        .map_err(|error| map_io_error(STAGING_COORD_LOCK_REPORTED_PATH, &error))?;
-    let opened_meta = cap_file
-        .metadata()
-        .map_err(|error| map_io_error(STAGING_COORD_LOCK_REPORTED_PATH, &error))?;
-    if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.is_file() {
-        return Err(ZeexError::InvalidPath {
-            path: STAGING_COORD_LOCK_REPORTED_PATH.to_owned(),
-            reason: String::from("internal staging coordinator lock path is not a regular file"),
-        });
-    }
-
-    let os_lock_file = cap_file.into_std();
-    os_lock_file
-        .lock()
-        .map_err(|error| map_io_error(STAGING_COORD_LOCK_REPORTED_PATH, &error))?;
-
     Ok(StagingCoordLock {
-        os_lock_file,
+        _lock: FileLock::acquire(
+            temp_dir,
+            STAGING_COORD_LOCK_FILE_NAME,
+            STAGING_COORD_LOCK_REPORTED_PATH,
+        )?,
         _in_process_guard: in_process_guard,
     })
 }
@@ -249,14 +205,10 @@ fn rollback_staging_dir_creation(
     temp_dir: &Dir,
     dir_name: Option<&str>,
     lock_file_name: &str,
-    lock_file: StdFile,
-    unlock_first: bool,
+    lock_file: Option<FileLock>,
 ) {
     if let Some(name) = dir_name {
         let _ = temp_dir.remove_dir(name);
-    }
-    if unlock_first {
-        let _ = lock_file.unlock();
     }
     drop(lock_file);
     let _ = temp_dir.remove_file(lock_file_name);
@@ -313,58 +265,6 @@ fn lock_file_matches_dir_entry(
     }
 }
 
-fn open_staging_lock_file(
-    temp_dir: &Dir,
-    lock_file_name: &str,
-    reported_path: &str,
-    create_if_missing: bool,
-) -> Result<Option<StdFile>, ZeexError> {
-    match temp_dir.symlink_metadata(lock_file_name) {
-        Ok(meta) => {
-            if is_symlink_or_reparse_point(&meta) {
-                return Err(ZeexError::InvalidPath {
-                    path: reported_path.to_owned(),
-                    reason: String::from(
-                        "internal temp staging lock escapes storage root through symlink or mount",
-                    ),
-                });
-            }
-            if !meta.is_file() {
-                return Err(ZeexError::InvalidPath {
-                    path: reported_path.to_owned(),
-                    reason: String::from("internal temp staging lock path is not a regular file"),
-                });
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if !create_if_missing {
-                return Ok(None);
-            }
-        }
-        Err(error) => return Err(map_io_error(reported_path, &error)),
-    }
-
-    let mut options = CapOpenOptions::new();
-    options.read(true).write(true).create(create_if_missing);
-    let cap_file = match temp_dir.open_with(lock_file_name, &options) {
-        Ok(file) => file,
-        Err(error) if !create_if_missing && error.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(map_io_error(reported_path, &error)),
-    };
-    let meta = cap_file
-        .metadata()
-        .map_err(|error| map_io_error(reported_path, &error))?;
-    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
-        return Err(ZeexError::InvalidPath {
-            path: reported_path.to_owned(),
-            reason: String::from("internal temp staging lock path is not a regular file"),
-        });
-    }
-    Ok(Some(cap_file.into_std()))
-}
-
 fn active_staging_dirs() -> &'static Mutex<HashSet<String>> {
     ACTIVE_STAGING_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -399,7 +299,7 @@ pub(crate) struct StageDirGuard {
     coord_mutex: Arc<Mutex<()>>,
     dir_name: String,
     lock_file_name: String,
-    lock_file: Option<StdFile>,
+    lock_file: Option<FileLock>,
     armed: bool,
 }
 
@@ -409,7 +309,7 @@ impl StageDirGuard {
         coord_mutex: Arc<Mutex<()>>,
         dir_name: String,
         lock_file_name: String,
-        lock_file: StdFile,
+        lock_file: FileLock,
     ) -> Self {
         Self {
             temp_dir,
@@ -451,10 +351,7 @@ impl Drop for StageDirGuard {
                 remove_confined_dir_tree(&self.temp_dir, &self.dir_name, INTERNAL_TEMP_DIR_NAME);
         }
         unregister_active_staging_dir(&self.dir_name);
-        if let Some(lock_file) = self.lock_file.take() {
-            let _ = lock_file.unlock();
-            drop(lock_file);
-        }
+        drop(self.lock_file.take());
         if coord_lock.is_ok() {
             let _ = self.temp_dir.remove_file(&self.lock_file_name);
             let _ = sync_dir_handle(&self.temp_dir, INTERNAL_TEMP_DIR_NAME);
@@ -469,6 +366,7 @@ impl Drop for StageDirGuard {
 pub(crate) enum PublishMode {
     ReplaceExisting,
     CreateNewOnly,
+    RequireAtomicCreate,
 }
 
 #[derive(Debug)]
@@ -585,7 +483,7 @@ fn validate_publish_target_entry(
                 }
                 Ok(())
             }
-            PublishMode::CreateNewOnly => {
+            PublishMode::CreateNewOnly | PublishMode::RequireAtomicCreate => {
                 if is_symlink_or_reparse_point(&meta) {
                     return Err(ZeexError::InvalidPath {
                         path: reported_path.to_owned(),
@@ -619,7 +517,19 @@ pub(crate) fn publish_temp_file_into_dir(
                 .map_err(|error| map_io_error(reported_path, &error))?;
             guard.disarm();
         }
-        PublishMode::CreateNewOnly => {
+        #[cfg(target_os = "android")]
+        PublishMode::RequireAtomicCreate => {
+            rustix::fs::renameat_with(
+                guard.temp_dir(),
+                guard.file_name(),
+                target_parent,
+                target_leaf,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(|error| map_io_error(reported_path, &error.into()))?;
+            guard.disarm();
+        }
+        mode => {
             match guard
                 .temp_dir()
                 .hard_link(guard.file_name(), target_parent, target_leaf)
@@ -632,6 +542,9 @@ pub(crate) fn publish_temp_file_into_dir(
                     return Err(ZeexError::AlreadyExists {
                         path: reported_path.to_owned(),
                     });
+                }
+                Err(error) if mode == PublishMode::RequireAtomicCreate => {
+                    return Err(map_io_error(reported_path, &error));
                 }
                 Err(_) => {
                     if target_parent.symlink_metadata(target_leaf).is_ok() {
@@ -674,23 +587,24 @@ fn try_create_staging_dir_attempt(
     #[cfg(test)]
     notify_after_stage_lock_created(&dir_name);
 
-    let std_lock_file = cap_lock_file.into_std();
-    if let Err(error) = std_lock_file.lock() {
-        rollback_staging_dir_creation(temp_dir, None, &lock_file_name, std_lock_file, false);
-        return Err(map_io_error(&lock_reported_path, &error));
-    }
-
-    let still_linked = match lock_file_matches_dir_entry(temp_dir, &lock_file_name, &std_lock_file)
-    {
-        Ok(matches) => matches,
+    let stage_lock = match FileLock::lock(cap_lock_file.into_std()) {
+        Ok(lock) => lock,
         Err(error) => {
-            rollback_staging_dir_creation(temp_dir, None, &lock_file_name, std_lock_file, true);
+            rollback_staging_dir_creation(temp_dir, None, &lock_file_name, None);
             return Err(map_io_error(&lock_reported_path, &error));
         }
     };
+
+    let still_linked =
+        match lock_file_matches_dir_entry(temp_dir, &lock_file_name, &stage_lock.file) {
+            Ok(matches) => matches,
+            Err(error) => {
+                rollback_staging_dir_creation(temp_dir, None, &lock_file_name, Some(stage_lock));
+                return Err(map_io_error(&lock_reported_path, &error));
+            }
+        };
     if !still_linked {
-        let _ = std_lock_file.unlock();
-        drop(std_lock_file);
+        drop(stage_lock);
         return Ok(None);
     }
 
@@ -703,8 +617,7 @@ fn try_create_staging_dir_attempt(
                         temp_dir,
                         Some(&dir_name),
                         &lock_file_name,
-                        std_lock_file,
-                        true,
+                        Some(stage_lock),
                     );
                     return Err(error);
                 }
@@ -714,8 +627,7 @@ fn try_create_staging_dir_attempt(
                     temp_dir,
                     Some(&dir_name),
                     &lock_file_name,
-                    std_lock_file,
-                    true,
+                    Some(stage_lock),
                 );
                 return Err(error);
             }
@@ -725,21 +637,147 @@ fn try_create_staging_dir_attempt(
                 Arc::clone(coord_mutex),
                 dir_name,
                 lock_file_name,
-                std_lock_file,
+                stage_lock,
             )))
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            rollback_staging_dir_creation(temp_dir, None, &lock_file_name, std_lock_file, true);
+            rollback_staging_dir_creation(temp_dir, None, &lock_file_name, Some(stage_lock));
             Ok(None)
         }
         Err(error) => {
-            rollback_staging_dir_creation(temp_dir, None, &lock_file_name, std_lock_file, true);
+            rollback_staging_dir_creation(temp_dir, None, &lock_file_name, Some(stage_lock));
             Err(map_io_error(INTERNAL_TEMP_DIR_NAME, &error))
         }
     }
 }
 
+#[derive(Debug)]
+pub struct StagedFile {
+    file: CapFile,
+    target: PreparedEntry,
+}
+
+#[derive(Debug)]
+pub struct PreparedEntry {
+    guard: EntryGuard,
+    pub(crate) root: StorageRoot,
+    pub(crate) path: String,
+}
+
+#[derive(Debug)]
+enum EntryGuard {
+    File {
+        file: TempFileGuard,
+        _stage: StageDirGuard,
+    },
+    Folder(StageDirGuard),
+}
+
+impl StagedFile {
+    pub fn append(&mut self, data: &[u8]) -> Result<(), ZeexError> {
+        self.file
+            .write_all(data)
+            .map_err(|e| map_io_error(&self.target.path, &e))
+    }
+
+    pub fn prepare(self) -> Result<PreparedEntry, ZeexError> {
+        self.file
+            .sync_all()
+            .map_err(|e| map_io_error(&self.target.path, &e))?;
+        Ok(self.target)
+    }
+}
+
+impl PreparedEntry {
+    pub(super) fn folder(root: StorageRoot, path: String, guard: StageDirGuard) -> Self {
+        Self {
+            root,
+            path,
+            guard: EntryGuard::Folder(guard),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> crate::StorageEntryKind {
+        match self.guard {
+            EntryGuard::File { .. } => crate::StorageEntryKind::File,
+            EntryGuard::Folder(_) => crate::StorageEntryKind::Directory,
+        }
+    }
+
+    pub fn publish_new(mut self) -> Result<(), ZeexError> {
+        let segments = parse_non_root_segments(&self.path)?;
+        let (parent, leaf) = open_parent_for_segments(self.root.root_dir(), &segments, &self.path)?;
+        match &mut self.guard {
+            EntryGuard::File { file, .. } => publish_temp_file_into_dir(
+                file,
+                &parent,
+                &leaf,
+                &self.path,
+                PublishMode::RequireAtomicCreate,
+            ),
+            EntryGuard::Folder(guard) => guard.publish_new(&parent, &leaf, &self.path),
+        }
+    }
+}
+
+impl StageDirGuard {
+    pub(crate) fn publish_new(
+        &mut self,
+        parent: &Dir,
+        leaf: &str,
+        path: &str,
+    ) -> Result<(), ZeexError> {
+        super::operations::ensure_target_slot_available(parent, leaf, path, false)?;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        rustix::fs::renameat_with(
+            self.temp_dir(),
+            self.dir_name(),
+            parent,
+            leaf,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| map_io_error(path, &error.into()))?;
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        self.temp_dir()
+            .rename(self.dir_name(), parent, leaf)
+            .map_err(|error| map_io_error(path, &error))?;
+        self.disarm();
+        sync_dir_handle(parent, path)?;
+        sync_dir_handle(self.temp_dir(), INTERNAL_TEMP_DIR_NAME)
+    }
+}
+
 impl StorageRoot {
+    pub fn stage_new_file(&self, path: &str) -> Result<StagedFile, ZeexError> {
+        let segments = parse_non_root_segments(path)?;
+        let (parent, leaf) = open_parent_for_segments(self.root_dir(), &segments, path)?;
+        validate_publish_target_entry(&parent, &leaf, path, PublishMode::RequireAtomicCreate)?;
+        self.stage_file(path)
+    }
+
+    pub fn stage_upload(&self, path: &str) -> Result<StagedFile, ZeexError> {
+        self.resolve_non_root(path)?;
+        let segments = parse_non_root_segments(path)?;
+        open_parent_for_segments(self.root_dir(), &segments, path)?;
+        self.stage_file(path)
+    }
+
+    fn stage_file(&self, path: &str) -> Result<StagedFile, ZeexError> {
+        let stage = self.create_unique_staging_dir()?;
+        let (guard, file) = create_unique_temp_file(&stage.open_dir()?)?;
+        Ok(StagedFile {
+            file,
+            target: PreparedEntry {
+                guard: EntryGuard::File {
+                    file: guard,
+                    _stage: stage,
+                },
+                root: self.clone(),
+                path: path.to_owned(),
+            },
+        })
+    }
+
     pub fn atomic_write_stream<R: Read>(
         &self,
         target: &ValidatedPath,
@@ -1006,23 +1044,11 @@ fn cleanup_stale_staging_dir(
     let lock_file_name = staging_lock_file_name(dir_name);
     let lock_reported_path = format!("{INTERNAL_TEMP_DIR_NAME}/{lock_file_name}");
     let Some(lock_file) =
-        open_staging_lock_file(temp_dir, &lock_file_name, &lock_reported_path, true)?
+        FileLock::try_acquire(temp_dir, &lock_file_name, &lock_reported_path, true)?
     else {
         return Ok((false, false));
     };
-    match lock_file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            drop(lock_file);
-            return Ok((false, false));
-        }
-        Err(TryLockError::Error(error)) => {
-            drop(lock_file);
-            return Err(map_io_error(&lock_reported_path, &error));
-        }
-    }
     if is_active_staging_dir(dir_name) {
-        let _ = lock_file.unlock();
         drop(lock_file);
         return Ok((false, false));
     }
@@ -1030,7 +1056,6 @@ fn cleanup_stale_staging_dir(
     match temp_dir.symlink_metadata(dir_name) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
-                let _ = lock_file.unlock();
                 drop(lock_file);
                 return Err(ZeexError::InvalidPath {
                     path: reported_path,
@@ -1047,12 +1072,10 @@ fn cleanup_stale_staging_dir(
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            let _ = lock_file.unlock();
             drop(lock_file);
             return Err(map_io_error(&reported_path, &error));
         }
     }
-    let _ = lock_file.unlock();
     drop(lock_file);
     let removed_lock = match temp_dir.remove_file(&lock_file_name) {
         Ok(()) => true,
@@ -1081,27 +1104,15 @@ fn cleanup_orphan_staging_lock(
     }
     let lock_reported_path = format!("{INTERNAL_TEMP_DIR_NAME}/{lock_file_name}");
     let Some(lock_file) =
-        open_staging_lock_file(temp_dir, lock_file_name, &lock_reported_path, false)?
+        FileLock::try_acquire(temp_dir, lock_file_name, &lock_reported_path, false)?
     else {
         return Ok(false);
     };
-    match lock_file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            drop(lock_file);
-            return Ok(false);
-        }
-        Err(TryLockError::Error(error)) => {
-            drop(lock_file);
-            return Err(map_io_error(&lock_reported_path, &error));
-        }
-    }
     let stage_absent = !is_active_staging_dir(dir_name)
         && matches!(
             temp_dir.symlink_metadata(dir_name),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         );
-    let _ = lock_file.unlock();
     drop(lock_file);
     if !stage_absent {
         return Ok(false);
@@ -1166,43 +1177,6 @@ impl StorageRoot {
         )
     }
 
-    fn open_and_lock_text_save_file(&self) -> Result<StdFile, ZeexError> {
-        let temp_dir = self.ensure_internal_temp_dir_handle()?;
-        match temp_dir.symlink_metadata(TEXT_SAVE_LOCK_FILE_NAME) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
-                    return Err(ZeexError::InvalidPath {
-                        path: TEXT_SAVE_LOCK_REPORTED_PATH.to_owned(),
-                        reason: String::from("internal text save lock path is not a regular file"),
-                    });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error)),
-        }
-
-        let mut options = CapOpenOptions::new();
-        options.read(true).write(true).create(true);
-        let cap_file = temp_dir
-            .open_with(TEXT_SAVE_LOCK_FILE_NAME, &options)
-            .map_err(|error| map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error))?;
-        let opened_meta = cap_file
-            .metadata()
-            .map_err(|error| map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error))?;
-        if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.is_file() {
-            return Err(ZeexError::InvalidPath {
-                path: TEXT_SAVE_LOCK_REPORTED_PATH.to_owned(),
-                reason: String::from("internal text save lock path is not a regular file"),
-            });
-        }
-
-        let std_file = cap_file.into_std();
-        std_file
-            .lock()
-            .map_err(|error| map_io_error(TEXT_SAVE_LOCK_REPORTED_PATH, &error))?;
-        Ok(std_file)
-    }
-
     pub(crate) fn with_text_save_lock<T, E>(
         &self,
         operation: impl FnOnce() -> Result<T, E>,
@@ -1215,11 +1189,13 @@ impl StorageRoot {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let lock_file = self.open_and_lock_text_save_file()?;
-        let result = operation();
-        let _ = lock_file.unlock();
-        drop(lock_file);
-        result
+        let temp_dir = self.ensure_internal_temp_dir_handle()?;
+        let _lock = FileLock::acquire(
+            &temp_dir,
+            TEXT_SAVE_LOCK_FILE_NAME,
+            TEXT_SAVE_LOCK_REPORTED_PATH,
+        )?;
+        operation()
     }
 }
 
@@ -1257,16 +1233,16 @@ mod tests {
 
     impl AtomicUnitTempDir {
         fn create(label: &str) -> Result<Self, Box<dyn Error>> {
-            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let repo_root = manifest_dir
-                .parent()
-                .and_then(Path::parent)
-                .ok_or("failed to resolve workspace root")?;
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos());
             let seq = ATOMIC_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = repo_root.join("temp").join(format!(
+            let temp = if cfg!(target_os = "android") {
+                PathBuf::from("temp")
+            } else {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp")
+            };
+            let path = temp.join(format!(
                 "zeex-atomic-unit-{label}-{}-{nanos}-{seq}",
                 process::id()
             ));
@@ -1381,6 +1357,8 @@ mod tests {
         );
 
         let root = StorageRoot::new(PathBuf::from(root_raw))?;
+        let mut transfer = root.stage_new_file("download.bin")?;
+        transfer.append(b"partial download")?;
         let stage_guard = root.create_unique_staging_dir()?;
         let stage_dir = stage_guard.open_dir()?;
         stage_dir.create_dir("nested")?;
@@ -1395,6 +1373,7 @@ mod tests {
         write_signal_file(&ready_path, stage_guard.dir_name())?;
 
         wait_for_file(&release_path, Duration::from_secs(15))?;
+        std::mem::forget(transfer);
         std::mem::forget(stage_guard);
         Ok(())
     }
@@ -1434,6 +1413,10 @@ mod tests {
         let other_root = StorageRoot::new(&storage_dir)?;
         assert_eq!(other_root.cleanup_stale_staging()?, 0);
         assert_eq!(
+            count_non_coord_temp_entries(&other_root.internal_temp_dir())?,
+            4
+        );
+        assert_eq!(
             fs::read(stage_abs.join("nested").join("payload.bin"))?,
             b"cross-process-staged-bytes"
         );
@@ -1445,8 +1428,9 @@ mod tests {
         assert!(stage_abs.is_dir());
         assert!(stage_lock_abs.is_file());
 
-        let removed = other_root.cleanup_stale_staging()?;
-        assert_eq!(removed, 1);
+        let reopened = StorageRoot::new(&storage_dir)?;
+        assert_eq!(reopened.cleanup_stale_staging()?, 0);
+        assert!(!storage_dir.join("download.bin").exists());
         assert!(!stage_abs.exists());
         assert!(!stage_lock_abs.exists());
         assert!(
@@ -1775,6 +1759,49 @@ mod tests {
         assert!(!orphan_lock_path.exists());
         let stage_name = fs::read_to_string(&a_staged)?;
         verify_cleaner_c_and_finish_publish(&storage_dir, &stage_name, &a_publish, creator_a)
+    }
+
+    #[test]
+    fn runtime_exclusion_survives_other_opens_and_releases_with_its_owner() -> TestResult {
+        let temp = AtomicUnitTempDir::create("runtime-exclusion")?;
+        let first = crate::CoreRuntime::try_open_exclusive(temp.path())?
+            .ok_or("first runtime could not acquire its lock")?;
+        let other = StorageRoot::new(temp.path())?;
+        drop(fs::File::open(
+            other.internal_temp_dir().join("local-runtime.lock"),
+        )?);
+        assert!(crate::CoreRuntime::try_open_exclusive(temp.path())?.is_none());
+        let stage = other.create_unique_staging_dir()?;
+        assert!(crate::CoreRuntime::try_open_exclusive(temp.path())?.is_none());
+        drop(first);
+        assert!(crate::CoreRuntime::try_open_exclusive(temp.path())?.is_some());
+        assert!(stage.open_dir().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn lock_contention_and_invalid_lock_entries_are_distinct() -> TestResult {
+        let temp = AtomicUnitTempDir::create("lock-contention")?;
+        let root = StorageRoot::new(temp.path())?;
+        let dir = root.ensure_internal_temp_dir_handle()?;
+        let name = TEXT_SAVE_LOCK_FILE_NAME;
+        let path = TEXT_SAVE_LOCK_REPORTED_PATH;
+        let owner = FileLock::acquire(&dir, name, path)?;
+        assert!(FileLock::try_acquire(&dir, name, path, false)?.is_none());
+        drop(owner);
+        assert!(FileLock::try_acquire(&dir, name, path, false)?.is_some());
+        dir.remove_file(name)?;
+        assert!(FileLock::try_acquire(&dir, name, path, false)?.is_none());
+        dir.create_dir(name)?;
+        assert!(matches!(
+            FileLock::try_acquire(&dir, name, path, true),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            FileLock::acquire(&dir, name, path),
+            Err(ZeexError::InvalidPath { .. })
+        ));
+        Ok(())
     }
 
     #[test]

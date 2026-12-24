@@ -9,14 +9,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, StorageRoot};
 use zeex_core::session::{
-    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, FolderContextAction,
-    FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS, NavigateUpOutcome, SelectionContextAction,
-    SessionEvent, SessionManager, SessionSnapshot,
+    BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, EventRead,
+    FolderContextAction, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS, NavigateUpOutcome,
+    SelectionContextAction, SessionEvent, SessionManager, SessionSnapshot,
 };
 use zeex_core::trash::{
     BatchTransferOutcome, ConflictActionInput, RestoreOutcome, TransferEntryOutcome,
 };
-use zeex_core::{ConflictPolicy, ConflictResolution, ContextAction, SessionId, TabId, ZeexError};
+use zeex_core::{
+    ConflictPolicy, ConflictResolution, ContextAction, CoreCommand, CoreEvent, CoreRuntime,
+    SessionAction, SessionId, TabId, ZeexError,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -237,8 +240,245 @@ fn verify_cut_overwrite_and_restore(
     Ok(())
 }
 
+fn session_command(id: &SessionId, action: SessionAction) -> CoreCommand {
+    CoreCommand::Session {
+        session_id: id.clone(),
+        action,
+    }
+}
+
+fn state_after(
+    runtime: &mut CoreRuntime,
+    id: &SessionId,
+    action: SessionAction,
+) -> Result<SessionSnapshot, Box<dyn Error>> {
+    let CoreEvent::SessionState { snapshot } = runtime.execute(session_command(id, action))? else {
+        return Err("expected session snapshot".into());
+    };
+    assert_eq!(snapshot.session_id, *id);
+    Ok(snapshot)
+}
+
+fn drain(runtime: &mut CoreRuntime, id: &SessionId) -> Result<Vec<SessionEvent>, Box<dyn Error>> {
+    let response = runtime.execute(CoreCommand::DrainSessionEvents {
+        session_id: id.clone(),
+    })?;
+    let encoded = serde_json::to_vec(&response)?;
+    let CoreEvent::SessionEvents { session_id, events } = serde_json::from_slice(&encoded)? else {
+        return Err("expected session events".into());
+    };
+    assert_eq!(session_id, *id);
+    Ok(events)
+}
+
 #[test]
-fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() -> TestResult {
+fn command_navigation_preserves_tab_selection_and_rejects_foreign_tabs_and_paths() -> TestResult {
+    let temp = TempTestDir::create("command-navigation")?;
+    fs::create_dir_all(temp.path().join("docs/nested"))?;
+    fs::write(temp.path().join("docs/nested/a.txt"), b"a")?;
+    let mut rt = CoreRuntime::open(temp.path())?;
+    let id = SessionId::new("cli")?;
+    let other = SessionId::new("pc")?;
+    let foreign = rt.register_pc_session(other.clone())?;
+    let root = state_after(&mut rt, &id, SessionAction::GetSnapshot)?;
+    rt.execute(CoreCommand::OpenTab {
+        session_id: id.clone(),
+        path: "docs/nested".into(),
+    })?;
+    let selected = state_after(
+        &mut rt,
+        &id,
+        SessionAction::ToggleSelection {
+            path: "docs/nested/a.txt".into(),
+        },
+    )?;
+    assert_eq!(
+        selected
+            .active_tab()
+            .ok_or("missing tab")?
+            .breadcrumbs
+            .len(),
+        3
+    );
+    assert_single_selection_actions(
+        &selected.context_actions.selection_actions,
+        Some(SelectionContextAction::EditText),
+    );
+    for invalid in [
+        SessionAction::SwitchTab {
+            tab_id: foreign.active_tab_id.clone(),
+        },
+        SessionAction::NavigateTo {
+            path: "../escape".into(),
+        },
+        SessionAction::NavigateToBreadcrumb { index: 3 },
+        SessionAction::SelectMany {
+            paths: vec!["docs/nested/a.txt".into(), "docs".into()],
+        },
+    ] {
+        assert!(rt.execute(session_command(&id, invalid)).is_err());
+        assert_eq!(
+            state_after(&mut rt, &id, SessionAction::GetSnapshot)?,
+            selected
+        );
+    }
+    assert_eq!(
+        state_after(&mut rt, &id, SessionAction::SwitchPreviousTab)?.active_tab_id,
+        root.active_tab_id
+    );
+    assert_eq!(
+        state_after(&mut rt, &id, SessionAction::SwitchNextTab)?,
+        selected
+    );
+    let mut switch = |tab_id| state_after(&mut rt, &id, SessionAction::SwitchTab { tab_id });
+    assert_snapshot_active_state(&switch(root.active_tab_id)?, 2, "", &[], None);
+    assert_eq!(switch(selected.active_tab_id.clone())?, selected);
+    let docs = state_after(
+        &mut rt,
+        &id,
+        SessionAction::NavigateToBreadcrumb { index: 1 },
+    )?;
+    assert_snapshot_active_state(&docs, 2, "docs", &[], None);
+    for expected in [
+        NavigateUpOutcome::Navigated {
+            path: String::new(),
+        },
+        NavigateUpOutcome::AtRoot,
+    ] {
+        let CoreEvent::NavigateUpHandled { outcome, snapshot } =
+            rt.execute(session_command(&id, SessionAction::NavigateUp))?
+        else {
+            return Err("missing navigation outcome".into());
+        };
+        assert_eq!(outcome, expected);
+        assert_snapshot_active_state(&snapshot, 2, "", &[], None);
+    }
+    assert_eq!(
+        state_after(&mut rt, &other, SessionAction::GetSnapshot)?,
+        foreign
+    );
+    Ok(())
+}
+
+#[test]
+fn selection_commands_recompute_actions_without_sharing_clipboard_or_selection() -> TestResult {
+    let temp = TempTestDir::create("command-selection")?;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(temp.path().join(name), b"draft")?;
+    }
+    let mut rt = CoreRuntime::open(temp.path())?;
+    let id = SessionId::new("cli")?;
+    let pc = SessionId::new("pc")?;
+    let initial = rt.register_pc_session(pc.clone())?;
+    let all = state_after(&mut rt, &id, SessionAction::SelectAll)?;
+    assert_snapshot_active_state(&all, 1, "", &["a.txt", "b.txt", "c.txt"], None);
+    let many = state_after(
+        &mut rt,
+        &id,
+        SessionAction::SelectMany {
+            paths: vec!["c.txt".into(), "b.txt".into(), "c.txt".into()],
+        },
+    )?;
+    assert_snapshot_active_state(&many, 1, "", &["b.txt", "c.txt"], None);
+    assert!(
+        !many
+            .context_actions
+            .selection_actions
+            .contains(&SelectionContextAction::Rename)
+    );
+    let single = state_after(
+        &mut rt,
+        &id,
+        SessionAction::ToggleSelection {
+            path: "c.txt".into(),
+        },
+    )?;
+    assert_single_selection_actions(
+        &single.context_actions.selection_actions,
+        Some(SelectionContextAction::EditText),
+    );
+    let copied = state_after(&mut rt, &id, SessionAction::CopySelected)?;
+    assert!(
+        copied
+            .context_actions
+            .folder_actions
+            .contains(&FolderContextAction::CancelClipboard)
+    );
+    let cleared = state_after(&mut rt, &id, SessionAction::ClearSelection)?;
+    assert_snapshot_active_state(&cleared, 1, "", &[], Some(ClipboardMode::Copy));
+    assert_eq!(
+        state_after(&mut rt, &pc, SessionAction::GetSnapshot)?,
+        initial
+    );
+    rt.execute(CoreCommand::ClearClipboard {
+        session_id: id.clone(),
+    })?;
+    let reset = state_after(&mut rt, &id, SessionAction::GetSnapshot)?;
+    assert!(
+        !reset
+            .context_actions
+            .folder_actions
+            .contains(&FolderContextAction::CancelClipboard)
+    );
+    Ok(())
+}
+
+#[test]
+fn session_events_share_changed_folders_but_only_heal_the_affected_clients_tab() -> TestResult {
+    let temp = TempTestDir::create("command-events")?;
+    fs::create_dir_all(temp.path().join("docs/old"))?;
+    let mut rt = CoreRuntime::open(temp.path())?;
+    let id = SessionId::new("actor")?;
+    let pc = SessionId::new("observer")?;
+    let tab = rt.register_pc_session(pc.clone())?.active_tab_id;
+    for (path, command, kind, healed, parent) in [
+        (
+            "docs/old",
+            CoreCommand::RenameEntry {
+                session_id: id.clone(),
+                from_path: "docs/old".into(),
+                to_path: "docs/new".into(),
+            },
+            FsChangeKind::Renamed,
+            "docs",
+            "docs",
+        ),
+        (
+            "docs/new",
+            CoreCommand::MoveToTrash {
+                session_id: id.clone(),
+                paths: vec!["docs".into()],
+            },
+            FsChangeKind::MovedToTrash,
+            "",
+            "",
+        ),
+    ] {
+        state_after(
+            &mut rt,
+            &pc,
+            SessionAction::NavigateTo { path: path.into() },
+        )?;
+        rt.execute(command)?;
+        let snapshot = state_after(&mut rt, &pc, SessionAction::GetSnapshot)?;
+        assert_snapshot_active_state(&snapshot, 1, healed, &[], None);
+        assert_eq!(snapshot.pending_events_count, 2);
+        let changes = drain(&mut rt, &pc)?;
+        assert_fs_and_heal_events(&changes, kind, &tab, path, healed);
+        assert_eq!(drain(&mut rt, &pc)?, Vec::<SessionEvent>::new());
+        let actor_events = drain(&mut rt, &id)?;
+        assert_eq!(actor_events.len(), 1);
+        assert_eq!(changes.first(), actor_events.first());
+        assert!(
+            matches!(actor_events.first(), Some(SessionEvent::FsChanged(change))
+            if change.origin_session_id == id && change.parent_directories == [parent])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sessions_isolate_tabs_selection_and_clipboard_across_android_pc_and_cli() -> TestResult {
     let temp = TempTestDir::create("isolate-clients")?;
     let root = StorageRoot::new(temp.path())?;
     root.create_directory("docs")?;
@@ -250,19 +490,19 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
 
     let mut manager = SessionManager::new(root);
     let android_id = SessionId::new("android-main")?;
-    let web_id = SessionId::new("pc-web-tab-1")?;
+    let pc_id = SessionId::new("pc-1")?;
     let cli_id = SessionId::new("cli-agent-1")?;
 
     let android_init = manager.create_session(android_id.clone(), ClientKind::Android)?;
-    let web_init = manager.create_session(web_id.clone(), ClientKind::PcWeb)?;
+    let pc_init = manager.create_session(pc_id.clone(), ClientKind::PcNative)?;
     let cli_init = manager.create_session(cli_id.clone(), ClientKind::Cli)?;
 
     assert_eq!(android_init.client_kind, ClientKind::Android);
-    assert_eq!(web_init.client_kind, ClientKind::PcWeb);
+    assert_eq!(pc_init.client_kind, ClientKind::PcNative);
     assert_eq!(cli_init.client_kind, ClientKind::Cli);
     assert_eq!(
         manager.list_session_ids(),
-        vec![android_id.clone(), cli_id.clone(), web_id.clone()]
+        vec![android_id.clone(), cli_id.clone(), pc_id.clone()]
     );
 
     let android_docs_tab = manager.open_tab(&android_id, "docs")?;
@@ -271,10 +511,10 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
     let android_clip = manager.copy_selected(&android_id)?;
     assert_eq!(android_clip.entries, vec![String::from("docs/note.txt")]);
 
-    let _ = manager.navigate_to(&web_id, "photos")?;
-    let _ = manager.select_only(&web_id, "photos/pic.png")?;
-    let web_clip = manager.cut_selected(&web_id)?;
-    assert_eq!(web_clip.entries, vec![String::from("photos/pic.png")]);
+    let _ = manager.navigate_to(&pc_id, "photos")?;
+    let _ = manager.select_only(&pc_id, "photos/pic.png")?;
+    let pc_clip = manager.cut_selected(&pc_id)?;
+    assert_eq!(pc_clip.entries, vec![String::from("photos/pic.png")]);
 
     let _ = manager.navigate_to(&cli_id, "scripts")?;
     let _ = manager.select_all(&cli_id)?;
@@ -287,7 +527,7 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
         Some(ClipboardMode::Copy),
     );
     assert_snapshot_active_state(
-        &manager.session_snapshot(&web_id)?,
+        &manager.session_snapshot(&pc_id)?,
         1,
         "photos",
         &["photos/pic.png"],
@@ -301,9 +541,9 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_web_and_cli() ->
         None,
     );
 
-    manager.destroy_session(&web_id)?;
+    manager.destroy_session(&pc_id)?;
     assert!(matches!(
-        manager.session_snapshot(&web_id),
+        manager.session_snapshot(&pc_id),
         Err(ZeexError::NotFound { .. })
     ));
     assert_eq!(
@@ -527,7 +767,7 @@ fn context_actions_compute_rename_and_editors_only_for_single_matching_selection
 
     let mut manager = SessionManager::new(root);
     let session_id = SessionId::new("pc-context")?;
-    let _ = manager.create_session(session_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(session_id.clone(), ClientKind::PcNative)?;
 
     let empty_actions = manager.context_actions(&session_id)?;
     assert_eq!(
@@ -614,9 +854,9 @@ fn clipboard_copy_cut_cancel_and_paste_with_conflicts_keep_operations_reversible
 
     let mut manager = SessionManager::new(root);
     let session_id = SessionId::new("cli-clipboard")?;
-    let observer_id = SessionId::new("web-observer")?;
+    let observer_id = SessionId::new("pc-observer")?;
     let _ = manager.create_session(session_id.clone(), ClientKind::Cli)?;
-    let _ = manager.create_session(observer_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(observer_id.clone(), ClientKind::PcNative)?;
 
     let _ = manager.navigate_to(&session_id, "src")?;
     let _ = manager.select_only(&session_id, "src/alpha.txt")?;
@@ -702,22 +942,22 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
 
     let mut manager = SessionManager::new(root);
     let android_id = SessionId::new("android")?;
-    let web_id = SessionId::new("web")?;
+    let pc_id = SessionId::new("pc")?;
     let _ = manager.create_session(android_id.clone(), ClientKind::Android)?;
-    let _ = manager.create_session(web_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(pc_id.clone(), ClientKind::PcNative)?;
 
-    let web_nested_tab = manager.open_tab(&web_id, "projects/alpha/nested")?;
-    let _ = manager.select_only(&web_id, "projects/alpha/nested/task.txt")?;
-    let web_stable_tab = manager.open_tab(&web_id, "keep")?;
+    let pc_nested_tab = manager.open_tab(&pc_id, "projects/alpha/nested")?;
+    let _ = manager.select_only(&pc_id, "projects/alpha/nested/task.txt")?;
+    let pc_stable_tab = manager.open_tab(&pc_id, "keep")?;
 
     let created_file = manager.create_file_in_active_tab(&android_id, "inbox.txt")?;
     assert_eq!(created_file.relative_path, "inbox.txt");
     let created_dir = manager.create_directory_in_active_tab(&android_id, "archive")?;
     assert_eq!(created_dir.relative_path, "archive");
 
-    let web_creation_events = manager.drain_events(&web_id)?;
-    assert_eq!(web_creation_events.len(), 2);
-    assert!(web_creation_events.iter().all(|event| matches!(
+    let pc_creation_events = manager.drain_events(&pc_id)?;
+    assert_eq!(pc_creation_events.len(), 2);
+    assert!(pc_creation_events.iter().all(|event| matches!(
         event,
         SessionEvent::FsChanged(change)
             if change.kind == FsChangeKind::Created && change.origin_session_id == android_id
@@ -728,20 +968,20 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
     let renamed = manager.rename_selected_in_active_tab(&android_id, "beta")?;
     assert_eq!(renamed.relative_path, "projects/beta");
 
-    let web_after_rename = manager.session_snapshot(&web_id)?;
-    assert_tab_path_and_empty_selection(&web_after_rename, &web_nested_tab.tab_id, "projects")?;
-    assert_tab_path_and_empty_selection(&web_after_rename, &web_stable_tab.tab_id, "keep")?;
+    let pc_after_rename = manager.session_snapshot(&pc_id)?;
+    assert_tab_path_and_empty_selection(&pc_after_rename, &pc_nested_tab.tab_id, "projects")?;
+    assert_tab_path_and_empty_selection(&pc_after_rename, &pc_stable_tab.tab_id, "keep")?;
     assert_fs_and_heal_events(
-        &manager.drain_events(&web_id)?,
+        &manager.drain_events(&pc_id)?,
         FsChangeKind::Renamed,
-        &web_nested_tab.tab_id,
+        &pc_nested_tab.tab_id,
         "projects/alpha/nested",
         "projects",
     );
 
-    let _ = manager.switch_tab(&web_id, &web_nested_tab.tab_id)?;
-    let _ = manager.navigate_to(&web_id, "projects/beta/nested")?;
-    let _ = manager.select_only(&web_id, "projects/beta/nested/task.txt")?;
+    let _ = manager.switch_tab(&pc_id, &pc_nested_tab.tab_id)?;
+    let _ = manager.navigate_to(&pc_id, "projects/beta/nested")?;
+    let _ = manager.select_only(&pc_id, "projects/beta/nested/task.txt")?;
 
     let _ = manager.navigate_to(&android_id, "")?;
     let _ = manager.select_only(&android_id, "projects")?;
@@ -749,12 +989,12 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
     assert_eq!(trashed.len(), 1);
     let trashed_projects = trashed.first().ok_or("expected trashed projects entry")?;
 
-    let web_after_delete = manager.session_snapshot(&web_id)?;
-    assert_tab_path_and_empty_selection(&web_after_delete, &web_nested_tab.tab_id, "")?;
+    let pc_after_delete = manager.session_snapshot(&pc_id)?;
+    assert_tab_path_and_empty_selection(&pc_after_delete, &pc_nested_tab.tab_id, "")?;
     assert_fs_and_heal_events(
-        &manager.drain_events(&web_id)?,
+        &manager.drain_events(&pc_id)?,
         FsChangeKind::MovedToTrash,
-        &web_nested_tab.tab_id,
+        &pc_nested_tab.tab_id,
         "projects/beta/nested",
         "",
     );
@@ -768,10 +1008,10 @@ fn filesystem_mutations_broadcast_events_and_heal_deleted_tab_directories_in_oth
         } if restored_relative_path == "projects"
     ));
 
-    let web_restore_events = manager.drain_events(&web_id)?;
-    assert_eq!(web_restore_events.len(), 1);
+    let pc_restore_events = manager.drain_events(&pc_id)?;
+    assert_eq!(pc_restore_events.len(), 1);
     assert!(matches!(
-        web_restore_events.first(),
+        pc_restore_events.first(),
         Some(SessionEvent::FsChanged(change))
             if change.kind == FsChangeKind::RestoredFromTrash
                 && change.affected_paths == vec![String::from("projects")]
@@ -799,7 +1039,7 @@ fn closed_tab_stack_and_event_queue_enforce_fixed_memory_bounds() -> TestResult 
     let producer_id = SessionId::new("producer")?;
     let idle_consumer_id = SessionId::new("idle-consumer")?;
     let _ = manager.create_session(producer_id.clone(), ClientKind::Cli)?;
-    let _ = manager.create_session(idle_consumer_id.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(idle_consumer_id.clone(), ClientKind::PcNative)?;
 
     for index in 0..=MAX_CLOSED_TABS {
         let opened = manager.open_tab(&producer_id, &format!("dir-{index:02}"))?;
@@ -827,9 +1067,35 @@ fn closed_tab_stack_and_event_queue_enforce_fixed_memory_bounds() -> TestResult 
     }
 
     let consumer_snap = manager.session_snapshot(&idle_consumer_id)?;
-    assert_eq!(consumer_snap.pending_events_count, MAX_QUEUED_EVENTS);
+    assert_eq!(
+        consumer_snap.pending_events_count,
+        u32::try_from(MAX_QUEUED_EVENTS)?
+    );
 
+    let cursor = u64::try_from(total_mutations)?;
+    assert_eq!(
+        manager.event_after(&idle_consumer_id, 0)?,
+        EventRead::ResyncRequired { cursor }
+    );
+    let EventRead::Next {
+        cursor: next,
+        event,
+    } = manager.event_after(&idle_consumer_id, cursor - 1)?
+    else {
+        return Err("expected retained event".into());
+    };
+    assert_eq!(next, cursor);
+    let retained = event.clone();
     let drained = manager.drain_events(&idle_consumer_id)?;
+    assert_eq!(drained.last(), Some(&retained));
+    assert_eq!(
+        manager.event_after(&idle_consumer_id, cursor)?,
+        EventRead::Current
+    );
+    assert_eq!(
+        manager.event_after(&idle_consumer_id, cursor - 1)?,
+        EventRead::ResyncRequired { cursor }
+    );
     assert_eq!(drained.len(), MAX_QUEUED_EVENTS);
     assert_eq!(
         manager.drain_events(&idle_consumer_id)?,
@@ -862,7 +1128,7 @@ fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_round
     let _ = manager.create_session(session_id.clone(), ClientKind::Android)?;
 
     assert!(matches!(
-        manager.create_session(session_id.clone(), ClientKind::PcWeb),
+        manager.create_session(session_id.clone(), ClientKind::PcNative),
         Err(ZeexError::AlreadyExists { .. })
     ));
 
@@ -963,7 +1229,7 @@ fn cut_paste_move_heals_tabs_prunes_cross_session_selection_and_toggles_reversib
     let actor = SessionId::new("actor")?;
     let watcher = SessionId::new("watcher")?;
     let _ = manager.create_session(actor.clone(), ClientKind::Android)?;
-    let _ = manager.create_session(watcher.clone(), ClientKind::PcWeb)?;
+    let _ = manager.create_session(watcher.clone(), ClientKind::PcNative)?;
 
     let single_next = manager.switch_next_tab(&actor)?;
     let single_prev = manager.switch_previous_tab(&actor)?;

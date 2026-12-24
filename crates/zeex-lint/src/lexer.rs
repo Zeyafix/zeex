@@ -8,9 +8,6 @@ pub enum Language {
     Rust,
     Kotlin,
     KotlinScript,
-    TypeScript,
-    Css,
-    Html,
     Xml,
     Toml,
     Yaml,
@@ -24,9 +21,6 @@ impl Language {
             "rs" => Some(Self::Rust),
             "kt" => Some(Self::Kotlin),
             "kts" => Some(Self::KotlinScript),
-            "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => Some(Self::TypeScript),
-            "css" => Some(Self::Css),
-            "html" | "htm" => Some(Self::Html),
             "xml" => Some(Self::Xml),
             "toml" => Some(Self::Toml),
             "yml" | "yaml" => Some(Self::Yaml),
@@ -117,15 +111,6 @@ impl<'a> Cursor<'a> {
         self.bytes.get(self.pos..end) == Some(needle)
     }
 
-    fn starts_with_ignore_ascii_case(&self, needle: &[u8]) -> bool {
-        let Some(end) = self.pos.checked_add(needle.len()) else {
-            return false;
-        };
-        self.bytes
-            .get(self.pos..end)
-            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
-    }
-
     fn advance_byte(&mut self) -> Option<u8> {
         let byte = self.bytes.get(self.pos).copied()?;
         self.pos += 1;
@@ -166,10 +151,7 @@ pub fn scan_source(language: Language, source: &str) -> Vec<LexViolation> {
         Language::Rust => scan_rust(source),
         Language::Kotlin => scan_kotlin(source, true),
         Language::KotlinScript => scan_kotlin(source, false),
-        Language::TypeScript => scan_typescript(source),
-        Language::Css => scan_css(source),
-        Language::Html => scan_markup(source, true),
-        Language::Xml => scan_markup(source, false),
+        Language::Xml => scan_xml(source),
         Language::Toml => scan_toml(source),
         Language::Yaml => scan_yaml(source),
         Language::PowerShell => scan_powershell(source),
@@ -204,17 +186,6 @@ fn consume_nested_block_comment(cursor: &mut Cursor<'_>) {
         } else {
             cursor.advance_byte();
         }
-    }
-}
-
-fn consume_flat_block_comment(cursor: &mut Cursor<'_>) {
-    cursor.advance_bytes(2);
-    while !cursor.is_eof() {
-        if cursor.starts_with(b"*/") {
-            cursor.advance_bytes(2);
-            break;
-        }
-        cursor.advance_byte();
     }
 }
 
@@ -503,328 +474,7 @@ fn scan_kotlin(source: &str, forbid_non_null_assertion: bool) -> Vec<LexViolatio
     violations
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TsMode {
-    Code {
-        brace_depth: usize,
-        in_template_expr: bool,
-        can_start_regex: bool,
-    },
-    TemplateLiteral,
-}
-
-fn is_ts_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
-}
-
-fn is_ts_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
-}
-
-fn is_ts_regex_prefix_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "return"
-            | "throw"
-            | "case"
-            | "delete"
-            | "void"
-            | "typeof"
-            | "yield"
-            | "await"
-            | "in"
-            | "instanceof"
-            | "of"
-            | "new"
-            | "else"
-            | "do"
-            | "export"
-            | "default"
-    )
-}
-
-fn try_consume_ts_regex_literal(cursor: &mut Cursor<'_>) -> bool {
-    if cursor.peek() != Some(b'/') || cursor.starts_with(b"//") || cursor.starts_with(b"/*") {
-        return false;
-    }
-
-    let mut offset: usize = 1;
-    let mut in_char_class = false;
-    let mut found_end = None;
-
-    while let Some(byte) = cursor.peek_at(offset) {
-        if byte == b'\n' || byte == b'\r' {
-            break;
-        }
-        if byte == b'\\' {
-            offset += 2;
-            continue;
-        }
-        if byte == b'[' {
-            in_char_class = true;
-        } else if byte == b']' && in_char_class {
-            in_char_class = false;
-        } else if byte == b'/' && !in_char_class {
-            found_end = Some(offset + 1);
-            break;
-        }
-        offset += 1;
-    }
-
-    let Some(mut end_offset) = found_end else {
-        return false;
-    };
-
-    while cursor
-        .peek_at(end_offset)
-        .is_some_and(|byte| byte.is_ascii_alphabetic())
-    {
-        end_offset += 1;
-    }
-
-    cursor.advance_bytes(end_offset);
-    true
-}
-
-fn set_ts_can_start_regex(stack: &mut [TsMode], value: bool) {
-    if let Some(TsMode::Code {
-        can_start_regex, ..
-    }) = stack.last_mut()
-    {
-        *can_start_regex = value;
-    }
-}
-
-fn scan_ts_punctuator(cursor: &mut Cursor<'_>, stack: &mut Vec<TsMode>) {
-    if cursor.starts_with(b"++") || cursor.starts_with(b"--") {
-        cursor.advance_bytes(2);
-        set_ts_can_start_regex(stack, false);
-        return;
-    }
-    if cursor.starts_with(b"=>") {
-        cursor.advance_bytes(2);
-        set_ts_can_start_regex(stack, true);
-        return;
-    }
-
-    match cursor.advance_byte() {
-        Some(b'{') => {
-            if let Some(TsMode::Code {
-                brace_depth,
-                can_start_regex: regex_flag,
-                ..
-            }) = stack.last_mut()
-            {
-                *brace_depth += 1;
-                *regex_flag = true;
-            }
-        }
-        Some(b'}') => {
-            if let Some(TsMode::Code {
-                brace_depth,
-                in_template_expr,
-                can_start_regex: regex_flag,
-            }) = stack.last_mut()
-            {
-                if *in_template_expr && *brace_depth == 0 {
-                    stack.pop();
-                } else {
-                    *brace_depth = brace_depth.saturating_sub(1);
-                    *regex_flag = true;
-                }
-            }
-        }
-        Some(b')' | b']') => {
-            set_ts_can_start_regex(stack, false);
-        }
-        Some(
-            b'(' | b'[' | b',' | b';' | b':' | b'?' | b'=' | b'!' | b'&' | b'|' | b'^' | b'~'
-            | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>',
-        ) => {
-            set_ts_can_start_regex(stack, true);
-        }
-        _ => {}
-    }
-}
-
-fn scan_ts_code_step(
-    cursor: &mut Cursor<'_>,
-    stack: &mut Vec<TsMode>,
-    violations: &mut Vec<LexViolation>,
-    can_start_regex: bool,
-) {
-    let Some(byte) = cursor.peek() else {
-        return;
-    };
-
-    if byte.is_ascii_whitespace() {
-        cursor.advance_byte();
-        return;
-    }
-    if byte == b'"' || byte == b'\'' {
-        consume_escaped_string(cursor, byte);
-        set_ts_can_start_regex(stack, false);
-        return;
-    }
-    if byte == b'`' {
-        cursor.advance_byte();
-        set_ts_can_start_regex(stack, false);
-        stack.push(TsMode::TemplateLiteral);
-        return;
-    }
-    if cursor.starts_with(b"//") {
-        violations.push(LexViolation {
-            kind: ViolationKind::LineComment,
-            line: cursor.line,
-            column: cursor.column,
-        });
-        cursor.skip_to_line_end();
-        return;
-    }
-    if cursor.starts_with(b"/*") {
-        let kind = if cursor.starts_with(b"/**") && !cursor.starts_with(b"/**/") {
-            ViolationKind::DocComment
-        } else {
-            ViolationKind::BlockComment
-        };
-        violations.push(LexViolation {
-            kind,
-            line: cursor.line,
-            column: cursor.column,
-        });
-        consume_flat_block_comment(cursor);
-        return;
-    }
-    if byte == b'/' && can_start_regex && try_consume_ts_regex_literal(cursor) {
-        set_ts_can_start_regex(stack, false);
-        return;
-    }
-    if is_ts_ident_start(byte) {
-        let start = cursor.pos;
-        cursor.advance_byte();
-        while cursor.peek().is_some_and(is_ts_ident_continue) {
-            cursor.advance_byte();
-        }
-        let word = cursor.source.get(start..cursor.pos).unwrap_or("");
-        set_ts_can_start_regex(stack, is_ts_regex_prefix_keyword(word));
-        return;
-    }
-    if byte.is_ascii_digit() {
-        cursor.advance_byte();
-        while cursor
-            .peek()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'.')
-        {
-            cursor.advance_byte();
-        }
-        set_ts_can_start_regex(stack, false);
-        return;
-    }
-
-    scan_ts_punctuator(cursor, stack);
-}
-
-fn scan_typescript(source: &str) -> Vec<LexViolation> {
-    let mut cursor = Cursor::new(source);
-    let mut violations = Vec::new();
-    let mut stack = vec![TsMode::Code {
-        brace_depth: 0,
-        in_template_expr: false,
-        can_start_regex: true,
-    }];
-
-    while !cursor.is_eof() {
-        let Some(&mode) = stack.last() else {
-            break;
-        };
-
-        match mode {
-            TsMode::Code {
-                can_start_regex, ..
-            } => {
-                scan_ts_code_step(&mut cursor, &mut stack, &mut violations, can_start_regex);
-            }
-            TsMode::TemplateLiteral => {
-                if cursor.peek() == Some(b'\\') {
-                    cursor.advance_bytes(2);
-                } else if cursor.starts_with(b"${") {
-                    cursor.advance_bytes(2);
-                    stack.push(TsMode::Code {
-                        brace_depth: 0,
-                        in_template_expr: true,
-                        can_start_regex: true,
-                    });
-                } else if cursor.advance_byte() == Some(b'`') {
-                    stack.pop();
-                }
-            }
-        }
-    }
-
-    violations
-}
-
-fn scan_css(source: &str) -> Vec<LexViolation> {
-    let mut cursor = Cursor::new(source);
-    let mut violations = Vec::new();
-
-    while let Some(byte) = cursor.peek() {
-        if byte == b'"' || byte == b'\'' {
-            consume_escaped_string(&mut cursor, byte);
-            continue;
-        }
-        if cursor.starts_with(b"/*") {
-            violations.push(LexViolation {
-                kind: ViolationKind::BlockComment,
-                line: cursor.line,
-                column: cursor.column,
-            });
-            consume_flat_block_comment(&mut cursor);
-            continue;
-        }
-        cursor.advance_byte();
-    }
-
-    violations
-}
-
-fn append_offset_violations(
-    target: &mut Vec<LexViolation>,
-    embedded: Vec<LexViolation>,
-    base_line: usize,
-    base_column: usize,
-) {
-    for violation in embedded {
-        let line = base_line + violation.line - 1;
-        let column = if violation.line == 1 {
-            base_column + violation.column - 1
-        } else {
-            violation.column
-        };
-        target.push(LexViolation {
-            kind: violation.kind,
-            line,
-            column,
-        });
-    }
-}
-
-fn scan_markup_tag(cursor: &mut Cursor<'_>) -> (String, bool) {
-    cursor.advance_byte();
-    let name_start = cursor.pos;
-    while cursor
-        .peek()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b':')
-    {
-        cursor.advance_byte();
-    }
-    let tag_name = cursor
-        .source
-        .get(name_start..cursor.pos)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let mut self_closing = false;
+fn consume_xml_tag(cursor: &mut Cursor<'_>) {
     while let Some(byte) = cursor.peek() {
         if byte == b'"' || byte == b'\'' {
             let quote = byte;
@@ -836,50 +486,15 @@ fn scan_markup_tag(cursor: &mut Cursor<'_>) -> (String, bool) {
             }
             continue;
         }
-        if cursor.starts_with(b"/>") {
-            self_closing = true;
-            cursor.advance_bytes(2);
-            break;
-        }
         if byte == b'>' {
             cursor.advance_byte();
             break;
         }
         cursor.advance_byte();
     }
-
-    (tag_name, self_closing)
 }
 
-fn consume_embedded_html_element(
-    cursor: &mut Cursor<'_>,
-    closing_tag: &[u8],
-    language: Language,
-    violations: &mut Vec<LexViolation>,
-) {
-    let body_start = cursor.pos;
-    let base_line = cursor.line;
-    let base_column = cursor.column;
-
-    while !cursor.is_eof() {
-        if cursor.starts_with_ignore_ascii_case(closing_tag) {
-            break;
-        }
-        cursor.advance_byte();
-    }
-
-    let body = cursor.source.get(body_start..cursor.pos).unwrap_or("");
-    let embedded = scan_source(language, body);
-    append_offset_violations(violations, embedded, base_line, base_column);
-
-    while let Some(byte) = cursor.advance_byte() {
-        if byte == b'>' {
-            break;
-        }
-    }
-}
-
-fn scan_markup(source: &str, scan_embedded_html: bool) -> Vec<LexViolation> {
+fn scan_xml(source: &str) -> Vec<LexViolation> {
     let mut cursor = Cursor::new(source);
     let mut violations = Vec::new();
 
@@ -927,24 +542,7 @@ fn scan_markup(source: &str, scan_embedded_html: bool) -> Vec<LexViolation> {
                 .peek_at(1)
                 .is_some_and(|next| next.is_ascii_alphabetic() || next == b'!')
         {
-            let (tag_name, self_closing) = scan_markup_tag(&mut cursor);
-            if scan_embedded_html && !self_closing {
-                if tag_name == "script" {
-                    consume_embedded_html_element(
-                        &mut cursor,
-                        b"</script",
-                        Language::TypeScript,
-                        &mut violations,
-                    );
-                } else if tag_name == "style" {
-                    consume_embedded_html_element(
-                        &mut cursor,
-                        b"</style",
-                        Language::Css,
-                        &mut violations,
-                    );
-                }
-            }
+            consume_xml_tag(&mut cursor);
             continue;
         }
         cursor.advance_byte();

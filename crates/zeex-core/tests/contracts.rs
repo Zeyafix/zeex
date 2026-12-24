@@ -7,8 +7,7 @@ use std::process;
 use std::time::SystemTime;
 
 use zeex_core::contract_export::{
-    ContractExportError, TYPESCRIPT_CONTRACTS_REL_DIR, check_contracts, render_typescript_files,
-    write_contracts,
+    ContractExportError, JSON_SCHEMA_REL_DIR, check_contracts, write_contracts,
 };
 use zeex_core::{
     ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
@@ -58,7 +57,7 @@ fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
 fn contract_version_roundtrips_json() -> TestResult {
     let version = ContractVersion::current();
     let encoded = serde_json::to_string(&version)?;
-    assert_eq!(encoded, r#"{"major":0,"minor":1,"patch":0}"#);
+    assert_eq!(encoded, r#"{"major":0,"minor":3,"patch":0}"#);
     let decoded: ContractVersion = serde_json::from_str(&encoded)?;
     assert_eq!(decoded, version);
     Ok(())
@@ -183,45 +182,40 @@ fn seed_commands_support_reversible_tab_and_transport_transitions() -> TestResul
 }
 
 #[test]
-fn generated_typescript_and_json_schemas_have_no_drift() -> TestResult {
+fn generated_json_schemas_have_no_drift() -> TestResult {
     let root = repo_root()?;
     check_contracts(&root)?;
     Ok(())
 }
 
 #[test]
-fn drift_check_fails_when_generated_typescript_is_outdated() -> TestResult {
+fn drift_check_reports_outdated_missing_and_stale_schemas() -> TestResult {
     let root = repo_root()?;
     let temp_root = TempTestDir::create(&root, "zeex-core-drift")?;
-
+    let directory = temp_root.path().join(JSON_SCHEMA_REL_DIR);
     write_contracts(temp_root.path())?;
     check_contracts(temp_root.path())?;
 
-    let target_file = temp_root
-        .path()
-        .join(TYPESCRIPT_CONTRACTS_REL_DIR)
-        .join("ContractVersion.ts");
-    fs::write(
-        &target_file,
-        "export type ContractVersion = { major: number };\n",
-    )?;
+    let outdated = directory.join("contract-version.schema.json");
+    let missing = directory.join("core-event.schema.json");
+    let stale = directory.join("obsolete.schema.json");
+    fs::write(&outdated, "{}\n")?;
+    fs::remove_file(&missing)?;
+    fs::write(&stale, "{}\n")?;
 
-    let check_result = check_contracts(temp_root.path());
-    assert!(matches!(
-        check_result,
-        Err(ContractExportError::DriftDetected { .. })
-    ));
-    Ok(())
-}
-
-#[test]
-fn rendered_typescript_files_contain_no_comment_markers() -> TestResult {
-    let files = render_typescript_files()?;
-    for (file_name, content) in files {
-        assert!(
-            !content.contains("//") && !content.contains("/*"),
-            "unexpected comment marker in {file_name}"
-        );
-    }
+    let Err(ContractExportError::DriftDetected { differences }) = check_contracts(temp_root.path())
+    else {
+        return Err("expected schema drift".into());
+    };
+    assert_eq!(
+        differences,
+        vec![
+            format!("outdated generated file: {}", outdated.display()),
+            format!("missing generated file: {}", missing.display()),
+            format!("stale generated file: {}", stale.display()),
+        ]
+    );
+    write_contracts(temp_root.path())?;
+    check_contracts(temp_root.path())?;
     Ok(())
 }

@@ -11,19 +11,23 @@ use zeex_core::{SessionId, TransportSecurityMode};
 pub use crypto::{constant_time_eq, encode_hex, sha256_digest, sha256_hex};
 pub use download_token::{
     DEFAULT_DOWNLOAD_TOKEN_TTL_SECS, DEFAULT_MAX_DOWNLOAD_TOKENS, DownloadAuthorization,
-    IssuedDownloadToken,
 };
 pub use pairing_code::{
     DEFAULT_MAX_RATE_LIMIT_CLIENTS, DEFAULT_PAIRING_CODE_DIGITS, DEFAULT_PAIRING_CODE_TTL_SECS,
     DEFAULT_RATE_LIMIT_MAX_FAILURES, DEFAULT_RATE_LIMIT_WINDOW_SECS, PairingCodeIssued,
 };
 pub use qr::{
-    DEFAULT_MAX_PENDING_QR_CHALLENGES, DEFAULT_QR_CHALLENGE_TTL_SECS, QrChallengeCreated,
-    QrChallengeDetails, QrChallengeStatus, QrClaimOutcome, QrPairingPayload,
+    DEFAULT_MAX_PENDING_QR_CHALLENGES, DEFAULT_QR_CHALLENGE_TTL_SECS, QrChallengeDetails,
+    QrChallengeStatus, QrPairingPayload,
 };
 pub use session::{
     BoundWsSession, DEFAULT_HEARTBEAT_TIMEOUT_SECS, DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS,
-    DEFAULT_MAX_ACTIVE_SESSIONS, IssuedPcSession, PcSessionSummary, WsConnectionId,
+    DEFAULT_MAX_ACTIVE_SESSIONS,
+};
+
+pub use zeex_protocol::{
+    AuthPolicy, IssuedDownloadToken, IssuedPcSession, PairingMode, PcSessionSummary,
+    QrChallengeCreated, QrClaimOutcome, WsConnectionId,
 };
 
 use download_token::DownloadTokenStore;
@@ -32,30 +36,6 @@ use qr::QrChallengeStore;
 use session::SessionRegistry;
 
 const MAX_LABEL_LEN: usize = 128;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PairingMode {
-    LocalOnly,
-    LanPin,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthPolicy {
-    pub pairing_mode: PairingMode,
-    pub require_token: bool,
-}
-
-impl AuthPolicy {
-    #[must_use]
-    pub const fn secure_default() -> Self {
-        Self {
-            pairing_mode: PairingMode::LanPin,
-            require_token: true,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,7 +154,7 @@ pub enum AuthError {
     #[error("session token is invalid, expired, or revoked")]
     UnauthorizedSession,
 
-    #[error("PC session is already bound to an active browser tab connection")]
+    #[error("PC session is already bound to an active WebSocket connection")]
     SessionAlreadyBound,
 
     #[error("PC session is not yet bound to an active WebSocket connection")]
@@ -319,6 +299,11 @@ impl PcAuthManager {
 
     pub fn clear_pairing_code(&mut self) -> bool {
         self.pairing_codes.clear_code()
+    }
+
+    pub(crate) fn cancel_pairing(&mut self) {
+        self.clear_pairing_code();
+        self.qr_challenges = QrChallengeStore::default();
     }
 
     #[must_use]
@@ -532,12 +517,33 @@ impl PcAuthManager {
     ) -> Result<DownloadAuthorization, AuthError> {
         self.download_tokens.consume_token(
             download_token,
-            expected_relative_path,
-            expected_is_directory,
+            |_, path, directory| {
+                path == expected_relative_path && directory == expected_is_directory
+            },
             now_unix_secs,
             &self.config,
             &self.sessions,
         )
+    }
+
+    pub(crate) fn consume_transfer_token(
+        &mut self,
+        token: &str,
+        session: &SessionId,
+        expect_directory: bool,
+        now: u64,
+    ) -> Result<DownloadAuthorization, AuthError> {
+        self.download_tokens.consume_token(
+            token,
+            |owner, _, directory| owner == session && directory == expect_directory,
+            now,
+            &self.config,
+            &self.sessions,
+        )
+    }
+
+    pub(crate) fn is_session_active(&self, session: &SessionId, now: u64) -> bool {
+        self.sessions.is_session_active(session, now, &self.config)
     }
 
     #[must_use]

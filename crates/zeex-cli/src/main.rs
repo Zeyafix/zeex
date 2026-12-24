@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod pairing;
 mod remote;
+mod session;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,17 +10,16 @@ use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
+use zeex_client::RemoteFailure;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
-    CoreRuntime, PreviewRequest, RotationDirection, SessionId, TextDocumentSaveMode, TrashItemId,
-    ZeexError,
+    CoreRuntime, PcAccessTransportSettings, PreviewRequest, RotationDirection, SessionId,
+    TextDocumentSaveMode, TrashItemId, ZeexError, execute_seed_command,
 };
-use zeex_server::api::{ApiEnvelope, dispatch_command, dispatch_runtime_command, health_snapshot};
-use zeex_server::server::ApiErrorResponse;
-use zeex_server::transport::TransportConfig;
+use zeex_protocol::{ApiEnvelope, ApiErrorResponse, health_snapshot};
 
-use crate::remote::{RemoteConfig, RemoteFailure, execute_command, execute_command_with_session};
+use crate::remote::{RemoteConfig, execute_command_with_session};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliConflictPolicy {
@@ -69,19 +70,37 @@ impl From<CliRotationDirection> for RotationDirection {
     }
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 #[command(group(
     ArgGroup::new("execution_target")
         .required(true)
         .args(["root", "server_url"])
 ))]
 struct CommandTargetArgs {
-    #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
+    #[arg(long, alias = "local")]
     root: Option<PathBuf>,
-    #[arg(long, requires = "token")]
+    #[command(flatten)]
+    remote: RemoteArgs,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("credentials").args(["token", "token_stdin"])))]
+struct RemoteArgs {
+    #[arg(long, requires = "credentials")]
     server_url: Option<String>,
-    #[arg(long, requires = "server_url")]
+    #[arg(
+        long,
+        requires = "server_url",
+        help = "Legacy bearer token argument. Prefer --token-stdin to keep credentials out of process listings."
+    )]
     token: Option<String>,
+    #[arg(
+        long,
+        requires = "server_url",
+        conflicts_with = "ws_binding_token",
+        help = "Read one JSON line with bearerToken and optional wsBindingToken from stdin."
+    )]
+    token_stdin: bool,
     #[arg(long, requires = "server_url")]
     tls_fingerprint: Option<String>,
     #[arg(long, requires = "server_url")]
@@ -93,36 +112,56 @@ enum ExecutionTarget {
     Remote(RemoteConfig),
 }
 
-impl CommandTargetArgs {
-    fn into_target(self) -> Result<ExecutionTarget, String> {
-        if let Some(root) = self.root {
-            return Ok(ExecutionTarget::Local(root));
-        }
-        if let (Some(server_url), Some(bearer_token)) = (self.server_url, self.token) {
-            return Ok(ExecutionTarget::Remote(RemoteConfig {
-                server_url,
-                bearer_token,
-                tls_fingerprint: self.tls_fingerprint,
+impl RemoteArgs {
+    fn config(self, json: bool) -> Result<Option<RemoteConfig>, String> {
+        let Some(server_url) = self.server_url else {
+            return Ok(None);
+        };
+        let credentials = if self.token_stdin {
+            remote::read_credentials().map_err(|err| format_remote_failure(&err, json))?
+        } else {
+            remote::Credentials {
+                bearer_token: self
+                    .token
+                    .ok_or_else(|| format_cli_error("invalid_arguments", "missing token", json))?,
                 ws_binding_token: self.ws_binding_token,
-            }));
-        }
-        Err(String::from(
-            "specify either --root/--local or --server-url with --token",
-        ))
+            }
+        };
+        Ok(Some(RemoteConfig {
+            server_url,
+            credentials,
+            tls_fingerprint: self.tls_fingerprint,
+        }))
     }
 }
 
-#[derive(Debug, Parser)]
+impl CommandTargetArgs {
+    fn into_target(self, json: bool) -> Result<ExecutionTarget, String> {
+        if let Some(root) = self.root {
+            return Ok(ExecutionTarget::Local(root));
+        }
+        self.remote
+            .config(json)?
+            .map(ExecutionTarget::Remote)
+            .ok_or_else(|| format_cli_error("invalid_arguments", "missing target", json))
+    }
+}
+
+#[derive(Parser)]
 #[command(name = "zeex-cli", version)]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Write versioned JSON to stdout, errors to stderr. Exit codes are 0 for success, 1 for command failure and 2 for invalid arguments."
+    )]
     json: bool,
 
     #[command(subcommand)]
     command: CliCommand,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum CliCommand {
     ContractVersion,
     Schema {
@@ -131,17 +170,57 @@ enum CliCommand {
     },
     TransportDefaults,
     Health,
-    Dispatch {
-        #[arg(long, alias = "local", conflicts_with_all = ["server_url", "token", "tls_fingerprint", "ws_binding_token"])]
-        root: Option<PathBuf>,
-        #[arg(long, requires = "token")]
+    #[command(
+        about = "Run JSON commands, one per line. Remote sessions read a pairing code first unless --qr is set. EOF ends either session. Send {\"type\":\"disconnect\"} to end your remote session without closing stdin.",
+        group(ArgGroup::new("session_target").required(true).args(["root", "server_url"]))
+    )]
+    Session {
+        #[arg(long)]
         server_url: Option<String>,
-        #[arg(long, requires = "server_url")]
-        token: Option<String>,
+        #[arg(
+            long,
+            alias = "local",
+            help = "Keep one offline runtime open. Other local commands on this root return local_runtime_busy until EOF."
+        )]
+        root: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "root",
+            help = "Local session identity (default cli-session)."
+        )]
+        session_id: Option<String>,
+        #[arg(
+            long,
+            requires = "server_url",
+            help = "Display a QR code on the terminal and wait for phone approval."
+        )]
+        qr: bool,
         #[arg(long, requires = "server_url")]
         tls_fingerprint: Option<String>,
-        #[arg(long, requires = "server_url")]
-        ws_binding_token: Option<String>,
+        #[arg(
+            long,
+            requires = "server_url",
+            help = "Include session_update lines. On resync_required, refresh the session snapshot and directory listings."
+        )]
+        events: bool,
+        #[arg(
+            long,
+            requires = "server_url",
+            help = "Allow download_file (optional byte offset) and download_folder (Stored ZIP) with path and destination relative to this existing folder. Send cancel_download to stop the current download. --events includes progress."
+        )]
+        download_root: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "server_url",
+            help = "Allow upload_file, upload_folder, and upload_entries commands with paths relative to this existing folder, destination or destinationDir on the phone, and optional conflict policy (overwrite, skip, rename, applyToAll). Send cancel_upload before the final block to cancel. --events includes progress."
+        )]
+        upload_root: Option<PathBuf>,
+    },
+    Dispatch {
+        #[arg(long, alias = "local", conflicts_with = "server_url")]
+        root: Option<PathBuf>,
+        #[command(flatten)]
+        remote: RemoteArgs,
         #[arg(long)]
         command_json: String,
     },
@@ -390,53 +469,70 @@ fn emit_core_result(result: Result<CoreEvent, ZeexError>, json_mode: bool) -> Re
 }
 
 fn execute_local_command(root: &Path, command: CoreCommand, json_mode: bool) -> Result<(), String> {
-    let result = CoreRuntime::open_persisted(root).and_then(|mut runtime| {
-        let event = dispatch_runtime_command(&mut runtime, command)?;
-        runtime.save_persisted_state()?;
-        Ok(event)
-    });
+    let mut runtime = open_local(root, json_mode)?;
+    let result = execute_persisted(&mut runtime, command);
     emit_core_result(result, json_mode)
+}
+
+fn open_local(root: &Path, json: bool) -> Result<CoreRuntime, String> {
+    CoreRuntime::try_open_exclusive(root)
+        .map_err(|e| format_zeex_error(&e, json))?
+        .ok_or_else(|| {
+            format_cli_error(
+                "local_runtime_busy",
+                "another local session is using this root",
+                json,
+            )
+        })
+}
+
+fn execute_persisted(
+    runtime: &mut CoreRuntime,
+    command: CoreCommand,
+) -> Result<CoreEvent, ZeexError> {
+    let event = runtime.execute(command)?;
+    if !matches!(event, CoreEvent::DirectoryRangeListed { .. }) {
+        runtime.save_persisted_state()?;
+    }
+    Ok(event)
+}
+
+fn run_local_session(root: &Path, id: Option<&str>, json: bool) -> Result<(), String> {
+    let session = parse_session_id(id.unwrap_or("cli-session"), json)?;
+    let mut runtime = open_local(root, json)?;
+    let mut input = std::io::stdin().lock();
+    let format = |e| format_remote_failure(&e, json);
+    while let Some(line) =
+        session::read_line(&mut input, zeex_protocol::MAX_COMMANDS_BODY_BYTES + 2)
+            .map_err(format)?
+    {
+        let command = session::local_command(&line, &session).map_err(format)?;
+        let event =
+            execute_persisted(&mut runtime, command).map_err(|e| format_zeex_error(&e, json))?;
+        session::write_line(&event, json).map_err(format)?;
+    }
+    Ok(())
+}
+
+fn format_cli_error(code: &str, message: &str, json_mode: bool) -> String {
+    if !json_mode {
+        return message.to_owned();
+    }
+    let error = ApiErrorResponse {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    };
+    serde_json::to_string(&ApiEnvelope::new(error)).unwrap_or_else(|_| message.to_owned())
 }
 
 fn format_remote_failure(failure: &RemoteFailure, json_mode: bool) -> String {
     match failure {
         RemoteFailure::Core(error) => format_zeex_error(error, json_mode),
-        RemoteFailure::Api { status, error } => {
-            if json_mode {
-                serde_json::to_string_pretty(&ApiEnvelope::new(error))
-                    .unwrap_or_else(|_| error.message.clone())
-            } else {
-                format!(
-                    "HTTP {}: {} ({})",
-                    status.as_u16(),
-                    error.message,
-                    error.code
-                )
-            }
+        RemoteFailure::Api { error, .. } if json_mode => {
+            format_cli_error(&error.code, &error.message, true)
         }
-        RemoteFailure::Transport(error) => {
-            if json_mode {
-                let payload = ApiErrorResponse {
-                    code: error.code.to_owned(),
-                    message: error.message.clone(),
-                };
-                serde_json::to_string_pretty(&ApiEnvelope::new(payload))
-                    .unwrap_or_else(|_| error.message.clone())
-            } else {
-                error.message.clone()
-            }
-        }
-    }
-}
-
-fn execute_remote_command(
-    config: &RemoteConfig,
-    command: &CoreCommand,
-    json_mode: bool,
-) -> Result<(), String> {
-    match execute_command(config, command) {
-        Ok(event) => emit_core_result(Ok(event), json_mode),
-        Err(failure) => Err(format_remote_failure(&failure, json_mode)),
+        RemoteFailure::Transport(error) => format_cli_error(error.code, &error.message, json_mode),
+        RemoteFailure::Api { .. } => failure.to_string(),
     }
 }
 
@@ -477,10 +573,19 @@ fn build_conflict_resolution(
 }
 
 fn run_schema(name: Option<String>, json_mode: bool) -> Result<(), String> {
-    let files = render_json_schema_files().map_err(|error| error.to_string())?;
+    let mut files = render_json_schema_files().map_err(|error| error.to_string())?;
+    for (name, schema) in
+        zeex_protocol::render_protocol_schemas().map_err(|error| error.to_string())?
+    {
+        files.insert(name.to_owned(), schema);
+    }
     if let Some(requested_name) = name {
         let Some(raw) = files.get(&requested_name) else {
-            return Err(format!("unknown schema: {requested_name}"));
+            return Err(format_cli_error(
+                "unknown_schema",
+                &format!("unknown schema: {requested_name}"),
+                json_mode,
+            ));
         };
         if json_mode {
             let parsed: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
@@ -528,7 +633,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         CliCommand::Schema { name } => run_schema(name, json_mode),
         CliCommand::TransportDefaults => {
-            let settings = TransportConfig::secure_default().settings;
+            let settings = PcAccessTransportSettings::secure_default();
             if json_mode {
                 print_json(&ApiEnvelope::new(settings))?;
             } else {
@@ -548,28 +653,51 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        CliCommand::Session {
+            root: Some(root),
+            session_id,
+            ..
+        } => run_local_session(&root, session_id.as_deref(), json_mode),
+        CliCommand::Session {
+            server_url,
+            qr,
+            tls_fingerprint,
+            events,
+            download_root,
+            upload_root,
+            ..
+        } => remote::run_session(
+            server_url.as_deref().ok_or_else(|| {
+                format_cli_error("invalid_arguments", "missing server URL", json_mode)
+            })?,
+            tls_fingerprint.as_deref(),
+            qr,
+            json_mode,
+            events,
+            download_root.as_deref(),
+            upload_root.as_deref(),
+        )
+        .map_err(|e| format_remote_failure(&e, json_mode)),
         CliCommand::Dispatch {
             root,
-            server_url,
-            token,
-            tls_fingerprint,
-            ws_binding_token,
+            remote,
             command_json,
         } => {
-            let command: CoreCommand =
-                serde_json::from_str(&command_json).map_err(|error| error.to_string())?;
+            let command: CoreCommand = serde_json::from_str(&command_json).map_err(|error| {
+                if json_mode {
+                    format_cli_error("invalid_command", "expected a JSON command", true)
+                } else {
+                    error.to_string()
+                }
+            })?;
             if let Some(storage_root) = root {
                 execute_local_command(&storage_root, command, json_mode)
-            } else if let (Some(url), Some(bearer_token)) = (server_url, token) {
-                let remote_config = RemoteConfig {
-                    server_url: url,
-                    bearer_token,
-                    tls_fingerprint,
-                    ws_binding_token,
-                };
-                execute_remote_command(&remote_config, &command, json_mode)
+            } else if let Some(remote_config) = remote.config(json_mode)? {
+                let event = execute_command_with_session(&remote_config, None, |_| command)
+                    .map_err(|e| format_remote_failure(&e, json_mode))?;
+                emit_core_result(Ok(event), json_mode)
             } else {
-                emit_core_result(dispatch_command(command), json_mode)
+                emit_core_result(execute_seed_command(command), json_mode)
             }
         }
         other => run_local_storage_command(other, json_mode),
@@ -787,7 +915,7 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
             session_id,
             path,
         } => {
-            let execution_target = target.into_target()?;
+            let execution_target = target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
                 session_id.as_deref(),
@@ -805,7 +933,7 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
             max_width,
             max_height,
         } => {
-            let execution_target = target.into_target()?;
+            let execution_target = target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
                 session_id.as_deref(),
@@ -823,7 +951,7 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
             path,
             direction,
         } => {
-            let execution_target = target.into_target()?;
+            let execution_target = target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
                 session_id.as_deref(),
@@ -973,6 +1101,7 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::Schema { .. }
         | CliCommand::TransportDefaults
         | CliCommand::Health
+        | CliCommand::Session { .. }
         | CliCommand::Dispatch { .. }
         | CliCommand::Copy { .. }
         | CliCommand::Move { .. }
@@ -996,7 +1125,17 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() && std::env::args_os().any(|arg| arg == "--json") => {
+            eprintln!(
+                "{}",
+                format_cli_error("invalid_arguments", "invalid arguments, see --help", true)
+            );
+            return ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

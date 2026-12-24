@@ -1,7 +1,10 @@
+mod archive;
 mod budget;
+mod download;
 mod guard;
 mod listener;
 mod router;
+mod upload;
 mod ws;
 
 use std::fmt;
@@ -34,13 +37,12 @@ use crate::transport::{
     TransportTransition, validate_bind_host,
 };
 
-pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_INFLIGHT_RESPONSE_BYTES};
-pub use guard::{ApiErrorResponse, WS_BINDING_HEADER_NAME};
-pub use router::{
-    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
-    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS};
+pub use zeex_protocol::{
+    ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
+    ExchangePairingCodeRequest, IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+    MAX_INFLIGHT_RESPONSE_BYTES, WS_BINDING_HEADER_NAME, WsServerMessage,
 };
-pub use ws::WsServerMessage;
 
 const EXPIRED_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -346,6 +348,7 @@ pub struct PcAccessServer {
     listener: Mutex<Option<RunningListener>>,
     response_budget: ResponseMemoryBudget,
     connection_slots: Arc<Semaphore>,
+    listing_slot: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PcAccessServer {
@@ -362,7 +365,7 @@ impl PcAccessServer {
         for session_id in coordinator.auth().session_ids() {
             let _ = runtime
                 .sessions_mut()
-                .ensure_session(&session_id, ClientKind::PcWeb);
+                .ensure_session(&session_id, ClientKind::PcNative);
         }
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
@@ -371,6 +374,7 @@ impl PcAccessServer {
             listener: Mutex::new(None),
             response_budget: ResponseMemoryBudget::default_budget(),
             connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            listing_slot: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -504,7 +508,7 @@ impl PcAccessServer {
                 for session_id in &added {
                     let _ = runtime
                         .sessions_mut()
-                        .ensure_session(session_id, ClientKind::PcWeb);
+                        .ensure_session(session_id, ClientKind::PcNative);
                 }
             }
             (result, removed)
@@ -532,7 +536,7 @@ impl PcAccessServer {
         self.cleanup_terminated_sessions(&revoked, WsCloseReason::Revoked)
             .await;
         let mut runtime = self.runtime.write().await;
-        let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+        let _ = runtime.close_sessions_by_kind(ClientKind::PcNative);
         revoked
     }
 
@@ -543,7 +547,9 @@ impl PcAccessServer {
 
     pub async fn with_runtime_mut<R>(&self, f: impl FnOnce(&mut CoreRuntime) -> R) -> R {
         let mut runtime = self.runtime.write().await;
-        f(&mut runtime)
+        let result = f(&mut runtime);
+        self.ws_hub.runtime_changed();
+        result
     }
 
     pub async fn sweep_expired_sessions(&self) -> Vec<SessionId> {
@@ -555,27 +561,18 @@ impl PcAccessServer {
         &self,
         command: CoreCommand,
     ) -> Result<CoreEvent, ZeexError> {
-        if command.is_phone_pc_management() {
-            if let Some(caller_session_id) = command.session_id() {
-                let _ = SessionId::new(caller_session_id.as_str())?;
-                let is_pc_browser = {
-                    let runtime = self.runtime.read().await;
-                    runtime
-                        .sessions()
-                        .session_snapshot(caller_session_id)
-                        .is_ok_and(|snapshot| snapshot.client_kind == ClientKind::PcWeb)
-                };
-                if is_pc_browser {
-                    return Err(ZeexError::PermissionDenied {
-                        path: caller_session_id.as_str().to_owned(),
-                    });
-                }
-                let mut runtime = self.runtime.write().await;
-                runtime
-                    .sessions_mut()
-                    .ensure_session(caller_session_id, ClientKind::Android)?;
+        if let Some(id) = command.session_id() {
+            let mut runtime = self.runtime.write().await;
+            let sessions = runtime.sessions_mut();
+            sessions.ensure_session(id, ClientKind::Android)?;
+            if sessions.client_kind(id)? != ClientKind::Android {
+                return Err(ZeexError::PermissionDenied {
+                    path: id.as_str().to_owned(),
+                });
             }
+        }
 
+        if command.is_phone_pc_management() {
             let now = current_unix_secs();
             let (event, terminated_sessions) = {
                 let mut coordinator = self.coordinator.write().await;
@@ -591,7 +588,6 @@ impl PcAccessServer {
                 session_id,
                 settings,
             } => {
-                let _ = SessionId::new(session_id.as_str())?;
                 let _ = self
                     .update_settings(settings.clone())
                     .await
@@ -603,7 +599,6 @@ impl PcAccessServer {
                 })
             }
             CoreCommand::ResetPcAccessTransport { session_id } => {
-                let _ = SessionId::new(session_id.as_str())?;
                 let _ = self
                     .reset_to_secure_default()
                     .await
@@ -611,9 +606,25 @@ impl PcAccessServer {
                 let mut runtime = self.runtime.write().await;
                 runtime.execute(CoreCommand::ResetPcAccessTransport { session_id })
             }
+            CoreCommand::ListDirectoryRange {
+                session_id,
+                tab_id,
+                path,
+                range,
+            } => {
+                let (result, _permit) = self
+                    .app_state()
+                    .run_listing(session_id, tab_id, path, range)
+                    .await?;
+                self.runtime
+                    .write()
+                    .await
+                    .sessions_mut()
+                    .finish_directory_read(result)
+            }
             other => {
-                let mut runtime = self.runtime.write().await;
-                runtime.execute(other)
+                self.with_runtime_mut(|runtime| runtime.execute(other))
+                    .await
             }
         }
     }
@@ -757,6 +768,7 @@ impl PcAccessServer {
         let (transition, remaining_revoked) = {
             let mut coordinator = self.coordinator.write().await;
             let transition = coordinator.disable();
+            coordinator.auth_mut().cancel_pairing();
             let remaining_revoked = coordinator.auth_mut().revoke_all_sessions();
             (transition, remaining_revoked)
         };
@@ -770,7 +782,7 @@ impl PcAccessServer {
         self.ws_hub.close_all(WsCloseReason::ServerStopped).await;
         {
             let mut runtime = self.runtime.write().await;
-            let _ = runtime.close_sessions_by_kind(ClientKind::PcWeb);
+            let _ = runtime.close_sessions_by_kind(ClientKind::PcNative);
         }
         if let Some(running) = listener_slot.take() {
             running.stop().await;
@@ -935,6 +947,7 @@ impl PcAccessServer {
             runtime: Arc::clone(&self.runtime),
             ws_hub: Arc::clone(&self.ws_hub),
             response_budget: self.response_budget.clone(),
+            listing_slot: self.listing_slot.clone(),
         }
     }
 

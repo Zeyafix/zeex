@@ -3,13 +3,15 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ts_rs::TS;
 
 use crate::fs::StorageEntryMetadata;
 use crate::image::{
     ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
 };
-use crate::session::{ClipboardMode, SessionClipboard};
+use crate::session::{
+    BackActionOutcome, ClipboardMode, NavigateUpOutcome, SessionClipboard, SessionEvent,
+    SessionSnapshot,
+};
 use crate::text::{
     ConflictActualState, OpenedTextDocument, TextDocumentSaveMode, TextEditorSnapshot,
     TextRevision, TextSaveReport, TextWindow,
@@ -19,14 +21,42 @@ use crate::trash::{
     TrashItemMetadata,
 };
 
+pub const MAX_DIRECTORY_ROWS: u32 = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryRange {
+    pub offset: u32,
+    #[schemars(range(min = 1, max = MAX_DIRECTORY_ROWS))]
+    pub limit: u32,
+    pub revision: Option<String>,
+}
+
+impl DirectoryRange {
+    pub(crate) fn is_valid(&self) -> bool {
+        (1..=MAX_DIRECTORY_ROWS).contains(&self.limit)
+            && (self.offset == 0 || self.revision.is_some())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPage {
+    pub offset: u32,
+    pub total: u32,
+    pub revision: String,
+    pub next_offset: Option<u32>,
+    #[schemars(length(max = MAX_DIRECTORY_ROWS))]
+    pub entries: Vec<StorageEntryMetadata>,
+}
+
 pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 0,
-    minor: 1,
+    minor: 3,
     patch: 0,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContractVersion {
     pub major: u32,
@@ -47,11 +77,8 @@ impl fmt::Display for ContractVersion {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct SessionId(String);
-
-#[cfg(feature = "uniffi")]
-uniffi::custom_newtype!(SessionId, String);
 
 impl SessionId {
     pub fn new(value: impl Into<String>) -> Result<Self, ZeexError> {
@@ -82,11 +109,8 @@ impl fmt::Display for SessionId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct TabId(String);
-
-#[cfg(feature = "uniffi")]
-uniffi::custom_newtype!(TabId, String);
 
 impl TabId {
     pub fn new(value: impl Into<String>) -> Result<Self, ZeexError> {
@@ -117,8 +141,7 @@ impl fmt::Display for TabId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageEntryKind {
     File,
@@ -126,8 +149,7 @@ pub enum StorageEntryKind {
     Symlink,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
     Overwrite,
@@ -135,24 +157,21 @@ pub enum ConflictPolicy {
     Rename,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictResolution {
     pub policy: ConflictPolicy,
     pub apply_to_all: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportSecurityMode {
     Tls,
     HttpTrustedNetwork,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PcAccessTransportSettings {
     pub security_mode: TransportSecurityMode,
@@ -203,8 +222,7 @@ impl PcAccessTransportSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextAction {
     Open,
@@ -221,8 +239,7 @@ pub enum ContextAction {
     Restore,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS, Error)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Error))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ZeexError {
     #[error("invalid identifier for {field}: {reason}")]
@@ -270,9 +287,7 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     ImageMemoryLimitExceeded {
         path: String,
-        #[ts(type = "number")]
         required_bytes: u64,
-        #[ts(type = "number")]
         limit_bytes: u64,
     },
 
@@ -286,11 +301,7 @@ pub enum ZeexError {
 
     #[error("invalid UTF-8 encoding in {path} at byte offset {valid_up_to}")]
     #[serde(rename_all = "camelCase")]
-    InvalidTextEncoding {
-        path: String,
-        #[ts(type = "number")]
-        valid_up_to: u64,
-    },
+    InvalidTextEncoding { path: String, valid_up_to: u64 },
 
     #[error("invalid text window request for {path}: {reason}")]
     #[serde(rename_all = "camelCase")]
@@ -300,7 +311,6 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     ResourceLimitExceeded {
         resource: String,
-        #[ts(type = "number")]
         limit_bytes: u64,
         reason: String,
     },
@@ -312,13 +322,52 @@ pub enum ZeexError {
         reason: String,
     },
 
+    #[error("directory listing expired for {path}")]
+    StaleDirectory { path: String },
+
+    #[error("invalid directory range: offset {offset}, limit {limit}")]
+    InvalidDirectoryRange { offset: u32, limit: u32 },
+
     #[error("internal error: {detail}")]
     #[serde(rename_all = "camelCase")]
     Internal { detail: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionAction {
+    GetSnapshot,
+    SwitchTab {
+        #[serde(rename = "tabId")]
+        tab_id: TabId,
+    },
+    SwitchNextTab,
+    SwitchPreviousTab,
+    ReopenLastClosedTab,
+    NavigateTo {
+        path: String,
+    },
+    NavigateToBreadcrumb {
+        index: u32,
+    },
+    NavigateUp,
+    Back,
+    ToggleSelection {
+        path: String,
+    },
+    SelectOnly {
+        path: String,
+    },
+    SelectMany {
+        paths: Vec<String>,
+    },
+    SelectAll,
+    ClearSelection,
+    CopySelected,
+    CutSelected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
     GetContractVersion,
@@ -462,9 +511,7 @@ pub enum CoreCommand {
     OpenTextDocument {
         session_id: SessionId,
         path: String,
-        #[ts(type = "number | null")]
         max_editable_bytes: Option<u64>,
-        #[ts(type = "number | null")]
         window_bytes: Option<u64>,
     },
 
@@ -472,9 +519,7 @@ pub enum CoreCommand {
     ReadTextWindow {
         session_id: SessionId,
         path: String,
-        #[ts(type = "number")]
         offset_bytes: u64,
-        #[ts(type = "number | null")]
         max_bytes: Option<u64>,
     },
 
@@ -555,16 +600,75 @@ pub enum CoreCommand {
     RevokeAllPcSessions {
         session_id: SessionId,
     },
+
+    #[serde(rename_all = "camelCase")]
+    Session {
+        session_id: SessionId,
+        action: SessionAction,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    DrainSessionEvents {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ListDirectoryRange {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        range: DirectoryRange,
+    },
 }
 
 impl CoreCommand {
     #[must_use]
+    pub fn directory_page<'a>(&self, event: &'a CoreEvent) -> Option<&'a DirectoryPage> {
+        let Self::ListDirectoryRange {
+            session_id,
+            tab_id,
+            path,
+            range,
+        } = self
+        else {
+            return None;
+        };
+        let CoreEvent::DirectoryRangeListed {
+            session_id: owner,
+            tab_id: tab,
+            path: folder,
+            page,
+        } = event
+        else {
+            return None;
+        };
+        let end = range.offset.saturating_add(range.limit).min(page.total);
+        (owner == session_id
+            && tab == tab_id
+            && folder == path
+            && range.is_valid()
+            && page.offset == range.offset
+            && range.offset <= page.total
+            && page.entries.len() == (end - range.offset) as usize
+            && page.next_offset == (end < page.total).then_some(end)
+            && !page.revision.is_empty()
+            && range
+                .revision
+                .as_ref()
+                .is_none_or(|rev| *rev == page.revision))
+        .then_some(page)
+    }
+
+    #[must_use]
     pub const fn session_id(&self) -> Option<&SessionId> {
         match self {
             Self::GetContractVersion => None,
-            Self::OpenTab { session_id, .. }
+            Self::Session { session_id, .. }
+            | Self::DrainSessionEvents { session_id }
+            | Self::OpenTab { session_id, .. }
             | Self::CloseTab { session_id, .. }
             | Self::ListDirectory { session_id, .. }
+            | Self::ListDirectoryRange { session_id, .. }
             | Self::CreateFile { session_id, .. }
             | Self::CreateDirectory { session_id, .. }
             | Self::RenameEntry { session_id, .. }
@@ -615,14 +719,11 @@ impl CoreCommand {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PcPairingCodeSnapshot {
     pub code: String,
-    #[ts(type = "number")]
     pub created_at_unix_secs: u64,
-    #[ts(type = "number")]
     pub expires_at_unix_secs: u64,
 }
 
@@ -637,26 +738,24 @@ impl fmt::Debug for PcPairingCodeSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PcSessionInfo {
     pub session_id: SessionId,
     pub client_label: String,
     pub transport_mode: TransportSecurityMode,
-    #[ts(type = "number")]
     pub created_at_unix_secs: u64,
-    #[ts(type = "number")]
     pub last_heartbeat_unix_secs: u64,
     pub ws_connected: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
     #[serde(rename_all = "camelCase")]
-    ContractVersionReported { version: ContractVersion },
+    ContractVersionReported {
+        version: ContractVersion,
+    },
 
     #[serde(rename_all = "camelCase")]
     TabOpened {
@@ -734,7 +833,6 @@ pub enum CoreEvent {
     #[serde(rename_all = "camelCase")]
     TrashEmptied {
         session_id: SessionId,
-        #[ts(type = "number")]
         removed_count: u64,
     },
 
@@ -743,9 +841,7 @@ pub enum CoreEvent {
         session_id: SessionId,
         conflict_id: String,
         prompt: ConflictPrompt,
-        #[ts(type = "number")]
         completed_count: u64,
-        #[ts(type = "number")]
         remaining_items: u64,
     },
 
@@ -754,9 +850,7 @@ pub enum CoreEvent {
         session_id: SessionId,
         conflict_id: String,
         operation: ConflictOperation,
-        #[ts(type = "number")]
         completed_count: u64,
-        #[ts(type = "number")]
         cancelled_items: u64,
     },
 
@@ -872,6 +966,34 @@ pub enum CoreEvent {
         session_id: SessionId,
         revoked_session_ids: Vec<SessionId>,
     },
+
+    SessionState {
+        snapshot: SessionSnapshot,
+    },
+
+    BackHandled {
+        snapshot: SessionSnapshot,
+        outcome: BackActionOutcome,
+    },
+
+    NavigateUpHandled {
+        snapshot: SessionSnapshot,
+        outcome: NavigateUpOutcome,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    SessionEvents {
+        session_id: SessionId,
+        events: Vec<SessionEvent>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    DirectoryRangeListed {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        page: DirectoryPage,
+    },
 }
 
 fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
@@ -937,7 +1059,10 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
                 settings: PcAccessTransportSettings::secure_default(),
             })
         }
-        CoreCommand::CreateFile { .. }
+        CoreCommand::Session { .. }
+        | CoreCommand::DrainSessionEvents { .. }
+        | CoreCommand::ListDirectoryRange { .. }
+        | CoreCommand::CreateFile { .. }
         | CoreCommand::CreateDirectory { .. }
         | CoreCommand::RenameEntry { .. }
         | CoreCommand::SetClipboard { .. }

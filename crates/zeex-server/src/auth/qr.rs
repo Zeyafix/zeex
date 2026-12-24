@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use zeex_core::TransportSecurityMode;
+use zeex_protocol::{QrChallengeCreated, QrClaimOutcome};
 
 use super::crypto::{
     TokenDigest, digest_claim_secret, digest_verification_nonce, generate_random_hex,
 };
-use super::session::{IssuedPcSession, SessionRegistry};
+use super::session::SessionRegistry;
 use super::{AuthConfig, AuthError, validate_label};
 
 pub const DEFAULT_QR_CHALLENGE_TTL_SECS: u64 = 120;
@@ -103,27 +103,6 @@ pub enum QrChallengeStatus {
     Rejected,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrChallengeCreated {
-    pub challenge_id: String,
-    pub claim_secret: String,
-    pub qr_payload: String,
-    pub expires_at_unix_secs: u64,
-}
-
-impl fmt::Debug for QrChallengeCreated {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("QrChallengeCreated")
-            .field("challenge_id", &self.challenge_id)
-            .field("claim_secret", &"[REDACTED]")
-            .field("qr_payload", &self.qr_payload)
-            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrChallengeDetails {
@@ -132,15 +111,6 @@ pub struct QrChallengeDetails {
     pub transport_mode: TransportSecurityMode,
     pub expires_at_unix_secs: u64,
     pub status: QrChallengeStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum QrClaimOutcome {
-    Pending,
-    Rejected,
-    Expired,
-    Approved(IssuedPcSession),
 }
 
 #[derive(Debug, Clone)]

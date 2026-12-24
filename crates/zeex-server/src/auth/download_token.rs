@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use zeex_core::SessionId;
+use zeex_protocol::IssuedDownloadToken;
 
 use super::crypto::{TokenDigest, digest_download_token, generate_random_hex};
 use super::session::SessionRegistry;
@@ -13,29 +13,6 @@ pub const DEFAULT_MAX_DOWNLOAD_TOKENS: usize = 128;
 
 const DOWNLOAD_TOKEN_ENTROPY_BYTES: usize = 32;
 const MAX_RELATIVE_PATH_LEN: usize = 4096;
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IssuedDownloadToken {
-    pub token: String,
-    pub session_id: SessionId,
-    pub relative_path: String,
-    pub is_directory: bool,
-    pub expires_at_unix_secs: u64,
-}
-
-impl fmt::Debug for IssuedDownloadToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("IssuedDownloadToken")
-            .field("token", &"[REDACTED]")
-            .field("session_id", &self.session_id)
-            .field("relative_path", &self.relative_path)
-            .field("is_directory", &self.is_directory)
-            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
-            .finish()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,8 +87,7 @@ impl DownloadTokenStore {
     pub(crate) fn consume_token(
         &mut self,
         download_token: &str,
-        expected_relative_path: &str,
-        expected_is_directory: bool,
+        matches_target: impl FnOnce(&SessionId, &str, bool) -> bool,
         now_unix_secs: u64,
         config: &AuthConfig,
         sessions: &SessionRegistry,
@@ -126,9 +102,11 @@ impl DownloadTokenStore {
             self.tokens.remove(&token_digest);
             return Err(AuthError::InvalidDownloadToken);
         }
-        if record.relative_path != expected_relative_path
-            || record.is_directory != expected_is_directory
-        {
+        if !matches_target(
+            &record.session_id,
+            &record.relative_path,
+            record.is_directory,
+        ) {
             return Err(AuthError::DownloadTargetMismatch);
         }
 

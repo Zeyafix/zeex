@@ -1,0 +1,461 @@
+#![forbid(unsafe_code)]
+
+use zeex_core::{
+    BreadcrumbSegment, ClientKind, ClipboardMode, ConflictOperation, ConflictPrompt,
+    FolderContextAction, MAX_DIRECTORY_ROWS, SelectionContextAction, SelectionState, SessionAction,
+    SessionClipboard, SessionContextActions, SessionId, SessionSnapshot, StorageEntryKind, TabId,
+    TabSnapshot, TrashItemId, TrashItemMetadata, TrashReason,
+};
+use zeex_ui::{
+    ActionIcon, ColorRole, ConflictDialogView, DrawCommand, FOLDER_LIST_CONTAINER_ID, FocusTarget,
+    FolderSemantics, FolderToolbar, FolderWindow, IconKind, LayoutConfig, Palette, ROW_STYLE, Row,
+    RowFocusPart, SelectionTransition, SemanticRole, ThemeMode, ToolbarActionId, TrashEntryView,
+    Viewport, join_child_path, runtime_id_parts, stable_node_id, virtual_node_id,
+};
+
+fn luminance(rgb: u32) -> f64 {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    let linear = |component: u8| {
+        let v = f64::from(component) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+#[test]
+fn selection_preserves_contrast_in_both_themes() {
+    assert_eq!(Palette::LIGHT.ink, 0x39_39_41);
+    assert_eq!(Palette::LIGHT.action, 0x0053_5f32);
+    assert_eq!(Palette::LIGHT.folder, 0x36_5b_7e);
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let palette = Palette::for_theme(theme);
+        for background_role in [ColorRole::Surface, ColorRole::SelectedSurface] {
+            let background = palette.resolve(background_role);
+            for foreground_role in [
+                ColorRole::Ink,
+                ColorRole::Folder,
+                ColorRole::Action,
+                ColorRole::Muted,
+                ColorRole::Focus,
+                ColorRole::Danger,
+            ] {
+                let foreground = palette.resolve(foreground_role);
+                let a = luminance(background);
+                let b = luminance(foreground);
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                let minimum = if foreground_role == ColorRole::Muted
+                    && background_role == ColorRole::SelectedSurface
+                {
+                    3.0
+                } else {
+                    4.5
+                };
+                assert!(ratio >= minimum);
+            }
+        }
+    }
+    assert!(u32::from(ROW_STYLE.target) >= 48);
+}
+
+#[test]
+fn prefetch_is_bounded_at_both_ends_and_for_oversized_windows() {
+    for total in [10_000_u32, 100_000] {
+        for first in [0, 1, total / 2, total - 1] {
+            for count in [0, 1, 16, 32, 128, 256, u32::MAX] {
+                let range = Viewport::new(first, count);
+                assert!(range.offset <= first);
+                assert!((1..=MAX_DIRECTORY_ROWS).contains(&range.limit));
+                assert!(range.offset + range.limit >= first + count.clamp(1, MAX_DIRECTORY_ROWS));
+                assert!(range.limit <= count.max(1).saturating_mul(3));
+            }
+        }
+    }
+}
+
+#[test]
+fn row_and_selection_use_distinct_actions_and_the_full_path() {
+    let row = Row {
+        path: "旅行/Работа".into(),
+        name: "Работа".into(),
+        selected: false,
+        folder: true,
+    };
+    let nodes = row.semantics();
+    assert_eq!(nodes.label, "Folder, Работа");
+    assert_eq!(nodes.toggle_label, "Select Работа");
+    assert_eq!(
+        nodes.activate,
+        SessionAction::NavigateTo {
+            path: row.path.clone()
+        }
+    );
+    assert_eq!(
+        nodes.toggle,
+        SessionAction::ToggleSelection {
+            path: row.path.clone()
+        }
+    );
+    assert_eq!(
+        row.select(),
+        SessionAction::SelectOnly {
+            path: row.path.clone()
+        }
+    );
+    let file = Row {
+        folder: false,
+        ..row
+    };
+    assert_eq!(file.activate(), file.toggle());
+}
+
+#[test]
+fn row_geometry_keeps_safe_targets_non_overlapping_across_phone_desktop_and_scales() {
+    let cases = [
+        (360_u32, 640_u32, 100_u16, 48_u32, 16_u16, 232_u32),
+        (360, 640, 150, 53, 24, 232),
+        (360, 640, 200, 64, 32, 232),
+        (840, 650, 100, 48, 16, 712),
+        (840, 650, 150, 53, 24, 712),
+        (840, 650, 200, 64, 32, 712),
+    ];
+    for (width, height, scale, expected_row_h, expected_text, expected_label_w) in cases {
+        let config = LayoutConfig::new(width, height, scale, false);
+        let metrics = config.metrics();
+        assert_eq!(metrics.row_height, expected_row_h);
+        assert_eq!(metrics.text_size, expected_text);
+        let geom = config.row_geometry(0);
+        assert_eq!(geom.label_rect.width, expected_label_w);
+        assert!(geom.toggle_rect.width >= 48);
+        assert!(geom.toggle_rect.height >= 48);
+        assert!(!geom.activate_rect.intersects(geom.toggle_rect));
+        assert_eq!(
+            geom.row_rect.right() - geom.toggle_rect.right(),
+            i32::from(ROW_STYLE.gutter)
+        );
+        assert_eq!(
+            geom.hit_test(geom.label_rect.x + 1, geom.label_rect.center().y),
+            Some(RowFocusPart::Row)
+        );
+        assert_eq!(
+            geom.hit_test(geom.toggle_rect.center().x, geom.toggle_rect.center().y),
+            Some(RowFocusPart::Toggle)
+        );
+        assert_eq!(
+            geom.hit_test(geom.row_rect.right() - 1, geom.row_rect.center().y),
+            None
+        );
+    }
+
+    let cramped = LayoutConfig::new(96, 200, 100, false).row_geometry(0);
+    assert_eq!(cramped.toggle_rect.width, 48);
+    assert!(!cramped.activate_rect.intersects(cramped.toggle_rect));
+}
+
+#[test]
+fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_frames() {
+    assert_eq!(SelectionTransition::duration_ms(true), 0);
+    assert_eq!(
+        SelectionTransition::duration_ms(false),
+        ROW_STYLE.transition_ms
+    );
+    assert_eq!(SelectionTransition::progress_permille(true, 0, true), 1000);
+    assert_eq!(SelectionTransition::progress_permille(false, 0, true), 0);
+
+    let mid = SelectionTransition::progress_permille(true, 70, false);
+    assert!((1..1000).contains(&mid));
+    assert!(SelectionTransition::dot_radius_tenths(mid) > 0);
+    assert_eq!(SelectionTransition::dot_radius_tenths(1000), 0);
+    assert_eq!(SelectionTransition::dot_radius_tenths(0), 30);
+
+    let row = Row {
+        path: "very_long_report_2026_final_quarterly_archive_with_unicode_документ.txt".into(),
+        name: "very_long_report_2026_final_quarterly_archive_with_unicode_документ.txt".into(),
+        folder: false,
+        selected: true,
+    };
+    let geom = LayoutConfig::new(360, 640, 200, true).row_geometry(64);
+    let commands = geom.draw_commands(&row, Some(RowFocusPart::Toggle), 1000);
+    assert!(commands.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::FillRect {
+            color: ColorRole::SelectedSurface,
+            ..
+        }
+    )));
+    assert!(commands.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::StrokeIcon {
+            icon: IconKind::Check,
+            scale_permille: 1000,
+            color: ColorRole::Action,
+            ..
+        }
+    )));
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCommand::FillCircle { .. }))
+    );
+    assert!(commands.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::DrawText {
+            size: 32,
+            ellipsis_middle: true,
+            ..
+        }
+    )));
+    assert!(commands.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::StrokeRect { rect, color: ColorRole::Focus, .. } if *rect == geom.toggle_rect.inset(1)
+    )));
+}
+
+#[test]
+fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
+    let window = FolderWindow {
+        path: "Work".into(),
+        selected: 1,
+        actions: zeex_core::SessionContextActions {
+            folder_actions: Vec::new(),
+            selection_actions: Vec::new(),
+        },
+        revision: "rev-1".into(),
+        offset: 10,
+        total: 100,
+        rows: vec![
+            Row {
+                path: "Work/Subfolder".into(),
+                name: "Subfolder".into(),
+                folder: true,
+                selected: false,
+            },
+            Row {
+                path: "Work/Заявка.txt".into(),
+                name: "Заявка.txt".into(),
+                folder: false,
+                selected: true,
+            },
+        ],
+    };
+    let focus = FocusTarget {
+        path: "Work/Заявка.txt".into(),
+        fallback_index: 11,
+        part: RowFocusPart::Toggle,
+    };
+    let config = LayoutConfig::new(360, 128, 100, false);
+    let tree = FolderSemantics::from_window(&window, config, 10, Some(&focus));
+    assert_eq!(tree.container_id, FOLDER_LIST_CONTAINER_ID);
+    assert_eq!(tree.container_role, SemanticRole::List);
+    assert_eq!(tree.nodes.len(), 4);
+    assert_eq!(
+        tree.focused_node_id.as_deref(),
+        Some("toggle:Work/Заявка.txt")
+    );
+    let orders: Vec<u32> = tree.nodes.iter().map(|n| n.focus_order).collect();
+    assert_eq!(orders, vec![20, 21, 22, 23]);
+
+    let row_node = tree.find_by_stable_id("row:Work/Subfolder");
+    let toggle_node = tree.find_by_stable_id("toggle:Work/Subfolder");
+    assert!(row_node.is_some());
+    assert!(toggle_node.is_some());
+    if let (Some(r), Some(t)) = (row_node, toggle_node) {
+        assert_eq!(r.role, SemanticRole::ListItem);
+        assert_eq!(t.role, SemanticRole::Toggle);
+        assert_ne!(r.virtual_id, t.virtual_id);
+        assert_eq!(r.virtual_id % 2, 0);
+        assert_eq!(t.virtual_id % 2, 1);
+        assert!(!r.bounds.intersects(t.bounds));
+        assert_eq!(
+            r.primary_action,
+            SessionAction::NavigateTo {
+                path: "Work/Subfolder".into()
+            }
+        );
+        assert_eq!(
+            t.primary_action,
+            SessionAction::ToggleSelection {
+                path: "Work/Subfolder".into()
+            }
+        );
+    }
+
+    assert_eq!(
+        stable_node_id("Work/Заявка.txt", RowFocusPart::Row),
+        "row:Work/Заявка.txt"
+    );
+    assert_ne!(
+        virtual_node_id("Work/Заявка.txt", RowFocusPart::Row),
+        virtual_node_id("Work/Заявка.txt", RowFocusPart::Toggle)
+    );
+    assert_ne!(
+        runtime_id_parts("Work/Заявка.txt", RowFocusPart::Row),
+        runtime_id_parts("Work/Заявка.txt", RowFocusPart::Toggle)
+    );
+}
+
+#[test]
+fn action_icons_fit_within_the_shared_viewbox() {
+    assert_eq!(ActionIcon::ALL.len(), 35);
+    for &icon in ActionIcon::ALL {
+        let strokes = icon.strokes();
+        assert_ne!(strokes.len(), 0);
+        for stroke in strokes {
+            assert!(stroke.len() >= 2);
+            for &(x, y) in *stroke {
+                assert!(x <= ROW_STYLE.icon && y <= ROW_STYLE.icon);
+            }
+        }
+        let command = DrawCommand::StrokeActionIcon {
+            icon,
+            center: zeex_ui::Point { x: 24, y: 24 },
+            size: 20,
+            color: ColorRole::Action,
+        };
+        assert_eq!(
+            command,
+            DrawCommand::StrokeActionIcon {
+                icon,
+                center: zeex_ui::Point { x: 24, y: 24 },
+                size: 20,
+                color: ColorRole::Action,
+            }
+        );
+    }
+}
+
+#[test]
+fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std::error::Error>> {
+    let make_session = |selected: Vec<String>,
+                        clipboard: Option<SessionClipboard>,
+                        folder_actions: Vec<FolderContextAction>,
+                        selection_actions: Vec<SelectionContextAction>|
+     -> Result<SessionSnapshot, Box<dyn std::error::Error>> {
+        let tab_id = TabId::new("tab-1")?;
+        Ok(SessionSnapshot {
+            session_id: SessionId::new("android-main")?,
+            client_kind: ClientKind::Android,
+            active_tab_id: tab_id.clone(),
+            tabs: vec![TabSnapshot {
+                tab_id,
+                current_path: "Docs".into(),
+                breadcrumbs: vec![BreadcrumbSegment {
+                    name: "Docs".into(),
+                    relative_path: "Docs".into(),
+                }],
+                selection: SelectionState {
+                    selected_paths: selected,
+                },
+            }],
+            closed_tabs: Vec::new(),
+            clipboard,
+            context_actions: SessionContextActions {
+                folder_actions,
+                selection_actions,
+            },
+            pending_events_count: 0,
+        })
+    };
+
+    let folder_clip = make_session(
+        Vec::new(),
+        Some(SessionClipboard {
+            mode: ClipboardMode::Copy,
+            entries: vec!["a.txt".into()],
+        }),
+        vec![
+            FolderContextAction::CreateFile,
+            FolderContextAction::CreateDirectory,
+            FolderContextAction::Paste,
+            FolderContextAction::CancelClipboard,
+        ],
+        Vec::new(),
+    )?;
+    let toolbar = FolderToolbar::from_session(&folder_clip, 3).ok_or("missing toolbar")?;
+    assert!(!toolbar.selection_mode);
+    assert_eq!(toolbar.clipboard_count, 1);
+    assert!(toolbar.danger.is_none());
+    let ids: Vec<ToolbarActionId> = toolbar.primary.iter().map(|c| c.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            ToolbarActionId::CreateFile,
+            ToolbarActionId::CreateFolder,
+            ToolbarActionId::Paste,
+            ToolbarActionId::CancelClipboard,
+            ToolbarActionId::SelectAll,
+        ]
+    );
+
+    let single_selected = make_session(
+        vec!["Docs/note.txt".into()],
+        None,
+        vec![
+            FolderContextAction::CreateFile,
+            FolderContextAction::CreateDirectory,
+        ],
+        vec![
+            SelectionContextAction::Open,
+            SelectionContextAction::Copy,
+            SelectionContextAction::Cut,
+            SelectionContextAction::Rename,
+            SelectionContextAction::Delete,
+        ],
+    )?;
+    let sel_bar = FolderToolbar::from_session(&single_selected, 3).ok_or("missing sel toolbar")?;
+    assert!(sel_bar.selection_mode);
+    assert!(
+        sel_bar
+            .danger
+            .as_ref()
+            .is_some_and(|d| d.destructive && d.id == ToolbarActionId::Delete)
+    );
+    let sel_ids: Vec<ToolbarActionId> = sel_bar.primary.iter().map(|c| c.id).collect();
+    assert_eq!(
+        sel_ids,
+        vec![
+            ToolbarActionId::Copy,
+            ToolbarActionId::Cut,
+            ToolbarActionId::Rename,
+            ToolbarActionId::SelectAll,
+            ToolbarActionId::ClearSelection,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn conflict_and_trash_views_format_reversible_metadata() -> Result<(), Box<dyn std::error::Error>> {
+    let conflict = ConflictDialogView::from_core(
+        &ConflictPrompt {
+            operation: ConflictOperation::Copy,
+            source_relative_path: "Inbox/report.txt".into(),
+            destination_relative_path: "Docs/report.txt".into(),
+            source_kind: StorageEntryKind::File,
+            existing_kind: StorageEntryKind::File,
+            suggested_rename_relative_path: "Docs/report (1).txt".into(),
+            trash_item_id: None,
+        },
+        2,
+    );
+    assert_eq!(conflict.suggested_rename.as_deref(), Some("report (1).txt"));
+    assert!(conflict.message.contains("Overwrite"));
+
+    let trash_view = TrashEntryView::from_metadata(&TrashItemMetadata {
+        id: TrashItemId::new("trash-1")?,
+        original_relative_path: "Docs/report.txt".into(),
+        original_name: "report.txt".into(),
+        kind: StorageEntryKind::File,
+        size_bytes: 2048,
+        deleted_unix_secs: 100,
+        reason: TrashReason::OverwrittenByCopy,
+    });
+    assert_eq!(trash_view.reason_label, "Overwritten");
+    assert_eq!(trash_view.size_label, "2.0 KB");
+    assert_eq!(join_child_path("Docs", "new.txt"), "Docs/new.txt");
+    assert_eq!(join_child_path("", "new.txt"), "new.txt");
+    Ok(())
+}

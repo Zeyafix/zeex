@@ -1,0 +1,136 @@
+name: Android Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-signed-apk:
+    name: Build and verify signed ARM release APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Check Markdown policy, source comments and Impact
+        run: |
+          set -euo pipefail
+          cargo run --locked -p zeex-lint -- check
+          cargo xtask impact
+      - name: Accept Android SDK licenses and ensure API 36 and NDK
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "${SDKMANAGER}" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort -V | tail -n 1)"
+          fi
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "platforms;android-36" "build-tools;36.0.0"
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME}" ]; then
+            if [ ! -d "${ANDROID_HOME}/ndk" ] || [ -z "$(ls -A "${ANDROID_HOME}/ndk" 2>/dev/null)" ]; then
+              "${SDKMANAGER}" "ndk;27.2.12479018"
+            fi
+          fi
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+      - name: Prepare release signing keystore
+        env:
+          ZEEX_KEYSTORE_BASE64: ${{ secrets.ZEEX_KEYSTORE_BASE64 }}
+          ZEEX_STORE_PASSWORD: ${{ secrets.ZEEX_STORE_PASSWORD }}
+          ZEEX_KEY_ALIAS: ${{ secrets.ZEEX_KEY_ALIAS }}
+          ZEEX_KEY_PASSWORD: ${{ secrets.ZEEX_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "${ZEEX_KEYSTORE_BASE64}"
+          test -n "${ZEEX_STORE_PASSWORD}"
+          test -n "${ZEEX_KEY_ALIAS}"
+          test -n "${ZEEX_KEY_PASSWORD}"
+          KEYSTORE_PATH="${RUNNER_TEMP}/zeex-release.jks"
+          printf '%s' "${ZEEX_KEYSTORE_BASE64}" | tr -d ' \t\r\n' | base64 -d > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+          echo "ZEEX_KEYSTORE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+      - name: Run Kotlin lint and assemble signed release APK
+        working-directory: android
+        env:
+          ZEEX_STORE_PASSWORD: ${{ secrets.ZEEX_STORE_PASSWORD }}
+          ZEEX_KEY_ALIAS: ${{ secrets.ZEEX_KEY_ALIAS }}
+          ZEEX_KEY_PASSWORD: ${{ secrets.ZEEX_KEY_PASSWORD }}
+        run: ./gradlew :app:ktlintCheck :app:detektDebug :app:assembleRelease --no-daemon
+      - name: Verify JNI signature, packaged libraries and APK signature
+        working-directory: android
+        run: |
+          set -euo pipefail
+          class_file="$(find app/build/intermediates/built_in_kotlinc/release -name NativeBridge.class -print -quit)"
+          javap -private -s "$class_file" | grep -F -A1 'native byte[] exchange(int, byte[]);' | grep -F 'descriptor: (I[B)[B'
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -f "$apk"
+          test "$(unzip -Z1 "$apk" | grep -c '^lib/.*\.so$')" -eq 2
+          for abi in arm64-v8a armeabi-v7a; do
+            lib="${RUNNER_TEMP}/release-${abi}.so"
+            unzip -p "$apk" "lib/${abi}/libzeex_android.so" > "$lib"
+            readelf --dyn-syms --wide "$lib" | grep -E 'GLOBAL +DEFAULT +[0-9]+ +Java_com_zeex_app_NativeBridge_exchange__I_3B$'
+          done
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="manual-${GITHUB_SHA:0:7}"
+          fi
+          mkdir -p ../temp/reports/release
+          out="../temp/reports/release/ZeEx-${version}-android-arm.apk"
+          cp "$apk" "$out"
+          (cd ../temp/reports/release && sha256sum "ZeEx-${version}-android-arm.apk" > "ZeEx-${version}-android-arm.apk.sha256")
+      - name: Remove temporary signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/zeex-release.jks"
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zeex-android-release-apk
+          path: temp/reports/release/ZeEx-*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach signed APK to GitHub Release
+    needs: build-signed-apk
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed APK artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: zeex-android-release-apk
+          path: release-assets
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c ./*.sha256)
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          elif ! gh release create "${TAG}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"; then
+            gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          fi

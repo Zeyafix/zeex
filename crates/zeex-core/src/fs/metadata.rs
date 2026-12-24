@@ -4,7 +4,6 @@ use std::time::UNIX_EPOCH;
 use cap_std::fs::{Dir, Metadata as CapMetadata};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::contracts::{StorageEntryKind, ZeexError};
 use crate::fs::confined::{
@@ -14,16 +13,13 @@ use crate::fs::error::map_io_error;
 use crate::fs::path::{StorageRoot, parse_relative_segments};
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageEntryMetadata {
     pub name: String,
     pub relative_path: String,
     pub kind: StorageEntryKind,
-    #[ts(type = "number")]
     pub size_bytes: u64,
-    #[ts(type = "number | null")]
     pub modified_unix_secs: Option<u64>,
     pub readonly: bool,
 }
@@ -88,10 +84,17 @@ pub(crate) fn metadata_for_entry_in_dir(
     ))
 }
 
-fn cmp_case_insensitive_then_exact(left: &str, right: &str) -> Ordering {
-    let left_lower = left.chars().flat_map(char::to_lowercase);
-    let right_lower = right.chars().flat_map(char::to_lowercase);
-    left_lower.cmp(right_lower).then_with(|| left.cmp(right))
+pub(super) fn cmp_case_insensitive_then_exact(left: &str, right: &str) -> Ordering {
+    let folded = if left.is_ascii() && right.is_ascii() {
+        left.bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
+    } else {
+        left.chars()
+            .flat_map(char::to_lowercase)
+            .cmp(right.chars().flat_map(char::to_lowercase))
+    };
+    folded.then_with(|| left.cmp(right))
 }
 
 fn cmp_entry_metadata(left: &StorageEntryMetadata, right: &StorageEntryMetadata) -> Ordering {
@@ -100,6 +103,28 @@ fn cmp_entry_metadata(left: &StorageEntryMetadata, right: &StorageEntryMetadata)
     left_rank
         .cmp(&right_rank)
         .then_with(|| cmp_case_insensitive_then_exact(&left.name, &right.name))
+}
+
+pub(super) fn visible_name(
+    raw: std::ffi::OsString,
+    path: &str,
+) -> Result<Option<String>, ZeexError> {
+    let name = raw.into_string().map_err(|_| ZeexError::InvalidPath {
+        path: path.to_owned(),
+        reason: String::from("directory contains an entry with a non-UTF-8 name"),
+    })?;
+    let hidden = path.is_empty()
+        && (name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
+            || name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME));
+    Ok((!hidden).then_some(name))
+}
+
+pub(super) fn child_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{path}/{name}")
+    }
 }
 
 impl StorageRoot {
@@ -123,6 +148,21 @@ impl StorageRoot {
         metadata_for_entry_in_dir(&parent_dir, &leaf, &canonical_relative)
     }
 
+    pub(crate) fn directory_paths(
+        &self,
+        path: &str,
+    ) -> Result<std::collections::BTreeSet<String>, ZeexError> {
+        let dir = self.open_confined_dir_for_relative(path, "expected a directory")?;
+        let mut paths = std::collections::BTreeSet::new();
+        for entry in dir.entries().map_err(|e| map_io_error(path, &e))? {
+            let entry = entry.map_err(|e| map_io_error(path, &e))?;
+            if let Some(name) = visible_name(entry.file_name(), path)? {
+                paths.insert(child_path(path, &name));
+            }
+        }
+        Ok(paths)
+    }
+
     pub fn list_directory(
         &self,
         relative_dir: &str,
@@ -140,29 +180,13 @@ impl StorageRoot {
             .entries()
             .map_err(|error| map_io_error(&canonical_dir, &error))?;
         let mut entries = Vec::new();
-        let is_root = segments.is_empty();
 
         for entry_result in dir_entries {
             let entry = entry_result.map_err(|error| map_io_error(&canonical_dir, &error))?;
-            let raw_name = entry.file_name();
-            let name = raw_name.into_string().map_err(|_| ZeexError::InvalidPath {
-                path: canonical_dir.clone(),
-                reason: String::from("directory contains an entry with a non-UTF-8 name"),
-            })?;
-
-            if is_root
-                && (name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
-                    || name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME))
-            {
+            let Some(name) = visible_name(entry.file_name(), &canonical_dir)? else {
                 continue;
-            }
-
-            let child_relative = if is_root {
-                name.clone()
-            } else {
-                format!("{canonical_dir}/{name}")
             };
-
+            let child_relative = child_path(&canonical_dir, &name);
             let entry_meta = dir
                 .symlink_metadata(&name)
                 .map_err(|error| map_io_error(&child_relative, &error))?;
@@ -175,5 +199,37 @@ impl StorageRoot {
 
         entries.sort_by(cmp_entry_metadata);
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmp_case_insensitive_then_exact;
+
+    #[test]
+    fn ascii_and_mixed_names_keep_unicode_order_and_exact_ties() {
+        let mut names: Vec<_> = (0_u8..=127)
+            .map(|byte| format!("prefix{}1", char::from(byte)))
+            .collect();
+        names.extend(
+            [
+                "", "a", "A", "aa", "aA", "Z.txt", "z.TXT", "Файл", "файл", "東京", "İ",
+                "i\u{307}", "K", "\u{212a}", "straße", "STRASSE", "ΟΣ", "οσ",
+            ]
+            .map(String::from),
+        );
+        let reference: Vec<_> = names
+            .iter()
+            .map(|s| s.chars().flat_map(char::to_lowercase).collect::<String>())
+            .collect();
+        for (left, a) in names.iter().zip(&reference) {
+            for (right, b) in names.iter().zip(&reference) {
+                assert_eq!(
+                    cmp_case_insensitive_then_exact(left, right),
+                    a.cmp(b).then_with(|| left.cmp(right)),
+                    "{left:?} and {right:?}"
+                );
+            }
+        }
     }
 }

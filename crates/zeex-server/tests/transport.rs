@@ -457,7 +457,7 @@ fn controller_enforces_http_acknowledgement_and_auto_reset_on_disable() -> TestR
 
     let http_session = pair_session_via_qr(
         &mut auth,
-        "HTTP Disable Tab",
+        "HTTP Disable Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -528,7 +528,7 @@ fn controller_preserves_http_when_disable_auto_reset_is_off_and_supports_reset_d
 
     let http_before_disable = pair_session_via_qr(
         &mut auth,
-        "HTTP Opt-Out Tab",
+        "HTTP Opt-Out Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -598,7 +598,7 @@ fn assert_same_ip_reset_and_opt_out_netchange(
     let _ = controller.update_settings(same_ip_other_ssid, auth)?;
     let hotel_http_session = pair_session_via_qr(
         auth,
-        "Hotel HTTP Tab",
+        "Hotel HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -629,7 +629,7 @@ fn assert_same_ip_reset_and_opt_out_netchange(
     let _ = controller.update_settings(sticky_http, auth)?;
     let sticky_session = pair_session_via_qr(
         auth,
-        "Sticky HTTP Tab",
+        "Sticky HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -683,7 +683,7 @@ fn controller_auto_resets_http_to_tls_and_reissues_leaf_on_network_change() -> T
 
     let http_session = pair_session_via_qr(
         &mut auth,
-        "HTTP Roaming Tab",
+        "HTTP Roaming Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -754,7 +754,7 @@ fn assert_controller_same_key_add_remove_reset(
     let _ = controller.update_settings(http_auto_reset.clone(), auth)?;
     let added_ip_session = pair_session_via_qr(
         auth,
-        "Added IP HTTP Tab",
+        "Added IP HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -773,7 +773,7 @@ fn assert_controller_same_key_add_remove_reset(
     let _ = controller.update_settings(http_auto_reset, auth)?;
     let removed_ip_session = pair_session_via_qr(
         auth,
-        "Removed IP HTTP Tab",
+        "Removed IP HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -840,7 +840,7 @@ fn assert_controller_same_key_reenable_and_opt_out(
     let _ = controller.update_settings(opt_out_http, auth)?;
     let opt_out_session = pair_session_via_qr(
         auth,
-        "Opt-Out Same-Key HTTP Tab",
+        "Opt-Out Same-Key HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -895,7 +895,7 @@ fn controller_auto_resets_http_on_same_key_ip_change_and_ignores_duplicate_ip_se
 
     let http_session = pair_session_via_qr(
         &mut auth,
-        "Same-Key HTTP Tab",
+        "Same-Key HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
         now,
     )?;
@@ -1390,7 +1390,7 @@ async fn live_server_starts_exclusively_over_https_by_default_and_rejects_plain_
     assert_eq!(unauth_response.status, 401);
 
     let tls_session =
-        pair_server_session(&server, "Default TLS Browser", TransportSecurityMode::Tls).await?;
+        pair_server_session(&server, "Default TLS Client", TransportSecurityMode::Tls).await?;
     let auth_status_request = status_request(
         &host_header,
         &tls_session.issued.bearer_token,
@@ -1544,7 +1544,8 @@ async fn live_server_switches_between_https_and_trusted_http_with_acknowledgemen
     let host_header = format!("127.0.0.1:{}", addr.port());
     let ca_der = server.ca_cert_der().await;
 
-    let tls_session = pair_server_session(&server, "TLS Tab", TransportSecurityMode::Tls).await?;
+    let tls_session =
+        pair_server_session(&server, "TLS Client", TransportSecurityMode::Tls).await?;
     assert!(
         server
             .update_settings(loopback_http_settings(addr.port(), false))
@@ -1596,7 +1597,7 @@ async fn live_server_switches_between_https_and_trusted_http_with_acknowledgemen
 
     let http_session = pair_server_session(
         &server,
-        "Trusted HTTP Tab",
+        "Trusted HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
@@ -1713,7 +1714,7 @@ async fn assert_post_network_change_tls_enforcement(
     );
 
     let fresh_tls_session =
-        pair_server_session(server, "Cafe TLS Tab", TransportSecurityMode::Tls).await?;
+        pair_server_session(server, "Cafe TLS Client", TransportSecurityMode::Tls).await?;
     let fresh_status_req = status_request(
         &cafe_host,
         &fresh_tls_session.issued.bearer_token,
@@ -1743,12 +1744,16 @@ struct HttpArtifacts {
 
 async fn prepare_http_session_artifacts(
     server: &PcAccessServer,
-    tab_label: &str,
+    client_label: &str,
     qr_label: &str,
     now: u64,
 ) -> Result<HttpArtifacts, Box<dyn Error>> {
-    let session =
-        pair_server_session(server, tab_label, TransportSecurityMode::HttpTrustedNetwork).await?;
+    let session = pair_server_session(
+        server,
+        client_label,
+        TransportSecurityMode::HttpTrustedNetwork,
+    )
+    .await?;
     let download_token = server
         .with_auth_mut(|auth| {
             auth.issue_download_token(
@@ -1828,7 +1833,8 @@ async fn live_server_auto_resets_to_tls_reissues_cert_and_revokes_http_sessions_
 
     let now = PcAccessServer::now_unix_secs();
     let artifacts =
-        prepare_http_session_artifacts(&server, "Roaming HTTP Tab", "Pending HTTP QR", now).await?;
+        prepare_http_session_artifacts(&server, "Roaming HTTP Client", "Pending HTTP QR", now)
+            .await?;
     let http_session = artifacts.session;
 
     let keep_alive_request = status_request(
@@ -1923,7 +1929,7 @@ async fn live_server_auto_resets_to_tls_on_same_key_ip_change_with_revocation_an
     let now = PcAccessServer::now_unix_secs();
     let artifacts = prepare_http_session_artifacts(
         &server,
-        "Same-Key HTTP Tab",
+        "Same-Key HTTP Client",
         "Same-Key Pending HTTP QR",
         now,
     )
@@ -2018,7 +2024,7 @@ async fn live_server_preserves_http_on_harmless_duplicate_network_callback() -> 
 
     let http_session = pair_server_session(
         &server,
-        "Duplicate Callback HTTP Tab",
+        "Duplicate Callback HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
@@ -2105,7 +2111,7 @@ async fn live_server_preserves_http_and_updates_perimeter_on_opt_out_same_key_ip
 
     let http_session = pair_server_session(
         &server,
-        "Opt-Out Same-Key HTTP Tab",
+        "Opt-Out Same-Key HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
@@ -2208,7 +2214,7 @@ async fn live_server_auto_resets_to_tls_closes_listener_and_revokes_http_session
 
     let http_session = pair_server_session(
         &server,
-        "Disable HTTP Tab",
+        "Disable HTTP Client",
         TransportSecurityMode::HttpTrustedNetwork,
     )
     .await?;
@@ -2388,7 +2394,7 @@ async fn live_server_enforces_host_and_origin_perimeter_guards_over_https_and_ht
     let ca_der = server.ca_cert_der().await;
 
     let tls_session =
-        pair_server_session(&server, "Perimeter TLS Tab", TransportSecurityMode::Tls).await?;
+        pair_server_session(&server, "Perimeter TLS Client", TransportSecurityMode::Tls).await?;
     assert_https_perimeter_enforcement(addr, ca_der, &tls_session).await?;
 
     let _ = server

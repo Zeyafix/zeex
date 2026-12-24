@@ -3,7 +3,6 @@ use std::io::{Read, Seek, SeekFrom};
 use cap_std::fs::{File as CapFile, Metadata as CapMetadata};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::contracts::ZeexError;
 use crate::fs::{StorageRoot, ValidatedPath};
@@ -50,19 +49,15 @@ pub struct TextDocument {
     pub revision: TextRevision,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadOnlyTextDocument {
     pub relative_path: String,
-    #[ts(type = "number")]
     pub size_bytes: u64,
-    #[ts(type = "number")]
     pub max_editable_bytes: u64,
     pub line_ending: LineEndingStyle,
     pub has_utf8_bom: bool,
     pub readonly: bool,
-    #[ts(type = "number | null")]
     pub modified_unix_secs: Option<u64>,
     pub modified_subsec_nanos: Option<u32>,
 }
@@ -74,27 +69,21 @@ pub enum TextOpenOutcome {
     ReadOnlyTooLarge(ReadOnlyTextDocument),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TextWindow {
     pub relative_path: String,
     pub content: String,
-    #[ts(type = "number")]
     pub byte_offset: u64,
-    #[ts(type = "number")]
     pub next_byte_offset: u64,
-    #[ts(type = "number")]
     pub bytes_consumed: u64,
-    #[ts(type = "number")]
     pub total_bytes: u64,
     pub has_more: bool,
     pub has_utf8_bom: bool,
     pub line_ending: LineEndingStyle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum OpenedTextDocument {
     #[serde(rename_all = "camelCase")]
@@ -109,8 +98,7 @@ pub enum OpenedTextDocument {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextDocumentSaveMode {
     StrictRevision,
@@ -137,12 +125,10 @@ pub struct TextSaveRequest {
     pub mode: TextSaveMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TextSaveReport {
     pub relative_path: String,
-    #[ts(type = "number")]
     pub bytes_written: u64,
     pub line_ending: LineEndingStyle,
     pub has_utf8_bom: bool,

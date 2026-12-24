@@ -788,14 +788,203 @@
         "sessionId",
         "revokedSessionIds"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "snapshot": {
+          "$ref": "#/$defs/SessionSnapshot"
+        },
+        "type": {
+          "type": "string",
+          "const": "session_state"
+        }
+      },
+      "required": [
+        "type",
+        "snapshot"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/BackActionOutcome"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SessionSnapshot"
+        },
+        "type": {
+          "type": "string",
+          "const": "back_handled"
+        }
+      },
+      "required": [
+        "type",
+        "snapshot",
+        "outcome"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/NavigateUpOutcome"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SessionSnapshot"
+        },
+        "type": {
+          "type": "string",
+          "const": "navigate_up_handled"
+        }
+      },
+      "required": [
+        "type",
+        "snapshot",
+        "outcome"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionEvent"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "session_events"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "events"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "page": {
+          "$ref": "#/$defs/DirectoryPage"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "directory_range_listed"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path",
+        "page"
+      ]
     }
   ],
   "$defs": {
+    "BackActionOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "selection_cleared"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "navigated_up"
+            }
+          },
+          "required": [
+            "status",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "at_root"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        }
+      ]
+    },
+    "BreadcrumbSegment": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "relativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "relativePath"
+      ]
+    },
+    "ClientKind": {
+      "type": "string",
+      "enum": [
+        "android",
+        "pc_native",
+        "cli"
+      ]
+    },
     "ClipboardMode": {
       "type": "string",
       "enum": [
         "copy",
         "cut"
+      ]
+    },
+    "ClosedTabRecord": {
+      "type": "object",
+      "properties": {
+        "previousTabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "relativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "previousTabId",
+        "relativePath"
       ]
     },
     "ConflictActualState": {
@@ -996,6 +1185,45 @@
         "bytesCopied"
       ]
     },
+    "DirectoryPage": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageEntryMetadata"
+          },
+          "maxItems": 256
+        },
+        "nextOffset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "offset": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "revision": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "offset",
+        "total",
+        "revision",
+        "entries"
+      ]
+    },
     "ExifOrientation": {
       "type": "string",
       "enum": [
@@ -1007,6 +1235,62 @@
         "rotate90_cw",
         "transverse",
         "rotate270_cw"
+      ]
+    },
+    "FolderContextAction": {
+      "type": "string",
+      "enum": [
+        "create_file",
+        "create_directory",
+        "paste",
+        "cancel_clipboard"
+      ]
+    },
+    "FsChangeEvent": {
+      "type": "object",
+      "properties": {
+        "affectedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/FsChangeKind"
+        },
+        "originSessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "parentDirectories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sequence",
+        "originSessionId",
+        "kind",
+        "affectedPaths",
+        "parentDirectories"
+      ]
+    },
+    "FsChangeKind": {
+      "type": "string",
+      "enum": [
+        "created",
+        "modified",
+        "renamed",
+        "copied",
+        "moved",
+        "moved_to_trash",
+        "restored_from_trash"
       ]
     },
     "ImageFormat": {
@@ -1229,6 +1513,38 @@
         "filesMoved",
         "directoriesCreated",
         "bytesMoved"
+      ]
+    },
+    "NavigateUpOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "navigated"
+            }
+          },
+          "required": [
+            "status",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "at_root"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        }
       ]
     },
     "OpenedTextDocument": {
@@ -1489,6 +1805,32 @@
         "right90"
       ]
     },
+    "SelectionContextAction": {
+      "type": "string",
+      "enum": [
+        "open",
+        "copy",
+        "cut",
+        "rename",
+        "delete",
+        "edit_text",
+        "edit_image"
+      ]
+    },
+    "SelectionState": {
+      "type": "object",
+      "properties": {
+        "selectedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "selectedPaths"
+      ]
+    },
     "SessionClipboard": {
       "type": "object",
       "properties": {
@@ -1507,8 +1849,123 @@
         "entries"
       ]
     },
+    "SessionContextActions": {
+      "type": "object",
+      "properties": {
+        "folderActions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FolderContextAction"
+          }
+        },
+        "selectionActions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelectionContextAction"
+          }
+        }
+      },
+      "required": [
+        "folderActions",
+        "selectionActions"
+      ]
+    },
+    "SessionEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "fs_changed"
+            }
+          },
+          "$ref": "#/$defs/FsChangeEvent",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "currentPath": {
+              "type": "string"
+            },
+            "previousPath": {
+              "type": "string"
+            },
+            "tabId": {
+              "$ref": "#/$defs/TabId"
+            },
+            "type": {
+              "type": "string",
+              "const": "tab_path_healed"
+            }
+          },
+          "required": [
+            "type",
+            "tabId",
+            "previousPath",
+            "currentPath"
+          ]
+        }
+      ]
+    },
     "SessionId": {
       "type": "string"
+    },
+    "SessionSnapshot": {
+      "type": "object",
+      "properties": {
+        "activeTabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "clientKind": {
+          "$ref": "#/$defs/ClientKind"
+        },
+        "clipboard": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionClipboard"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "closedTabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ClosedTabRecord"
+          }
+        },
+        "contextActions": {
+          "$ref": "#/$defs/SessionContextActions"
+        },
+        "pendingEventsCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TabSnapshot"
+          }
+        }
+      },
+      "required": [
+        "sessionId",
+        "clientKind",
+        "activeTabId",
+        "tabs",
+        "closedTabs",
+        "contextActions",
+        "pendingEventsCount"
+      ]
     },
     "StorageEntryKind": {
       "type": "string",
@@ -1557,6 +2014,32 @@
     },
     "TabId": {
       "type": "string"
+    },
+    "TabSnapshot": {
+      "type": "object",
+      "properties": {
+        "breadcrumbs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BreadcrumbSegment"
+          }
+        },
+        "currentPath": {
+          "type": "string"
+        },
+        "selection": {
+          "$ref": "#/$defs/SelectionState"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        }
+      },
+      "required": [
+        "tabId",
+        "currentPath",
+        "breadcrumbs",
+        "selection"
+      ]
     },
     "TextEditorSnapshot": {
       "type": "object",
@@ -2192,6 +2675,46 @@
             "code",
             "mode",
             "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "stale_directory"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "invalid_directory_range"
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "offset": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "code",
+            "offset",
+            "limit"
           ]
         },
         {

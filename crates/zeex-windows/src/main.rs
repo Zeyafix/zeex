@@ -1,0 +1,22 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(any(windows, test))]
+mod connection;
+#[cfg(any(windows, test))]
+mod qr;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win32;
+
+#[cfg(windows)]
+fn main() -> windows::core::Result<()> {
+    win32::run()
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("ZeEx.exe requires Windows.");
+}
+
+#[cfg(test)]
+mod tests;

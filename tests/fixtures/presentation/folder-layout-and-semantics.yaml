@@ -1,0 +1,76 @@
+rows:
+  - path: Documents
+    name: Documents
+    folder: true
+    selected: false
+  - path: quarterly_architecture_review_2026_заявка_финал.txt
+    name: quarterly_architecture_review_2026_заявка_финал.txt
+    folder: false
+    selected: true
+focused_path: quarterly_architecture_review_2026_заявка_финал.txt
+focused_part: toggle
+cases:
+  - id: phone_100
+    viewport_width: 360
+    viewport_height: 640
+    font_scale_pct: 100
+    reduced_motion: false
+    expected:
+      row_height: 48
+      text_size: 16
+      visible_rows: 14
+      transition_ms: 140
+      label_width: 232
+      toggle_x: 296
+      toggle_width: 48
+      safe_right_gutter: 16
+      focused_node_id: toggle:quarterly_architecture_review_2026_заявка_финал.txt
+      expected_node_count: 4
+  - id: phone_200_reduced
+    viewport_width: 360
+    viewport_height: 640
+    font_scale_pct: 200
+    reduced_motion: true
+    expected:
+      row_height: 64
+      text_size: 32
+      visible_rows: 10
+      transition_ms: 0
+      label_width: 232
+      toggle_x: 296
+      toggle_width: 48
+      safe_right_gutter: 16
+      focused_node_id: toggle:quarterly_architecture_review_2026_заявка_финал.txt
+      expected_node_count: 4
+  - id: desktop_100
+    viewport_width: 840
+    viewport_height: 650
+    font_scale_pct: 100
+    reduced_motion: false
+    expected:
+      row_height: 48
+      text_size: 16
+      visible_rows: 14
+      transition_ms: 140
+      label_width: 712
+      toggle_x: 776
+      toggle_width: 48
+      safe_right_gutter: 16
+      focused_node_id: toggle:quarterly_architecture_review_2026_заявка_финал.txt
+      expected_node_count: 4
+  - id: desktop_150_reduced
+    viewport_width: 840
+    viewport_height: 650
+    font_scale_pct: 150
+    reduced_motion: true
+    expected:
+      row_height: 53
+      text_size: 24
+      visible_rows: 13
+      transition_ms: 0
+      label_width: 712
+      toggle_x: 776
+      toggle_width: 48
+      safe_right_gutter: 16
+      focused_node_id: toggle:quarterly_architecture_review_2026_заявка_финал.txt
+      expected_node_count: 4

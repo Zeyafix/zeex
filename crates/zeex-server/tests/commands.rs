@@ -387,17 +387,38 @@ async fn assert_command_auth_and_session_binding(
     .await?;
     assert_eq!(wrong_binding_status, 403);
 
-    let (spoofed_status, _) = post_command_https(
-        client.addr,
-        Arc::clone(&client.client_config),
-        Some(&client.bearer_token),
-        Some(&client.ws_binding_token),
-        &CoreCommand::ListTrash {
-            session_id: SessionId::new("pc-spoofed-other-tab")?,
+    let other = SessionId::new("pc-spoofed-other-client")?;
+    for command in [
+        CoreCommand::ListTrash {
+            session_id: other.clone(),
         },
-    )
-    .await?;
-    assert_eq!(spoofed_status, 403);
+        CoreCommand::Session {
+            session_id: other.clone(),
+            action: zeex_core::SessionAction::GetSnapshot,
+        },
+        CoreCommand::DrainSessionEvents { session_id: other },
+    ] {
+        let (spoofed_status, _) = post_command_https(
+            client.addr,
+            Arc::clone(&client.client_config),
+            Some(&client.bearer_token),
+            Some(&client.ws_binding_token),
+            &command,
+        )
+        .await?;
+        assert_eq!(spoofed_status, 403);
+    }
+    let CoreEvent::SessionState { snapshot } = client
+        .execute(&CoreCommand::Session {
+            session_id: session_id.clone(),
+            action: zeex_core::SessionAction::GetSnapshot,
+        })
+        .await?
+    else {
+        return Err("expected PC session state".into());
+    };
+    assert_eq!(snapshot.client_kind, ClientKind::PcNative);
+    assert_eq!(&snapshot.session_id, session_id);
     Ok(())
 }
 
@@ -823,7 +844,7 @@ async fn verify_https_text_conflict_and_guards(
     expected_forced.extend_from_slice(b"pc-resolved\r\n");
     assert_eq!(fs::read(note_path)?, expected_forced);
 
-    let wrong_session = SessionId::new("other-pc-tab")?;
+    let wrong_session = SessionId::new("other-pc-client")?;
     let denied = client
         .execute_error(
             &CoreCommand::UpdateTextDocument {
@@ -1265,7 +1286,7 @@ async fn verify_network_reset_and_disable_purge_open_text_documents(
         .with_auth_mut(|auth| {
             let issued = pair_via_qr(
                 auth,
-                "PC HTTP Tab",
+                "PC HTTP Client",
                 TransportSecurityMode::HttpTrustedNetwork,
                 now,
             )?;
@@ -1556,10 +1577,10 @@ async fn live_https_session_lifecycle_prevents_missing_file_leaks_and_tears_down
 
     let now = PcAccessServer::now_unix_secs();
     let issued_two = server
-        .with_auth_mut(|auth| pair_via_qr(auth, "PC Tab 2", TransportSecurityMode::Tls, now))
+        .with_auth_mut(|auth| pair_via_qr(auth, "PC Client 2", TransportSecurityMode::Tls, now))
         .await?;
     let issued_three = server
-        .with_auth_mut(|auth| pair_via_qr(auth, "PC Tab 3", TransportSecurityMode::Tls, now))
+        .with_auth_mut(|auth| pair_via_qr(auth, "PC Client 3", TransportSecurityMode::Tls, now))
         .await?;
     assert_eq!(
         server

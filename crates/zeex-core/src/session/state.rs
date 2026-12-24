@@ -78,6 +78,7 @@ pub(crate) struct ClientSession {
     pub(crate) closed_tabs: VecDeque<ClosedTabRecord>,
     pub(crate) clipboard: Option<SessionClipboard>,
     pub(crate) events: VecDeque<SessionEvent>,
+    pub(crate) event_cursor: u64,
 }
 
 impl ClientSession {
@@ -95,6 +96,7 @@ impl ClientSession {
             closed_tabs: VecDeque::new(),
             clipboard: None,
             events: VecDeque::new(),
+            event_cursor: 0,
         }
     }
 
@@ -145,6 +147,7 @@ impl ClientSession {
             let _ = self.events.pop_front();
         }
         self.events.push_back(event);
+        self.event_cursor = self.event_cursor.saturating_add(1);
     }
 }
 

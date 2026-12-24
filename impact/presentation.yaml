@@ -1,0 +1,679 @@
+layouts:
+  desktop_840_100:
+    geometry:
+      activateRect:
+        height: 48
+        width: 776
+        x: 0
+        y: 0
+      focusStrokeWidth: 2
+      iconRect:
+        height: 48
+        width: 48
+        x: 8
+        y: 0
+      labelRect:
+        height: 48
+        width: 712
+        x: 56
+        y: 0
+      rowRect:
+        height: 48
+        width: 840
+        x: 0
+        y: 0
+      textSize: 16
+      toggleRect:
+        height: 48
+        width: 48
+        x: 776
+        y: 0
+    immediate_selected_progress: 0
+    metrics:
+      lineHeight: 22
+      rowHeight: 48
+      textSize: 16
+      transitionMs: 140
+      visibleRows: 14
+    semantics:
+      containerId: folder-list
+      containerName: Files
+      containerRole: list
+      firstVisible: 0
+      focusedNodeId: toggle:Заявка.txt
+      nodes:
+      - bounds:
+          height: 48
+          width: 776
+          x: 0
+          y: 0
+        focusOrder: 0
+        focused: false
+        name: Folder, Documents
+        part: row
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: navigate_to
+        role: list_item
+        rowIndex: 0
+        selectAction:
+          path: Documents
+          type: select_only
+        selected: false
+        stableId: row:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 1070154534
+      - bounds:
+          height: 48
+          width: 48
+          x: 776
+          y: 0
+        focusOrder: 1
+        focused: false
+        name: Select Documents
+        part: toggle
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: toggle_selection
+        role: toggle
+        rowIndex: 0
+        selectAction: null
+        selected: false
+        stableId: toggle:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 694778839
+      - bounds:
+          height: 48
+          width: 776
+          x: 0
+          y: 48
+        focusOrder: 2
+        focused: false
+        name: File, Заявка.txt
+        part: row
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: list_item
+        rowIndex: 1
+        selectAction:
+          path: Заявка.txt
+          type: select_only
+        selected: true
+        stableId: row:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 755124314
+      - bounds:
+          height: 48
+          width: 48
+          x: 776
+          y: 48
+        focusOrder: 3
+        focused: true
+        name: Select Заявка.txt
+        part: toggle
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: toggle
+        rowIndex: 1
+        selectAction: null
+        selected: true
+        stableId: toggle:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 707425987
+      offset: 0
+      path: ''
+      rowHeight: 48
+      selectedCount: 1
+      total: 2
+  desktop_840_150_reduced:
+    geometry:
+      activateRect:
+        height: 53
+        width: 776
+        x: 0
+        y: 0
+      focusStrokeWidth: 2
+      iconRect:
+        height: 53
+        width: 48
+        x: 8
+        y: 0
+      labelRect:
+        height: 53
+        width: 712
+        x: 56
+        y: 0
+      rowRect:
+        height: 53
+        width: 840
+        x: 0
+        y: 0
+      textSize: 24
+      toggleRect:
+        height: 53
+        width: 48
+        x: 776
+        y: 0
+    immediate_selected_progress: 1000
+    metrics:
+      lineHeight: 33
+      rowHeight: 53
+      textSize: 24
+      transitionMs: 0
+      visibleRows: 13
+    semantics:
+      containerId: folder-list
+      containerName: Files
+      containerRole: list
+      firstVisible: 0
+      focusedNodeId: toggle:Заявка.txt
+      nodes:
+      - bounds:
+          height: 53
+          width: 776
+          x: 0
+          y: 0
+        focusOrder: 0
+        focused: false
+        name: Folder, Documents
+        part: row
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: navigate_to
+        role: list_item
+        rowIndex: 0
+        selectAction:
+          path: Documents
+          type: select_only
+        selected: false
+        stableId: row:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 1070154534
+      - bounds:
+          height: 53
+          width: 48
+          x: 776
+          y: 0
+        focusOrder: 1
+        focused: false
+        name: Select Documents
+        part: toggle
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: toggle_selection
+        role: toggle
+        rowIndex: 0
+        selectAction: null
+        selected: false
+        stableId: toggle:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 694778839
+      - bounds:
+          height: 53
+          width: 776
+          x: 0
+          y: 53
+        focusOrder: 2
+        focused: false
+        name: File, Заявка.txt
+        part: row
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: list_item
+        rowIndex: 1
+        selectAction:
+          path: Заявка.txt
+          type: select_only
+        selected: true
+        stableId: row:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 755124314
+      - bounds:
+          height: 53
+          width: 48
+          x: 776
+          y: 53
+        focusOrder: 3
+        focused: true
+        name: Select Заявка.txt
+        part: toggle
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: toggle
+        rowIndex: 1
+        selectAction: null
+        selected: true
+        stableId: toggle:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 707425987
+      offset: 0
+      path: ''
+      rowHeight: 53
+      selectedCount: 1
+      total: 2
+  phone_360_100:
+    geometry:
+      activateRect:
+        height: 48
+        width: 296
+        x: 0
+        y: 0
+      focusStrokeWidth: 2
+      iconRect:
+        height: 48
+        width: 48
+        x: 8
+        y: 0
+      labelRect:
+        height: 48
+        width: 232
+        x: 56
+        y: 0
+      rowRect:
+        height: 48
+        width: 360
+        x: 0
+        y: 0
+      textSize: 16
+      toggleRect:
+        height: 48
+        width: 48
+        x: 296
+        y: 0
+    immediate_selected_progress: 0
+    metrics:
+      lineHeight: 22
+      rowHeight: 48
+      textSize: 16
+      transitionMs: 140
+      visibleRows: 14
+    semantics:
+      containerId: folder-list
+      containerName: Files
+      containerRole: list
+      firstVisible: 0
+      focusedNodeId: toggle:Заявка.txt
+      nodes:
+      - bounds:
+          height: 48
+          width: 296
+          x: 0
+          y: 0
+        focusOrder: 0
+        focused: false
+        name: Folder, Documents
+        part: row
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: navigate_to
+        role: list_item
+        rowIndex: 0
+        selectAction:
+          path: Documents
+          type: select_only
+        selected: false
+        stableId: row:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 1070154534
+      - bounds:
+          height: 48
+          width: 48
+          x: 296
+          y: 0
+        focusOrder: 1
+        focused: false
+        name: Select Documents
+        part: toggle
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: toggle_selection
+        role: toggle
+        rowIndex: 0
+        selectAction: null
+        selected: false
+        stableId: toggle:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 694778839
+      - bounds:
+          height: 48
+          width: 296
+          x: 0
+          y: 48
+        focusOrder: 2
+        focused: false
+        name: File, Заявка.txt
+        part: row
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: list_item
+        rowIndex: 1
+        selectAction:
+          path: Заявка.txt
+          type: select_only
+        selected: true
+        stableId: row:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 755124314
+      - bounds:
+          height: 48
+          width: 48
+          x: 296
+          y: 48
+        focusOrder: 3
+        focused: true
+        name: Select Заявка.txt
+        part: toggle
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: toggle
+        rowIndex: 1
+        selectAction: null
+        selected: true
+        stableId: toggle:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 707425987
+      offset: 0
+      path: ''
+      rowHeight: 48
+      selectedCount: 1
+      total: 2
+  phone_360_200_reduced:
+    geometry:
+      activateRect:
+        height: 64
+        width: 296
+        x: 0
+        y: 0
+      focusStrokeWidth: 2
+      iconRect:
+        height: 64
+        width: 48
+        x: 8
+        y: 0
+      labelRect:
+        height: 64
+        width: 232
+        x: 56
+        y: 0
+      rowRect:
+        height: 64
+        width: 360
+        x: 0
+        y: 0
+      textSize: 32
+      toggleRect:
+        height: 64
+        width: 48
+        x: 296
+        y: 0
+    immediate_selected_progress: 1000
+    metrics:
+      lineHeight: 44
+      rowHeight: 64
+      textSize: 32
+      transitionMs: 0
+      visibleRows: 10
+    semantics:
+      containerId: folder-list
+      containerName: Files
+      containerRole: list
+      firstVisible: 0
+      focusedNodeId: toggle:Заявка.txt
+      nodes:
+      - bounds:
+          height: 64
+          width: 296
+          x: 0
+          y: 0
+        focusOrder: 0
+        focused: false
+        name: Folder, Documents
+        part: row
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: navigate_to
+        role: list_item
+        rowIndex: 0
+        selectAction:
+          path: Documents
+          type: select_only
+        selected: false
+        stableId: row:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 1070154534
+      - bounds:
+          height: 64
+          width: 48
+          x: 296
+          y: 0
+        focusOrder: 1
+        focused: false
+        name: Select Documents
+        part: toggle
+        path: Documents
+        primaryAction:
+          path: Documents
+          type: toggle_selection
+        role: toggle
+        rowIndex: 0
+        selectAction: null
+        selected: false
+        stableId: toggle:Documents
+        toggleAction:
+          path: Documents
+          type: toggle_selection
+        virtualId: 694778839
+      - bounds:
+          height: 64
+          width: 296
+          x: 0
+          y: 64
+        focusOrder: 2
+        focused: false
+        name: File, Заявка.txt
+        part: row
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: list_item
+        rowIndex: 1
+        selectAction:
+          path: Заявка.txt
+          type: select_only
+        selected: true
+        stableId: row:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 755124314
+      - bounds:
+          height: 64
+          width: 48
+          x: 296
+          y: 64
+        focusOrder: 3
+        focused: true
+        name: Select Заявка.txt
+        part: toggle
+        path: Заявка.txt
+        primaryAction:
+          path: Заявка.txt
+          type: toggle_selection
+        role: toggle
+        rowIndex: 1
+        selectAction: null
+        selected: true
+        stableId: toggle:Заявка.txt
+        toggleAction:
+          path: Заявка.txt
+          type: toggle_selection
+        virtualId: 707425987
+      offset: 0
+      path: ''
+      rowHeight: 64
+      selectedCount: 1
+      total: 2
+ranges:
+- limit: 48
+  offset: 0
+- limit: 96
+  offset: 49968
+- limit: 256
+  offset: 99935
+rows:
+- actions:
+    activate:
+      path: Documents
+      type: navigate_to
+    label: Folder, Documents
+    toggle:
+      path: Documents
+      type: toggle_selection
+    toggleLabel: Select Documents
+  entry:
+    folder: true
+    name: Documents
+    path: Documents
+    selected: false
+- actions:
+    activate:
+      path: Заявка.txt
+      type: toggle_selection
+    label: File, Заявка.txt
+    toggle:
+      path: Заявка.txt
+      type: toggle_selection
+    toggleLabel: Select Заявка.txt
+  entry:
+    folder: false
+    name: Заявка.txt
+    path: Заявка.txt
+    selected: true
+style:
+  check:
+  - - 4
+    - 12
+  - - 10
+    - 18
+  - - 21
+    - 6
+  dark:
+    action: 12702620
+    danger: 15901346
+    divider: 3487038
+    folder: 11455981
+    ink: 15987703
+    muted: 11842751
+    selected: 3423274
+    surface: 2105382
+  dot: 3
+  file:
+  - - 5
+    - 4
+  - - 7
+    - 2
+  - - 14
+    - 2
+  - - 19
+    - 7
+  - - 19
+    - 20
+  - - 17
+    - 22
+  - - 7
+    - 22
+  - - 5
+    - 20
+  - - 5
+    - 4
+  - - 7
+    - 2
+  - - 14
+    - 2
+  - - 14
+    - 7
+  - - 19
+    - 7
+  folder:
+  - - 2
+    - 6
+  - - 4
+    - 4
+  - - 9
+    - 4
+  - - 12
+    - 7
+  - - 20
+    - 7
+  - - 22
+    - 9
+  - - 22
+    - 18
+  - - 20
+    - 20
+  - - 4
+    - 20
+  - - 2
+    - 18
+  - - 2
+    - 6
+  gutter: 16
+  icon: 24
+  light:
+    action: 5463858
+    danger: 10234667
+    divider: 15000808
+    folder: 3562366
+    ink: 3750209
+    muted: 6842483
+    selected: 15462623
+    surface: 16777215
+  target: 48
+  text: 16
+  transition_ms: 140

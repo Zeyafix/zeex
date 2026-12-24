@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FileUpload",
+  "type": "object",
+  "properties": {
+    "destination": {
+      "type": "string"
+    },
+    "onConflict": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ConflictPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sizeBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "destination",
+    "sizeBytes"
+  ],
+  "$defs": {
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "overwrite",
+        "skip",
+        "rename"
+      ]
+    }
+  }
+}

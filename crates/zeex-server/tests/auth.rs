@@ -19,7 +19,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use zeex_core::{
-    ClientKind, ClipboardMode, CoreCommand, CoreEvent, SessionId, TransportSecurityMode, ZeexError,
+    ClientKind, ClipboardMode, ContractVersion, CoreCommand, CoreEvent, CoreRuntime,
+    INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME, SessionId, TransportSecurityMode,
+    ZeexError,
 };
 use zeex_server::api::ApiEnvelope;
 use zeex_server::auth::{
@@ -32,8 +34,8 @@ use zeex_server::auth::{
 };
 use zeex_server::server::{
     ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
-    ExchangePairingCodeRequest, IssueDownloadTokenRequest, PcAccessServer, WS_BINDING_HEADER_NAME,
-    WsServerMessage,
+    ExchangePairingCodeRequest, IssueDownloadTokenRequest, PcAccessCoordinator, PcAccessServer,
+    WS_BINDING_HEADER_NAME, WsServerMessage,
 };
 use zeex_server::transport::{NetworkIdentity, default_crypto_provider};
 
@@ -119,7 +121,14 @@ async fn send_https_request(
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nOrigin: https://{host_header}\r\n{auth_header}{binding_header}{content_headers}Connection: close\r\n\r\n{body_text}"
     );
+    send_raw_https(addr, client_config, &request).await
+}
 
+async fn send_raw_https(
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    request: &str,
+) -> Result<HttpResponse, Box<dyn Error>> {
     let tcp = TcpStream::connect(addr).await?;
     let connector = TlsConnector::from(client_config);
     let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
@@ -506,7 +515,7 @@ fn assert_single_client_rate_limit(manager: &mut PcAuthManager, start: u64) -> T
             manager.exchange_pairing_code(
                 "192.168.1.99",
                 wrong_code,
-                "Brute Force Tab",
+                "Brute Force Client",
                 TransportSecurityMode::Tls,
                 attempt_time,
             ),
@@ -518,7 +527,7 @@ fn assert_single_client_rate_limit(manager: &mut PcAuthManager, start: u64) -> T
         manager.exchange_pairing_code(
             "192.168.1.99",
             &active_code.code,
-            "Legit Tab During Lockout",
+            "Legit Client During Lockout",
             TransportSecurityMode::Tls,
             start + 50,
         ),
@@ -532,11 +541,11 @@ fn assert_single_client_rate_limit(manager: &mut PcAuthManager, start: u64) -> T
     let unlocked_session = manager.exchange_pairing_code(
         "192.168.1.99",
         &fresh_code.code,
-        "Unlocked Tab",
+        "Unlocked Client",
         TransportSecurityMode::Tls,
         unlocked_time,
     )?;
-    assert_eq!(unlocked_session.summary.client_label, "Unlocked Tab");
+    assert_eq!(unlocked_session.summary.client_label, "Unlocked Client");
     Ok(())
 }
 
@@ -709,7 +718,7 @@ fn qr_pairing_requires_phone_approval_and_prevents_replay_or_wrong_secret() -> T
     let mut manager = PcAuthManager::new();
     let now = 1_700_000_000;
 
-    let created = manager.create_qr_challenge("Chrome Desktop", TransportSecurityMode::Tls, now)?;
+    let created = manager.create_qr_challenge("Work PC", TransportSecurityMode::Tls, now)?;
     assert_eq!(
         created.expires_at_unix_secs,
         now + DEFAULT_QR_CHALLENGE_TTL_SECS
@@ -728,7 +737,7 @@ fn qr_pairing_requires_phone_approval_and_prevents_replay_or_wrong_secret() -> T
     );
     let details =
         manager.inspect_qr_challenge(&created.challenge_id, &payload.verification_nonce, now)?;
-    assert_eq!(details.client_label, "Chrome Desktop");
+    assert_eq!(details.client_label, "Work PC");
     assert_eq!(details.transport_mode, TransportSecurityMode::Tls);
     assert_eq!(details.status, QrChallengeStatus::Pending);
 
@@ -761,7 +770,7 @@ fn qr_pairing_requires_phone_approval_and_prevents_replay_or_wrong_secret() -> T
     let QrClaimOutcome::Approved(issued) = outcome else {
         return Err("expected approved session on valid claim".into());
     };
-    assert_eq!(issued.summary.client_label, "Chrome Desktop");
+    assert_eq!(issued.summary.client_label, "Work PC");
     assert_eq!(issued.summary.transport_mode, TransportSecurityMode::Tls);
     assert_eq!(issued.summary.created_at_unix_secs, now + 15);
     assert!(!issued.summary.ws_connected);
@@ -787,7 +796,7 @@ fn qr_pairing_supports_rejection_and_ttl_expiration() -> TestResult {
     let now = 2_000_000_000;
 
     let rejected_pending =
-        manager.create_qr_challenge("Firefox Tab", TransportSecurityMode::Tls, now)?;
+        manager.create_qr_challenge("Home PC", TransportSecurityMode::Tls, now)?;
     let rejected_payload = QrPairingPayload::parse(&rejected_pending.qr_payload)?;
     manager.reject_qr_challenge(&rejected_pending.challenge_id)?;
     assert_eq!(
@@ -820,7 +829,7 @@ fn qr_pairing_supports_rejection_and_ttl_expiration() -> TestResult {
     );
 
     let revoked_before_claim =
-        manager.create_qr_challenge("Edge Tab", TransportSecurityMode::Tls, now)?;
+        manager.create_qr_challenge("Laptop", TransportSecurityMode::Tls, now)?;
     let revoked_payload = QrPairingPayload::parse(&revoked_before_claim.qr_payload)?;
     manager.approve_qr_challenge(
         &revoked_before_claim.challenge_id,
@@ -837,7 +846,7 @@ fn qr_pairing_supports_rejection_and_ttl_expiration() -> TestResult {
         QrClaimOutcome::Rejected
     );
 
-    let expiring = manager.create_qr_challenge("Safari Tab", TransportSecurityMode::Tls, now)?;
+    let expiring = manager.create_qr_challenge("Office PC", TransportSecurityMode::Tls, now)?;
     let expiring_payload = QrPairingPayload::parse(&expiring.qr_payload)?;
     let expiry_time = now + DEFAULT_QR_CHALLENGE_TTL_SECS;
     assert_eq!(
@@ -864,7 +873,7 @@ fn qr_pairing_supports_rejection_and_ttl_expiration() -> TestResult {
     let flood_start = expiry_time + 10;
     for index in 0..DEFAULT_MAX_PENDING_QR_CHALLENGES {
         let _ = manager.create_qr_challenge(
-            format!("Tab {index}"),
+            format!("Client {index}"),
             TransportSecurityMode::Tls,
             flood_start,
         )?;
@@ -874,7 +883,7 @@ fn qr_pairing_supports_rejection_and_ttl_expiration() -> TestResult {
         DEFAULT_MAX_PENDING_QR_CHALLENGES
     );
     assert_eq!(
-        manager.create_qr_challenge("Overflow Tab", TransportSecurityMode::Tls, flood_start),
+        manager.create_qr_challenge("Overflow Client", TransportSecurityMode::Tls, flood_start),
         Err(AuthError::TooManyPendingChallenges {
             limit: DEFAULT_MAX_PENDING_QR_CHALLENGES
         })
@@ -882,7 +891,7 @@ fn qr_pairing_supports_rejection_and_ttl_expiration() -> TestResult {
 
     let after_eviction = flood_start + DEFAULT_QR_CHALLENGE_TTL_SECS;
     let recovered =
-        manager.create_qr_challenge("Fresh Tab", TransportSecurityMode::Tls, after_eviction)?;
+        manager.create_qr_challenge("Fresh Client", TransportSecurityMode::Tls, after_eviction)?;
     assert_eq!(manager.pending_qr_challenge_count(after_eviction), 1);
     assert_ne!(recovered.challenge_id, "");
     Ok(())
@@ -909,7 +918,7 @@ fn one_time_code_authenticates_once_rotates_and_enforces_rate_limit_lockout() ->
         manager.exchange_pairing_code(
             "192.168.1.20",
             &first_code.code,
-            "Tab A",
+            "Client A",
             TransportSecurityMode::Tls,
             base + 6,
         ),
@@ -919,18 +928,18 @@ fn one_time_code_authenticates_once_rotates_and_enforces_rate_limit_lockout() ->
     let session = manager.exchange_pairing_code(
         "192.168.1.20",
         &rotated_code.code,
-        "Tab A",
+        "Client A",
         TransportSecurityMode::Tls,
         base + 7,
     )?;
-    assert_eq!(session.summary.client_label, "Tab A");
+    assert_eq!(session.summary.client_label, "Client A");
     assert!(!manager.has_active_pairing_code(base + 7));
 
     assert_eq!(
         manager.exchange_pairing_code(
             "192.168.1.21",
             &rotated_code.code,
-            "Tab B",
+            "Client B",
             TransportSecurityMode::Tls,
             base + 8,
         ),
@@ -944,7 +953,7 @@ fn one_time_code_authenticates_once_rotates_and_enforces_rate_limit_lockout() ->
         manager.exchange_pairing_code(
             "192.168.1.22",
             &cleared_code.code,
-            "Tab C",
+            "Client C",
             TransportSecurityMode::Tls,
             base + 11,
         ),
@@ -956,7 +965,7 @@ fn one_time_code_authenticates_once_rotates_and_enforces_rate_limit_lockout() ->
         manager.exchange_pairing_code(
             "192.168.1.23",
             &expiring_code.code,
-            "Expired Tab",
+            "Expired Client",
             TransportSecurityMode::Tls,
             base + 500 + DEFAULT_PAIRING_CODE_TTL_SECS,
         ),
@@ -972,89 +981,89 @@ fn one_time_code_authenticates_once_rotates_and_enforces_rate_limit_lockout() ->
 
 fn assert_unbound_and_stale_session_expiry(
     manager: &mut PcAuthManager,
-    unbound_tab: &IssuedPcSession,
-    stale_tab: &IssuedPcSession,
+    unbound_client: &IssuedPcSession,
+    stale_client: &IssuedPcSession,
     stale_bound_id: &zeex_server::auth::WsConnectionId,
-    healthy_tab: &IssuedPcSession,
+    healthy_client: &IssuedPcSession,
     healthy_bound_id: &zeex_server::auth::WsConnectionId,
     start: u64,
 ) -> TestResult {
     let before_connect_timeout = start + DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS - 1;
     assert!(
         manager
-            .authenticate_bearer(&unbound_tab.bearer_token, before_connect_timeout)
+            .authenticate_bearer(&unbound_client.bearer_token, before_connect_timeout)
             .is_ok()
     );
     let at_connect_timeout = start + DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS;
     assert_eq!(
-        manager.authenticate_bearer(&unbound_tab.bearer_token, at_connect_timeout),
+        manager.authenticate_bearer(&unbound_client.bearer_token, at_connect_timeout),
         Err(AuthError::UnauthorizedSession)
     );
     assert_eq!(
-        manager.bind_ws_connection(&unbound_tab.bearer_token, at_connect_timeout),
+        manager.bind_ws_connection(&unbound_client.bearer_token, at_connect_timeout),
         Err(AuthError::UnauthorizedSession)
     );
     assert_eq!(
         manager.sweep_expired(at_connect_timeout),
-        vec![unbound_tab.summary.session_id.clone()]
+        vec![unbound_client.summary.session_id.clone()]
     );
 
     let stale_before_timeout = start + 1 + DEFAULT_HEARTBEAT_TIMEOUT_SECS - 1;
     let _ = manager.record_ws_heartbeat(
-        &healthy_tab.summary.session_id,
+        &healthy_client.summary.session_id,
         healthy_bound_id,
         stale_before_timeout,
     )?;
     assert!(
         manager
-            .authenticate_bearer(&stale_tab.bearer_token, stale_before_timeout)
+            .authenticate_bearer(&stale_client.bearer_token, stale_before_timeout)
             .is_ok()
     );
 
     let stale_timeout = start + 1 + DEFAULT_HEARTBEAT_TIMEOUT_SECS;
     let _ = manager.record_ws_heartbeat(
-        &healthy_tab.summary.session_id,
+        &healthy_client.summary.session_id,
         healthy_bound_id,
         stale_timeout,
     )?;
     assert_eq!(
-        manager.authenticate_bearer(&stale_tab.bearer_token, stale_timeout),
+        manager.authenticate_bearer(&stale_client.bearer_token, stale_timeout),
         Err(AuthError::UnauthorizedSession)
     );
     assert!(!manager.is_ws_connection_alive(
-        &stale_tab.summary.session_id,
+        &stale_client.summary.session_id,
         stale_bound_id,
         stale_timeout,
     ));
     let swept_stale = manager.sweep_expired(stale_timeout);
-    assert_eq!(swept_stale, vec![stale_tab.summary.session_id.clone()]);
+    assert_eq!(swept_stale, vec![stale_client.summary.session_id.clone()]);
 
     let remaining = manager.list_active_sessions(stale_timeout);
     assert_eq!(remaining.len(), 1);
     let only_session = remaining
         .first()
         .ok_or("expected healthy session to remain")?;
-    assert_eq!(only_session.session_id, healthy_tab.summary.session_id);
+    assert_eq!(only_session.session_id, healthy_client.summary.session_id);
     assert!(only_session.ws_connected);
     Ok(())
 }
 
 fn assert_bound_session_token_checks(
     manager: &PcAuthManager,
-    closing_tab: &IssuedPcSession,
+    closing_client: &IssuedPcSession,
     closing_bound: &zeex_server::auth::BoundWsSession,
     healthy_bound: &zeex_server::auth::BoundWsSession,
     start: u64,
 ) {
     assert!(!format!("{closing_bound:?}").contains(&closing_bound.ws_binding_token));
     assert_eq!(
-        manager.authenticate_bound_session(&closing_tab.bearer_token, "zx_wsb_wrong", start + 1),
+        manager.authenticate_bound_session(&closing_client.bearer_token, "zx_wsb_wrong", start + 1),
         Err(AuthError::InvalidWsBinding)
     );
     assert!(
         manager
             .authenticate_bound_session(
-                &closing_tab.bearer_token,
+                &closing_client.bearer_token,
                 &closing_bound.ws_binding_token,
                 start + 1,
             )
@@ -1062,7 +1071,7 @@ fn assert_bound_session_token_checks(
     );
     assert_eq!(
         manager.authenticate_bound_session(
-            &closing_tab.bearer_token,
+            &closing_client.bearer_token,
             &healthy_bound.ws_binding_token,
             start + 2,
         ),
@@ -1075,43 +1084,48 @@ fn session_lifecycle_enforces_exclusive_ws_binding_immediate_disconnect_and_ttl(
     let mut manager = PcAuthManager::new();
     let start = 4_000_000_000;
 
-    let unbound_tab = pair_via_qr(
+    let unbound_client = pair_via_qr(
         &mut manager,
-        "Never Bound Tab",
+        "Never Bound Client",
         TransportSecurityMode::Tls,
         start,
     )?;
-    let closing_tab = pair_via_qr(
+    let closing_client = pair_via_qr(
         &mut manager,
-        "Closing Tab",
+        "Closing Client",
         TransportSecurityMode::Tls,
         start,
     )?;
-    let stale_tab = pair_via_qr(&mut manager, "Stale Tab", TransportSecurityMode::Tls, start)?;
-    let healthy_tab = pair_via_qr(
+    let stale_client = pair_via_qr(
         &mut manager,
-        "Healthy Tab",
+        "Stale Client",
+        TransportSecurityMode::Tls,
+        start,
+    )?;
+    let healthy_client = pair_via_qr(
+        &mut manager,
+        "Healthy Client",
         TransportSecurityMode::Tls,
         start,
     )?;
 
     assert_eq!(
-        manager.authenticate_bound_session(&closing_tab.bearer_token, "zx_wsb_unused", start),
+        manager.authenticate_bound_session(&closing_client.bearer_token, "zx_wsb_unused", start),
         Err(AuthError::SessionWsNotBound)
     );
 
-    let closing_bound = manager.bind_ws_connection(&closing_tab.bearer_token, start + 1)?;
+    let closing_bound = manager.bind_ws_connection(&closing_client.bearer_token, start + 1)?;
     assert!(closing_bound.summary.ws_connected);
     assert_eq!(
-        manager.bind_ws_connection(&closing_tab.bearer_token, start + 2),
+        manager.bind_ws_connection(&closing_client.bearer_token, start + 2),
         Err(AuthError::SessionAlreadyBound)
     );
 
-    let stale_bound = manager.bind_ws_connection(&stale_tab.bearer_token, start + 1)?;
-    let healthy_bound = manager.bind_ws_connection(&healthy_tab.bearer_token, start + 1)?;
+    let stale_bound = manager.bind_ws_connection(&stale_client.bearer_token, start + 1)?;
+    let healthy_bound = manager.bind_ws_connection(&healthy_client.bearer_token, start + 1)?;
     assert_bound_session_token_checks(
         &manager,
-        &closing_tab,
+        &closing_client,
         &closing_bound,
         &healthy_bound,
         start,
@@ -1138,19 +1152,19 @@ fn session_lifecycle_enforces_exclusive_ws_binding_immediate_disconnect_and_ttl(
         &closing_bound.connection_id,
     )?);
     assert_eq!(
-        manager.authenticate_bearer(&closing_tab.bearer_token, start + 3),
+        manager.authenticate_bearer(&closing_client.bearer_token, start + 3),
         Err(AuthError::UnauthorizedSession)
     );
     assert_eq!(
         manager.authenticate_bound_session(
-            &closing_tab.bearer_token,
+            &closing_client.bearer_token,
             &closing_bound.ws_binding_token,
             start + 3,
         ),
         Err(AuthError::UnauthorizedSession)
     );
     assert_eq!(
-        manager.bind_ws_connection(&closing_tab.bearer_token, start + 3),
+        manager.bind_ws_connection(&closing_client.bearer_token, start + 3),
         Err(AuthError::UnauthorizedSession)
     );
     assert!(!manager.disconnect_ws(
@@ -1160,10 +1174,10 @@ fn session_lifecycle_enforces_exclusive_ws_binding_immediate_disconnect_and_ttl(
 
     assert_unbound_and_stale_session_expiry(
         &mut manager,
-        &unbound_tab,
-        &stale_tab,
+        &unbound_client,
+        &stale_client,
         &stale_bound.connection_id,
-        &healthy_tab,
+        &healthy_client,
         &healthy_bound.connection_id,
         start,
     )
@@ -1176,13 +1190,13 @@ fn phone_revocation_terminates_single_all_and_http_only_sessions() -> TestResult
 
     let tls_one = pair_via_qr(
         &mut manager,
-        "TLS Browser 1",
+        "TLS Client 1",
         TransportSecurityMode::Tls,
         now,
     )?;
     let tls_two = pair_via_qr(
         &mut manager,
-        "TLS Browser 2",
+        "TLS Client 2",
         TransportSecurityMode::Tls,
         now + 1,
     )?;
@@ -1440,7 +1454,12 @@ fn crypto_primitives_config_validation_and_serde_roundtrips_work() -> TestResult
     ));
 
     let mut manager = PcAuthManager::new();
-    let session = pair_via_qr(&mut manager, "Serde Tab", TransportSecurityMode::Tls, 100)?;
+    let session = pair_via_qr(
+        &mut manager,
+        "Serde Client",
+        TransportSecurityMode::Tls,
+        100,
+    )?;
     for outcome in [
         QrClaimOutcome::Pending,
         QrClaimOutcome::Rejected,
@@ -1535,6 +1554,99 @@ async fn pair_live_qr_over_https(
         QrClaimOutcome::Approved(issued) => Ok(issued),
         other => Err(format!("expected approved QR claim, got {other:?}").into()),
     }
+}
+
+#[tokio::test]
+async fn live_file_ranges_require_the_owning_session_and_a_fresh_file_token() -> TestResult {
+    use zeex_protocol::{DOWNLOAD_TOKEN_HEADER_NAME, FILE_DOWNLOAD_PATH, FOLDER_DOWNLOAD_PATH};
+    let temp = TempTestDir::create("download")?;
+    let storage = temp.path().join("storage");
+    fs::create_dir(&storage)?;
+    fs::write(storage.join("note.txt"), b"abcdef")?;
+    let server = PcAccessServer::with_state_and_storage_dir(temp.path().join("state"), storage)?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:download",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))],
+        )?)
+        .await?;
+    let addr = server.local_addr().await.ok_or("missing listener")?;
+    let tls = build_tls_client(server.ca_cert_der().await)?;
+    let phone = SessionId::new("android-phone")?;
+    let pair = async |label: &str| {
+        let issued =
+            pair_live_qr_over_https(&server, addr, tls.clone(), &phone, label, None).await?;
+        let (ws, bound) = connect_and_bind_ws(addr, tls.clone(), &issued.bearer_token).await?;
+        Ok::<_, Box<dyn Error>>((ws, issued.bearer_token, bound.ws_binding_token))
+    };
+    let (_ws, bearer, binding) = pair("owner").await?;
+    let (_other_ws, other_bearer, other_binding) = pair("other").await?;
+    let issue = async |directory| {
+        server
+            .with_auth_mut(|auth| {
+                auth.issue_download_token(
+                    &bearer,
+                    &binding,
+                    if directory { "" } else { "note.txt" },
+                    directory,
+                    PcAccessServer::now_unix_secs(),
+                )
+            })
+            .await
+    };
+    let request = async |path: &str, token: &str, range: &str, owner: bool| {
+        let (auth, ws) = if owner {
+            (&bearer, &binding)
+        } else {
+            (&other_bearer, &other_binding)
+        };
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {auth}\r\n{WS_BINDING_HEADER_NAME}: {ws}\r\n{DOWNLOAD_TOKEN_HEADER_NAME}: {token}\r\nRange: bytes={range}\r\nConnection: close\r\n\r\n"
+        );
+        send_raw_https(addr, tls.clone(), &request).await
+    };
+    let get = async |token: &str, range: &str, owner: bool| {
+        request(FILE_DOWNLOAD_PATH, token, range, owner).await
+    };
+    let zip =
+        async |token: &str, owner: bool| request(FOLDER_DOWNLOAD_PATH, token, "1-", owner).await;
+    let folder = issue(true).await?;
+    assert_eq!(zip(&folder.token, false).await?.status, 403);
+    assert_eq!(zip(&folder.token, true).await?.status, 416);
+    assert_eq!(zip(&folder.token, true).await?.status, 401);
+    let file = issue(false).await?;
+    assert_eq!(zip(&file.token, true).await?.status, 403);
+    assert_eq!(get(&file.token, "1-3", false).await?.status, 403);
+    let response = get(&file.token, "1-3", true).await?;
+    assert_eq!(response.status, 206);
+    assert!(
+        response
+            .headers
+            .to_ascii_lowercase()
+            .contains("content-range: bytes 1-3/6")
+    );
+    assert_eq!(response.body, "bcd");
+    assert_eq!(get(&file.token, "4-", true).await?.status, 401);
+    assert_eq!(
+        get(&issue(true).await?.token, "0-", true).await?.status,
+        403
+    );
+    let retry = issue(false).await?;
+    let invalid = get(&retry.token, "6-", true).await?;
+    assert_eq!(invalid.status, 416);
+    assert!(
+        invalid
+            .headers
+            .to_ascii_lowercase()
+            .contains("content-range: bytes */6")
+    );
+    assert_eq!(get(&retry.token, "0-", true).await?.status, 401);
+    assert_eq!(
+        get(&issue(false).await?.token, "-2", true).await?.body,
+        "ef"
+    );
+    server.disable().await;
+    Ok(())
 }
 
 async fn assert_live_pc_commands_and_guards(
@@ -1724,20 +1836,20 @@ async fn connect_and_bind_ws(
     let WsConnectOutcome::Connected(mut ws) =
         connect_wss(addr, client_config, "/api/ws", Some(bearer_token)).await?
     else {
-        return Err("expected WebSocket tab connection to succeed".into());
+        return Err("expected WebSocket connection to succeed".into());
     };
     let bound = ws.read_session_bound(Duration::from_secs(2)).await?;
     Ok((ws, bound))
 }
 
-async fn assert_second_tab_ws_conflict(
+async fn assert_second_client_ws_conflict(
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
     bearer_token: &str,
 ) -> TestResult {
     let outcome = connect_wss(addr, client_config, "/api/ws", Some(bearer_token)).await?;
     let WsConnectOutcome::Rejected { status, body } = outcome else {
-        return Err("expected second WebSocket tab with same token to be rejected".into());
+        return Err("expected second WebSocket connection with same token to be rejected".into());
     };
     assert_eq!(status, 409);
     let err: ApiEnvelope<ApiErrorResponse> = serde_json::from_str(&body)?;
@@ -1746,8 +1858,148 @@ async fn assert_second_tab_ws_conflict(
 }
 
 #[tokio::test]
-async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_session() -> TestResult
-{
+async fn reopening_pc_state_cannot_restore_access_or_impersonate_the_phone() -> TestResult {
+    let state = TempTestDir::create("restart-state")?;
+    let storage = TempTestDir::create("restart-storage")?;
+    let now = PcAccessServer::now_unix_secs();
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    let issued = server
+        .with_auth_mut(|auth| pair_via_qr(auth, "Office", TransportSecurityMode::Tls, now))
+        .await?;
+    let bound = server
+        .with_auth_mut(|auth| auth.bind_ws_connection(&issued.bearer_token, now))
+        .await?;
+    server
+        .with_runtime(CoreRuntime::save_persisted_state)
+        .await?;
+    drop(server);
+
+    let saved = fs::read_to_string(
+        storage
+            .path()
+            .join(INTERNAL_TEMP_DIR_NAME)
+            .join(LOCAL_RUNTIME_STATE_FILE_NAME),
+    )?;
+    assert!(!saved.contains(&issued.bearer_token));
+    assert!(!saved.contains(&bound.ws_binding_token));
+    let runtime = CoreRuntime::open_persisted(storage.path())?;
+    let id = issued.summary.session_id;
+    assert_eq!(runtime.sessions().client_kind(&id)?, ClientKind::PcNative);
+    let restarted =
+        PcAccessServer::new(PcAccessCoordinator::with_state_dir(state.path())?, runtime);
+    restarted
+        .with_auth(|auth| {
+            assert_eq!(auth.session_ids(), Vec::<SessionId>::new());
+            assert_eq!(
+                auth.authenticate_bound_session(&issued.bearer_token, &bound.ws_binding_token, now),
+                Err(AuthError::UnauthorizedSession)
+            );
+        })
+        .await;
+    for command in [
+        CoreCommand::IssuePcPairingCode {
+            session_id: id.clone(),
+        },
+        CoreCommand::ResetPcAccessTransport {
+            session_id: id.clone(),
+        },
+    ] {
+        assert!(matches!(
+            restarted.execute_phone_command(command).await,
+            Err(ZeexError::PermissionDenied { .. })
+        ));
+    }
+    let cli = SessionId::new("cli")?;
+    restarted
+        .with_runtime_mut(|rt| {
+            rt.sessions_mut()
+                .create_session(cli.clone(), ClientKind::Cli)
+        })
+        .await?;
+    assert!(matches!(
+        restarted
+            .execute_phone_command(CoreCommand::ListPcSessions {
+                session_id: cli.clone()
+            })
+            .await,
+        Err(ZeexError::PermissionDenied { .. })
+    ));
+    let phone = SessionId::new("phone")?;
+    restarted
+        .execute_phone_command(CoreCommand::OpenTab {
+            session_id: phone.clone(),
+            path: String::new(),
+        })
+        .await?;
+    restarted.revoke_all_sessions().await;
+    restarted
+        .with_runtime(|rt| {
+            assert_eq!(
+                rt.sessions().list_session_ids(),
+                vec![cli.clone(), phone.clone()]
+            );
+            assert_eq!(rt.sessions().client_kind(&cli), Ok(ClientKind::Cli));
+            assert_eq!(rt.sessions().client_kind(&phone), Ok(ClientKind::Android));
+        })
+        .await;
+    Ok(())
+}
+
+async fn assert_last_tab_replaced(
+    server: &PcAccessServer,
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    issued: &IssuedPcSession,
+    bound: &WsBoundHandshake,
+) -> TestResult {
+    let initial_snapshot = server
+        .with_runtime(|runtime| {
+            runtime
+                .sessions()
+                .session_snapshot(&issued.summary.session_id)
+        })
+        .await?;
+    assert_eq!(initial_snapshot.client_kind, ClientKind::PcNative);
+    assert_eq!(initial_snapshot.tabs.len(), 1);
+    let (status, _, response): (_, _, Option<ApiEnvelope<CoreEvent>>) = post_json(
+        addr,
+        client_config,
+        "/api/commands",
+        Some(&issued.bearer_token),
+        Some(&bound.ws_binding_token),
+        &CoreCommand::CloseTab {
+            session_id: bound.session_id.clone(),
+            tab_id: initial_snapshot.active_tab_id.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(status, 200);
+    let closed = response.ok_or("missing CloseTab event")?;
+    assert_eq!(closed.contract_version, ContractVersion::current());
+    assert_eq!(
+        closed.data,
+        CoreEvent::TabClosed {
+            session_id: bound.session_id.clone(),
+            tab_id: initial_snapshot.active_tab_id.clone(),
+        }
+    );
+    let replacement = server
+        .with_runtime(|runtime| runtime.sessions().session_snapshot(&bound.session_id))
+        .await?;
+    assert_eq!(replacement.tabs.len(), 1);
+    assert_ne!(replacement.active_tab_id, initial_snapshot.active_tab_id);
+    assert_eq!(
+        replacement
+            .active_tab()
+            .ok_or("missing replacement tab")?
+            .current_path,
+        ""
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_https_closing_last_folder_tab_keeps_access_until_ws_disconnects() -> TestResult {
     let state_dir = TempTestDir::create("live-qr-state")?;
     let storage_dir = TempTestDir::create("live-qr-storage")?;
     fs::create_dir_all(storage_dir.path().join("notes"))?;
@@ -1771,30 +2023,20 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
         addr,
         Arc::clone(&client_config),
         &phone_session,
-        "Chrome Desktop",
-        Some("Approved Desktop Tab"),
+        "Work PC",
+        Some("Approved Desktop Client"),
     )
     .await?;
-    assert_eq!(issued.summary.client_label, "Approved Desktop Tab");
+    assert_eq!(issued.summary.client_label, "Approved Desktop Client");
     assert!(!issued.summary.ws_connected);
 
-    let initial_snapshot = server
-        .with_runtime(|runtime| {
-            runtime
-                .sessions()
-                .session_snapshot(&issued.summary.session_id)
-        })
-        .await?;
-    assert_eq!(initial_snapshot.client_kind, ClientKind::PcWeb);
-
-    let (mut ws_tab1, bound_tab1) =
+    let (mut ws, bound) =
         connect_and_bind_ws(addr, Arc::clone(&client_config), &issued.bearer_token).await?;
-    assert_eq!(bound_tab1.session_id, issued.summary.session_id);
-    assert_ne!(bound_tab1.connection_id.as_str(), "");
-    assert_eq!(
-        bound_tab1.heartbeat_timeout_secs,
-        DEFAULT_HEARTBEAT_TIMEOUT_SECS
-    );
+    assert_eq!(bound.session_id, issued.summary.session_id);
+    assert_ne!(bound.connection_id.as_str(), "");
+    assert_eq!(bound.heartbeat_timeout_secs, DEFAULT_HEARTBEAT_TIMEOUT_SECS);
+
+    assert_last_tab_replaced(&server, addr, Arc::clone(&client_config), &issued, &bound).await?;
 
     let status_resp = send_https_request(
         addr,
@@ -1802,7 +2044,7 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
         "GET",
         "/api/session/status",
         Some(&issued.bearer_token),
-        Some(&bound_tab1.ws_binding_token),
+        Some(&bound.ws_binding_token),
         None,
     )
     .await?;
@@ -1810,30 +2052,31 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
     let status_env: ApiEnvelope<PcSessionSummary> = serde_json::from_str(&status_resp.body)?;
     assert!(status_env.data.ws_connected);
 
-    ws_tab1.send_text("{\"type\":\"ping\"}").await?;
-    let pong = ws_tab1.read_frame(Duration::from_secs(2)).await?;
+    ws.send_text("{\"type\":\"ping\"}").await?;
+    let pong = ws.read_frame(Duration::from_secs(2)).await?;
     assert!(matches!(pong, Some(WsFrame::Text(text)) if text.contains("\"type\":\"pong\"")));
 
     let download_token = assert_live_pc_commands_and_guards(
         addr,
         Arc::clone(&client_config),
         &issued,
-        &bound_tab1.ws_binding_token,
+        &bound.ws_binding_token,
         &phone_session,
     )
     .await?;
 
-    assert_second_tab_ws_conflict(addr, Arc::clone(&client_config), &issued.bearer_token).await?;
+    assert_second_client_ws_conflict(addr, Arc::clone(&client_config), &issued.bearer_token)
+        .await?;
 
-    ws_tab1.send_text("{\"type\":\"heartbeat\"}").await?;
-    let still_alive_pong = ws_tab1.read_frame(Duration::from_secs(2)).await?;
+    ws.send_text("{\"type\":\"heartbeat\"}").await?;
+    let still_alive_pong = ws.read_frame(Duration::from_secs(2)).await?;
     assert!(matches!(
         still_alive_pong,
         Some(WsFrame::Text(text)) if text.contains("\"type\":\"pong\"")
     ));
 
-    ws_tab1.send_close().await?;
-    drop(ws_tab1);
+    ws.send_close().await?;
+    drop(ws);
 
     wait_until_session_removed(&server, &issued.summary.session_id).await?;
     assert_closed_session_rejected(
@@ -1841,7 +2084,7 @@ async fn live_https_qr_pairing_exclusive_ws_binding_and_close_destroys_core_sess
         addr,
         client_config,
         &issued,
-        &bound_tab1.ws_binding_token,
+        &bound.ws_binding_token,
         &download_token,
     )
     .await?;
@@ -1963,7 +2206,7 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
 
     let exchange_body = serde_json::to_string(&ExchangePairingCodeRequest {
         code: pairing_code.code.clone(),
-        client_label: Some(String::from("One-Time Key Tab")),
+        client_label: None,
     })?;
     let exchange_resp = send_https_request(
         addr,
@@ -1980,7 +2223,7 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
     assert!(!exchange_resp.body.contains("zx_wsb_"));
     let exchange_env: ApiEnvelope<IssuedPcSession> = serde_json::from_str(&exchange_resp.body)?;
     let issued = exchange_env.data;
-    assert_eq!(issued.summary.client_label, "One-Time Key Tab");
+    assert_eq!(issued.summary.client_label, "ZeEx PC");
 
     let (replay_status, _, _): (_, _, Option<ApiEnvelope<IssuedPcSession>>) = post_json(
         addr,
@@ -1990,7 +2233,7 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
         None,
         &ExchangePairingCodeRequest {
             code: pairing_code.code,
-            client_label: Some(String::from("Replay Tab")),
+            client_label: Some(String::from("Replay Client")),
         },
     )
     .await?;
@@ -2020,7 +2263,7 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
     Ok(())
 }
 
-struct ConnectedPcTab {
+struct ConnectedPcClient {
     session: IssuedPcSession,
     ws_binding_token: String,
     ws: LiveWsClient,
@@ -2031,13 +2274,13 @@ async fn setup_two_connected_pc_sessions(
     addr: SocketAddr,
     tls_client: Arc<ClientConfig>,
     phone_session: &SessionId,
-) -> Result<(ConnectedPcTab, ConnectedPcTab), Box<dyn Error>> {
+) -> Result<(ConnectedPcClient, ConnectedPcClient), Box<dyn Error>> {
     let pc_a = pair_live_qr_over_https(
         server,
         addr,
         Arc::clone(&tls_client),
         phone_session,
-        "PC Tab A",
+        "PC Client A",
         None,
     )
     .await?;
@@ -2047,7 +2290,7 @@ async fn setup_two_connected_pc_sessions(
         })
         .await?
     else {
-        return Err("expected PcPairingCodeIssued for PC Tab B".into());
+        return Err("expected PcPairingCodeIssued for PC Client B".into());
     };
     let (_, _, pc_b_env): (_, _, Option<ApiEnvelope<IssuedPcSession>>) = post_json(
         addr,
@@ -2057,11 +2300,11 @@ async fn setup_two_connected_pc_sessions(
         None,
         &ExchangePairingCodeRequest {
             code: pairing_code.code,
-            client_label: Some(String::from("PC Tab B")),
+            client_label: Some(String::from("PC Client B")),
         },
     )
     .await?;
-    let pc_b = pc_b_env.ok_or("missing PC Tab B session")?.data;
+    let pc_b = pc_b_env.ok_or("missing PC Client B session")?.data;
 
     let WsConnectOutcome::Connected(mut ws_a) = connect_wss(
         addr,
@@ -2071,22 +2314,22 @@ async fn setup_two_connected_pc_sessions(
     )
     .await?
     else {
-        return Err("expected PC Tab A WS connect".into());
+        return Err("expected PC Client A WS connect".into());
     };
     let bound_a = ws_a.read_session_bound(Duration::from_secs(2)).await?;
     let WsConnectOutcome::Connected(mut ws_b) =
         connect_wss(addr, tls_client, "/api/ws", Some(&pc_b.bearer_token)).await?
     else {
-        return Err("expected PC Tab B WS connect".into());
+        return Err("expected PC Client B WS connect".into());
     };
     let bound_b = ws_b.read_session_bound(Duration::from_secs(2)).await?;
     Ok((
-        ConnectedPcTab {
+        ConnectedPcClient {
             session: pc_a,
             ws_binding_token: bound_a.ws_binding_token,
             ws: *ws_a,
         },
-        ConnectedPcTab {
+        ConnectedPcClient {
             session: pc_b,
             ws_binding_token: bound_b.ws_binding_token,
             ws: *ws_b,
@@ -2099,14 +2342,14 @@ async fn assert_single_and_bulk_revocation(
     addr: SocketAddr,
     tls_client: Arc<ClientConfig>,
     phone_session: &SessionId,
-    tab_a: &mut ConnectedPcTab,
+    client_a: &mut ConnectedPcClient,
     dl_a: &IssuedDownloadToken,
-    tab_b: &mut ConnectedPcTab,
+    client_b: &mut ConnectedPcClient,
 ) -> TestResult {
     let CoreEvent::PcSessionRevoked { revoked, .. } = server
         .execute_phone_command(CoreCommand::RevokePcSession {
             session_id: phone_session.clone(),
-            target_session_id: tab_a.session.summary.session_id.clone(),
+            target_session_id: client_a.session.summary.session_id.clone(),
         })
         .await?
     else {
@@ -2114,7 +2357,7 @@ async fn assert_single_and_bulk_revocation(
     };
     assert!(revoked);
 
-    let close_a = wait_for_ws_close_frame(&mut tab_a.ws, Duration::from_secs(2)).await?;
+    let close_a = wait_for_ws_close_frame(&mut client_a.ws, Duration::from_secs(2)).await?;
     assert_eq!(close_a, Some((4000, String::from("session revoked"))));
 
     let status_a = send_https_request(
@@ -2122,8 +2365,8 @@ async fn assert_single_and_bulk_revocation(
         Arc::clone(&tls_client),
         "GET",
         "/api/session/status",
-        Some(&tab_a.session.bearer_token),
-        Some(&tab_a.ws_binding_token),
+        Some(&client_a.session.bearer_token),
+        Some(&client_a.ws_binding_token),
         None,
     )
     .await?;
@@ -2138,7 +2381,7 @@ async fn assert_single_and_bulk_revocation(
         server
             .with_runtime(|runtime| runtime
                 .sessions()
-                .session_snapshot(&tab_a.session.summary.session_id))
+                .session_snapshot(&client_a.session.summary.session_id))
             .await
             .is_err()
     );
@@ -2156,8 +2399,8 @@ async fn assert_single_and_bulk_revocation(
         Err(AuthError::InvalidDownloadToken)
     );
 
-    tab_b.ws.send_text("{\"type\":\"ping\"}").await?;
-    let pong_b = tab_b.ws.read_frame(Duration::from_secs(2)).await?;
+    client_b.ws.send_text("{\"type\":\"ping\"}").await?;
+    let pong_b = client_b.ws.read_frame(Duration::from_secs(2)).await?;
     assert!(matches!(pong_b, Some(WsFrame::Text(text)) if text.contains("\"type\":\"pong\"")));
 
     let CoreEvent::AllPcSessionsRevoked {
@@ -2173,10 +2416,10 @@ async fn assert_single_and_bulk_revocation(
     };
     assert_eq!(
         revoked_session_ids,
-        vec![tab_b.session.summary.session_id.clone()]
+        vec![client_b.session.summary.session_id.clone()]
     );
 
-    let close_b = wait_for_ws_close_frame(&mut tab_b.ws, Duration::from_secs(2)).await?;
+    let close_b = wait_for_ws_close_frame(&mut client_b.ws, Duration::from_secs(2)).await?;
     assert_eq!(close_b, Some((4000, String::from("session revoked"))));
 
     let status_b = send_https_request(
@@ -2184,8 +2427,8 @@ async fn assert_single_and_bulk_revocation(
         tls_client,
         "GET",
         "/api/session/status",
-        Some(&tab_b.session.bearer_token),
-        Some(&tab_b.ws_binding_token),
+        Some(&client_b.session.bearer_token),
+        Some(&client_b.ws_binding_token),
         None,
     )
     .await?;
@@ -2194,7 +2437,7 @@ async fn assert_single_and_bulk_revocation(
         server
             .with_runtime(|runtime| runtime
                 .sessions()
-                .session_snapshot(&tab_b.session.summary.session_id))
+                .session_snapshot(&client_b.session.summary.session_id))
             .await
             .is_err()
     );
@@ -2224,7 +2467,7 @@ async fn live_https_phone_revocation_immediately_closes_ws_rejects_http_and_wipe
     let tls_client = build_tls_client(server.ca_cert_der().await)?;
     let phone_session = SessionId::new("android-phone")?;
 
-    let (mut tab_a, mut tab_b) =
+    let (mut client_a, mut client_b) =
         setup_two_connected_pc_sessions(&server, addr, Arc::clone(&tls_client), &phone_session)
             .await?;
 
@@ -2232,10 +2475,10 @@ async fn live_https_phone_revocation_immediately_closes_ws_rejects_http_and_wipe
         addr,
         Arc::clone(&tls_client),
         "/api/commands",
-        Some(&tab_a.session.bearer_token),
-        Some(&tab_a.ws_binding_token),
+        Some(&client_a.session.bearer_token),
+        Some(&client_a.ws_binding_token),
         &CoreCommand::CopyEntries {
-            session_id: tab_a.session.summary.session_id.clone(),
+            session_id: client_a.session.summary.session_id.clone(),
             sources: vec![String::from("src/doc.txt")],
             destination_dir: String::from("dst"),
             conflict_resolution: None,
@@ -2258,15 +2501,17 @@ async fn live_https_phone_revocation_immediately_closes_ws_rejects_http_and_wipe
         addr,
         Arc::clone(&tls_client),
         "/api/auth/download-token",
-        Some(&tab_a.session.bearer_token),
-        Some(&tab_a.ws_binding_token),
+        Some(&client_a.session.bearer_token),
+        Some(&client_a.ws_binding_token),
         &IssueDownloadTokenRequest {
             relative_path: String::from("src/doc.txt"),
             is_directory: false,
         },
     )
     .await?;
-    let dl_a = dl_a_env.ok_or("missing download token for PC Tab A")?.data;
+    let dl_a = dl_a_env
+        .ok_or("missing download token for PC Client A")?
+        .data;
 
     let CoreEvent::PcSessionsListed { sessions, .. } = server
         .execute_phone_command(CoreCommand::ListPcSessions {
@@ -2281,7 +2526,7 @@ async fn live_https_phone_revocation_immediately_closes_ws_rejects_http_and_wipe
 
     let pc_self_revoke = server
         .execute_phone_command(CoreCommand::RevokeAllPcSessions {
-            session_id: tab_a.session.summary.session_id.clone(),
+            session_id: client_a.session.summary.session_id.clone(),
         })
         .await;
     assert!(matches!(
@@ -2294,9 +2539,9 @@ async fn live_https_phone_revocation_immediately_closes_ws_rejects_http_and_wipe
         addr,
         tls_client,
         &phone_session,
-        &mut tab_a,
+        &mut client_a,
         &dl_a,
-        &mut tab_b,
+        &mut client_b,
     )
     .await?;
 
@@ -2336,7 +2581,7 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
         addr,
         Arc::clone(&tls_client),
         &phone_session,
-        "Unbound Tab",
+        "Unbound Client",
         None,
     )
     .await?;
@@ -2359,7 +2604,7 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
         addr,
         Arc::clone(&tls_client),
         &phone_session,
-        "Silent Tab",
+        "Silent Client",
         None,
     )
     .await?;
@@ -2371,7 +2616,7 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
     )
     .await?
     else {
-        return Err("expected silent tab WS connect".into());
+        return Err("expected silent client WS connect".into());
     };
     let silent_bound = ws_silent.read_session_bound(Duration::from_secs(2)).await?;
     assert_eq!(silent_bound.heartbeat_timeout_secs, 2);
@@ -2397,7 +2642,7 @@ async fn live_https_ws_heartbeat_timeout_and_unbound_initial_timeout_terminate_s
 }
 
 #[tokio::test]
-async fn live_https_concurrent_ws_upgrades_bind_exclusively_to_single_tab() -> TestResult {
+async fn live_https_concurrent_ws_upgrades_bind_exclusively_to_single_client() -> TestResult {
     let state_dir = TempTestDir::create("live-race-state")?;
     let storage_dir = TempTestDir::create("live-race-storage")?;
     let server = PcAccessServer::with_state_and_storage_dir(state_dir.path(), storage_dir.path())?;
@@ -2418,7 +2663,7 @@ async fn live_https_concurrent_ws_upgrades_bind_exclusively_to_single_tab() -> T
         addr,
         Arc::clone(&tls_client),
         &phone_session,
-        "Concurrent Tab",
+        "Concurrent Client",
         None,
     )
     .await?;
@@ -2690,7 +2935,7 @@ async fn execute_client_a_bound_actions(
 }
 
 #[tokio::test]
-async fn live_https_second_tab_cannot_reuse_session_over_http_without_active_ws_binding()
+async fn live_https_second_client_cannot_reuse_session_over_http_without_active_ws_binding()
 -> TestResult {
     let state_dir = TempTestDir::create("live-ws-binding-state")?;
     let storage_dir = TempTestDir::create("live-ws-binding-storage")?;
@@ -2715,7 +2960,7 @@ async fn live_https_second_tab_cannot_reuse_session_over_http_without_active_ws_
         addr,
         Arc::clone(&tls_client),
         &phone_session,
-        "Client A Tab",
+        "Client A",
         None,
     )
     .await?;
@@ -2737,14 +2982,14 @@ async fn live_https_second_tab_cannot_reuse_session_over_http_without_active_ws_
         addr,
         Arc::clone(&tls_client),
         &phone_session,
-        "Client C Tab",
+        "Client C",
         None,
     )
     .await?;
     let (mut ws_c, bound_c) =
         connect_and_bind_ws(addr, Arc::clone(&tls_client), &client_c.bearer_token).await?;
 
-    assert_second_tab_ws_conflict(addr, Arc::clone(&tls_client), &client_a.bearer_token).await?;
+    assert_second_client_ws_conflict(addr, Arc::clone(&tls_client), &client_a.bearer_token).await?;
     assert_client_b_http_hijack_rejected(
         &server,
         addr,
@@ -2772,5 +3017,97 @@ async fn live_https_second_tab_cannot_reuse_session_over_http_without_active_ws_
     ws_c.send_close().await?;
     drop(ws_c);
     let _ = server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_folder_upload_enforces_auth_media_type_framing_and_confined_paths() -> TestResult {
+    use zeex_protocol::{FILE_UPLOAD_MEDIA_TYPE, FOLDER_UPLOAD_MEDIA_TYPE, FOLDER_UPLOAD_PATH};
+    let temp = TempTestDir::create("folder-upload-auth")?;
+    let storage = temp.path().join("storage");
+    fs::create_dir(&storage)?;
+    let server = PcAccessServer::with_state_and_storage_dir(temp.path().join("state"), &storage)?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:upload-auth",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51))],
+        )?)
+        .await?;
+    let addr = server.local_addr().await.ok_or("missing listener")?;
+    let tls = build_tls_client(server.ca_cert_der().await)?;
+    let phone = SessionId::new("android-phone")?;
+    let issued =
+        pair_live_qr_over_https(&server, addr, tls.clone(), &phone, "uploader", None).await?;
+    let (_ws, bound) = connect_and_bind_ws(addr, tls.clone(), &issued.bearer_token).await?;
+    let auth = format!(
+        "Authorization: Bearer {}\r\n{WS_BINDING_HEADER_NAME}: {}\r\n",
+        issued.bearer_token, bound.ws_binding_token
+    );
+    let send = async |headers: &str, body: &str| {
+        let raw = format!(
+            "POST {FOLDER_UPLOAD_PATH} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n{body}"
+        );
+        send_raw_https(addr, tls.clone(), &raw).await
+    };
+    assert_eq!(
+        send(
+            &format!("Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\nContent-Length: 0\r\n"),
+            ""
+        )
+        .await?
+        .status,
+        401
+    );
+    assert_eq!(
+        send(
+            &format!("{auth}Content-Type: {FILE_UPLOAD_MEDIA_TYPE}\r\nContent-Length: 0\r\n"),
+            ""
+        )
+        .await?
+        .status,
+        415
+    );
+    assert_eq!(
+        send(
+            &format!("{auth}Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\n"),
+            ""
+        )
+        .await?
+        .status,
+        400
+    );
+    let traversal_entry = "{\"type\":\"file\",\"path\":\"../escape\",\"sizeBytes\":0}\n";
+    let traversal_body = format!(
+        "{{\"destination\":\"bad\",\"sizeBytes\":{}}}\n{traversal_entry}",
+        traversal_entry.len()
+    );
+    assert_eq!(
+        send(
+            &format!(
+                "{auth}Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\nContent-Length: {}\r\n",
+                traversal_body.len()
+            ),
+            &traversal_body
+        )
+        .await?
+        .status,
+        400
+    );
+    let empty_body = "{\"destination\":\"empty\",\"sizeBytes\":0}\n";
+    assert_eq!(
+        send(
+            &format!(
+                "{auth}Content-Type: {FOLDER_UPLOAD_MEDIA_TYPE}\r\nContent-Length: {}\r\n",
+                empty_body.len()
+            ),
+            empty_body
+        )
+        .await?
+        .status,
+        200
+    );
+    assert!(storage.join("empty").is_dir());
+    assert!(!storage.join("bad").exists());
+    server.disable().await;
     Ok(())
 }

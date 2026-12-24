@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FsChangeKind",
+  "type": "string",
+  "enum": [
+    "created",
+    "modified",
+    "renamed",
+    "copied",
+    "moved",
+    "moved_to_trash",
+    "restored_from_trash"
+  ]
+}

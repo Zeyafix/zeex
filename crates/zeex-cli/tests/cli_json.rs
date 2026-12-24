@@ -70,6 +70,9 @@ impl Drop for TempTestDir {
 }
 
 fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
+    if cfg!(target_os = "android") {
+        return Ok(std::env::current_dir()?);
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir
         .parent()
@@ -79,7 +82,11 @@ fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn cli_binary() -> &'static str {
-    env!("CARGO_BIN_EXE_zeex-cli")
+    if cfg!(target_os = "android") {
+        "./zeex-cli"
+    } else {
+        env!("CARGO_BIN_EXE_zeex-cli")
+    }
 }
 
 #[test]
@@ -109,6 +116,32 @@ fn schema_json_returns_manifest_and_named_schema() -> TestResult {
         .ok_or("expected schemas object in CLI output")?;
     assert!(schemas.contains_key("core-command.schema.json"));
     assert!(schemas.contains_key("manifest.json"));
+    let manifest = schemas
+        .get("protocol-manifest.json")
+        .ok_or("missing protocol manifest")?;
+    assert_eq!(
+        manifest
+            .pointer("/webSocketEvents/version")
+            .and_then(Value::as_str),
+        Some("1")
+    );
+    for name in manifest
+        .get("schemas")
+        .and_then(Value::as_array)
+        .ok_or("missing protocol schema list")?
+    {
+        assert!(schemas.contains_key(name.as_str().ok_or("invalid schema name")?));
+    }
+    assert!(schemas.contains_key("session-update.schema.json"));
+    assert!(schemas.contains_key("file-upload.schema.json"));
+    assert!(schemas.contains_key("folder-upload-entry.schema.json"));
+    assert!(schemas.contains_key("file-upload-response.schema.json"));
+    assert_eq!(
+        manifest
+            .pointer("/folderUpload/path")
+            .and_then(Value::as_str),
+        Some("/api/upload/folder")
+    );
 
     let single_output = Command::new(cli_binary())
         .args(["--json", "schema", "--name", "contract-version.schema.json"])
@@ -121,6 +154,53 @@ fn schema_json_returns_manifest_and_named_schema() -> TestResult {
             .and_then(|value| value.get("title"))
             .and_then(Value::as_str),
         Some("ContractVersion")
+    );
+    Ok(())
+}
+
+#[test]
+fn session_dispatch_keeps_selection_and_tabs_across_cli_processes() -> TestResult {
+    let temp = TempTestDir::create("session-dispatch")?;
+    let root = temp.path().to_string_lossy();
+    fs::create_dir(temp.path().join("notes"))?;
+    fs::write(temp.path().join("notes/draft.txt"), b"draft")?;
+    let dispatch = |command: &str| {
+        run_cli_json_ok(&[
+            "--json",
+            "dispatch",
+            "--root",
+            &root,
+            "--command-json",
+            command,
+        ])
+    };
+    let opened = dispatch(r#"{"type":"open_tab","sessionId":"agent","path":"notes"}"#)?;
+    let tab = data_str(&opened, "tabId").ok_or("missing tab")?;
+    dispatch(
+        r#"{"type":"session","sessionId":"agent","action":{"type":"select_only","path":"notes/draft.txt"}}"#,
+    )?;
+    let resumed =
+        dispatch(r#"{"type":"session","sessionId":"agent","action":{"type":"get_snapshot"}}"#)?;
+    assert_eq!(
+        resumed
+            .pointer("/data/snapshot/activeTabId")
+            .and_then(Value::as_str),
+        Some(tab)
+    );
+    assert_eq!(
+        resumed
+            .pointer("/data/snapshot/clientKind")
+            .and_then(Value::as_str),
+        Some("cli")
+    );
+    assert_eq!(
+        resumed.pointer("/data/snapshot/tabs/1/selection/selectedPaths"),
+        Some(&serde_json::json!(["notes/draft.txt"]))
+    );
+    let back = dispatch(r#"{"type":"session","sessionId":"agent","action":{"type":"back"}}"#)?;
+    assert_eq!(
+        back.pointer("/data/outcome/status").and_then(Value::as_str),
+        Some("selection_cleared")
     );
     Ok(())
 }
@@ -1255,6 +1335,58 @@ fn remote_cli_args(
     args
 }
 
+fn verify_credentials_on_stdin(params: &RemoteSessionParams<'_>) -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+    let credentials = serde_json::json!({
+        "bearerToken": params.token,
+        "wsBindingToken": params.ws_binding,
+    });
+    for (line, success) in [
+        (credentials.to_string(), true),
+        (format!("{credentials} trailing"), false),
+    ] {
+        let mut child = Command::new(cli_binary())
+            .args([
+                "--json",
+                "image-inspect",
+                "--server-url",
+                params.server_url,
+                "--tls-fingerprint",
+                params.fingerprint,
+                "--token-stdin",
+                "--path",
+                "photos/camera.jpg",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        writeln!(child.stdin.take().ok_or("no stdin")?, "{line}")?;
+        let out = child.wait_with_output()?;
+        for stream in [&out.stdout, &out.stderr] {
+            let text = std::str::from_utf8(stream)?;
+            assert!(!text.contains(params.token));
+            assert!(!text.contains(params.ws_binding.ok_or("no binding")?));
+        }
+        if success {
+            assert!(out.status.success() && out.stderr.is_empty());
+            assert_eq!(
+                data_str(&serde_json::from_slice(&out.stdout)?, "type"),
+                Some("image_inspected")
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(out.stdout, b"");
+            assert_eq!(
+                data_str(&serde_json::from_slice(&out.stderr)?, "code"),
+                Some("invalid_credentials")
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn verify_remote_cli_negative_cases(
     params: &RemoteSessionParams<'_>,
     session_id: &str,
@@ -1686,6 +1818,7 @@ async fn cli_remote_https_image_inspect_preview_rotate_and_dispatch_match_local_
     .await?;
 
     verify_remote_cli_negative_cases(&params, &session_str).await?;
+    verify_credentials_on_stdin(&params)?;
     verify_remote_cli_auto_ws_binding_and_teardown(&server, &server_url, &fingerprint).await?;
     let _ = server.disable().await;
     Ok(())
@@ -2083,5 +2216,1021 @@ fn cli_text_memory_budget_prevents_persisted_state_lockout_and_allows_reversible
         "big-3.txt",
     ])?;
     assert_eq!(data_str(&fourth_ok, "type"), Some("text_document_opened"));
+    Ok(())
+}
+
+fn run_session_script(
+    port: u16,
+    pin: &str,
+    code: &str,
+    commands: &[&str],
+    download_root: Option<&Path>,
+    upload_root: Option<&Path>,
+) -> std::io::Result<process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut command = Command::new(cli_binary());
+    command
+        .args([
+            "--json",
+            "session",
+            "--server-url",
+            &format!("https://127.0.0.1:{port}"),
+            "--tls-fingerprint",
+            pin,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(root) = download_root {
+        command.arg("--events").arg("--download-root").arg(root);
+    }
+    if let Some(root) = upload_root {
+        command.arg("--upload-root").arg(root);
+    }
+    let mut process = command.spawn()?;
+    writeln!(
+        process
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("stdin missing"))?,
+        "{code}\n{}",
+        commands.join("\n")
+    )?;
+    process.wait_with_output()
+}
+
+fn verify_session_output(
+    output: process::Output,
+    code: &str,
+    commands: usize,
+    expected_error: Option<&str>,
+) -> TestResult {
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    for stream in [&stdout, &stderr] {
+        assert!(!stream.contains(code));
+        assert!(!stream.contains("bearerToken"));
+        assert!(!stream.contains("wsBindingToken"));
+    }
+    if let Some(error) = expected_error {
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stdout, "");
+        assert_eq!(
+            data_str(&serde_json::from_str(&stderr)?, "code"),
+            Some(error)
+        );
+    } else {
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stderr, "");
+        let results = stdout
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(results.len(), commands);
+        let first = results.first().ok_or("no events")?;
+        let last = results.last().ok_or("no snapshot")?;
+        let id = first.pointer("/data/sessionId").ok_or("no session")?;
+        assert_eq!(last.pointer("/data/snapshot/sessionId"), Some(id));
+        assert_eq!(last.pointer("/data/snapshot/clipboard"), Some(&Value::Null));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_pairs_once_streams_json_lines_and_disconnects_on_eof_or_error() -> TestResult {
+    let state = TempTestDir::create("script-state")?;
+    let storage = TempTestDir::create("script-files")?;
+    fs::create_dir(storage.path().join("docs"))?;
+    fs::write(storage.path().join("docs/a.txt"), b"a")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:script",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 15))],
+        )?)
+        .await?;
+    let port = server.local_addr().await.ok_or("no listener")?.port();
+    let pin = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("no fingerprint")?;
+    let policy = serde_json::json!({"type":"update_pc_access_transport","settings":zeex_core::PcAccessTransportSettings::secure_default()}).to_string();
+    for (commands, expected_error) in [
+        (
+            vec![
+                r#"{"type":"open_tab","path":"docs"}"#,
+                r#"{"type":"session","action":{"type":"select_only","path":"docs/a.txt"}}"#,
+                r#"{"type":"session","action":{"type":"copy_selected"}}"#,
+                r#"{"type":"session","action":{"type":"switch_previous_tab"}}"#,
+                r#"{"type":"paste_clipboard","destinationDir":""}"#,
+                r#"{"type":"clear_clipboard"}"#,
+                r#"{"type":"session","action":{"type":"get_snapshot"}}"#,
+            ],
+            None,
+        ),
+        (
+            vec![r#"{"type":"issue_pc_pairing_code"}"#],
+            Some("permission_denied"),
+        ),
+        (vec![policy.as_str()], Some("permission_denied")),
+        (
+            vec![r#"{"type":"reset_pc_access_transport"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"list_pc_sessions"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![
+                r#"{"type":"approve_pc_qr_pairing","challengeId":"id","verificationNonce":"nonce"}"#,
+            ],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"reject_pc_qr_pairing","challengeId":"id"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"revoke_pc_session","targetSessionId":"other"}"#],
+            Some("permission_denied"),
+        ),
+        (
+            vec![r#"{"type":"disconnect","sessionId":"other"}"#],
+            Some("invalid_command"),
+        ),
+        (
+            vec![r#"{"type":"revoke_all_pc_sessions"}"#],
+            Some("permission_denied"),
+        ),
+        (vec!["not-json"], Some("invalid_command")),
+    ] {
+        let code = server
+            .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+            .await?
+            .code;
+        let output = run_session_script(port, &pin, &code, &commands, None, None)?;
+        verify_session_output(output, &code, commands.len(), expected_error)?;
+        assert_eq!(fs::read(storage.path().join("a.txt"))?, b"a");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server
+                .with_auth(|auth| !auth.session_ids().is_empty())
+                .await
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+    }
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scripted_downloads_cancel_retry_and_continue_without_leaking_tokens() -> TestResult {
+    let state = TempTestDir::create("download-state")?;
+    let storage = TempTestDir::create("download-files")?;
+    let local = TempTestDir::create("download-client")?;
+    fs::write(storage.path().join("file"), b"0123456789")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:download",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 15))],
+        )?)
+        .await?;
+    let port = server.local_addr().await.ok_or("no listener")?.port();
+    let pin = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("no fingerprint")?;
+    let code = server
+        .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+        .await?
+        .code;
+    let commands = [
+        r#"{"type":"download_file","path":"file","destination":"discard"}"#,
+        r#"{"type":"cancel_download"}"#,
+        r#"{"type":"download_file","path":"file","destination":"saved","offset":3}"#,
+        r#"{"type":"download_folder","path":"","destination":"all.zip"}"#,
+        r#"{"type":"session","action":{"type":"get_snapshot"}}"#,
+    ];
+    let output = run_session_script(port, &pin, &code, &commands, Some(local.path()), None)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stderr, b"");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(!stdout.contains("zx_dl_"));
+    assert!(!stdout.contains("bearerToken"));
+    let results = stdout
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let kinds = results
+        .iter()
+        .filter_map(|v| data_str(v, "type"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "download_cancelled",
+            "download_progress",
+            "file_downloaded",
+            "download_progress",
+            "folder_downloaded",
+            "session_state"
+        ]
+    );
+    assert_eq!(
+        results
+            .get(2)
+            .and_then(|v| v.pointer("/data/progress/receivedBytes"))
+            .and_then(Value::as_u64),
+        Some(7)
+    );
+    assert_eq!(fs::read(local.path().join("saved"))?, b"3456789");
+    assert!(fs::read(local.path().join("all.zip"))?.starts_with(b"PK\x03\x04"));
+    assert!(!local.path().join("discard").exists());
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scripted_uploads_require_read_access_and_round_trip_in_one_session() -> TestResult {
+    let state = TempTestDir::create("upload-state")?;
+    let storage = TempTestDir::create("upload-phone")?;
+    let local = TempTestDir::create("upload-pc")?;
+    fs::write(storage.path().join("file"), b"original")?;
+    fs::write(local.path().join("source"), b"from PC")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:upload",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 15))],
+        )?)
+        .await?;
+    let port = server.local_addr().await.ok_or("no listener")?.port();
+    let pin = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("no fingerprint")?;
+    let pair = async || {
+        server
+            .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+            .await
+    };
+    let commands = [
+        r#"{"type":"upload_file","path":"source","destination":"discard"}"#,
+        r#"{"type":"cancel_upload"}"#,
+        r#"{"type":"upload_file","path":"source","destination":"file","onConflict":"rename"}"#,
+        r#"{"type":"download_file","path":"file (1)","destination":"copy"}"#,
+    ];
+    let root = Some(local.path());
+    let denied = run_session_script(port, &pin, &pair().await?.code, &commands, root, None)?;
+    assert_eq!(denied.status.code(), Some(1));
+    assert_eq!(
+        data_str(&serde_json::from_slice(&denied.stderr)?, "code"),
+        Some("missing_upload_root")
+    );
+    let output = run_session_script(port, &pin, &pair().await?.code, &commands, root, root)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stderr, b"");
+    let stdout = String::from_utf8(output.stdout)?;
+    let results = stdout
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let kinds = results
+        .iter()
+        .filter_map(|v| data_str(v, "type"))
+        .filter(|kind| *kind != "session_update")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "upload_cancelled",
+            "upload_progress",
+            "upload_finished",
+            "download_progress",
+            "file_downloaded"
+        ]
+    );
+    assert!(
+        results
+            .iter()
+            .any(|v| v.pointer("/data/outcome/path").and_then(Value::as_str) == Some("file (1)"))
+    );
+    assert_eq!(fs::read(local.path().join("copy"))?, b"from PC");
+    assert_eq!(fs::read(storage.path().join("file"))?, b"original");
+    assert!(!storage.path().join("discard").exists());
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scripted_folder_and_batch_uploads_handle_conflicts_and_cancel() -> TestResult {
+    let state = TempTestDir::create("folder-upload-state")?;
+    let storage = TempTestDir::create("folder-upload-phone")?;
+    let local = TempTestDir::create("folder-upload-pc")?;
+    fs::create_dir_all(storage.path().join("docs/sub"))?;
+    fs::write(storage.path().join("docs/a.txt"), b"phone-a")?;
+    fs::write(storage.path().join("docs/sub/old.txt"), b"phone-sub")?;
+    fs::create_dir_all(local.path().join("pack/empty"))?;
+    fs::write(local.path().join("pack/note.txt"), b"pc-pack")?;
+    fs::write(local.path().join("a.txt"), b"pc-a")?;
+    fs::create_dir_all(local.path().join("sub"))?;
+    fs::write(local.path().join("sub/new.txt"), b"pc-sub")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:folder-upload",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 17))],
+        )?)
+        .await?;
+    let port = server.local_addr().await.ok_or("no listener")?.port();
+    let pin = server.leaf_sha256_fingerprint().await.ok_or("no pin")?;
+    let code = server
+        .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+        .await?
+        .code;
+    let commands = [
+        r#"{"type":"upload_folder","path":"pack","destination":"discard"}"#,
+        r#"{"type":"cancel_upload"}"#,
+        r#"{"type":"upload_folder","path":"pack","destination":"docs/sub","onConflict":"overwrite"}"#,
+        r#"{"type":"upload_entries","sources":["a.txt","sub"],"destinationDir":"docs","conflictResolution":{"policy":"rename","applyToAll":true}}"#,
+        r#"{"type":"upload_entries","sources":["a.txt","sub"],"destinationDir":"docs"}"#,
+        r#"{"type":"download_folder","path":"docs","destination":"docs.zip"}"#,
+    ];
+    let root = Some(local.path());
+    let output = run_session_script(port, &pin, &code, &commands, root, root)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stderr, b"");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(!stdout.contains("bearerToken") && !stdout.contains("zx_dl_"));
+    let results = stdout
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let finished: Vec<&Value> = results
+        .iter()
+        .filter(|v| {
+            matches!(
+                data_str(v, "type"),
+                Some(
+                    "upload_cancelled"
+                        | "upload_finished"
+                        | "uploads_finished"
+                        | "folder_downloaded"
+                )
+            )
+        })
+        .collect();
+    let kinds: Vec<_> = finished
+        .iter()
+        .filter_map(|v| data_str(v, "type"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "upload_cancelled",
+            "upload_finished",
+            "uploads_finished",
+            "uploads_finished",
+            "folder_downloaded"
+        ]
+    );
+    let ptr = |i: usize, p: &str| {
+        finished
+            .get(i)
+            .and_then(|v| v.pointer(p))
+            .and_then(Value::as_str)
+    };
+    assert!(ptr(1, "/data/outcome/overwrittenTrashItemId").is_some());
+    assert_eq!(ptr(2, "/data/outcome/appliedToAllPolicy"), Some("rename"));
+    assert_eq!(ptr(3, "/data/outcome/status"), Some("conflict_required"));
+    assert_eq!(
+        fs::read(storage.path().join("docs/sub/note.txt"))?,
+        b"pc-pack"
+    );
+    assert!(storage.path().join("docs/sub/empty").is_dir());
+    assert_eq!(fs::read(storage.path().join("docs/a (1).txt"))?, b"pc-a");
+    assert_eq!(
+        fs::read(storage.path().join("docs/sub (1)/new.txt"))?,
+        b"pc-sub"
+    );
+    assert!(!storage.path().join("discard").exists());
+    assert!(fs::read(local.path().join("docs.zip"))?.starts_with(b"PK\x03\x04"));
+    server.disable().await;
+    Ok(())
+}
+
+#[test]
+fn json_cli_rejects_bad_arguments_and_commands_without_echoing_input() -> TestResult {
+    for (args, code, status) in [
+        (
+            vec!["session", "--bad-argument", "sensitive-value"],
+            "invalid_arguments",
+            2,
+        ),
+        (
+            vec!["dispatch", "--command-json", "sensitive-value"],
+            "invalid_command",
+            1,
+        ),
+        (vec!["schema", "--name", "missing"], "unknown_schema", 1),
+    ] {
+        let output = Command::new(cli_binary())
+            .arg("--json")
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(status));
+        assert_eq!(output.stdout, b"");
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(data_str(&error, "code"), Some(code));
+        assert!(!error.to_string().contains("sensitive-value"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_events_are_distinct_json_lines_while_stdin_is_idle() -> TestResult {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let state = TempTestDir::create("stream-state")?;
+    let storage = TempTestDir::create("stream-files")?;
+    let server = PcAccessServer::with_state_and_storage_dir(state.path(), storage.path())?;
+    server
+        .enable_with_ephemeral_port(NetworkIdentity::new(
+            "wifi:events",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 16))],
+        )?)
+        .await?;
+    let port = server.local_addr().await.ok_or("missing listener")?.port();
+    let pin = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing pin")?;
+    let code = server
+        .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+        .await?
+        .code;
+    let mut child = Command::new(cli_binary())
+        .args([
+            "--json",
+            "session",
+            "--events",
+            "--server-url",
+            &format!("https://127.0.0.1:{port}"),
+            "--tls-fingerprint",
+            &pin,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("missing stdin")?;
+    let output = child.stdout.take().ok_or("missing stdout")?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    writeln!(input, "{code}")?;
+    let snapshot = r#"{"type":"session","action":{"type":"get_snapshot"}}"#;
+    writeln!(input, "{snapshot}")?;
+    let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await?
+        .ok_or("missing command result")??;
+    assert_eq!(
+        data_str(&serde_json::from_str(&first)?, "type"),
+        Some("session_state")
+    );
+    server
+        .execute_phone_command(CoreCommand::CreateDirectory {
+            session_id: SessionId::new("private-android-id")?,
+            path: "shared".into(),
+        })
+        .await?;
+    let update = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await?
+        .ok_or("missing notification")??;
+    assert!(!update.contains("private-android-id"));
+    let payload: Value = serde_json::from_str(&update)?;
+    assert_eq!(data_str(&payload, "type"), Some("session_update"));
+    assert_eq!(
+        payload.pointer("/data/update/type").and_then(Value::as_str),
+        Some("fs_changed")
+    );
+    assert_eq!(
+        payload
+            .pointer("/data/update/affectedPaths/0")
+            .and_then(Value::as_str),
+        Some("shared")
+    );
+    drop(input);
+    let result = child.wait_with_output()?;
+    assert!(result.status.success());
+    reader.join().map_err(|_| "reader failed")?;
+    server.disable().await;
+    Ok(())
+}
+
+mod session_parity {
+    use super::*;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdout, Stdio};
+
+    struct Session {
+        child: Child,
+        output: BufReader<ChildStdout>,
+    }
+
+    impl Session {
+        fn start(args: &[&str]) -> Result<Self, Box<dyn Error>> {
+            let mut child = Command::new(cli_binary())
+                .args(["--json", "session"])
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let output = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+            Ok(Self { child, output })
+        }
+
+        fn send(&mut self, line: &str) -> TestResult {
+            writeln!(self.child.stdin.as_mut().ok_or("missing stdin")?, "{line}")?;
+            Ok(())
+        }
+
+        fn request(&mut self, command: &Value) -> Result<Value, Box<dyn Error>> {
+            self.send(&command.to_string())?;
+            let mut line = String::new();
+            if self.output.read_line(&mut line)? == 0 {
+                return Err(std::io::read_to_string(
+                    self.child.stderr.take().ok_or("missing stderr")?,
+                )?
+                .into());
+            }
+            let mut event: Value = serde_json::from_str(&line)?;
+            Ok(event.get_mut("data").ok_or("missing data")?.take())
+        }
+
+        fn end(self, code: Option<&str>) -> TestResult {
+            let result = self.child.wait_with_output()?;
+            if let Some(expected) = code {
+                assert_eq!(result.status.code(), Some(1));
+                let error: Value = serde_json::from_slice(&result.stderr)?;
+                assert_eq!(data_str(&error, "code"), Some(expected));
+            } else {
+                assert!(result.status.success());
+                assert_eq!(result.stderr, b"");
+            }
+            Ok(())
+        }
+    }
+
+    fn page(tab: &Value, offset: u32, revision: &Value) -> Value {
+        json!({"type":"list_directory_range","tabId":tab,"path":"docs","range":{"offset":offset,"limit":1,"revision":revision}})
+    }
+
+    fn edit_text(session: &mut Session, root: &Path) -> TestResult {
+        let opened =
+            session.request(&json!({"type":"open_text_document","path":"new/renamed.txt"}))?;
+        let id = opened
+            .pointer("/outcome/documentId")
+            .ok_or("missing document")?;
+        session
+            .request(&json!({"type":"update_text_document","documentId":id,"content":"Правка"}))?;
+        for command in ["undo_text_document", "redo_text_document"] {
+            session.request(&json!({"type":command,"documentId":id}))?;
+        }
+        session.request(
+            &json!({"type":"save_text_document","documentId":id,"mode":"strict_revision"}),
+        )?;
+        session.request(&json!({"type":"close_text_document","documentId":id}))?;
+        let read = session.request(
+            &json!({"type":"read_text_window","path":"new/renamed.txt","offsetBytes":0}),
+        )?;
+        assert_eq!(read.pointer("/window/content"), Some(&json!("Правка")));
+        assert_eq!(fs::read_to_string(root.join("new/renamed.txt"))?, "Правка");
+        Ok(())
+    }
+
+    fn navigation_and_selection(session: &mut Session, tab: &Value) -> TestResult {
+        let mut action = |input: Value| -> Result<zeex_core::SessionSnapshot, Box<dyn Error>> {
+            let event = session.request(&json!({"type":"session","action":input}))?;
+            Ok(serde_json::from_value(
+                event.get("snapshot").ok_or("missing snapshot")?.clone(),
+            )?)
+        };
+        let all = action(json!({"type":"select_all"}))?;
+        let active = all.active_tab().ok_or("no active tab")?;
+        assert_eq!(
+            active.selection.selected_paths,
+            ["docs/a.txt", "docs/b.txt"]
+        );
+        assert!(
+            !all.context_actions
+                .selection_actions
+                .contains(&zeex_core::SelectionContextAction::Rename)
+        );
+        let single = action(json!({"type":"toggle_selection","path":"docs/b.txt"}))?;
+        assert!(
+            single
+                .context_actions
+                .selection_actions
+                .contains(&zeex_core::SelectionContextAction::Rename)
+        );
+        let back = action(json!({"type":"back"}))?;
+        let active = back.active_tab().ok_or("no active tab")?;
+        assert!(active.selection.is_empty());
+        assert_eq!(active.current_path, "docs");
+        let many = action(json!({"type":"select_many","paths":["docs/b.txt","docs/a.txt"]}))?;
+        assert_eq!(many.active_tab().ok_or("no active tab")?.selection.len(), 2);
+        let cleared = action(json!({"type":"clear_selection"}))?;
+        assert_eq!(cleared, back);
+        let parent = action(json!({"type":"navigate_to_breadcrumb","index":0}))?;
+        assert_eq!(parent.active_tab().ok_or("no active tab")?.current_path, "");
+        let docs = json!({"type":"navigate_to","path":"docs"});
+        action(docs.clone())?;
+        assert_eq!(action(json!({"type":"navigate_up"}))?, parent);
+        action(docs)?;
+        action(json!({"type":"switch_next_tab"}))?;
+        let switched = action(json!({"type":"switch_tab","tabId":tab}))?;
+        assert_eq!(switched, back);
+        Ok(())
+    }
+
+    fn overwrite_and_restore(session: &mut Session, root: &Path) -> TestResult {
+        let copy = json!({"type":"copy_entries","sources":["docs/a.txt","docs/b.txt"],"destinationDir":"backup"});
+        let conflict = session.request(&copy)?;
+        let resolved = session.request(&json!({
+            "type":"resolve_conflict","conflictId":conflict.get("conflictId").ok_or("missing conflict")?,
+            "resolution":{"policy":"overwrite","applyToAll":true}
+        }))?;
+        assert_eq!(
+            resolved.get("appliedToAllPolicy"),
+            Some(&json!("overwrite"))
+        );
+        assert_eq!(fs::read(root.join("backup/a.txt"))?, b"a");
+        assert_eq!(fs::read(root.join("backup/b.txt"))?, b"b");
+        let trash = session.request(&json!({"type":"list_trash"}))?;
+        let CoreEvent::TrashListed { items, .. } = serde_json::from_value(trash)? else {
+            return Err("expected replaced files".into());
+        };
+        assert_eq!(items.len(), 2);
+        let ids: Vec<_> = items.iter().map(|item| &item.id).collect();
+        session.request(&json!({"type":"restore_from_trash","itemIds":ids,"conflictResolution":{"policy":"overwrite","applyToAll":true}}))?;
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(fs::read(root.join("backup").join(name))?, b"old");
+        }
+        let trash = session.request(&json!({"type":"list_trash"}))?;
+        let CoreEvent::TrashListed { items, .. } = serde_json::from_value(trash)? else {
+            return Err("expected displaced copies".into());
+        };
+        assert_eq!(items.len(), 2);
+        for item in items {
+            session.request(&json!({"type":"delete_trash_item_permanently","itemId":item.id}))?;
+        }
+        Ok(())
+    }
+
+    fn exercise(session: &mut Session, root: &Path) -> TestResult {
+        let tab = session
+            .request(&json!({"type":"open_tab","path":"docs"}))?
+            .get("tabId")
+            .ok_or("missing tab")?
+            .clone();
+        navigation_and_selection(session, &tab)?;
+        let first = session.request(&page(&tab, 0, &Value::Null))?;
+        assert_eq!(
+            first
+                .pointer("/page/entries/0/name")
+                .ok_or("missing entry")?,
+            "a.txt"
+        );
+        assert_eq!(
+            first
+                .pointer("/page/nextOffset")
+                .ok_or("missing next offset")?,
+            1
+        );
+        let second = session.request(&page(
+            &tab,
+            1,
+            first.pointer("/page/revision").ok_or("missing revision")?,
+        ))?;
+        assert_eq!(
+            second
+                .pointer("/page/entries/0/name")
+                .ok_or("missing entry")?,
+            "b.txt"
+        );
+        assert!(
+            second
+                .pointer("/page/nextOffset")
+                .ok_or("missing next offset")?
+                .is_null()
+        );
+        let action = |kind| json!({"type":"session","action":{"type":kind}});
+        session.request(
+            &json!({"type":"session","action":{"type":"select_only","path":"docs/a.txt"}}),
+        )?;
+        session.request(&action("copy_selected"))?;
+        session.request(&action("switch_previous_tab"))?;
+        session.request(&json!({"type":"paste_clipboard","destinationDir":""}))?;
+        let conflict = session.request(&json!({"type":"paste_clipboard","destinationDir":""}))?;
+        session.request(&json!({"type":"cancel_conflict","conflictId":conflict.get("conflictId").ok_or("missing conflict")?}))?;
+        session.request(&json!({"type":"clear_clipboard"}))?;
+        session.request(&json!({"type":"close_tab","tabId":tab}))?;
+        let restored = session.request(&action("reopen_last_closed_tab"))?;
+        assert_eq!(
+            restored
+                .pointer("/snapshot/tabs/1/currentPath")
+                .ok_or("missing restored tab")?,
+            "docs"
+        );
+        session.request(&json!({"type":"create_directory","path":"new"}))?;
+        session.request(&json!({"type":"create_file","path":"new/name.txt"}))?;
+        session.request(
+            &json!({"type":"rename_entry","fromPath":"new/name.txt","toPath":"new/renamed.txt"}),
+        )?;
+        session.request(
+            &json!({"type":"session","action":{"type":"select_only","path":"docs/b.txt"}}),
+        )?;
+        session.request(&action("cut_selected"))?;
+        session.request(&json!({"type":"paste_clipboard","destinationDir":"new"}))?;
+        session.request(
+            &json!({"type":"move_entries","sources":["new/b.txt"],"destinationDir":"docs"}),
+        )?;
+        let removed = session.request(&json!({"type":"move_to_trash","paths":["a.txt"]}))?;
+        assert!(!root.join("a.txt").exists());
+        let trash: CoreEvent = serde_json::from_value(removed)?;
+        let CoreEvent::TrashItemsMoved { items, .. } = trash else {
+            return Err("expected trash items".into());
+        };
+        let id = &items.first().ok_or("no trash item")?.id;
+        session.request(&json!({"type":"restore_from_trash","itemIds":[id]}))?;
+        assert_eq!(fs::read(root.join("a.txt"))?, b"a");
+        assert_eq!(fs::read(root.join("docs/b.txt"))?, b"b");
+        session.request(&json!({"type":"move_to_trash","paths":["a.txt"]}))?;
+        for expected in [1, 0] {
+            let cleared = session.request(&json!({"type":"empty_trash"}))?;
+            assert_eq!(cleared.get("removedCount"), Some(&json!(expected)));
+        }
+        assert_eq!(fs::read(root.join("docs/a.txt"))?, b"a");
+        overwrite_and_restore(session, root)?;
+        edit_text(session, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_and_https_sessions_page_restore_and_reject_revoked_access() -> TestResult {
+        let state = TempTestDir::create("parity-state")?;
+        let local = TempTestDir::create("parity-local")?;
+        let phone = TempTestDir::create("parity-phone")?;
+        for root in [local.path(), phone.path()] {
+            fs::create_dir(root.join("docs"))?;
+            fs::create_dir(root.join("backup"))?;
+            fs::write(root.join("backup/a.txt"), b"old")?;
+            fs::write(root.join("backup/b.txt"), b"old")?;
+            fs::write(root.join("docs/a.txt"), b"a")?;
+            fs::write(root.join("docs/b.txt"), b"b")?;
+        }
+        let root = &local.path().to_string_lossy();
+        let mut offline = Session::start(&["--root", root])?;
+        exercise(&mut offline, local.path())?;
+        let defaults = zeex_core::PcAccessTransportSettings::secure_default();
+        let mut settings = defaults.clone();
+        settings.port += 1;
+        let updated =
+            offline.request(&json!({"type":"update_pc_access_transport","settings":settings}))?;
+        assert_eq!(updated.get("settings"), Some(&json!(settings)));
+        let reset = offline.request(&json!({"type":"reset_pc_access_transport"}))?;
+        assert_eq!(reset.get("settings"), Some(&json!(defaults)));
+        let busy = run_cli_json_err(&["--json", "list-trash", "--root", root])?;
+        assert_eq!(data_str(&busy, "code"), Some("local_runtime_busy"));
+        offline.end(None)?;
+        let server = PcAccessServer::with_state_and_storage_dir(state.path(), phone.path())?;
+        server
+            .enable_with_ephemeral_port(NetworkIdentity::new(
+                "wifi:parity",
+                vec!["192.168.8.18".parse()?],
+            )?)
+            .await?;
+        let url = format!(
+            "https://127.0.0.1:{}",
+            server.local_addr().await.ok_or("no listener")?.port()
+        );
+        let pin = server.leaf_sha256_fingerprint().await.ok_or("no pin")?;
+        let remote_args = ["--server-url", &url, "--tls-fingerprint", &pin];
+        let new_code = async || {
+            server
+                .with_auth_mut(|a| a.generate_pairing_code(PcAccessServer::now_unix_secs()))
+                .await
+        };
+        let code = new_code().await?.code;
+        let mut remote = Session::start(&remote_args)?;
+        remote.send(&code)?;
+        exercise(&mut remote, phone.path())?;
+        let id = server
+            .with_auth(|a| a.session_ids().into_iter().next())
+            .await
+            .ok_or("no session")?;
+        assert!(server.revoke_session(&id).await);
+        for _ in 0..100 {
+            if remote.child.try_wait()?.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        remote.end(Some("session_revoked"))?;
+        let mut retry = Session::start(&remote_args)?;
+        retry.send(&code)?;
+        retry.end(Some("invalid_pairing_code"))?;
+        let mut fresh = Session::start(&remote_args)?;
+        fresh.send(&new_code().await?.code)?;
+        let snapshot =
+            fresh.request(&json!({"type":"session","action":{"type":"get_snapshot"}}))?;
+        assert_ne!(
+            snapshot
+                .pointer("/snapshot/sessionId")
+                .ok_or("missing session")?,
+            id.as_str()
+        );
+        let disconnected = fresh.request(&json!({"type":"disconnect"}))?;
+        assert_eq!(disconnected, json!({"type":"disconnected"}));
+        fresh.end(None)?;
+        server.disable().await;
+        Ok(())
+    }
+
+    #[test]
+    fn local_pages_expire_on_mutation_and_process_exit_without_losing_tabs() -> TestResult {
+        let temp = TempTestDir::create("offline-pages")?;
+        fs::create_dir(temp.path().join("docs"))?;
+        let root = temp.path().to_string_lossy();
+        let args = ["--local", &root, "--session-id", "agent"];
+        let mut session = Session::start(&args)?;
+        let tab = session
+            .request(&json!({"type":"open_tab","path":"docs"}))?
+            .get("tabId")
+            .ok_or("missing tab")?
+            .clone();
+        let first = session.request(&page(&tab, 0, &Value::Null))?;
+        let old = page(
+            &tab,
+            0,
+            first.pointer("/page/revision").ok_or("missing revision")?,
+        );
+        session.request(&json!({"type":"create_file","path":"docs/new.txt"}))?;
+        session.send(&old.to_string())?;
+        session.end(Some("stale_directory"))?;
+        let mut next = Session::start(&args)?;
+        let current = next.request(&page(&tab, 0, &Value::Null))?;
+        assert_eq!(
+            current
+                .pointer("/page/entries/0/name")
+                .ok_or("missing entry")?,
+            "new.txt"
+        );
+        let stale = page(
+            &tab,
+            0,
+            current
+                .pointer("/page/revision")
+                .ok_or("missing revision")?,
+        );
+        next.end(None)?;
+        let mut restarted = Session::start(&args)?;
+        restarted.send(&stale.to_string())?;
+        restarted.end(Some("stale_directory"))?;
+        let mut wrong = Session::start(&args)?;
+        wrong.send(r#"{"type":"create_file","sessionId":"someone","path":"forbidden"}"#)?;
+        wrong.end(Some("permission_denied"))?;
+        assert!(!temp.path().join("forbidden").exists());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn session_reports_version_mismatch_and_heartbeat_loss_without_credentials() -> TestResult {
+    use futures_util::SinkExt;
+    use std::io::Write;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use zeex_protocol::ApiEnvelope;
+
+    async fn reply(listener: &TcpListener, path: &str, response: ApiEnvelope<Value>) -> TestResult {
+        let mut conn = BufReader::new(listener.accept().await?.0);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(conn.read_line(&mut head).await? > 0);
+        }
+        assert!(head.starts_with(path));
+        let len: usize = head
+            .to_lowercase()
+            .lines()
+            .find_map(|s| s.strip_prefix("content-length: ")?.parse().ok())
+            .unwrap_or_default();
+        conn.read_exact(&mut vec![0; len]).await?;
+        let body = serde_json::to_string(&response)?;
+        conn.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    for expected in ["incompatible_contract_version", "heartbeat_timeout"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut child = Command::new(cli_binary())
+            .args([
+                "--json",
+                "session",
+                "--server-url",
+                &format!("http://{}", listener.local_addr()?),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or("no stdin")?;
+        writeln!(input, "12345678")?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut health = ApiEnvelope::new(Value::Null);
+            if expected == "incompatible_contract_version" {
+                health.contract_version.minor += 1;
+            }
+            reply(&listener, "GET /api/health ", health).await?;
+            if expected == "heartbeat_timeout" {
+                let issued = serde_json::json!({
+                    "summary": {
+                        "sessionId": "test",
+                        "clientLabel": "cli",
+                        "transportMode": "http_trusted_network",
+                        "createdAtUnixSecs": 1,
+                        "lastHeartbeatUnixSecs": 1,
+                        "wsConnected": false
+                    },
+                    "bearerToken": "test-credential"
+                });
+                reply(
+                    &listener,
+                    "POST /api/auth/code/exchange ",
+                    ApiEnvelope::new(issued),
+                )
+                .await?;
+                let mut socket =
+                    tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
+                let frame = WsServerMessage::SessionBound {
+                    session_id: SessionId::new("test")?,
+                    connection_id: String::from("test").into(),
+                    ws_binding_token: "test-binding".into(),
+                    heartbeat_timeout_secs: 1,
+                };
+                socket
+                    .send(WsMessage::Text(serde_json::to_string(&frame)?.into()))
+                    .await?;
+                assert!(matches!(socket.next().await, Some(Ok(WsMessage::Close(_)))));
+            }
+            while child.try_wait()?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+        let result = child.wait_with_output()?;
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stdout, b"");
+        for secret in ["test-credential", "test-binding", "12345678"] {
+            assert!(!std::str::from_utf8(&result.stderr)?.contains(secret));
+        }
+        assert_eq!(
+            data_str(&serde_json::from_slice(&result.stderr)?, "code"),
+            Some(expected)
+        );
+    }
     Ok(())
 }

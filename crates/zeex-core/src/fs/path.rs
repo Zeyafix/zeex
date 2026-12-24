@@ -249,6 +249,10 @@ pub(crate) fn parse_relative_segments(relative_path: &str) -> Result<Vec<&str>, 
     Ok(segments)
 }
 
+pub fn validate_non_root_path(relative_path: &str) -> Result<(), ZeexError> {
+    parse_non_root_segments(relative_path).map(drop)
+}
+
 pub(crate) fn parse_non_root_segments(relative_path: &str) -> Result<Vec<&str>, ZeexError> {
     let segments = parse_relative_segments(relative_path)?;
     if segments.is_empty() {

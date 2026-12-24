@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "uniffi")]
-uniffi::setup_scaffolding!();
-
 pub mod contract_export;
 pub mod contracts;
 pub mod fs;
@@ -14,8 +11,13 @@ pub mod trash;
 
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
-    CoreCommand, CoreEvent, PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo,
-    SessionId, StorageEntryKind, TabId, TransportSecurityMode, ZeexError, execute_seed_command,
+    CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS,
+    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionAction, SessionId,
+    StorageEntryKind, TabId, TransportSecurityMode, ZeexError, execute_seed_command,
+};
+pub use fs::listing::{
+    DirectoryListingStats, DirectoryRead, DirectoryReadResult, DirectoryReadTimings,
+    MAX_DIRECTORY_INDEX_BYTES,
 };
 pub use fs::{
     CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
@@ -32,7 +34,7 @@ pub use image::{
 };
 pub use runtime::{
     CoreRuntime, LOCAL_RUNTIME_STATE_FILE_NAME, MAX_OPEN_TEXT_DOCUMENTS,
-    MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES,
+    MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES, UploadOutcome,
 };
 pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,

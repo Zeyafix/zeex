@@ -5,10 +5,6 @@ use std::process::Command;
 
 use crate::{LintError, check_repository};
 
-fn npm_program() -> &'static str {
-    if cfg!(windows) { "npm.cmd" } else { "npm" }
-}
-
 fn gradle_program(android_dir: &Path) -> PathBuf {
     if cfg!(windows) {
         android_dir.join("gradlew.bat")
@@ -122,13 +118,6 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
         &[],
     )?;
     run_command(
-        "build zeex-uniffi library",
-        cargo,
-        &["build", "-p", "zeex-uniffi", "--lib"],
-        repo_root,
-        &[],
-    )?;
-    run_command(
         "cargo test",
         cargo,
         &["test", "--workspace"],
@@ -136,7 +125,7 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
         &[],
     )?;
     run_command(
-        "TypeScript and JSON Schema contract drift check",
+        "JSON Schema contract drift check",
         cargo,
         &[
             "run",
@@ -144,21 +133,6 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
             "zeex-core",
             "--bin",
             "zeex-contracts",
-            "--",
-            "check",
-        ],
-        repo_root,
-        &[],
-    )?;
-    run_command(
-        "Kotlin UniFFI binding drift check",
-        cargo,
-        &[
-            "run",
-            "-p",
-            "zeex-uniffi",
-            "--bin",
-            "uniffi-bindgen",
             "--",
             "check",
         ],
@@ -175,23 +149,34 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
             "-p",
             "zeex-core",
             "-p",
+            "zeex-ui",
+            "-p",
             "zeex-server",
             "-p",
-            "zeex-uniffi",
+            "zeex-android",
             "--lib",
         ],
         repo_root,
         &[],
-    )
-}
-
-fn run_web_checks(repo_root: &Path) -> Result<(), LintError> {
-    let web_dir = repo_root.join("web");
+    )?;
     run_command(
-        "web typecheck, eslint, and build",
-        Path::new(npm_program()),
-        &["run", "check"],
-        &web_dir,
+        "Rust armv7-linux-androideabi check",
+        cargo,
+        &[
+            "check",
+            "--target",
+            "armv7-linux-androideabi",
+            "-p",
+            "zeex-core",
+            "-p",
+            "zeex-ui",
+            "-p",
+            "zeex-server",
+            "-p",
+            "zeex-android",
+            "--lib",
+        ],
+        repo_root,
         &[],
     )
 }
@@ -245,7 +230,6 @@ pub fn run_all_checks(repo_root: &Path) -> Result<(), LintError> {
     );
 
     run_rust_checks(repo_root)?;
-    run_web_checks(repo_root)?;
     run_android_checks(repo_root)?;
 
     println!("all ZeEx quality checks passed");
