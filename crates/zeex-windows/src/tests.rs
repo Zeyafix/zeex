@@ -802,7 +802,16 @@ async fn text_editor_edits_undo_redo_saves_handles_conflicts_binary_and_oversize
     fs::write(storage.join("binary.txt"), b"bad\0bytes")?;
     fs::write(storage.join("big.txt"), vec![b'x'; 2 * 1024 * 1024 + 64])?;
 
+    let expected_url = pair.url.clone();
+    let expected_fp = pair.fingerprint.clone();
     let client = Connection::start(pair)?;
+    let Update::Connected(policy) = next(&client)? else {
+        return Err("expected connected policy".into());
+    };
+    assert_eq!(policy.url, expected_url);
+    assert_eq!(policy.transport, TransportMode::Https);
+    assert_eq!(policy.fingerprint.as_deref(), Some(expected_fp.as_str()));
+    assert_ne!(policy.session_id, "");
     let _ = folder(&client)?;
 
     client.input.try_send(Input::OpenText("notes.txt".into()))?;
@@ -857,45 +866,18 @@ async fn text_editor_edits_undo_redo_saves_handles_conflicts_binary_and_oversize
         close_after: false,
     })?;
     loop {
-        if let Update::TextSaved { snapshot, .. } = next(&client)? {
+        if let Update::TextSaved {
+            snapshot,
+            close_after,
+        } = next(&client)?
+        {
             assert!(!snapshot.is_dirty);
+            assert!(!close_after);
             break;
         }
     }
     assert_eq!(fs::read(storage.join("notes.txt"))?, b"alpha\r\nupdated");
-
-    fs::write(storage.join("notes.txt"), b"external\r\nedit")?;
-    client.input.try_send(Input::UpdateText {
-        document_id: doc_id.clone(),
-        content: "pc\noverwrite".into(),
-    })?;
-    loop {
-        if matches!(next(&client)?, Update::TextSynced(_)) {
-            break;
-        }
-    }
-    client.input.try_send(Input::SaveText {
-        document_id: doc_id.clone(),
-        mode: TextDocumentSaveMode::StrictRevision,
-        close_after: false,
-    })?;
-    loop {
-        if let Update::TextConflict { deleted, .. } = next(&client)? {
-            assert!(!deleted);
-            break;
-        }
-    }
-    client.input.try_send(Input::SaveText {
-        document_id: doc_id.clone(),
-        mode: TextDocumentSaveMode::ForceOverwrite,
-        close_after: false,
-    })?;
-    loop {
-        if matches!(next(&client)?, Update::TextSaved { .. }) {
-            break;
-        }
-    }
-    assert_eq!(fs::read(storage.join("notes.txt"))?, b"pc\r\noverwrite");
+    verify_text_conflict_overwrite(&client, &storage, &doc_id)?;
     client.input.try_send(Input::CloseText(doc_id))?;
     verify_binary_and_oversized_text(&client)?;
 
@@ -904,12 +886,60 @@ async fn text_editor_edits_undo_redo_saves_handles_conflicts_binary_and_oversize
     Ok(())
 }
 
+fn verify_text_conflict_overwrite(
+    client: &Connection,
+    storage: &std::path::Path,
+    doc_id: &str,
+) -> Result {
+    fs::write(storage.join("notes.txt"), b"external\r\nedit")?;
+    client.input.try_send(Input::UpdateText {
+        document_id: doc_id.to_owned(),
+        content: "pc\noverwrite".into(),
+    })?;
+    loop {
+        if matches!(next(client)?, Update::TextSynced(_)) {
+            break;
+        }
+    }
+    client.input.try_send(Input::SaveText {
+        document_id: doc_id.to_owned(),
+        mode: TextDocumentSaveMode::StrictRevision,
+        close_after: false,
+    })?;
+    loop {
+        if let Update::TextConflict {
+            document_id,
+            deleted,
+            close_after,
+        } = next(client)?
+        {
+            assert_eq!(document_id, doc_id);
+            assert!(!deleted);
+            assert!(!close_after);
+            break;
+        }
+    }
+    client.input.try_send(Input::SaveText {
+        document_id: doc_id.to_owned(),
+        mode: TextDocumentSaveMode::ForceOverwrite,
+        close_after: false,
+    })?;
+    loop {
+        if matches!(next(client)?, Update::TextSaved { .. }) {
+            break;
+        }
+    }
+    assert_eq!(fs::read(storage.join("notes.txt"))?, b"pc\r\noverwrite");
+    Ok(())
+}
+
 fn verify_binary_and_oversized_text(client: &Connection) -> Result {
     client
         .input
         .try_send(Input::OpenText("binary.txt".into()))?;
     loop {
-        if let Update::TextError { message, .. } = next(client)? {
+        if let Update::TextError { file_name, message } = next(client)? {
+            assert_eq!(file_name, "binary.txt");
             assert!(message.contains("binary"));
             break;
         }
@@ -918,9 +948,16 @@ fn verify_binary_and_oversized_text(client: &Connection) -> Result {
     client.input.try_send(Input::OpenText("big.txt".into()))?;
     let next_offset = loop {
         if let Update::TextOpened(opened) = next(client)? {
-            let TextOpenUpdate::ReadOnly { window, .. } = *opened else {
+            let TextOpenUpdate::ReadOnly {
+                document,
+                window,
+                meta,
+            } = *opened
+            else {
                 return Err("expected oversized read-only".into());
             };
+            assert_eq!(document.relative_path, "big.txt");
+            assert!(meta.read_only_banner.is_some());
             assert!(window.has_more);
             break window.next_byte_offset;
         }
@@ -932,6 +969,7 @@ fn verify_binary_and_oversized_text(client: &Connection) -> Result {
     loop {
         if let Update::TextWindow(win) = next(client)? {
             assert_eq!(win.window.byte_offset, next_offset);
+            assert!(win.window_label.starts_with("Showing "));
             break;
         }
     }
@@ -954,6 +992,8 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
     })?;
     loop {
         if let Update::ImageLoaded(view) = next(&client)? {
+            assert_eq!(view.path, "diagram.png");
+            assert_eq!(view.meta.file_name, "diagram.png");
             assert_eq!(view.width, 6);
             assert_eq!(view.height, 4);
             assert_eq!(view.rgba_bytes.len(), 6 * 4 * 4);
@@ -987,6 +1027,19 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
             assert_eq!(view.width, 6);
             assert_eq!(view.height, 4);
             assert!(view.notice.as_deref().is_some_and(|n| n.contains("left")));
+            break;
+        }
+    }
+
+    client.input.try_send(Input::OpenImage {
+        path: "missing.png".into(),
+        max_width: 800,
+        max_height: 600,
+    })?;
+    loop {
+        if let Update::ImageError { file_name, message } = next(&client)? {
+            assert_eq!(file_name, "missing.png");
+            assert_ne!(message, "");
             break;
         }
     }
