@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod compare;
+mod memory;
 mod metrics;
 mod presentation;
 mod scenarios;
