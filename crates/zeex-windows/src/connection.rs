@@ -1,4 +1,5 @@
 use std::sync::mpsc;
+use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender};
 use zeex_client::{Client, Endpoint, RemoteFailure};
 use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionSnapshot};
@@ -7,10 +8,71 @@ use zeex_ui::{
     VirtualFolder,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransportMode {
+    Https,
+    TrustedHttp,
+    Invalid,
+}
+
+impl TransportMode {
+    pub(super) fn detect(url: &str) -> Self {
+        let trimmed = url.trim();
+        if trimmed.starts_with("https://") {
+            Self::Https
+        } else if trimmed.starts_with("http://") {
+            Self::TrustedHttp
+        } else {
+            Self::Invalid
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Https => "Transport: HTTPS (pinned SHA-256 certificate)",
+            Self::TrustedHttp => "Transport: Trusted HTTP (unencrypted — requires phone override)",
+            Self::Invalid => "Transport: enter https://host:port or http://host:port",
+        }
+    }
+}
+
+pub(super) enum PairingMethod {
+    Code(String),
+    Qr,
+}
+
 pub(super) struct Pairing {
     pub url: String,
     pub fingerprint: String,
-    pub code: String,
+    pub method: PairingMethod,
+}
+
+impl Pairing {
+    pub(super) fn with_code(
+        url: impl Into<String>,
+        fingerprint: impl Into<String>,
+        code: impl Into<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            fingerprint: fingerprint.into(),
+            method: PairingMethod::Code(code.into()),
+        }
+    }
+
+    pub(super) fn with_qr(url: impl Into<String>, fingerprint: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            fingerprint: fingerprint.into(),
+            method: PairingMethod::Qr,
+        }
+    }
+}
+
+pub(super) struct QrDisplay {
+    pub payload: String,
+    pub expires_at_unix_secs: u64,
+    pub transport: TransportMode,
 }
 
 pub(super) enum Input {
@@ -28,6 +90,7 @@ pub(super) struct FolderUpdate {
 }
 
 pub(super) enum Update {
+    QrChallenge(QrDisplay),
     Folder(Box<FolderUpdate>),
     Rejected,
     Ended(String),
@@ -50,9 +113,8 @@ impl Connection {
             .build()?;
         let worker = std::thread::Builder::new().spawn(move || {
             let result = runtime.block_on(async {
-                let client = tokio::select! {
-                    value = connect(pair) => value?,
-                    _ = &mut stopped => return Ok(()),
+                let Some(client) = connect(pair, &outgoing, &mut stopped).await? else {
+                    return Ok(());
                 };
                 let result = tokio::select! {
                     value = browse(&client, &mut incoming, &outgoing) => value,
@@ -80,16 +142,115 @@ impl Connection {
     }
 }
 
-async fn connect(pair: Pairing) -> Result<Client, String> {
-    let pin = pair.fingerprint.trim();
-    if !pair.url.trim().starts_with("https://") || pin.is_empty() {
-        return Err("Enter the HTTPS address and SHA-256 fingerprint shown on the phone.".into());
+fn build_endpoint(url: &str, fingerprint: &str) -> Result<(Endpoint, TransportMode), String> {
+    let trimmed = url.trim();
+    let pin = fingerprint.trim();
+    match TransportMode::detect(trimmed) {
+        TransportMode::Https => {
+            if pin.is_empty() {
+                return Err(
+                    "HTTPS requires the SHA-256 certificate fingerprint shown on the phone.".into(),
+                );
+            }
+            let endpoint = Endpoint::new(trimmed, Some(pin)).map_err(|error| error.message)?;
+            Ok((endpoint, TransportMode::Https))
+        }
+        TransportMode::TrustedHttp => {
+            let endpoint = Endpoint::new(trimmed, None).map_err(|error| error.message)?;
+            Ok((endpoint, TransportMode::TrustedHttp))
+        }
+        TransportMode::Invalid => Err(
+            "Enter https://host:port (or http://host:port when Trusted HTTP is enabled on the phone)."
+                .into(),
+        ),
     }
-    let endpoint = Endpoint::new(&pair.url, Some(pin)).map_err(|error| error.message)?;
-    endpoint
-        .pair_with_code(pair.code.trim().to_owned(), Some("ZeEx for Windows".into()))
-        .await
-        .map_err(|_| "Pairing failed. Check the address, fingerprint and one-time code.".into())
+}
+
+fn describe_pairing_error(error: &RemoteFailure, qr: bool) -> String {
+    match error {
+        RemoteFailure::Transport(err) => match err.code {
+            "tls_verification_failed" => {
+                "Certificate fingerprint did not match the phone. Verify the SHA-256 fingerprint and try again."
+                    .into()
+            }
+            "pairing_rejected" => "Pairing request was rejected on the phone.".into(),
+            "pairing_expired" => {
+                "QR pairing challenge expired. Request a new QR code to continue.".into()
+            }
+            "connection_failed" | "connection_timeout" => {
+                "Cannot reach the phone. Check the address, transport mode and local network."
+                    .into()
+            }
+            _ => err.message.clone(),
+        },
+        RemoteFailure::Api { error, .. } => {
+            if error.code.contains("expired") || error.code.contains("pairing_code") {
+                "One-time code is invalid or expired. Issue a new code on your phone.".into()
+            } else if qr && error.code.contains("challenge") {
+                "QR pairing challenge expired or was not found. Request a new QR code.".into()
+            } else {
+                error.message.clone()
+            }
+        }
+        RemoteFailure::Core(err) => err.to_string(),
+    }
+}
+
+async fn connect(
+    pair: Pairing,
+    outgoing: &mpsc::Sender<Update>,
+    stopped: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Result<Option<Client>, String> {
+    let (endpoint, transport) = build_endpoint(&pair.url, &pair.fingerprint)?;
+    match pair.method {
+        PairingMethod::Code(code) => {
+            let trimmed = code.trim();
+            if trimmed.is_empty() {
+                return Err("Enter the one-time code shown on your phone.".into());
+            }
+            let exchange =
+                endpoint.pair_with_code(trimmed.to_owned(), Some("ZeEx for Windows".into()));
+            tokio::select! {
+                result = exchange => result
+                    .map(Some)
+                    .map_err(|error| describe_pairing_error(&error, false)),
+                _ = stopped => Ok(None),
+            }
+        }
+        PairingMethod::Qr => {
+            let challenge = tokio::select! {
+                result = endpoint.create_challenge(Some("ZeEx for Windows".into())) => {
+                    result.map_err(|error| describe_pairing_error(&error, true))?
+                }
+                _ = &mut *stopped => return Ok(None),
+            };
+            if outgoing
+                .send(Update::QrChallenge(QrDisplay {
+                    payload: challenge.qr_payload.clone(),
+                    expires_at_unix_secs: challenge.expires_at_unix_secs,
+                    transport,
+                }))
+                .is_err()
+            {
+                return Ok(None);
+            }
+            loop {
+                let claim = tokio::select! {
+                    result = endpoint.claim_challenge(&challenge) => {
+                        result.map_err(|error| describe_pairing_error(&error, true))?
+                    }
+                    _ = &mut *stopped => return Ok(None),
+                };
+                if let Some(client) = claim {
+                    return Ok(Some(client));
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(350)) => {}
+                    _ = &mut *stopped => return Ok(None),
+                }
+            }
+        }
+    }
 }
 
 fn command(client: &Client, action: SessionAction) -> CoreCommand {
@@ -179,7 +340,7 @@ async fn browse(
     loop {
         let pending = tokio::select! {
             update = updates.recv() => {
-                update.map_err(|_| "Connection ended. Pair again to reconnect.")?;
+                update.map_err(|_| "Session ended on the phone. Pair again to reconnect.")?;
                 snapshot = session(client, SessionAction::GetSnapshot).await?;
                 folder.sync_session(&snapshot, visible, true)
             },

@@ -1,4 +1,5 @@
-use super::connection::{Connection, FolderUpdate, Input, Pairing, Update};
+use super::connection::{Connection, FolderUpdate, Input, Pairing, TransportMode, Update};
+use super::qr::QrCode;
 use std::{
     fs,
     net::{Ipv4Addr, TcpListener},
@@ -7,8 +8,10 @@ use std::{
 };
 use zeex_core::{
     CoreCommand, CoreEvent, CoreRuntime, FolderContextAction, SelectionContextAction, SessionId,
+    TransportSecurityMode,
 };
 use zeex_server::{
+    auth::QrPairingPayload,
     server::{PcAccessCoordinator, PcAccessServer},
     transport::NetworkIdentity,
 };
@@ -22,6 +25,18 @@ impl Drop for Root {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+pub(super) async fn issue_code(server: &PcAccessServer) -> Result<String> {
+    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
+        .execute_phone_command(CoreCommand::IssuePcPairingCode {
+            session_id: SessionId::new("phone")?,
+        })
+        .await?
+    else {
+        return Err("missing code".into());
+    };
+    Ok(pairing_code.code)
 }
 
 pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
@@ -53,25 +68,18 @@ pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing
             vec![Ipv4Addr::LOCALHOST.into()],
         )?)
         .await?;
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
-            session_id: SessionId::new("phone")?,
-        })
-        .await?
-    else {
-        return Err("missing code".into());
-    };
-    let pair = Pairing {
-        url: format!(
+    let code = issue_code(&server).await?;
+    let pair = Pairing::with_code(
+        format!(
             "https://{}",
             server.local_addr().await.ok_or("missing endpoint")?
         ),
-        fingerprint: server
+        server
             .leaf_sha256_fingerprint()
             .await
             .ok_or("missing fingerprint")?,
-        code: pairing_code.code,
-    };
+        code,
+    );
     Ok((root, server, pair))
 }
 
@@ -82,6 +90,7 @@ fn next(client: &Connection) -> Result<Update> {
 fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     match next(client)? {
         Update::Folder(data) => Ok(*data),
+        Update::QrChallenge(_) => Err("unexpected qr challenge".into()),
         Update::Rejected => Err("action rejected".into()),
         Update::Ended(message) => Err(message.into()),
     }
@@ -94,12 +103,15 @@ fn folder(client: &Connection) -> Result<FolderWindow> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
     let (root, server, pair) = fixture("events").await?;
-    let wrong = Connection::start(Pairing {
-        url: pair.url.clone(),
-        code: pair.code.clone(),
-        fingerprint: "00".repeat(32),
-    })?;
-    assert!(matches!(next(&wrong)?, Update::Ended(_)));
+    let wrong = Connection::start(Pairing::with_code(
+        pair.url.clone(),
+        "00".repeat(32),
+        "000000",
+    ))?;
+    let Update::Ended(wrong_message) = next(&wrong)? else {
+        return Err("expected fingerprint rejection".into());
+    };
+    assert!(wrong_message.to_lowercase().contains("fingerprint"));
     wrong.close();
     let client = Connection::start(pair)?;
     let first = folder(&client)?;
@@ -241,5 +253,127 @@ async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll()
         .await?;
     assert_eq!(phone.tabs.len(), 1);
     client.close();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -> Result {
+    let (_root, server, pair) = fixture("qr").await?;
+    let qr_client =
+        Connection::start(Pairing::with_qr(pair.url.clone(), pair.fingerprint.clone()))?;
+    let Update::QrChallenge(display) = next(&qr_client)? else {
+        return Err("expected qr challenge".into());
+    };
+    assert_eq!(display.transport, TransportMode::Https);
+    assert!(QrCode::encode(display.payload.as_bytes()).is_some());
+    let parsed = QrPairingPayload::parse(&display.payload)?;
+    server
+        .execute_phone_command(CoreCommand::ApprovePcQrPairing {
+            session_id: SessionId::new("phone")?,
+            challenge_id: parsed.challenge_id,
+            verification_nonce: parsed.verification_nonce,
+            client_label: None,
+        })
+        .await?;
+    let loaded = folder(&qr_client)?;
+    assert_eq!(loaded.total, 301);
+    qr_client.close();
+
+    let rejected = Connection::start(Pairing::with_qr(pair.url.clone(), pair.fingerprint.clone()))?;
+    let Update::QrChallenge(rejected_display) = next(&rejected)? else {
+        return Err("expected second qr challenge".into());
+    };
+    let rejected_payload = QrPairingPayload::parse(&rejected_display.payload)?;
+    server
+        .execute_phone_command(CoreCommand::RejectPcQrPairing {
+            session_id: SessionId::new("phone")?,
+            challenge_id: rejected_payload.challenge_id,
+        })
+        .await?;
+    let Update::Ended(reason) = next(&rejected)? else {
+        return Err("expected rejection".into());
+    };
+    assert!(reason.to_lowercase().contains("rejected"));
+    rejected.close();
+
+    let cancelled = Connection::start(Pairing::with_qr(pair.url, pair.fingerprint))?;
+    assert!(matches!(next(&cancelled)?, Update::QrChallenge(_)));
+    cancelled.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() -> Result {
+    let (_root, server, pair) = fixture("http-reset").await?;
+
+    let bad_code = Connection::start(Pairing::with_code(
+        pair.url.clone(),
+        pair.fingerprint.clone(),
+        "999999",
+    ))?;
+    let Update::Ended(bad_reason) = next(&bad_code)? else {
+        return Err("expected invalid code rejection".into());
+    };
+    assert!(bad_reason.to_lowercase().contains("code"));
+    bad_code.close();
+
+    let first_code = issue_code(&server).await?;
+    let first = Connection::start(Pairing::with_code(
+        pair.url.clone(),
+        pair.fingerprint.clone(),
+        first_code.clone(),
+    ))?;
+    assert_eq!(folder(&first)?.total, 301);
+    first.close();
+
+    let reused = Connection::start(Pairing::with_code(
+        pair.url.clone(),
+        pair.fingerprint.clone(),
+        first_code,
+    ))?;
+    assert!(matches!(next(&reused)?, Update::Ended(_)));
+    reused.close();
+
+    let mut http_settings = server.settings().await;
+    http_settings.security_mode = TransportSecurityMode::HttpTrustedNetwork;
+    http_settings.allow_http_override_acknowledged = true;
+    server
+        .execute_phone_command(CoreCommand::UpdatePcAccessTransport {
+            session_id: SessionId::new("phone")?,
+            settings: http_settings,
+        })
+        .await?;
+    let http_addr = server.local_addr().await.ok_or("missing http endpoint")?;
+    let http_code = issue_code(&server).await?;
+    let http_client = Connection::start(Pairing::with_code(
+        format!("http://{http_addr}"),
+        "",
+        http_code,
+    ))?;
+    assert_eq!(folder(&http_client)?.total, 301);
+
+    server
+        .execute_phone_command(CoreCommand::ResetPcAccessTransport {
+            session_id: SessionId::new("phone")?,
+        })
+        .await?;
+    assert!(matches!(next(&http_client)?, Update::Ended(_)));
+    http_client.close();
+
+    let tls_addr = server.local_addr().await.ok_or("missing https endpoint")?;
+    let tls_fp = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing fingerprint")?;
+    let fresh_code = issue_code(&server).await?;
+    let reconnected = Connection::start(Pairing::with_code(
+        format!("https://{tls_addr}"),
+        tls_fp,
+        fresh_code,
+    ))?;
+    assert_eq!(folder(&reconnected)?.total, 301);
+    reconnected.close();
+    server.disable().await;
     Ok(())
 }

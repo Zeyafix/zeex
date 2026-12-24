@@ -277,6 +277,10 @@ impl App {
         }
         for control in [
             self.list,
+            self.qr_view,
+            self.transport,
+            self.pair,
+            self.pair_qr,
             self.theme,
             self.disconnect,
             self.back,
