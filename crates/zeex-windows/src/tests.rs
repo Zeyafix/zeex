@@ -457,7 +457,8 @@ fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
                 assert_eq!(data.window.total, 5);
                 break;
             }
-            Update::Trash(_) | Update::Notice(_) => {}
+            Update::Trash(_) => {}
+            Update::Notice(msg) => assert_ne!(msg, ""),
             _ => return Err("unexpected restore event".into()),
         }
     }
@@ -471,7 +472,7 @@ fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
                 assert_eq!(after_delete.len(), 0);
                 break;
             }
-            Update::Notice(_) => {}
+            Update::Notice(msg) => assert_ne!(msg, ""),
             _ => return Err("unexpected permanent delete response".into()),
         }
     }
@@ -483,7 +484,7 @@ fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
                 assert_eq!(after_empty.len(), 0);
                 break;
             }
-            Update::Notice(_) => {}
+            Update::Notice(msg) => assert_ne!(msg, ""),
             _ => return Err("unexpected empty trash response".into()),
         }
     }
