@@ -372,7 +372,7 @@ internal class SettingsPanel(
     private val onOpenQrScanner: () -> Unit,
     private val onVisibilityChanged: (Boolean) -> Unit,
 ) {
-    internal val panel: View = activity.findViewById(R.id.settings_panel)
+    private val panel: View = activity.findViewById(R.id.settings_panel)
     private val backSlot: FrameLayout = activity.findViewById(R.id.settings_back_slot)
     private val darkThemeSwitch: Switch = activity.findViewById(R.id.settings_dark_theme)
     private val pcAccessSwitch: Switch = activity.findViewById(R.id.settings_pc_access)
@@ -389,10 +389,18 @@ internal class SettingsPanel(
 
     private var binding = false
     private var storageAllowed = false
+    private var openState = false
     private var lastSessionTrigger: Pair<Boolean, Int>? = null
 
     val isOpen: Boolean
-        get() = panel.visibility == View.VISIBLE
+        get() = openState
+
+    var obscured: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            panel.show(openState && !value)
+        }
 
     init {
         bindThemeSwitch()
@@ -423,7 +431,9 @@ internal class SettingsPanel(
     }
 
     fun open() {
-        if (isOpen) return
+        if (openState) return
+        openState = true
+        obscured = false
         panel.show(true)
         onVisibilityChanged(true)
         lastSessionTrigger = null
@@ -436,8 +446,10 @@ internal class SettingsPanel(
     }
 
     fun handleBack(): Boolean {
-        if (!isOpen) return false
+        if (!openState) return false
         dialogs.dismissAll()
+        openState = false
+        obscured = false
         panel.show(false)
         onVisibilityChanged(false)
         return true
@@ -450,6 +462,8 @@ internal class SettingsPanel(
     fun release() {
         dialogs.dismissAll()
         sessions.clear()
+        openState = false
+        obscured = false
         panel.show(false)
     }
 

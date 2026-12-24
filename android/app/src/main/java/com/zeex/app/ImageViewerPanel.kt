@@ -16,7 +16,6 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
@@ -477,7 +476,14 @@ internal class ImageViewerPanel(
             val statusRes =
                 if (direction == "left90") R.string.rotated_left_saved else R.string.rotated_right_saved
             if (response == null || response.json.has("error") || response.bytes == null) {
-                Toast.makeText(activity, R.string.image_rotate_failed, Toast.LENGTH_LONG).show()
+                val detail =
+                    response
+                        ?.json
+                        ?.optString("message", "")
+                        .orEmpty()
+                        .ifEmpty { activity.getString(R.string.image_rotate_failed) }
+                chrome.status.text = detail
+                chrome.status.show(true)
                 chrome.setControlsEnabled(
                     canRotate = baseSubtitle.isNotEmpty(),
                     canResetZoom = zoomPercent > DEFAULT_ZOOM_PERCENT,
@@ -496,7 +502,13 @@ internal class ImageViewerPanel(
     ) {
         val fileName = path.substringAfterLast('/')
         if (response == null || response.json.has("error") || response.bytes == null) {
-            showError(fileName, activity.getString(R.string.image_load_failed))
+            val detail =
+                response
+                    ?.json
+                    ?.optString("message", "")
+                    .orEmpty()
+                    .ifEmpty { activity.getString(R.string.image_load_failed) }
+            showError(fileName, detail)
             return
         }
         val width = response.json.optInt("width", 0)

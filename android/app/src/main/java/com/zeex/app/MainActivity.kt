@@ -142,12 +142,7 @@ private class FileOverlays(
         refreshFolder: Boolean,
     ) {
         browserRoot.show(!open)
-        settings.panel.importantForAccessibility =
-            if (qrScanner.isOpen) {
-                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            } else {
-                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-            }
+        settings.obscured = qrScanner.isOpen
         onVisibility(open, refreshFolder)
     }
 }

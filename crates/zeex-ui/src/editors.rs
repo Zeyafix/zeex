@@ -142,6 +142,34 @@ pub fn text_error_message(error: &ZeexError) -> Option<String> {
     }
 }
 
+#[must_use]
+pub fn image_error_message(error: &ZeexError) -> Option<String> {
+    match error {
+        ZeexError::ImageMemoryLimitExceeded {
+            required_bytes,
+            limit_bytes,
+            ..
+        } => Some(format!(
+            "This image requires {} to process, which exceeds the {} safety limit.",
+            format_byte_size(*required_bytes),
+            format_byte_size(*limit_bytes),
+        )),
+        ZeexError::InvalidImageData { reason, .. } => Some(format!(
+            "This image file is damaged or unreadable ({reason})."
+        )),
+        ZeexError::UnsupportedImageFormat { .. } => {
+            Some("Only .png and .jpeg images are supported.".to_owned())
+        }
+        ZeexError::NotFound { .. } => {
+            Some("This image is no longer available. Return to the folder to refresh.".to_owned())
+        }
+        ZeexError::PermissionDenied { .. } => {
+            Some("Cannot access this image — permission denied.".to_owned())
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageViewerMetaView {
@@ -404,5 +432,31 @@ mod tests {
         assert_eq!(view.file_name, "IMG_001.JPG");
         assert_eq!(view.dimensions_label, "3000 × 4000");
         assert_eq!(view.subtitle, "JPEG · 3000 × 4000 · 4.0 MB");
+    }
+
+    #[test]
+    fn formats_image_error_messages() {
+        assert!(
+            image_error_message(&ZeexError::ImageMemoryLimitExceeded {
+                path: "photo-48mp.png".to_owned(),
+                required_bytes: 192 * 1024 * 1024,
+                limit_bytes: 64 * 1024 * 1024,
+            })
+            .is_some_and(|msg| msg.contains("192.0 MB") && msg.contains("64.0 MB"))
+        );
+        assert!(
+            image_error_message(&ZeexError::InvalidImageData {
+                path: "corrupt.png".to_owned(),
+                reason: "invalid PNG signature".to_owned(),
+            })
+            .is_some_and(|msg| msg.contains("invalid PNG signature"))
+        );
+        assert!(
+            image_error_message(&ZeexError::UnsupportedImageFormat {
+                path: "sample.webp".to_owned(),
+                reason: "unsupported".to_owned(),
+            })
+            .is_some_and(|msg| msg.contains(".png") && msg.contains(".jpeg"))
+        );
     }
 }
