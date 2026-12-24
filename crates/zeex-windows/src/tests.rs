@@ -265,6 +265,10 @@ async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -
         return Err("expected qr challenge".into());
     };
     assert_eq!(display.transport, TransportMode::Https);
+    assert!(display.transport.label().contains("HTTPS"));
+    assert!(TransportMode::TrustedHttp.label().contains("Trusted HTTP"));
+    assert!(TransportMode::Invalid.label().contains("https://"));
+    assert!(display.expires_at_unix_secs > 0);
     assert!(QrCode::encode(display.payload.as_bytes()).is_some());
     let parsed = QrPairingPayload::parse(&display.payload)?;
     server
