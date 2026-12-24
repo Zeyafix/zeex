@@ -156,6 +156,14 @@ impl Process {
                 *slot = None;
                 Ok(BridgePayload::Json(json!({})))
             }
+            Request::Style => {
+                let mut value = serde_json::to_value(&zeex_ui::ROW_STYLE)
+                    .map_err(|e| internal(&e.to_string()))?;
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("actionIcons".into(), json!(zeex_ui::ACTION_ICONS));
+                }
+                Ok(BridgePayload::Json(value))
+            }
             operation => {
                 let process = slot.as_mut().ok_or_else(|| internal("phone is closed"))?;
                 process
@@ -198,14 +206,6 @@ impl Process {
             Request::Navigate { action, first } => {
                 phone.navigate(action, first).await.map(BridgePayload::Json)
             }
-            Request::Style => {
-                let mut value = serde_json::to_value(&zeex_ui::ROW_STYLE)
-                    .map_err(|e| internal(&e.to_string()))?;
-                if let Some(map) = value.as_object_mut() {
-                    map.insert("actionIcons".into(), json!(zeex_ui::ACTION_ICONS));
-                }
-                Ok(BridgePayload::Json(value))
-            }
             Request::Trash => phone.trash().await.map(BridgePayload::Json),
             Request::OpenText { path } => phone.open_text(path).await.map(BridgePayload::Json),
             Request::TextWindow {
@@ -247,7 +247,7 @@ impl Process {
                 Ok(BridgePayload::Json(phone.status().await))
             }
             Request::Status => Ok(BridgePayload::Json(phone.status().await)),
-            Request::Open { .. } | Request::Close => {
+            Request::Open { .. } | Request::Close | Request::Style => {
                 Err(internal("unexpected lifecycle operation"))
             }
         }
@@ -456,6 +456,10 @@ mod tests {
 
         let style = dispatch(VERSION, br#"{"op":"style"}"#)?;
         assert!(style.pointer("/actionIcons/file_plus").is_some());
+        assert!(style.pointer("/actionIcons/settings").is_some());
+        assert!(style.pointer("/actionIcons/pc_access").is_some());
+        assert!(style.pointer("/actionIcons/qr_code").is_some());
+        assert!(style.pointer("/actionIcons/key_round").is_some());
         assert!(style.pointer("/light/danger").is_some());
         assert!(style.pointer("/dark/danger").is_some());
 

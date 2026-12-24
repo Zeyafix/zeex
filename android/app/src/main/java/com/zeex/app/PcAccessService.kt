@@ -27,6 +27,7 @@ class PcAccessService : Service() {
     private val monitor by lazy { LanMonitor(this, ::network) }
     private var generation = 0
     private var running = false
+    private var lastNotificationSummary: String? = null
 
     override fun onBind(intent: Intent) = null
 
@@ -39,13 +40,23 @@ class PcAccessService : Service() {
             manager.createNotificationChannel(
                 NotificationChannel(CHANNEL, getString(R.string.access), NotificationManager.IMPORTANCE_LOW),
             )
+            lastNotificationSummary = phone.access?.summary
             startForeground(NOTICE, notification(phone.access))
             running = true
+            phone.serviceObserver = ::onAccessUpdated
             monitor.start()
         } else {
             stopAccess()
         }
         return START_NOT_STICKY
+    }
+
+    private fun onAccessUpdated(access: Access?) {
+        if (!running || access == null) return
+        if (lastNotificationSummary != access.summary) {
+            lastNotificationSummary = access.summary
+            manager.notify(NOTICE, notification(access))
+        }
     }
 
     private fun allowed(): Boolean =
@@ -63,10 +74,16 @@ class PcAccessService : Service() {
         if (running) {
             running = false
             generation++
+            lastNotificationSummary = null
+            phone.serviceObserver = null
             monitor.stop()
             main.removeCallbacksAndMessages(null)
             phone.publish(null)
-            phone.submit(request("disable"))
+            phone.submit(request("disable")) { result ->
+                if (result != null) {
+                    phone.publishStatus(result)
+                }
+            }
         }
     }
 
@@ -98,13 +115,7 @@ class PcAccessService : Service() {
                 Toast.makeText(this, R.string.access_failed, Toast.LENGTH_LONG).show()
                 stopAccess()
             } else {
-                val previous = phone.access
-                if (previous != access) {
-                    phone.publish(access)
-                    if (previous?.summary != access.summary) {
-                        manager.notify(NOTICE, notification(access))
-                    }
-                }
+                phone.publishStatus(result)
                 main.postDelayed({ update(request("status"), current) }, STATUS_INTERVAL)
             }
         }

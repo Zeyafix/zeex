@@ -27,6 +27,13 @@ pub enum ActionIcon {
     RotateCw,
     ZoomReset,
     ArrowLeft,
+    Settings,
+    PcAccess,
+    QrCode,
+    KeyRound,
+    Sun,
+    Moon,
+    Shield,
 }
 
 impl ActionIcon {
@@ -53,6 +60,13 @@ impl ActionIcon {
         Self::RotateCw,
         Self::ZoomReset,
         Self::ArrowLeft,
+        Self::Settings,
+        Self::PcAccess,
+        Self::QrCode,
+        Self::KeyRound,
+        Self::Sun,
+        Self::Moon,
+        Self::Shield,
     ];
 
     #[must_use]
@@ -80,6 +94,13 @@ impl ActionIcon {
             Self::RotateCw => ROTATE_CW,
             Self::ZoomReset => ZOOM_RESET,
             Self::ArrowLeft => ARROW_LEFT,
+            Self::Settings => SETTINGS,
+            Self::PcAccess => PC_ACCESS,
+            Self::QrCode => QR_CODE,
+            Self::KeyRound => KEY_ROUND,
+            Self::Sun => SUN,
+            Self::Moon => MOON,
+            Self::Shield => SHIELD,
         }
     }
 }
@@ -109,6 +130,13 @@ pub struct ActionIcons {
     pub rotate_cw: MultiStroke,
     pub zoom_reset: MultiStroke,
     pub arrow_left: MultiStroke,
+    pub settings: MultiStroke,
+    pub pc_access: MultiStroke,
+    pub qr_code: MultiStroke,
+    pub key_round: MultiStroke,
+    pub sun: MultiStroke,
+    pub moon: MultiStroke,
+    pub shield: MultiStroke,
 }
 
 const FILE_PLUS: MultiStroke = &[
@@ -334,6 +362,132 @@ const ZOOM_RESET: MultiStroke = &[
 
 const ARROW_LEFT: MultiStroke = &[&[(19, 12), (5, 12)], &[(11, 6), (5, 12), (11, 18)]];
 
+const SETTINGS: MultiStroke = &[
+    &[
+        (10, 2),
+        (14, 2),
+        (15, 5),
+        (18, 4),
+        (20, 6),
+        (19, 9),
+        (22, 10),
+        (22, 14),
+        (19, 15),
+        (20, 18),
+        (18, 20),
+        (15, 19),
+        (14, 22),
+        (10, 22),
+        (9, 19),
+        (6, 20),
+        (4, 18),
+        (5, 15),
+        (2, 14),
+        (2, 10),
+        (5, 9),
+        (4, 6),
+        (6, 4),
+        (9, 5),
+        (10, 2),
+    ],
+    &[
+        (10, 9),
+        (14, 9),
+        (15, 10),
+        (15, 14),
+        (14, 15),
+        (10, 15),
+        (9, 14),
+        (9, 10),
+        (10, 9),
+    ],
+];
+
+const PC_ACCESS: MultiStroke = &[
+    &[(4, 5), (20, 5), (20, 16), (4, 16), (4, 5)],
+    &[(2, 19), (22, 19)],
+];
+
+const QR_CODE: MultiStroke = &[
+    &[(3, 3), (9, 3), (9, 9), (3, 9), (3, 3)],
+    &[(15, 3), (21, 3), (21, 9), (15, 9), (15, 3)],
+    &[(3, 15), (9, 15), (9, 21), (3, 21), (3, 15)],
+    &[(15, 15), (18, 15), (18, 18)],
+    &[(21, 15), (21, 21), (15, 21)],
+    &[(12, 6), (12, 9)],
+    &[(6, 12), (9, 12)],
+    &[(12, 12), (15, 12)],
+];
+
+const KEY_ROUND: MultiStroke = &[
+    &[
+        (5, 13),
+        (9, 13),
+        (11, 15),
+        (11, 18),
+        (9, 20),
+        (5, 20),
+        (3, 18),
+        (3, 15),
+        (5, 13),
+    ],
+    &[(10, 14), (20, 4)],
+    &[(17, 7), (20, 10)],
+    &[(19, 5), (21, 7)],
+];
+
+const SUN: MultiStroke = &[
+    &[
+        (10, 8),
+        (14, 8),
+        (16, 10),
+        (16, 14),
+        (14, 16),
+        (10, 16),
+        (8, 14),
+        (8, 10),
+        (10, 8),
+    ],
+    &[(12, 2), (12, 4)],
+    &[(12, 20), (12, 22)],
+    &[(2, 12), (4, 12)],
+    &[(20, 12), (22, 12)],
+    &[(5, 5), (7, 7)],
+    &[(17, 17), (19, 19)],
+    &[(19, 5), (17, 7)],
+    &[(7, 17), (5, 19)],
+];
+
+const MOON: MultiStroke = &[&[
+    (14, 3),
+    (10, 5),
+    (8, 9),
+    (9, 14),
+    (13, 17),
+    (18, 17),
+    (21, 14),
+    (19, 19),
+    (14, 21),
+    (8, 20),
+    (4, 16),
+    (3, 10),
+    (6, 5),
+    (11, 3),
+    (14, 3),
+]];
+
+const SHIELD: MultiStroke = &[&[
+    (12, 2),
+    (20, 5),
+    (20, 12),
+    (17, 18),
+    (12, 22),
+    (7, 18),
+    (4, 12),
+    (4, 5),
+    (12, 2),
+]];
+
 pub const ACTION_ICONS: ActionIcons = ActionIcons {
     file_plus: FILE_PLUS,
     folder_plus: FOLDER_PLUS,
@@ -357,4 +511,11 @@ pub const ACTION_ICONS: ActionIcons = ActionIcons {
     rotate_cw: ROTATE_CW,
     zoom_reset: ZOOM_RESET,
     arrow_left: ARROW_LEFT,
+    settings: SETTINGS,
+    pc_access: PC_ACCESS,
+    qr_code: QR_CODE,
+    key_round: KEY_ROUND,
+    sun: SUN,
+    moon: MOON,
+    shield: SHIELD,
 };

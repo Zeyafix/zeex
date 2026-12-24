@@ -12,6 +12,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -162,16 +163,172 @@ internal class ActionIconButton(
     }
 }
 
+internal class PcAccessToggleButton(
+    context: Context,
+    private val style: RowStyle,
+    private val strokes: List<Path>,
+    onPress: () -> Unit,
+) : View(context) {
+    private val iconPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = STROKE_WIDTH
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+            color = this@PcAccessToggleButton.style.muted
+        }
+    private val bgPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = this@PcAccessToggleButton.style.selected
+        }
+    private val focusPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = FOCUS_STROKE * this@PcAccessToggleButton.style.density
+            color = this@PcAccessToggleButton.style.folderColor
+        }
+    private val badgeFillPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = this@PcAccessToggleButton.style.action
+        }
+    private val badgeHaloPaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = this@PcAccessToggleButton.style.surface
+        }
+    private val badgeStrokePaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = BADGE_RING_DP * this@PcAccessToggleButton.style.density
+            color = this@PcAccessToggleButton.style.muted
+        }
+    private val rect = RectF()
+    private var active = false
+    private var insecureHttp = false
+
+    init {
+        isClickable = true
+        isFocusable = true
+        updateState(null)
+        setOnClickListener { onPress() }
+    }
+
+    fun updateState(access: Access?) {
+        active = access != null
+        insecureHttp = access?.isHttp == true
+        isSelected = active
+        val description =
+            if (access == null) {
+                context.getString(R.string.pc_access_toggle_off)
+            } else {
+                context.getString(R.string.pc_access_toggle_on, access.label, access.sessions)
+            }
+        contentDescription = description
+        tooltipText = description
+        invalidate()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = ACCESSIBILITY_CLASS
+        info.isCheckable = true
+        info.isChecked = active
+    }
+
+    override fun onMeasure(
+        widthMeasureSpec: Int,
+        heightMeasureSpec: Int,
+    ) {
+        setMeasuredDimension(style.target, style.target)
+    }
+
+    override fun drawableStateChanged() {
+        super.drawableStateChanged()
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val density = style.density
+        val pad = BG_INSET_DP * density
+        rect.set(pad, pad, width - pad, height - pad)
+        if (isPressed || active) {
+            val radius = CORNER_DP * density
+            canvas.drawRoundRect(rect, radius, radius, bgPaint)
+        }
+        if (isFocused && !isInTouchMode) {
+            val radius = CORNER_DP * density
+            canvas.drawRoundRect(rect, radius, radius, focusPaint)
+        }
+        val half = style.icon / HALF_DIVISOR
+        canvas.save()
+        canvas.translate(width / HALF_DIVISOR, height / HALF_DIVISOR)
+        canvas.scale(density, density)
+        canvas.translate(-half, -half)
+        iconPaint.color =
+            when {
+                !active -> style.muted
+                insecureHttp -> style.danger
+                else -> style.action
+            }
+        for (path in strokes) {
+            canvas.drawPath(path, iconPaint)
+        }
+        canvas.restore()
+        drawStatusIndicator(canvas, density)
+    }
+
+    private fun drawStatusIndicator(
+        canvas: Canvas,
+        density: Float,
+    ) {
+        val cx = width - BADGE_OFFSET_DP * density
+        val cy = BADGE_OFFSET_DP * density
+        val radius = BADGE_RADIUS_DP * density
+        if (active) {
+            badgeHaloPaint.color = style.surface
+            canvas.drawCircle(cx, cy, radius + BADGE_HALO_DP * density, badgeHaloPaint)
+            badgeFillPaint.color = if (insecureHttp) style.danger else style.action
+            canvas.drawCircle(cx, cy, radius, badgeFillPaint)
+        } else {
+            canvas.drawCircle(cx, cy, radius - BADGE_RING_INSET_DP * density, badgeStrokePaint)
+        }
+    }
+
+    private companion object {
+        const val ACCESSIBILITY_CLASS = "android.widget.Switch"
+        const val STROKE_WIDTH = 2f
+        const val FOCUS_STROKE = 2f
+        const val HALF_DIVISOR = 2f
+        const val BG_INSET_DP = 4f
+        const val CORNER_DP = 10f
+        const val BADGE_OFFSET_DP = 11f
+        const val BADGE_RADIUS_DP = 3.5f
+        const val BADGE_HALO_DP = 1.5f
+        const val BADGE_RING_DP = 1.5f
+        const val BADGE_RING_INSET_DP = 0.5f
+    }
+}
+
 internal class RightToolbar(
     private val activity: Activity,
+    private val onTogglePcAccess: () -> Unit,
     private val onSelect: (String) -> Unit,
 ) {
     private val container = activity.findViewById<LinearLayout>(R.id.right_toolbar)
     private val divider = activity.findViewById<View>(R.id.toolbar_divider)
+    private val topSlot = activity.findViewById<ViewGroup>(R.id.toolbar_top)
+    private val topSeparator = activity.findViewById<View>(R.id.toolbar_top_separator)
     private val primaryGroup = activity.findViewById<LinearLayout>(R.id.toolbar_primary)
     private val separator = activity.findViewById<View>(R.id.toolbar_separator)
     private val bottomGroup = activity.findViewById<LinearLayout>(R.id.toolbar_bottom)
     private var style: RowStyle? = null
+    private var pcToggle: PcAccessToggleButton? = null
+    private var pcAllowed = false
+    private var latestAccess: Access? = null
+    private var lastState: ToolbarState? = null
     private var lastSignature: String? = null
     private val minRightPad = activity.resources.getDimensionPixelSize(R.dimen.edge_safe)
 
@@ -189,22 +346,49 @@ internal class RightToolbar(
     fun applyStyle(rowStyle: RowStyle) {
         style = rowStyle
         lastSignature = null
+        val toggle =
+            PcAccessToggleButton(
+                context = activity,
+                style = rowStyle,
+                strokes = rowStyle.actionIcons["pc_access"].orEmpty(),
+                onPress = onTogglePcAccess,
+            )
+        pcToggle = toggle
+        topSlot.removeAllViews()
+        topSlot.addView(toggle)
+        toggle.updateState(latestAccess)
+        updateVisibility()
+    }
+
+    fun renderPcAccess(
+        allowed: Boolean,
+        access: Access?,
+    ) {
+        pcAllowed = allowed
+        latestAccess = access
+        pcToggle?.updateState(access)
+        updateVisibility()
     }
 
     fun hide() {
-        container.show(false)
-        divider.show(false)
+        lastState = null
         lastSignature = null
+        primaryGroup.removeAllViews()
+        bottomGroup.removeAllViews()
+        updateVisibility()
     }
 
     fun render(state: ToolbarState?) {
+        lastState = state
         val currentStyle = style
         if (state == null || currentStyle == null) {
-            hide()
+            lastSignature = null
+            primaryGroup.removeAllViews()
+            bottomGroup.removeAllViews()
+            updateVisibility()
             return
         }
-        container.show(true)
-        divider.show(true)
+        updateVisibility()
         val bottomItem = state.danger ?: state.trash
         val signature = buildSignature(state, bottomItem)
         if (signature == lastSignature) return
@@ -218,6 +402,18 @@ internal class RightToolbar(
         val bottomTint = if (bottomItem.destructive) currentStyle.danger else currentStyle.muted
         separator.show(true)
         bottomGroup.addView(makeButton(currentStyle, bottomItem, bottomTint))
+    }
+
+    private fun updateVisibility() {
+        val hasStyle = style != null
+        val showPc = hasStyle && pcAllowed
+        val showFolderActions = hasStyle && lastState != null
+        val visible = showPc || showFolderActions
+        container.show(visible)
+        divider.show(visible)
+        topSlot.show(showPc)
+        topSeparator.show(showPc && showFolderActions)
+        separator.show(showFolderActions)
     }
 
     private fun buildSignature(

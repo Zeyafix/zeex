@@ -7,41 +7,56 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Environment
 import android.view.View
-import android.view.WindowManager
-import android.widget.Button
-import android.widget.TextView
-import android.widget.Toast
+import android.view.WindowInsets
+import android.widget.FrameLayout
 import android.window.OnBackInvokedDispatcher
-import java.util.concurrent.TimeUnit
 
 private data class RetainedState(
     val folder: FolderPosition?,
     val openText: OpenTextState?,
     val openImagePath: String?,
+    val settingsOpen: Boolean,
 )
 
 private class FileOverlays(
     activity: Activity,
     private val browserRoot: View,
     retained: RetainedState?,
+    onTogglePcAccess: () -> Unit,
     private val onVisibility: (Boolean, Boolean) -> Unit,
 ) {
     private val textEditor = TextEditorPanel(activity, ::onChanged)
     private val imageViewer = ImageViewerPanel(activity, ::onChanged)
+    private lateinit var settings: SettingsPanel
     private var pendingText: OpenTextState? = retained?.openText
     private var pendingImage: String? = retained?.openImagePath
+    private var pendingSettings: Boolean = retained?.settingsOpen == true
+
+    init {
+        settings =
+            SettingsPanel(
+                activity = activity,
+                onTogglePcAccess = onTogglePcAccess,
+                onOpenQrScanner = { settings.showQrPendingPrompt() },
+                onVisibilityChanged = { open -> onChanged(open, false) },
+            )
+    }
 
     val isOpen: Boolean
-        get() = textEditor.isOpen || imageViewer.isOpen
+        get() = textEditor.isOpen || imageViewer.isOpen || settings.isOpen
 
     fun applyStyle(style: RowStyle) {
         textEditor.applyStyle(style)
         imageViewer.applyStyle(style)
+        settings.applyStyle(style)
         val savedText = pendingText
         val savedImage = pendingImage
+        val reopenSettings = pendingSettings
         pendingText = null
         pendingImage = null
+        pendingSettings = false
         when {
+            reopenSettings -> settings.open()
             savedText != null -> textEditor.restore(savedText)
             savedImage != null -> imageViewer.open(savedImage)
         }
@@ -57,16 +72,34 @@ private class FileOverlays(
         }
     }
 
-    fun handleBack(): Boolean = textEditor.handleBack() || imageViewer.handleBack()
+    fun openSettings() {
+        settings.open()
+    }
+
+    fun renderAccess(
+        allowed: Boolean,
+        access: Access?,
+        transportSettings: TransportSettings,
+    ) {
+        settings.renderAccess(allowed, access, transportSettings)
+    }
+
+    fun onPause() {
+        settings.onPause()
+    }
+
+    fun handleBack(): Boolean = settings.handleBack() || textEditor.handleBack() || imageViewer.handleBack()
 
     fun capture(folder: FolderPosition?): RetainedState =
         RetainedState(
             folder = folder,
             openText = textEditor.captureState(),
             openImagePath = imageViewer.capturePath(),
+            settingsOpen = settings.isOpen,
         )
 
     fun release(closeNativeDocument: Boolean) {
+        settings.release()
         textEditor.release(closeNativeDocument)
         imageViewer.release()
         browserRoot.show(true)
@@ -86,20 +119,29 @@ class MainActivity : Activity() {
     private lateinit var browser: FolderBrowser
     private lateinit var overlays: FileOverlays
     private val service by lazy { Intent(this, PcAccessService::class.java) }
-    private val access by lazy { findViewById<Button>(R.id.access) }
-    private var pairing: AlertDialog? = null
-    private var pairingEndpoint: Pair<String, String?>? = null
-    private var visible = false
+    private val header by lazy { findViewById<View>(R.id.header) }
+    private val settingsSlot by lazy { findViewById<FrameLayout>(R.id.settings_slot) }
+    private var styleApplied = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main)
+        val minRightPad = resources.getDimensionPixelSize(R.dimen.edge_safe)
+        header.setOnApplyWindowInsetsListener { view, insets ->
+            val gestureRight = insets.getInsets(WindowInsets.Type.systemGestures()).right
+            val safeEnd = maxOf(minRightPad, gestureRight)
+            if (view.paddingEnd != safeEnd) {
+                view.setPaddingRelative(view.paddingStart, view.paddingTop, safeEnd, view.paddingBottom)
+            }
+            insets
+        }
         val retained = lastNonConfigurationInstance as? RetainedState
         overlays =
             FileOverlays(
                 activity = this,
                 browserRoot = findViewById(R.id.browser_root),
                 retained = retained,
+                onTogglePcAccess = ::toggleAccess,
             ) { open, refreshFolder ->
                 browser.observe(!open && Environment.isExternalStorageManager() && phone.access != null)
                 if (!open && refreshFolder && Environment.isExternalStorageManager()) {
@@ -110,14 +152,13 @@ class MainActivity : Activity() {
             FolderBrowser(
                 activity = this,
                 restore = retained?.folder,
+                onTogglePcAccess = ::toggleAccess,
                 onOpenFile = overlays::open,
-                onStyleReady = overlays::applyStyle,
+                onStyleReady = ::applyStyle,
             )
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
             if (!overlays.handleBack() && !browser.back()) moveTaskToBack(true)
         }
-        access.setOnClickListener { toggleAccess() }
-        findViewById<Button>(R.id.pair).setOnClickListener { pair() }
     }
 
     override fun onRetainNonConfigurationInstance(): Any = overlays.capture(browser.position)
@@ -129,9 +170,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        visible = true
         phone.observer = ::renderAccess
         if (Environment.isExternalStorageManager()) {
+            phone.refreshStatus()
             if (!overlays.isOpen) {
                 browser.load()
             }
@@ -140,36 +181,49 @@ class MainActivity : Activity() {
             stopService(service)
             phone.submit(request("close"))
             browser.message(R.string.storage_info, R.string.allow, permissions::storage)
+            ensureHeaderStyle()
         }
         renderAccess(phone.access)
     }
 
     override fun onPause() {
-        visible = false
         phone.observer = null
-        dismissPairing()
+        overlays.onPause()
         browser.stop()
         super.onPause()
     }
 
-    private fun dismissPairing() {
-        pairing?.dismiss()
-        pairing = null
-        pairingEndpoint = null
+    private fun ensureHeaderStyle() {
+        if (styleApplied) return
+        phone.submit(request("style")) { data ->
+            if (!styleApplied && data != null) {
+                applyStyle(RowStyle(this, data))
+            }
+        }
+    }
+
+    private fun applyStyle(style: RowStyle) {
+        styleApplied = true
+        settingsSlot.removeAllViews()
+        settingsSlot.addView(
+            ActionIconButton(
+                context = this,
+                style = style,
+                strokes = style.actionIcons["settings"].orEmpty(),
+                tintColor = style.ink,
+                label = getString(R.string.settings_title),
+                onPress = overlays::openSettings,
+            ),
+        )
+        overlays.applyStyle(style)
+        renderAccess(phone.access)
     }
 
     private fun renderAccess(value: Access?) {
         val allowed = Environment.isExternalStorageManager()
-        access.show(allowed)
-        access.setText(if (value == null) R.string.access else R.string.stop)
-        findViewById<View>(R.id.connection).show(allowed && value != null)
-        findViewById<TextView>(R.id.address).text = value?.summary
+        browser.toolbar.renderPcAccess(allowed, value)
+        overlays.renderAccess(allowed, value, phone.transportSettings)
         browser.observe(allowed && value != null && !overlays.isOpen)
-        val activePairing = allowed && value?.pairingCodeActive == true
-        val sameEndpoint = value != null && pairingEndpoint == (value.url to value.fingerprint)
-        if (!activePairing || !sameEndpoint) {
-            dismissPairing()
-        }
     }
 
     private fun toggleAccess() {
@@ -198,46 +252,5 @@ class MainActivity : Activity() {
                     .show()
             }
         }
-    }
-
-    private fun pair() {
-        val current = phone.access ?: return
-        phone.submit(command("issue_pc_pairing_code")) { result ->
-            val issued = result?.optJSONObject("pairingCode")
-            val active = phone.access
-            val sameEndpoint =
-                active != null && active.url == current.url && active.fingerprint == current.fingerprint
-            if (visible && sameEndpoint) {
-                if (issued != null) {
-                    showCode(active, issued.getString("code"), issued.getLong("expiresAtUnixSecs"))
-                } else {
-                    Toast.makeText(this, R.string.code_failed, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    private fun showCode(
-        current: Access,
-        code: String,
-        expiresAt: Long,
-    ) {
-        dismissPairing()
-        pairingEndpoint = current.url to current.fingerprint
-        phone.publish(current.copy(pairingCodeActive = true))
-        val details = listOfNotNull(current.url, current.fingerprint).joinToString("\n\n")
-        pairing =
-            AlertDialog
-                .Builder(this)
-                .setTitle(R.string.pairing_code)
-                .setMessage("$code\n\n$details")
-                .setPositiveButton(android.R.string.ok, null)
-                .create()
-                .apply {
-                    window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    show()
-                    val remaining = TimeUnit.SECONDS.toMillis(expiresAt) - System.currentTimeMillis()
-                    window?.decorView?.postDelayed({ dismiss() }, remaining.coerceAtLeast(0))
-                }
     }
 }

@@ -2,7 +2,6 @@ package com.zeex.app
 
 import android.animation.ValueAnimator
 import android.app.Activity
-import android.app.UiModeManager
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
@@ -139,13 +138,17 @@ private class FolderKeyboard(
 internal class FolderBrowser(
     private val activity: Activity,
     private var restore: FolderPosition?,
+    onTogglePcAccess: () -> Unit,
     private val onOpenFile: (String, String) -> Unit,
     private val onStyleReady: (RowStyle) -> Unit,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
     private val location = FolderLocation(activity, ::back, ::navigate)
-    private val toolbar =
-        RightToolbar(activity) { actionId ->
+    internal val toolbar =
+        RightToolbar(
+            activity = activity,
+            onTogglePcAccess = onTogglePcAccess,
+        ) { actionId ->
             val state = currentToolbar
             if (state != null) {
                 operations.dispatch(actionId, folder.orEmpty(), state.selectedPaths, ::navigate)
@@ -161,7 +164,6 @@ internal class FolderBrowser(
                 location.setSwipeBlocked(trashOpen)
             },
         )
-    private val theme = activity.findViewById<Button>(R.id.theme)
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
     private var observing = false
@@ -203,14 +205,6 @@ internal class FolderBrowser(
                 lastViewportDp = current
                 fetch(files.firstVisiblePosition.coerceAtLeast(0), revision, forceReload = false)
             }
-        }
-        val dark = activity.resources.configuration.isNightModeActive
-        theme.setText(if (dark) R.string.light_theme else R.string.dark_theme)
-        theme.setOnClickListener {
-            val manager = activity.getSystemService(UiModeManager::class.java)
-            manager.setApplicationNightMode(
-                if (dark) UiModeManager.MODE_NIGHT_NO else UiModeManager.MODE_NIGHT_YES,
-            )
         }
     }
 
@@ -327,7 +321,6 @@ internal class FolderBrowser(
                                 },
                             )
                         files.adapter = entries
-                        theme.show(true)
                         lastViewportDp = viewportDp(activity, files)
                         fetch(restore?.first ?: 0, restore?.revision, forceReload = false)
                     }
