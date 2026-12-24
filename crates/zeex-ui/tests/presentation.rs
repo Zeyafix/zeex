@@ -28,6 +28,9 @@ fn luminance(rgb: u32) -> f64 {
 
 #[test]
 fn selection_preserves_contrast_in_both_themes() {
+    assert_eq!(Palette::LIGHT.ink, 0x39_39_41);
+    assert_eq!(Palette::LIGHT.action, 0x0053_5f32);
+    assert_eq!(Palette::LIGHT.folder, 0x36_5b_7e);
     for theme in [ThemeMode::Light, ThemeMode::Dark] {
         let palette = Palette::for_theme(theme);
         for background_role in [ColorRole::Surface, ColorRole::SelectedSurface] {
@@ -44,14 +47,14 @@ fn selection_preserves_contrast_in_both_themes() {
                 let a = luminance(background);
                 let b = luminance(foreground);
                 let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(
-                    ratio
-                        >= if foreground_role == ColorRole::Muted {
-                            3.
-                        } else {
-                            4.5
-                        }
-                );
+                let minimum = if foreground_role == ColorRole::Muted
+                    && background_role == ColorRole::SelectedSurface
+                {
+                    3.0
+                } else {
+                    4.5
+                };
+                assert!(ratio >= minimum);
             }
         }
     }
@@ -296,6 +299,7 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
 
 #[test]
 fn action_icons_fit_within_the_shared_viewbox() {
+    assert_eq!(ActionIcon::ALL.len(), 35);
     for &icon in ActionIcon::ALL {
         let strokes = icon.strokes();
         assert_ne!(strokes.len(), 0);
@@ -305,6 +309,21 @@ fn action_icons_fit_within_the_shared_viewbox() {
                 assert!(x <= ROW_STYLE.icon && y <= ROW_STYLE.icon);
             }
         }
+        let command = DrawCommand::StrokeActionIcon {
+            icon,
+            center: zeex_ui::Point { x: 24, y: 24 },
+            size: 20,
+            color: ColorRole::Action,
+        };
+        assert_eq!(
+            command,
+            DrawCommand::StrokeActionIcon {
+                icon,
+                center: zeex_ui::Point { x: 24, y: 24 },
+                size: 20,
+                color: ColorRole::Action,
+            }
+        );
     }
 }
 

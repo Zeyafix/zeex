@@ -34,6 +34,12 @@ pub enum ActionIcon {
     Sun,
     Moon,
     Shield,
+    ArrowUp,
+    ZoomIn,
+    ZoomOut,
+    LogOut,
+    ChevronLeft,
+    ChevronRight,
 }
 
 impl ActionIcon {
@@ -67,6 +73,12 @@ impl ActionIcon {
         Self::Sun,
         Self::Moon,
         Self::Shield,
+        Self::ArrowUp,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::LogOut,
+        Self::ChevronLeft,
+        Self::ChevronRight,
     ];
 
     #[must_use]
@@ -101,6 +113,12 @@ impl ActionIcon {
             Self::Sun => SUN,
             Self::Moon => MOON,
             Self::Shield => SHIELD,
+            Self::ArrowUp => ARROW_UP,
+            Self::ZoomIn => ZOOM_IN,
+            Self::ZoomOut => ZOOM_OUT,
+            Self::LogOut => LOG_OUT,
+            Self::ChevronLeft => CHEVRON_LEFT,
+            Self::ChevronRight => CHEVRON_RIGHT,
         }
     }
 }
@@ -137,6 +155,12 @@ pub struct ActionIcons {
     pub sun: MultiStroke,
     pub moon: MultiStroke,
     pub shield: MultiStroke,
+    pub arrow_up: MultiStroke,
+    pub zoom_in: MultiStroke,
+    pub zoom_out: MultiStroke,
+    pub log_out: MultiStroke,
+    pub chevron_left: MultiStroke,
+    pub chevron_right: MultiStroke,
 }
 
 const FILE_PLUS: MultiStroke = &[
@@ -488,6 +512,51 @@ const SHIELD: MultiStroke = &[&[
     (12, 2),
 ]];
 
+const ARROW_UP: MultiStroke = &[&[(12, 19), (12, 5)], &[(6, 11), (12, 5), (18, 11)]];
+
+const ZOOM_IN: MultiStroke = &[
+    &[
+        (8, 3),
+        (14, 3),
+        (18, 7),
+        (18, 13),
+        (14, 17),
+        (8, 17),
+        (4, 13),
+        (4, 7),
+        (8, 3),
+    ],
+    &[(16, 15), (21, 20)],
+    &[(11, 7), (11, 13)],
+    &[(8, 10), (14, 10)],
+];
+
+const ZOOM_OUT: MultiStroke = &[
+    &[
+        (8, 3),
+        (14, 3),
+        (18, 7),
+        (18, 13),
+        (14, 17),
+        (8, 17),
+        (4, 13),
+        (4, 7),
+        (8, 3),
+    ],
+    &[(16, 15), (21, 20)],
+    &[(8, 10), (14, 10)],
+];
+
+const LOG_OUT: MultiStroke = &[
+    &[(9, 21), (5, 21), (3, 19), (3, 5), (5, 3), (9, 3)],
+    &[(10, 12), (21, 12)],
+    &[(16, 7), (21, 12), (16, 17)],
+];
+
+const CHEVRON_LEFT: MultiStroke = &[&[(15, 6), (9, 12), (15, 18)]];
+
+const CHEVRON_RIGHT: MultiStroke = &[&[(9, 6), (15, 12), (9, 18)]];
+
 pub const ACTION_ICONS: ActionIcons = ActionIcons {
     file_plus: FILE_PLUS,
     folder_plus: FOLDER_PLUS,
@@ -518,4 +587,10 @@ pub const ACTION_ICONS: ActionIcons = ActionIcons {
     sun: SUN,
     moon: MOON,
     shield: SHIELD,
+    arrow_up: ARROW_UP,
+    zoom_in: ZOOM_IN,
+    zoom_out: ZOOM_OUT,
+    log_out: LOG_OUT,
+    chevron_left: CHEVRON_LEFT,
+    chevron_right: CHEVRON_RIGHT,
 };

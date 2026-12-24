@@ -523,13 +523,13 @@ impl EditorsPanel {
         is_editable: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let [pad, width, h, button] = area;
+        let [pad, width, h, _button] = area;
         let is_dirty = self.has_unsaved_text();
-        place(self.text_back, pad, pad, button, h, visible);
-        let small_btn = (button * 2 / 3).max(68);
-        let save_w = button.clamp(84, 108);
+        let icon_btn = (h + 4).max(36);
+        let gap = pad / 2;
+        place(self.text_back, pad, pad, icon_btn, h, visible);
         let actions_total = if is_editable {
-            small_btn * 2 + save_w + pad * 2
+            icon_btn * 3 + gap * 2
         } else {
             0
         };
@@ -538,12 +538,12 @@ impl EditorsPanel {
         } else {
             0
         };
-        let title_x = pad + button + pad;
-        let title_w = (width - button - pad - actions_total - dirty_w - pad).max(60);
+        let title_x = pad + icon_btn + pad;
+        let title_w = (width - icon_btn - pad - actions_total - dirty_w - pad).max(60);
         place(self.text_title, title_x, pad, title_w, h, visible);
         place(
             self.text_dirty,
-            title_x + title_w + pad / 2,
+            title_x + title_w + gap,
             pad,
             dirty_w,
             h,
@@ -553,25 +553,25 @@ impl EditorsPanel {
         let right_edge = pad + width;
         place(
             self.text_save,
-            right_edge - save_w,
+            right_edge - icon_btn,
             pad,
-            save_w,
+            icon_btn,
             h,
             visible && is_editable,
         );
         place(
             self.text_redo,
-            right_edge - save_w - small_btn - pad,
+            right_edge - icon_btn * 2 - gap,
             pad,
-            small_btn,
+            icon_btn,
             h,
             visible && is_editable,
         );
         place(
             self.text_undo,
-            right_edge - save_w - small_btn * 2 - pad * 2,
+            right_edge - icon_btn * 3 - gap * 2,
             pad,
-            small_btn,
+            icon_btn,
             h,
             visible && is_editable,
         );
@@ -699,62 +699,68 @@ impl EditorsPanel {
         let visible = self.image_mode.is_some() && !self.settings_open;
         let is_loaded = matches!(self.image_mode, Some(ImageMode::Loaded { .. }));
         let is_error = matches!(self.image_mode, Some(ImageMode::Error));
+        let icon_btn = (h + 4).max(36);
+        let gap = pad / 2;
+        let show_controls = visible && is_loaded;
+        let actions_w = if show_controls {
+            icon_btn * 5 + gap * 4 + pad
+        } else {
+            0
+        };
 
-        place(self.image_back, pad, pad, button, h, visible);
+        place(self.image_back, pad, pad, icon_btn, h, visible);
         place(
             self.image_title,
-            pad + button + pad,
+            pad + icon_btn + pad,
             pad,
-            (width - button - pad).max(60),
+            (width - icon_btn - pad - actions_w).max(60),
             h,
             visible,
         );
 
-        let controls_y = pad + h + pad / 2;
-        let btn_w = button.min((width - pad * 4) / 5).max(88);
-        let show_controls = visible && is_loaded;
+        let right_edge = pad + width;
         place(
-            self.image_rotate_left,
+            self.image_zoom_in,
+            right_edge - icon_btn,
             pad,
-            controls_y,
-            btn_w,
-            h,
-            show_controls,
-        );
-        place(
-            self.image_rotate_right,
-            pad + (btn_w + pad),
-            controls_y,
-            btn_w,
-            h,
-            show_controls,
-        );
-        place(
-            self.image_zoom_out,
-            pad + (btn_w + pad) * 2,
-            controls_y,
-            btn_w,
+            icon_btn,
             h,
             show_controls,
         );
         place(
             self.image_zoom_reset,
-            pad + (btn_w + pad) * 3,
-            controls_y,
-            btn_w,
+            right_edge - icon_btn * 2 - gap,
+            pad,
+            icon_btn,
             h,
             show_controls,
         );
         place(
-            self.image_zoom_in,
-            pad + (btn_w + pad) * 4,
-            controls_y,
-            btn_w,
+            self.image_zoom_out,
+            right_edge - icon_btn * 3 - gap * 2,
+            pad,
+            icon_btn,
+            h,
+            show_controls,
+        );
+        place(
+            self.image_rotate_right,
+            right_edge - icon_btn * 4 - gap * 3,
+            pad,
+            icon_btn,
+            h,
+            show_controls,
+        );
+        place(
+            self.image_rotate_left,
+            right_edge - icon_btn * 5 - gap * 4,
+            pad,
+            icon_btn,
             h,
             show_controls,
         );
 
-        let stage_top = controls_y + h + pad / 2;
+        let stage_top = pad + h + pad;
         let status_y = rect.bottom - pad - h;
         let stage_h = (status_y - stage_top - pad / 2).max(60);
         place(
@@ -806,20 +812,21 @@ impl EditorsPanel {
         let visible = self.settings_open;
         let form = width.min(640);
         let left = pad + (width - form) / 2;
+        let icon_btn = (h + 4).max(36);
         let mut y = pad;
 
-        place(self.settings_back, pad, y, button, h, visible);
+        place(self.settings_back, pad, y, icon_btn, h, visible);
         place(
             self.settings_heading,
-            pad + button + pad,
+            pad + icon_btn + pad,
             y,
-            (width - button - pad).max(60),
+            (width - icon_btn - pad).max(60),
             h,
             visible,
         );
         y += h + pad * 2;
 
-        let toggle_w = (button * 2).min(form).max(160);
+        let toggle_w = (button * 2 + 24).min(form).max(200);
         place(self.settings_theme_label, left, y, form, h, visible);
         y += h;
         place(self.settings_theme_toggle, left, y, toggle_w, h, visible);
