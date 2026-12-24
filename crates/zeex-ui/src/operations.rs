@@ -21,6 +21,8 @@ pub enum ToolbarActionId {
     SelectAll,
     ClearSelection,
     OpenTrash,
+    EditText,
+    EditImage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,9 +92,19 @@ fn selection_controls(
                     true,
                 ));
             }
-            SelectionContextAction::Open
-            | SelectionContextAction::EditText
-            | SelectionContextAction::EditImage => {}
+            SelectionContextAction::EditText => primary.push(ToolbarControl::new(
+                ToolbarActionId::EditText,
+                "Edit text",
+                ActionIcon::FileText,
+                false,
+            )),
+            SelectionContextAction::EditImage => primary.push(ToolbarControl::new(
+                ToolbarActionId::EditImage,
+                "View image",
+                ActionIcon::Image,
+                false,
+            )),
+            SelectionContextAction::Open => {}
         }
     }
     if usize::try_from(total_entries).is_ok_and(|total| selected_count < total) {

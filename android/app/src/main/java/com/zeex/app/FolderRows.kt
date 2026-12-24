@@ -177,6 +177,7 @@ internal data class BoundRow(
     val name: String,
     val folder: Boolean,
     val selected: Boolean,
+    val viewerKind: String?,
     val label: String,
     val toggleLabel: String,
     val activate: JSONObject,
@@ -195,12 +196,19 @@ internal data class BoundRow(
             val actions = item.getJSONObject("actions")
             val rowId = item.getJSONObject("rowId")
             val toggleId = item.getJSONObject("toggleId")
+            val viewerKind =
+                if (item.isNull("viewer")) {
+                    null
+                } else {
+                    item.optString("viewer", "").ifEmpty { null }
+                }
             return BoundRow(
                 index = index,
                 path = entry.getString("path"),
                 name = entry.getString("name"),
                 folder = entry.getBoolean("folder"),
                 selected = entry.getBoolean("selected"),
+                viewerKind = viewerKind,
                 label = actions.getString("label"),
                 toggleLabel = actions.getString("toggleLabel"),
                 activate = actions.getJSONObject("activate"),
@@ -217,7 +225,7 @@ internal data class BoundRow(
 private class EntryView(
     context: Context,
     private val style: RowStyle,
-    private val onAction: (String, String, JSONObject) -> Unit,
+    private val onAction: (BoundRow, String, JSONObject) -> Unit,
     onFocusRequest: (String, String) -> Unit,
 ) : View(context) {
     private val paint =
@@ -429,7 +437,7 @@ private class EntryView(
                 if (item != null && pressed != null && pressed == part) {
                     performClick()
                     val action = if (pressed == RowGeometry.PART_TOGGLE) item.toggle else item.activate
-                    onAction(item.path, pressed, action)
+                    onAction(item, pressed, action)
                 }
             }
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> pressedPart = null
@@ -452,7 +460,7 @@ private class EntryView(
 
 internal class Entries(
     private val style: RowStyle,
-    private val onAction: (String, String, JSONObject) -> Unit,
+    private val onAction: (BoundRow, String, JSONObject) -> Unit,
     private val onFocusRequest: (String, String) -> Unit,
 ) : BaseAdapter() {
     private var rows: List<BoundRow> = emptyList()

@@ -73,7 +73,7 @@ internal data class ToolbarState(
     }
 }
 
-private class ActionIconButton(
+internal class ActionIconButton(
     context: Context,
     private val style: RowStyle,
     private val strokes: List<Path>,
@@ -108,6 +108,12 @@ private class ActionIconButton(
         isClickable = true
         isFocusable = true
         setOnClickListener { onPress() }
+    }
+
+    fun setActionEnabled(enabled: Boolean) {
+        isEnabled = enabled
+        isClickable = enabled
+        alpha = if (enabled) 1f else DISABLED_ALPHA
     }
 
     override fun onMeasure(
@@ -152,6 +158,7 @@ private class ActionIconButton(
         const val HALF_DIVISOR = 2f
         const val BG_INSET_DP = 4f
         const val CORNER_DP = 10f
+        const val DISABLED_ALPHA = 0.35f
     }
 }
 
@@ -558,21 +565,62 @@ private class TrashPanel(
     }
 }
 
+private class UndoStrip(
+    private val activity: Activity,
+    private val onRestore: (JSONObject) -> Unit,
+) {
+    private val banner = activity.findViewById<View>(R.id.undo_banner)
+    private val text = activity.findViewById<TextView>(R.id.undo_text)
+    private var itemIds: List<String> = emptyList()
+
+    init {
+        activity.findViewById<Button>(R.id.undo_button).setOnClickListener { trigger() }
+        activity.findViewById<Button>(R.id.undo_dismiss).setOnClickListener { clear() }
+    }
+
+    fun show(
+        ids: List<String>,
+        message: String,
+    ) {
+        itemIds = ids
+        text.text = message
+        banner.show(true)
+    }
+
+    fun clear() {
+        itemIds = emptyList()
+        banner.show(false)
+    }
+
+    private fun trigger() {
+        val ids = itemIds
+        if (ids.isEmpty()) return
+        clear()
+        val array = JSONArray()
+        for (id in ids) array.put(id)
+        onRestore(
+            command("restore_from_trash") {
+                put("itemIds", array)
+                put("conflictResolution", JSONObject.NULL)
+            },
+        )
+    }
+}
+
 internal class FolderOperations(
     private val activity: Activity,
     private val onRefreshFolder: () -> Unit,
+    private val onOpenFile: (String, String) -> Unit,
     onOpenStateChanged: (Boolean) -> Unit,
 ) {
     private val dialogs = OperationDialogs(activity)
-    private val undoBanner = activity.findViewById<View>(R.id.undo_banner)
-    private val undoText = activity.findViewById<TextView>(R.id.undo_text)
-    private var undoItemIds: List<String> = emptyList()
+    private val undo = UndoStrip(activity) { payload -> executeTransfer(payload, fromTrash = false) }
     private val trash =
         TrashPanel(
             activity = activity,
             dialogs = dialogs,
             onTransfer = ::executeTransfer,
-            onClearUndo = ::clearUndo,
+            onClearUndo = undo::clear,
             onOpenStateChanged = { opened ->
                 onOpenStateChanged(opened)
                 if (!opened) onRefreshFolder()
@@ -581,11 +629,6 @@ internal class FolderOperations(
 
     val isTrashOpen: Boolean
         get() = trash.isOpen
-
-    init {
-        activity.findViewById<Button>(R.id.undo_button).setOnClickListener { triggerUndo() }
-        activity.findViewById<Button>(R.id.undo_dismiss).setOnClickListener { clearUndo() }
-    }
 
     fun dismissDialogs() = dialogs.dismiss()
 
@@ -597,6 +640,7 @@ internal class FolderOperations(
         selectedPaths: List<String>,
         onNavigate: (JSONObject) -> Unit,
     ) {
+        if (dispatchSelection(actionId, selectedPaths, onNavigate)) return
         when (actionId) {
             "create_file" -> promptCreate(currentDir, isDirectory = false)
             "create_folder" -> promptCreate(currentDir, isDirectory = true)
@@ -609,15 +653,26 @@ internal class FolderOperations(
                     fromTrash = false,
                 )
             "cancel_clipboard" -> clearClipboard()
+            "open_trash" -> trash.open()
+        }
+    }
+
+    private fun dispatchSelection(
+        actionId: String,
+        selectedPaths: List<String>,
+        onNavigate: (JSONObject) -> Unit,
+    ): Boolean =
+        when (actionId) {
             "copy" -> copyOrCut(isCut = false, count = selectedPaths.size)
             "cut" -> copyOrCut(isCut = true, count = selectedPaths.size)
             "rename" -> selectedPaths.firstOrNull()?.let(::promptRename)
             "delete" -> moveToTrash(selectedPaths)
             "select_all" -> onNavigate(JSONObject().put("type", "select_all"))
             "clear_selection" -> onNavigate(JSONObject().put("type", "clear_selection"))
-            "open_trash" -> trash.open()
-        }
-    }
+            "edit_text" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "text") }
+            "edit_image" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "image") }
+            else -> null
+        } != null
 
     private fun promptCreate(
         parentDir: String,
@@ -692,33 +747,11 @@ internal class FolderOperations(
                         } else {
                             activity.getString(R.string.moved_to_trash_many, items.length())
                         }
-                    undoItemIds = ids
-                    undoText.text = label
-                    undoBanner.show(true)
+                    undo.show(ids, label)
                 }
                 onRefreshFolder()
             }
         }
-    }
-
-    private fun clearUndo() {
-        undoItemIds = emptyList()
-        undoBanner.show(false)
-    }
-
-    private fun triggerUndo() {
-        val ids = undoItemIds
-        if (ids.isEmpty()) return
-        clearUndo()
-        val array = JSONArray()
-        for (id in ids) array.put(id)
-        executeTransfer(
-            command("restore_from_trash") {
-                put("itemIds", array)
-                put("conflictResolution", JSONObject.NULL)
-            },
-            fromTrash = false,
-        )
     }
 
     private fun executeTransfer(
@@ -751,9 +784,7 @@ internal class FolderOperations(
                 "transfer_completed" -> {
                     val overwritten = extractOverwrittenTrashIds(result.optJSONArray("entries"))
                     if (overwritten.isNotEmpty()) {
-                        undoItemIds = overwritten
-                        undoText.text = activity.getString(R.string.overwritten_undo, overwritten.size)
-                        undoBanner.show(true)
+                        undo.show(overwritten, activity.getString(R.string.overwritten_undo, overwritten.size))
                     }
                     onRefreshFolder()
                 }

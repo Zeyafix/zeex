@@ -19,6 +19,14 @@ pub enum ActionIcon {
     Upload,
     Download,
     Open,
+    FileText,
+    Image,
+    Save,
+    Redo,
+    RotateCcw,
+    RotateCw,
+    ZoomReset,
+    ArrowLeft,
 }
 
 impl ActionIcon {
@@ -37,6 +45,14 @@ impl ActionIcon {
         Self::Upload,
         Self::Download,
         Self::Open,
+        Self::FileText,
+        Self::Image,
+        Self::Save,
+        Self::Redo,
+        Self::RotateCcw,
+        Self::RotateCw,
+        Self::ZoomReset,
+        Self::ArrowLeft,
     ];
 
     #[must_use]
@@ -56,6 +72,14 @@ impl ActionIcon {
             Self::Upload => UPLOAD,
             Self::Download => DOWNLOAD,
             Self::Open => OPEN,
+            Self::FileText => FILE_TEXT,
+            Self::Image => IMAGE,
+            Self::Save => SAVE,
+            Self::Redo => REDO,
+            Self::RotateCcw => ROTATE_CCW,
+            Self::RotateCw => ROTATE_CW,
+            Self::ZoomReset => ZOOM_RESET,
+            Self::ArrowLeft => ARROW_LEFT,
         }
     }
 }
@@ -77,6 +101,14 @@ pub struct ActionIcons {
     pub upload: MultiStroke,
     pub download: MultiStroke,
     pub open: MultiStroke,
+    pub file_text: MultiStroke,
+    pub image: MultiStroke,
+    pub save: MultiStroke,
+    pub redo: MultiStroke,
+    pub rotate_ccw: MultiStroke,
+    pub rotate_cw: MultiStroke,
+    pub zoom_reset: MultiStroke,
+    pub arrow_left: MultiStroke,
 }
 
 const FILE_PLUS: MultiStroke = &[
@@ -198,6 +230,110 @@ const DOWNLOAD: MultiStroke = &[
 
 const OPEN: MultiStroke = &[&[(5, 12), (19, 12)], &[(13, 6), (19, 12), (13, 18)]];
 
+const FILE_TEXT: MultiStroke = &[
+    &[
+        (5, 4),
+        (7, 2),
+        (14, 2),
+        (19, 7),
+        (19, 20),
+        (17, 22),
+        (7, 22),
+        (5, 20),
+        (5, 4),
+    ],
+    &[(14, 2), (14, 7), (19, 7)],
+    &[(9, 12), (15, 12)],
+    &[(9, 16), (15, 16)],
+    &[(9, 8), (11, 8)],
+];
+
+const IMAGE: MultiStroke = &[
+    &[
+        (3, 5),
+        (5, 3),
+        (19, 3),
+        (21, 5),
+        (21, 19),
+        (19, 21),
+        (5, 21),
+        (3, 19),
+        (3, 5),
+    ],
+    &[(8, 9), (9, 8), (10, 9), (9, 10), (8, 9)],
+    &[(21, 15), (16, 10), (5, 21)],
+];
+
+const SAVE: MultiStroke = &[
+    &[
+        (4, 5),
+        (6, 3),
+        (17, 3),
+        (21, 7),
+        (21, 19),
+        (19, 21),
+        (5, 21),
+        (3, 19),
+        (3, 5),
+        (4, 5),
+    ],
+    &[(7, 21), (7, 13), (17, 13), (17, 21)],
+    &[(7, 3), (7, 8), (15, 8), (15, 3)],
+];
+
+const REDO: MultiStroke = &[
+    &[(21, 7), (21, 12), (16, 12)],
+    &[
+        (21, 12),
+        (17, 7),
+        (11, 6),
+        (6, 8),
+        (3, 13),
+        (5, 18),
+        (11, 20),
+        (16, 18),
+    ],
+];
+
+const ROTATE_CCW: MultiStroke = &[
+    &[(3, 7), (3, 12), (8, 12)],
+    &[
+        (3, 12),
+        (5, 7),
+        (10, 4),
+        (16, 5),
+        (20, 9),
+        (20, 15),
+        (16, 19),
+        (10, 20),
+        (6, 18),
+    ],
+];
+
+const ROTATE_CW: MultiStroke = &[
+    &[(21, 7), (21, 12), (16, 12)],
+    &[
+        (21, 12),
+        (19, 7),
+        (14, 4),
+        (8, 5),
+        (4, 9),
+        (4, 15),
+        (8, 19),
+        (14, 20),
+        (18, 18),
+    ],
+];
+
+const ZOOM_RESET: MultiStroke = &[
+    &[(4, 9), (4, 4), (9, 4)],
+    &[(15, 4), (20, 4), (20, 9)],
+    &[(20, 15), (20, 20), (15, 20)],
+    &[(9, 20), (4, 20), (4, 15)],
+];
+
+const ARROW_LEFT: MultiStroke = &[&[(19, 12), (5, 12)], &[(11, 6), (5, 12), (11, 18)]];
+
 pub const ACTION_ICONS: ActionIcons = ActionIcons {
     file_plus: FILE_PLUS,
     folder_plus: FOLDER_PLUS,
@@ -213,4 +349,12 @@ pub const ACTION_ICONS: ActionIcons = ActionIcons {
     upload: UPLOAD,
     download: DOWNLOAD,
     open: OPEN,
+    file_text: FILE_TEXT,
+    image: IMAGE,
+    save: SAVE,
+    redo: REDO,
+    rotate_ccw: ROTATE_CCW,
+    rotate_cw: ROTATE_CW,
+    zoom_reset: ZOOM_RESET,
+    arrow_left: ARROW_LEFT,
 };
