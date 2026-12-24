@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 
+mod icons;
 mod layout;
 mod navigation;
+mod operations;
 mod presentation;
 mod semantics;
 mod virtualization;
 
+pub use icons::*;
 pub use layout::*;
 pub use navigation::*;
+pub use operations::*;
 pub use presentation::*;
 pub use semantics::*;
 pub use virtualization::*;

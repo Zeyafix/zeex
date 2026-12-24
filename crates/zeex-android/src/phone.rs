@@ -9,8 +9,8 @@ use zeex_core::{
 use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
 use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
-    AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, LayoutConfig, PendingRequest, RecoveryAction,
-    RowFocusPart, VirtualFolder, stable_node_id, virtual_node_id,
+    AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, LayoutConfig, PendingRequest,
+    RecoveryAction, RowFocusPart, TrashEntryView, VirtualFolder, stable_node_id, virtual_node_id,
 };
 
 pub(crate) struct FolderQuery {
@@ -141,6 +141,7 @@ impl Phone {
 
     fn serialize_folder_response(
         &self,
+        snapshot: &SessionSnapshot,
         navigation: &zeex_ui::Navigation,
         metrics: zeex_ui::RowMetrics,
         geometry: zeex_ui::RowGeometry,
@@ -150,6 +151,8 @@ impl Phone {
             .folder
             .window()
             .ok_or_else(|| internal("missing folder window"))?;
+        let toolbar = FolderToolbar::from_session(snapshot, window.total)
+            .ok_or_else(|| internal("missing active tab"))?;
         let focus = self.folder.focus();
         let rows = window
             .rows
@@ -178,6 +181,7 @@ impl Phone {
             .collect::<Vec<_>>();
         Ok(json!({
             "navigation": navigation,
+            "toolbar": toolbar,
             "first": self.folder.first_visible(),
             "path": window.path,
             "revision": window.revision,
@@ -191,6 +195,19 @@ impl Phone {
             "scrollTo": scroll_to,
             "rows": rows,
         }))
+    }
+
+    pub(crate) async fn trash(&self) -> Result<Value, ZeexError> {
+        let event = self
+            .execute(CoreCommand::ListTrash {
+                session_id: self.session.clone(),
+            })
+            .await?;
+        let CoreEvent::TrashListed { items, .. } = event else {
+            return Err(internal("unexpected trash listing response"));
+        };
+        let views: Vec<TrashEntryView> = items.iter().map(TrashEntryView::from_metadata).collect();
+        Ok(json!({ "items": views }))
     }
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
@@ -224,6 +241,7 @@ impl Phone {
                     return Ok(json!({
                         "error": error,
                         "navigation": navigation,
+                        "toolbar": FolderToolbar::from_session(&snapshot, 0),
                         "path": tab.current_path,
                         "selected": tab.selection.len(),
                     }));
@@ -232,7 +250,7 @@ impl Phone {
         } else {
             None
         };
-        self.serialize_folder_response(&navigation, metrics, geometry, scroll_to)
+        self.serialize_folder_response(&snapshot, &navigation, metrics, geometry, scroll_to)
     }
 
     fn plan_folder_request(

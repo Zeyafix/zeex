@@ -11,9 +11,13 @@
     <color name="action">#535F32</color>
     <color name="folder">#365B7E</color>
     <color name="muted">#62626B</color>
+    <color name="selected">#EBF0DF</color>
+    <color name="danger">#9C2B2B</color>
+    <color name="divider">#E4E4E8</color>
     <dimen name="gutter">16dp</dimen>
     <dimen name="gap">8dp</dimen>
     <dimen name="target">48dp</dimen>
+    <dimen name="edge_safe">12dp</dimen>
     <style name="Label" parent="@android:style/Widget.TextView">
         <item name="android:textColor">@color/ink</item>
         <item name="android:textSize">16sp</item>

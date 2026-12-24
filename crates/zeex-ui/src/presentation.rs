@@ -20,6 +20,8 @@ pub enum ColorRole {
     Action,
     Muted,
     Focus,
+    Danger,
+    Divider,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub struct Palette {
     pub folder: u32,
     pub muted: u32,
     pub selected: u32,
+    pub danger: u32,
+    pub divider: u32,
 }
 
 impl Palette {
@@ -48,6 +52,8 @@ impl Palette {
         folder: 0x36_5b_7e,
         muted: 0x68_68_73,
         selected: 0xeb_f0_df,
+        danger: 0x9c_2b_2b,
+        divider: 0xe4_e4_e8,
     };
     pub const DARK: Self = Self {
         surface: 0x20_20_26,
@@ -56,6 +62,8 @@ impl Palette {
         folder: 0xae_cd_ed,
         muted: 0xb4_b4_bf,
         selected: 0x34_3c_2a,
+        danger: 0xf2_a2_a2,
+        divider: 0x35_35_3e,
     };
 
     #[must_use]
@@ -75,6 +83,8 @@ impl Palette {
             ColorRole::Folder | ColorRole::Focus => self.folder,
             ColorRole::Action => self.action,
             ColorRole::Muted => self.muted,
+            ColorRole::Danger => self.danger,
+            ColorRole::Divider => self.divider,
         }
     }
 }

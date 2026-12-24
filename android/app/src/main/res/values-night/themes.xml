@@ -10,4 +10,7 @@
     <color name="action">#C1D39C</color>
     <color name="folder">#AECDED</color>
     <color name="muted">#C5C5CE</color>
+    <color name="selected">#343C2A</color>
+    <color name="danger">#F2A2A2</color>
+    <color name="divider">#35353E</color>
 </resources>

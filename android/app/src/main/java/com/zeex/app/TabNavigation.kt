@@ -139,6 +139,7 @@ internal class FolderLocation(
     private val tiles = Tiles(navigate)
     private var previous: String? = null
     private var currentPath: String? = null
+    private var swipeBlocked = false
     var canBack = false
         private set
 
@@ -162,7 +163,16 @@ internal class FolderLocation(
         return shown
     }
 
+    fun setSwipeBlocked(blocked: Boolean) {
+        swipeBlocked = blocked
+        bindSwipe()
+    }
+
     private fun showTabs(visible: Boolean) {
+        if (visible) {
+            activity.findViewById<View>(R.id.trash_panel).show(false)
+            swipeBlocked = false
+        }
         overview.show(visible)
         tabs.isSelected = visible
         up.show(canBack && !visible)
@@ -175,8 +185,9 @@ internal class FolderLocation(
     }
 
     private fun bindSwipe() {
+        val visible = overview.visibility != View.VISIBLE && container.visibility == View.VISIBLE
         surface.switchTab =
-            if (tiles.count > 1 && overview.visibility != View.VISIBLE && container.visibility == View.VISIBLE) {
+            if (!swipeBlocked && tiles.count > 1 && visible) {
                 { navigate(action(it)) }
             } else {
                 null

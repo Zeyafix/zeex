@@ -605,6 +605,8 @@ style:
     - 6
   dark:
     action: 12702620
+    danger: 15901346
+    divider: 3487038
     folder: 11455981
     ink: 15987703
     muted: 11842751
@@ -665,6 +667,8 @@ style:
   icon: 24
   light:
     action: 5463858
+    danger: 10234667
+    divider: 15000808
     folder: 3562366
     ink: 3750209
     muted: 6842483

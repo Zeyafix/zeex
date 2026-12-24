@@ -13,7 +13,7 @@ use zeex_ui::{FocusKey, RowFocusPart};
 
 use crate::phone::{FolderQuery, Phone, internal};
 
-const VERSION: i32 = 3;
+const VERSION: i32 = 4;
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
 struct Process {
@@ -43,6 +43,7 @@ enum Request {
         first: u32,
     },
     Style,
+    Trash,
     Folder {
         first: u32,
         visible: u32,
@@ -134,7 +135,15 @@ impl Process {
             }
             Request::Focus { key, path, part } => Ok(phone.focus(key, path.as_deref(), part)),
             Request::Navigate { action, first } => phone.navigate(action, first).await,
-            Request::Style => Ok(json!(zeex_ui::ROW_STYLE)),
+            Request::Style => {
+                let mut value = serde_json::to_value(&zeex_ui::ROW_STYLE)
+                    .map_err(|e| internal(&e.to_string()))?;
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("actionIcons".into(), json!(zeex_ui::ACTION_ICONS));
+                }
+                Ok(value)
+            }
+            Request::Trash => phone.trash().await,
             Request::Changed => Ok(json!({"changed": phone.changed().await?})),
             Request::Network { key, ips } => {
                 phone.network(key, ips).await?;
@@ -186,6 +195,8 @@ extern "system" fn Java_com_zeex_app_NativeBridge_exchange__I_3B(
 mod tests {
     use super::*;
 
+    static BRIDGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn incompatible_or_malformed_requests_never_initialize_the_runtime() {
         assert!(dispatch(VERSION + 1, br#"{"op":"close"}"#).is_err());
@@ -227,6 +238,9 @@ mod tests {
     #[test]
     fn process_reopen_keeps_the_active_tab_and_recovers_focus_across_revisions()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fixture = crate::tests::Fixture::new("bridge")?;
         let storage = fixture.0.join("storage");
         std::fs::create_dir(storage.join("новая"))?;
@@ -318,6 +332,80 @@ mod tests {
         assert!(dispatch(VERSION, page).is_err());
         dispatch(VERSION, &open)?;
         assert_eq!(dispatch(VERSION, page)?.get("path"), Some(&json!("")));
+        dispatch(VERSION, close)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_exposes_toolbar_icons_trash_and_conflict_flow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::tests::Fixture::new("ops")?;
+        let storage = fixture.0.join("storage");
+        std::fs::create_dir(storage.join("Inbox"))?;
+        std::fs::write(storage.join("Inbox/note.txt"), b"incoming")?;
+        std::fs::write(storage.join("note.txt"), b"existing")?;
+        let open = serde_json::to_vec(
+            &json!({"op":"open","state":fixture.0.join("state"),"storage":storage}),
+        )?;
+        assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
+
+        let style = dispatch(VERSION, br#"{"op":"style"}"#)?;
+        assert!(style.pointer("/actionIcons/file_plus").is_some());
+        assert!(style.pointer("/light/danger").is_some());
+        assert!(style.pointer("/dark/danger").is_some());
+
+        let page = br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#;
+        let initial = dispatch(VERSION, page)?;
+        assert_eq!(
+            initial.pointer("/toolbar/selectionMode"),
+            Some(&json!(false))
+        );
+        assert_eq!(initial.pointer("/toolbar/danger"), Some(&json!(null)));
+
+        let select = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"select_only","path":"Inbox/note.txt"}}});
+        let nav_inbox = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"navigate_to","path":"Inbox"}}});
+        dispatch(VERSION, &serde_json::to_vec(&nav_inbox)?)?;
+        dispatch(VERSION, &serde_json::to_vec(&select)?)?;
+        let sel_page = dispatch(VERSION, page)?;
+        assert_eq!(
+            sel_page.pointer("/toolbar/selectionMode"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            sel_page.pointer("/toolbar/danger/id"),
+            Some(&json!("delete"))
+        );
+
+        let copy = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"copy_selected"}}});
+        dispatch(VERSION, &serde_json::to_vec(&copy)?)?;
+        let up = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"navigate_up"}}});
+        dispatch(VERSION, &serde_json::to_vec(&up)?)?;
+        let paste = json!({"op":"command","command":{"type":"paste_clipboard","sessionId":"android-main","destinationDir":"","conflictResolution":null}});
+        let conflict = dispatch(VERSION, &serde_json::to_vec(&paste)?)?;
+        assert_eq!(conflict.get("type"), Some(&json!("conflict_required")));
+        let conflict_id = conflict
+            .get("conflictId")
+            .and_then(Value::as_str)
+            .ok_or("missing conflict id")?;
+        let resolve = json!({"op":"command","command":{"type":"resolve_conflict","sessionId":"android-main","conflictId":conflict_id,"resolution":{"policy":"overwrite","applyToAll":false}}});
+        let resolved = dispatch(VERSION, &serde_json::to_vec(&resolve)?)?;
+        assert_eq!(resolved.get("type"), Some(&json!("transfer_completed")));
+
+        let trash = dispatch(VERSION, br#"{"op":"trash"}"#)?;
+        let items = trash
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or("missing trash items")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items.first().and_then(|item| item.get("reasonLabel")),
+            Some(&json!("Overwritten"))
+        );
+
+        let close = br#"{"op":"close"}"#;
         dispatch(VERSION, close)?;
         Ok(())
     }

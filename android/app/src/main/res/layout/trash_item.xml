@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:minHeight="@dimen/target"
+    android:orientation="horizontal"
+    android:paddingHorizontal="@dimen/gap"
+    android:paddingVertical="@dimen/gap">
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:paddingEnd="@dimen/gap">
+        <TextView
+            android:id="@+id/trash_item_name"
+            style="@style/Label"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="middle"
+            android:singleLine="true" />
+        <TextView
+            android:id="@+id/trash_item_subtitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="middle"
+            android:singleLine="true"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+    </LinearLayout>
+    <Button
+        android:id="@+id/trash_item_restore"
+        style="@style/Action"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/restore_action" />
+    <Button
+        android:id="@+id/trash_item_delete"
+        style="@style/Action"
+        android:layout_width="@dimen/target"
+        android:layout_height="@dimen/target"
+        android:text="@string/close_symbol"
+        android:textColor="@color/danger" />
+</LinearLayout>
