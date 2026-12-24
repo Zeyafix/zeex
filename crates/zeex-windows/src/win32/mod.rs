@@ -1,6 +1,8 @@
 mod drawing;
 mod list;
 mod navigation;
+mod operations;
+mod shell;
 mod theme;
 mod uia;
 #[cfg(test)]
@@ -15,7 +17,10 @@ use windows::Win32::{
         DEFAULT_CHARSET, DeleteObject, EndPaint, GetSysColorBrush, HFONT, InvalidateRect,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        LibraryLoader::GetModuleHandleW,
+    },
     UI::{
         Controls::EM_SETLIMITTEXT,
         HiDpi::{
@@ -23,21 +28,24 @@ use windows::Win32::{
             SetProcessDpiAwarenessContext,
         },
         Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        Shell::{DragAcceptFiles, HDROP},
         WindowsAndMessaging::{
             BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
             EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW,
             HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
             SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
             SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT,
-            WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
-            WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
+            WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+            WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER,
+            WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 use zeex_core::SessionAction;
-use zeex_ui::{DEFAULT_FONT_SCALE_PCT, FocusTarget, FolderWindow, Palette, ROW_STYLE};
+use zeex_ui::{
+    DEFAULT_FONT_SCALE_PCT, FocusTarget, FolderToolbar, FolderWindow, Palette, ROW_STYLE,
+};
 
 use crate::connection::{
     Connection, FolderUpdate, Input, Pairing, QrDisplay, TransportMode, Update,
@@ -216,6 +224,7 @@ struct App {
     status: HWND,
     list: HWND,
     tabs: navigation::TabBar,
+    ops: operations::OpsPanel,
     drawing: Drawing,
     palette: Palette,
     dpi: u16,
@@ -225,6 +234,8 @@ struct App {
     connection: Option<Connection>,
     qr: Option<QrState>,
     folder: Option<FolderWindow>,
+    toolbar: Option<FolderToolbar>,
+    selection_anchor: Option<u32>,
     first_visible: u32,
     focus: Option<FocusTarget>,
     list_focused: bool,
@@ -300,6 +311,7 @@ impl App {
             )?,
             list,
             tabs: navigation::TabBar::new(root)?,
+            ops: operations::OpsPanel::new(root)?,
             drawing: Drawing::new()?,
             palette: Palette::LIGHT,
             dpi: 96,
@@ -309,6 +321,8 @@ impl App {
             connection: None,
             qr: None,
             folder: None,
+            toolbar: None,
+            selection_anchor: None,
             first_visible: 0,
             focus: None,
             list_focused: false,
@@ -486,7 +500,7 @@ impl App {
         let rect = bounds(self.root);
         let pad = self.scale(i32::from(ROW_STYLE.gutter));
         let width = rect.right - pad * 2;
-        let button = self.scale(132).min((width - pad) / 4).max(self.scale(84));
+        let button = self.scale(124).min((width - pad) / 5).max(self.scale(76));
         let h = self.scale(34);
         let connected = self.folder.is_some();
 
@@ -527,6 +541,8 @@ impl App {
             self.layout_pairing(rect, pad, width, h);
         }
 
+        let overlay = self.ops.overlay_active();
+        let top = h + 2 * pad;
         self.tabs
             .place([pad, width, h, button], |item, x, y, w, height, vis| {
                 self.place(item, x, y, w, height, vis);
@@ -537,19 +553,38 @@ impl App {
             pad,
             button,
             h,
-            connected && !self.tabs.open,
+            connected && !self.tabs.open && !overlay,
         );
-        let top = h + 2 * pad;
+        self.ops.place(
+            connected,
+            self.tabs.open,
+            self.toolbar.as_ref(),
+            [pad, width, h, button, top],
+            |item, x, y, w, height, vis| self.place(item, x, y, w, height, vis),
+        );
+        let has_banner = connected
+            && !self.tabs.open
+            && !overlay
+            && self.ops.banner_visible(self.toolbar.as_ref());
+        let status_y = if has_banner { top + 2 * h } else { top + h };
+        let list_y = status_y + h;
         if connected {
-            self.place(self.status, pad, top + h, width, h, !self.tabs.open);
+            self.place(
+                self.status,
+                pad,
+                status_y,
+                width,
+                h,
+                !self.tabs.open && !overlay,
+            );
         }
         self.place(
             self.list,
             0,
-            top + 2 * h,
+            list_y,
             rect.right,
-            rect.bottom - top - 2 * h,
-            connected && !self.tabs.open,
+            rect.bottom - list_y,
+            connected && !self.tabs.open && !overlay,
         );
         self.sync_scrollbar();
         self.sync_uia();
@@ -620,7 +655,10 @@ impl App {
         }
         self.qr = None;
         self.tabs.reset();
+        self.ops.reset();
         self.folder = None;
+        self.toolbar = None;
+        self.selection_anchor = None;
         self.first_visible = 0;
         self.focus = None;
         self.list_focused = false;
@@ -682,7 +720,11 @@ impl App {
                 self.background();
                 invalidate(self.qr_view);
             }
-            _ => self.tab_click(id),
+            _ => {
+                if !self.ops_click(id) {
+                    self.tab_click(id);
+                }
+            }
         }
     }
 
@@ -716,6 +758,20 @@ impl App {
                     self.qr = None;
                     self.display(*folder);
                 }
+                Update::Trash(items) => self.show_trash(items),
+                Update::Conflict(view) => self.show_conflict(view),
+                Update::UndoAvailable { message, item_ids } => {
+                    self.ops.undo = Some(operations::UndoBanner { message, item_ids });
+                    self.layout();
+                    self.background();
+                }
+                Update::TransferProgress {
+                    label,
+                    done_bytes,
+                    total_bytes,
+                } => self.show_transfer_progress(&label, done_bytes, total_bytes),
+                Update::TransferFinished(message) => self.finish_transfer(&message),
+                Update::Notice(message) => text(self.status, &message),
                 Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
                 Update::Ended(reason) => self.end(&reason),
             }
@@ -768,6 +824,12 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             WM_SIZE => app.layout(),
             WM_TIMER => app.tick(),
+            WM_DROPFILES if app.folder.is_some() && !app.tabs.open && !app.ops.overlay_active() => {
+                let paths = shell::read_dropped_paths(HDROP(w.0 as *mut _));
+                if !paths.is_empty() {
+                    app.send_input(Input::UploadPaths(paths));
+                }
+            }
             WM_COMMAND => {
                 let id = w.0 & 0xffff;
                 let notify = (w.0 >> 16) & 0xffff;
@@ -801,6 +863,7 @@ fn run_window(
     activate: bool,
 ) -> Result<()> {
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         register_list_class(instance)?;
@@ -834,6 +897,7 @@ fn run_window(
             None,
         )?;
         let mut app = App::new(root)?;
+        DragAcceptFiles(root, true);
         app.resize();
         #[cfg(test)]
         let test_handle = TestWindowHandle {
@@ -880,6 +944,7 @@ fn run_window(
             }
         }
         APP.with(RefCell::take);
+        CoUninitialize();
         Ok(())
     }
 }

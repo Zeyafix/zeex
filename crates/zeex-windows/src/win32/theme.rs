@@ -1,4 +1,4 @@
-use super::{App, PAIR, PAIR_QR, bounds, navigation, read};
+use super::{App, PAIR, PAIR_QR, bounds, navigation, operations, read};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
@@ -9,8 +9,8 @@ use windows::Win32::{
     UI::{
         Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
         WindowsAndMessaging::{
-            MINMAXINFO, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
-            WM_GETMINMAXINFO,
+            MINMAXINFO, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM,
+            WM_ERASEBKGND, WM_GETMINMAXINFO,
         },
     },
 };
@@ -34,17 +34,23 @@ fn button(item: &DRAWITEMSTRUCT, theme: Palette, tabs: &navigation::TabBar) {
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
     let id = item.CtlID as usize;
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
+    let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
+    let danger_btn = id == operations::TRASH_EMPTY
+        || id == operations::CONFLICT_OVERWRITE
+        || id >= operations::TRASH_DELETE;
     let (background, foreground) = if item.itemState.0 & ODS_SELECTED.0 != 0 {
         (theme.folder, theme.surface)
     } else if disabled {
         (theme.surface, theme.muted)
-    } else if id == PAIR {
+    } else if id == PAIR || id == operations::PROMPT_OK {
         (theme.action, theme.surface)
     } else if id == PAIR_QR {
         (theme.folder, theme.surface)
+    } else if danger_btn {
+        (theme.surface, theme.danger)
     } else if crumb && tabs.is_current(id) {
         (theme.surface, theme.folder)
-    } else if id >= navigation::TILE && tabs.is_current(id) {
+    } else if tile && tabs.is_current(id) {
         (theme.selected, theme.ink)
     } else {
         (theme.surface, theme.action)
@@ -54,7 +60,8 @@ fn button(item: &DRAWITEMSTRUCT, theme: Palette, tabs: &navigation::TabBar) {
     let align = if crumb { DT_LEFT } else { DT_CENTER };
     let caption = match id {
         _ if crumb && id != navigation::CRUMB => format!("›   {}", read(item.hwndItem)),
-        navigation::CLOSE.. => "×".to_owned(),
+        navigation::CLOSE..operations::TRASH_OPEN | operations::TRASH_DELETE.. => "×".to_owned(),
+        operations::TRASH_RESTORE..operations::TRASH_DELETE => "Restore".to_owned(),
         navigation::EARLIER => "‹".to_owned(),
         navigation::LATER => "›".to_owned(),
         _ => read(item.hwndItem),
@@ -95,7 +102,7 @@ impl App {
                 };
                 return Some(LRESULT(brush(dc, palette.surface, color).0 as isize));
             }
-            WM_CTLCOLOREDIT => {
+            WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
                 return Some(LRESULT(brush(dc, palette.surface, palette.ink).0 as isize));
             }
             WM_DRAWITEM if l.0 != 0 => unsafe {

@@ -1,0 +1,986 @@
+use windows::Win32::{
+    Foundation::{HWND, POINT},
+    Graphics::Gdi::ClientToScreen,
+    UI::{
+        Controls::EM_SETLIMITTEXT,
+        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        WindowsAndMessaging::{
+            BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOHSCROLL, WINDOW_STYLE,
+            WS_BORDER, WS_TABSTOP,
+        },
+    },
+};
+use windows::core::{Result, w};
+use zeex_core::{
+    ClipboardMode, ConflictPolicy, ConflictResolution, FolderContextAction, SelectionContextAction,
+    SessionAction, TrashItemId,
+};
+use zeex_ui::{ConflictDialogView, FolderToolbar, TrashEntryView, entry_name, format_byte_size};
+
+use super::shell::{
+    MenuEntry, confirm_destructive, pick_download_destination, pick_upload_files,
+    pick_upload_folder, show_context_menu,
+};
+use super::{App, Input, bounds, control, invalidate, read, send, text};
+
+pub(super) const TRASH_OPEN: usize = 200;
+pub(super) const TRASH_BACK: usize = 201;
+pub(super) const TRASH_EMPTY: usize = 202;
+pub(super) const TRASH_PREV: usize = 203;
+pub(super) const TRASH_NEXT: usize = 204;
+pub(super) const UNDO_BTN: usize = 205;
+pub(super) const UNDO_DISMISS: usize = 206;
+pub(super) const CLIPBOARD_PASTE: usize = 207;
+pub(super) const CLIPBOARD_CANCEL: usize = 208;
+pub(super) const TRANSFER_CANCEL: usize = 209;
+pub(super) const PROMPT_INPUT: usize = 210;
+pub(super) const PROMPT_OK: usize = 211;
+pub(super) const PROMPT_CANCEL: usize = 212;
+pub(super) const CONFLICT_OVERWRITE: usize = 213;
+pub(super) const CONFLICT_SKIP: usize = 214;
+pub(super) const CONFLICT_RENAME: usize = 215;
+pub(super) const CONFLICT_CANCEL: usize = 216;
+pub(super) const CONFLICT_APPLY_ALL: usize = 217;
+pub(super) const TRASH_RESTORE: usize = 220;
+pub(super) const TRASH_DELETE: usize = 230;
+const TRASH_PAGE: usize = 6;
+
+const MENU_OPEN: u32 = 1;
+const MENU_COPY: u32 = 2;
+const MENU_CUT: u32 = 3;
+const MENU_RENAME: u32 = 4;
+const MENU_DELETE: u32 = 5;
+const MENU_DOWNLOAD: u32 = 6;
+const MENU_CREATE_FILE: u32 = 10;
+const MENU_CREATE_FOLDER: u32 = 11;
+const MENU_PASTE: u32 = 12;
+const MENU_CANCEL_CLIPBOARD: u32 = 13;
+const MENU_UPLOAD_FILES: u32 = 14;
+const MENU_UPLOAD_FOLDER: u32 = 15;
+
+pub(super) enum PromptKind {
+    CreateFile,
+    CreateFolder,
+    Rename { from_path: String },
+}
+
+pub(super) struct UndoBanner {
+    pub message: String,
+    pub item_ids: Vec<TrashItemId>,
+}
+
+pub(super) struct OpsPanel {
+    pub trash_btn: HWND,
+    pub trash_open: bool,
+    pub trash_items: Vec<TrashEntryView>,
+    trash_page: usize,
+    trash_back: HWND,
+    trash_title: HWND,
+    pub trash_empty: HWND,
+    trash_prev: HWND,
+    trash_next: HWND,
+    trash_rows: Vec<(HWND, HWND, HWND)>,
+    banner_text: HWND,
+    pub banner_primary: HWND,
+    pub banner_secondary: HWND,
+    pub undo: Option<UndoBanner>,
+    pub transfer_text: Option<String>,
+    pub prompt: Option<PromptKind>,
+    prompt_title: HWND,
+    pub prompt_input: HWND,
+    pub prompt_ok: HWND,
+    prompt_cancel: HWND,
+    pub conflict: Option<ConflictDialogView>,
+    conflict_title: HWND,
+    conflict_body: HWND,
+    conflict_apply_all: HWND,
+    pub conflict_overwrite: HWND,
+    conflict_skip: HWND,
+    conflict_rename: HWND,
+    conflict_cancel: HWND,
+}
+
+impl OpsPanel {
+    pub(super) fn new(root: HWND) -> Result<Self> {
+        let button = |id, name| {
+            control(
+                root,
+                w!("BUTTON"),
+                name,
+                id,
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
+            )
+        };
+        let label = |name| control(root, w!("STATIC"), name, 0, WINDOW_STYLE::default());
+        let prompt_input = control(
+            root,
+            w!("EDIT"),
+            w!(""),
+            PROMPT_INPUT,
+            WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL.unsigned_abs()),
+        )?;
+        send(prompt_input, EM_SETLIMITTEXT, 255, 0);
+        let conflict_apply_all = control(
+            root,
+            w!("BUTTON"),
+            w!("Apply to all"),
+            CONFLICT_APPLY_ALL,
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX.unsigned_abs()),
+        )?;
+        let mut trash_rows = Vec::with_capacity(TRASH_PAGE);
+        for i in 0..TRASH_PAGE {
+            trash_rows.push((
+                label(w!(""))?,
+                button(TRASH_RESTORE + i, w!("Restore"))?,
+                button(TRASH_DELETE + i, w!("×"))?,
+            ));
+        }
+        Ok(Self {
+            trash_btn: button(TRASH_OPEN, w!("Trash"))?,
+            trash_open: false,
+            trash_items: Vec::new(),
+            trash_page: 0,
+            trash_back: button(TRASH_BACK, w!("Back to files"))?,
+            trash_title: label(w!("Trash"))?,
+            trash_empty: button(TRASH_EMPTY, w!("Empty Trash"))?,
+            trash_prev: button(TRASH_PREV, w!("Previous"))?,
+            trash_next: button(TRASH_NEXT, w!("Next"))?,
+            trash_rows,
+            banner_text: label(w!(""))?,
+            banner_primary: button(UNDO_BTN, w!("Undo"))?,
+            banner_secondary: button(UNDO_DISMISS, w!("Dismiss"))?,
+            undo: None,
+            transfer_text: None,
+            prompt: None,
+            prompt_title: label(w!(""))?,
+            prompt_input,
+            prompt_ok: button(PROMPT_OK, w!("Create"))?,
+            prompt_cancel: button(PROMPT_CANCEL, w!("Cancel"))?,
+            conflict: None,
+            conflict_title: label(w!("Name conflict"))?,
+            conflict_body: label(w!(""))?,
+            conflict_apply_all,
+            conflict_overwrite: button(CONFLICT_OVERWRITE, w!("Overwrite"))?,
+            conflict_skip: button(CONFLICT_SKIP, w!("Skip"))?,
+            conflict_rename: button(CONFLICT_RENAME, w!("Rename"))?,
+            conflict_cancel: button(CONFLICT_CANCEL, w!("Cancel"))?,
+        })
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.trash_open = false;
+        self.trash_items.clear();
+        self.trash_page = 0;
+        self.undo = None;
+        self.transfer_text = None;
+        self.prompt = None;
+        self.conflict = None;
+    }
+
+    pub(super) fn overlay_active(&self) -> bool {
+        self.trash_open || self.prompt.is_some() || self.conflict.is_some()
+    }
+
+    pub(super) fn banner_visible(&self, toolbar: Option<&FolderToolbar>) -> bool {
+        self.transfer_text.is_some()
+            || self.undo.is_some()
+            || toolbar.is_some_and(|bar| bar.clipboard_count > 0)
+    }
+
+    pub(super) fn place(
+        &self,
+        connected: bool,
+        tabs_open: bool,
+        toolbar: Option<&FolderToolbar>,
+        area: [i32; 5],
+        place: impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, width, h, button, top] = area;
+        let show_trash_btn = connected && self.prompt.is_none() && self.conflict.is_none();
+        place(
+            self.trash_btn,
+            pad + button * 2 + pad / 2,
+            pad,
+            button,
+            h,
+            show_trash_btn,
+        );
+
+        let show_banner =
+            connected && !tabs_open && !self.overlay_active() && self.banner_visible(toolbar);
+        if show_banner {
+            self.place_banner(toolbar, pad, width, top + h, h, button, &place);
+        } else {
+            place(self.banner_text, 0, 0, 1, 1, false);
+            place(self.banner_primary, 0, 0, 1, 1, false);
+            place(self.banner_secondary, 0, 0, 1, 1, false);
+        }
+
+        self.place_prompt(
+            connected && self.prompt.is_some(),
+            pad,
+            width,
+            top + h,
+            h,
+            button,
+            &place,
+        );
+        self.place_conflict(
+            connected && self.conflict.is_some(),
+            pad,
+            width,
+            top + h,
+            h,
+            button,
+            &place,
+        );
+        self.place_trash(
+            connected
+                && !tabs_open
+                && self.trash_open
+                && self.prompt.is_none()
+                && self.conflict.is_none(),
+            pad,
+            width,
+            top + h,
+            h,
+            button,
+            &place,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_banner(
+        &self,
+        toolbar: Option<&FolderToolbar>,
+        pad: i32,
+        width: i32,
+        y: i32,
+        h: i32,
+        button: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let btn_w = button;
+        if let Some(progress) = &self.transfer_text {
+            text(self.banner_text, progress);
+            text(self.banner_primary, "Cancel transfer");
+            place(self.banner_text, pad, y, width - btn_w - pad, h, true);
+            place(self.banner_primary, pad + width - btn_w, y, btn_w, h, true);
+            place(self.banner_secondary, 0, 0, 1, 1, false);
+        } else if let Some(undo) = &self.undo {
+            text(self.banner_text, &undo.message);
+            text(self.banner_primary, "Undo");
+            text(self.banner_secondary, "Dismiss");
+            place(
+                self.banner_text,
+                pad,
+                y,
+                width - 2 * btn_w - 2 * pad,
+                h,
+                true,
+            );
+            place(
+                self.banner_primary,
+                pad + width - 2 * btn_w - pad,
+                y,
+                btn_w,
+                h,
+                true,
+            );
+            place(
+                self.banner_secondary,
+                pad + width - btn_w,
+                y,
+                btn_w,
+                h,
+                true,
+            );
+        } else if let Some(bar) = toolbar.filter(|b| b.clipboard_count > 0) {
+            let verb = match bar.clipboard_mode {
+                Some(ClipboardMode::Cut) => "ready to move",
+                Some(ClipboardMode::Copy) | None => "copied",
+            };
+            text(
+                self.banner_text,
+                &format!("Clipboard: {} item(s) {verb}", bar.clipboard_count),
+            );
+            text(self.banner_primary, "Paste");
+            text(self.banner_secondary, "Cancel clipboard");
+            let wide_btn = (btn_w * 5 / 4).min(width / 3);
+            place(
+                self.banner_text,
+                pad,
+                y,
+                width - btn_w - wide_btn - 2 * pad,
+                h,
+                true,
+            );
+            place(
+                self.banner_primary,
+                pad + width - btn_w - wide_btn - pad,
+                y,
+                btn_w,
+                h,
+                true,
+            );
+            place(
+                self.banner_secondary,
+                pad + width - wide_btn,
+                y,
+                wide_btn,
+                h,
+                true,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_prompt(
+        &self,
+        visible: bool,
+        pad: i32,
+        width: i32,
+        y: i32,
+        h: i32,
+        button: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let form = width.min(520);
+        let left = pad + (width - form) / 2;
+        place(self.prompt_title, left, y + pad, form, h, visible);
+        place(self.prompt_input, left, y + pad + h, form, h, visible);
+        let btn_y = y + pad * 2 + h * 2;
+        place(self.prompt_ok, left, btn_y, button, h, visible);
+        place(
+            self.prompt_cancel,
+            left + button + pad,
+            btn_y,
+            button,
+            h,
+            visible,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_conflict(
+        &self,
+        visible: bool,
+        pad: i32,
+        width: i32,
+        y: i32,
+        h: i32,
+        button: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let form = width.min(600);
+        let left = pad + (width - form) / 2;
+        place(self.conflict_title, left, y + pad, form, h, visible);
+        place(self.conflict_body, left, y + pad + h, form, h * 3, visible);
+        let check_y = y + pad * 2 + h * 4;
+        place(self.conflict_apply_all, left, check_y, form, h, visible);
+        let btn_y = check_y + h + pad;
+        let bw = button.min((form - 3 * pad) / 4).max(76);
+        place(self.conflict_overwrite, left, btn_y, bw, h, visible);
+        place(self.conflict_skip, left + bw + pad, btn_y, bw, h, visible);
+        place(
+            self.conflict_rename,
+            left + (bw + pad) * 2,
+            btn_y,
+            bw,
+            h,
+            visible,
+        );
+        place(
+            self.conflict_cancel,
+            left + (bw + pad) * 3,
+            btn_y,
+            bw,
+            h,
+            visible,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_trash(
+        &self,
+        visible: bool,
+        pad: i32,
+        width: i32,
+        y: i32,
+        h: i32,
+        button: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        place(self.trash_back, pad, y, button, h, visible);
+        let empty_w = button;
+        place(
+            self.trash_title,
+            pad + button + pad,
+            y,
+            width - 2 * button - 2 * pad,
+            h,
+            visible,
+        );
+        place(
+            self.trash_empty,
+            pad + width - empty_w,
+            y,
+            empty_w,
+            h,
+            visible,
+        );
+        unsafe {
+            let _ = EnableWindow(self.trash_empty, !self.trash_items.is_empty());
+        }
+        let pager_y = y + h + pad / 2;
+        let has_prev = visible && self.trash_page > 0;
+        let has_next = visible && (self.trash_page + 1) * TRASH_PAGE < self.trash_items.len();
+        place(self.trash_prev, pad, pager_y, button, h, has_prev);
+        place(
+            self.trash_next,
+            pad + button + pad,
+            pager_y,
+            button,
+            h,
+            has_next,
+        );
+
+        let list_y = if has_prev || has_next {
+            pager_y + h + pad / 2
+        } else {
+            y + h + pad
+        };
+        let del_w = h;
+        let res_w = button;
+        let label_w = (width - res_w - del_w - pad).max(40);
+        if visible && self.trash_items.is_empty() {
+            text(self.trash_title, "Trash · empty");
+        } else if visible {
+            text(
+                self.trash_title,
+                &format!("Trash ({} item(s))", self.trash_items.len()),
+            );
+        }
+        for (slot, &(label_hwnd, restore_hwnd, delete_hwnd)) in self.trash_rows.iter().enumerate() {
+            let item = visible
+                .then(|| self.trash_items.get(self.trash_page * TRASH_PAGE + slot))
+                .flatten();
+            let row_y = list_y + i32::try_from(slot).unwrap_or(0) * (h + pad / 2);
+            if let Some(entry) = item {
+                text(
+                    label_hwnd,
+                    &format!("{}  ·  {}", entry.name, entry.subtitle),
+                );
+                text(restore_hwnd, &format!("Restore {}", entry.name));
+                text(delete_hwnd, &format!("Delete {} permanently", entry.name));
+            }
+            let row_vis = item.is_some();
+            place(label_hwnd, pad, row_y, label_w, h, row_vis);
+            place(
+                restore_hwnd,
+                pad + label_w + pad / 2,
+                row_y,
+                res_w,
+                h,
+                row_vis,
+            );
+            place(
+                delete_hwnd,
+                pad + label_w + pad / 2 + res_w + pad / 2,
+                row_y,
+                del_w,
+                h,
+                row_vis,
+            );
+        }
+    }
+
+    pub(super) fn invalidate_all(&self) {
+        for hwnd in [
+            self.trash_btn,
+            self.trash_back,
+            self.trash_title,
+            self.trash_empty,
+            self.trash_prev,
+            self.trash_next,
+            self.banner_text,
+            self.banner_primary,
+            self.banner_secondary,
+            self.prompt_title,
+            self.prompt_input,
+            self.prompt_ok,
+            self.prompt_cancel,
+            self.conflict_title,
+            self.conflict_body,
+            self.conflict_apply_all,
+            self.conflict_overwrite,
+            self.conflict_skip,
+            self.conflict_rename,
+            self.conflict_cancel,
+        ] {
+            invalidate(hwnd);
+        }
+        for &(l, r, d) in &self.trash_rows {
+            invalidate(l);
+            invalidate(r);
+            invalidate(d);
+        }
+    }
+}
+
+impl App {
+    pub(super) fn send_input(&self, input: Input) {
+        if let Some(c) = &self.connection
+            && c.input.try_send(input).is_err()
+        {
+            text(self.status, "Waiting for the phone. Try again.");
+        }
+    }
+
+    pub(super) fn restore_list_focus(&mut self) {
+        if self.folder.is_some() && !self.tabs.open && !self.ops.overlay_active() {
+            unsafe {
+                let _ = SetFocus(Some(self.list));
+            }
+            self.list_focused = true;
+            self.sync_uia();
+            self.raise_current_focus();
+        }
+    }
+
+    pub(super) fn open_prompt(&mut self, kind: PromptKind) {
+        let (title, initial, ok_label) = match &kind {
+            PromptKind::CreateFile => ("Create file", String::new(), "Create"),
+            PromptKind::CreateFolder => ("Create folder", String::new(), "Create"),
+            PromptKind::Rename { from_path } => {
+                ("Rename item", entry_name(from_path).to_owned(), "Rename")
+            }
+        };
+        text(self.ops.prompt_title, title);
+        text(self.ops.prompt_input, &initial);
+        text(self.ops.prompt_ok, ok_label);
+        self.ops.prompt = Some(kind);
+        self.tabs.open = false;
+        self.list_focused = false;
+        self.layout();
+        self.background();
+        unsafe {
+            let _ = SetFocus(Some(self.ops.prompt_input));
+        }
+    }
+
+    pub(super) fn submit_prompt(&mut self) {
+        let Some(kind) = self.ops.prompt.take() else {
+            return;
+        };
+        let raw = read(self.ops.prompt_input);
+        let name = raw.trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            text(self.status, "Enter a valid name without slashes.");
+            self.ops.prompt = Some(kind);
+            return;
+        }
+        match kind {
+            PromptKind::CreateFile => self.send_input(Input::CreateFile(name.to_owned())),
+            PromptKind::CreateFolder => self.send_input(Input::CreateFolder(name.to_owned())),
+            PromptKind::Rename { from_path } => {
+                if name != entry_name(&from_path) {
+                    self.send_input(Input::Rename {
+                        from_path,
+                        new_name: name.to_owned(),
+                    });
+                }
+            }
+        }
+        self.layout();
+        self.background();
+        self.restore_list_focus();
+    }
+
+    pub(super) fn cancel_prompt(&mut self) {
+        if self.ops.prompt.take().is_some() {
+            self.layout();
+            self.background();
+            self.restore_list_focus();
+        }
+    }
+
+    pub(super) fn show_conflict(&mut self, view: ConflictDialogView) {
+        text(self.ops.conflict_title, &view.title);
+        text(self.ops.conflict_body, &view.message);
+        send(self.ops.conflict_apply_all, BM_SETCHECK, 0, 0);
+        self.ops.conflict = Some(view);
+        self.list_focused = false;
+        self.layout();
+        self.background();
+        unsafe {
+            let _ = SetFocus(Some(self.ops.conflict_overwrite));
+        }
+    }
+
+    fn resolve_conflict_click(&mut self, policy: ConflictPolicy) {
+        if self.ops.conflict.take().is_none() {
+            return;
+        }
+        let apply_to_all = send(self.ops.conflict_apply_all, BM_GETCHECK, 0, 0) != 0;
+        self.send_input(Input::ResolveConflict(ConflictResolution {
+            policy,
+            apply_to_all,
+        }));
+        self.layout();
+        self.background();
+        self.restore_list_focus();
+    }
+
+    pub(super) fn cancel_conflict_panel(&mut self) {
+        if self.ops.conflict.take().is_some() {
+            self.send_input(Input::CancelConflict);
+            self.layout();
+            self.background();
+            self.restore_list_focus();
+        }
+    }
+
+    pub(super) fn toggle_trash(&mut self, open: bool) {
+        if self.folder.is_none() {
+            return;
+        }
+        self.ops.trash_open = open;
+        self.ops.trash_page = 0;
+        if open {
+            self.tabs.open = false;
+            self.list_focused = false;
+            self.send_input(Input::ListTrash);
+        }
+        self.layout();
+        self.background();
+        if open {
+            unsafe {
+                let _ = SetFocus(Some(self.ops.trash_back));
+            }
+        } else {
+            self.restore_list_focus();
+        }
+    }
+
+    pub(super) fn show_trash(&mut self, items: Vec<TrashEntryView>) {
+        self.ops.trash_items = items;
+        self.ops.trash_page = self
+            .ops
+            .trash_page
+            .min(self.ops.trash_items.len().saturating_sub(1) / TRASH_PAGE);
+        self.layout();
+        self.background();
+    }
+
+    pub(super) fn show_transfer_progress(&mut self, label: &str, done: u64, total: u64) {
+        let detail = if total > 0 {
+            format!(
+                "{label} · {} / {}",
+                format_byte_size(done),
+                format_byte_size(total)
+            )
+        } else {
+            label.to_owned()
+        };
+        let needs_layout = self.ops.transfer_text.is_none();
+        self.ops.transfer_text = Some(detail);
+        if needs_layout {
+            self.layout();
+            self.background();
+        } else if let Some(msg) = &self.ops.transfer_text {
+            text(self.ops.banner_text, msg);
+        }
+    }
+
+    pub(super) fn finish_transfer(&mut self, message: &str) {
+        self.ops.transfer_text = None;
+        text(self.status, message);
+        self.layout();
+        self.background();
+    }
+
+    pub(super) fn start_upload_files(&mut self) {
+        if let Some(paths) = pick_upload_files(self.root) {
+            self.send_input(Input::UploadPaths(paths));
+        }
+        self.restore_list_focus();
+    }
+
+    pub(super) fn start_upload_folder(&mut self) {
+        if let Some(folder) = pick_upload_folder(self.root) {
+            self.send_input(Input::UploadPaths(vec![folder]));
+        }
+        self.restore_list_focus();
+    }
+
+    pub(super) fn start_download_selected(&mut self) {
+        let Some(toolbar) = self.toolbar.as_ref() else {
+            return;
+        };
+        let Some(remote_path) = toolbar.selected_paths.first().cloned() else {
+            return;
+        };
+        let is_folder = self
+            .folder
+            .as_ref()
+            .and_then(|window| window.rows.iter().find(|row| row.path == remote_path))
+            .is_some_and(|row| row.folder);
+        let default_name = entry_name(&remote_path).to_owned();
+        if let Some(destination) = pick_download_destination(self.root, &default_name, is_folder) {
+            self.send_input(Input::DownloadEntry {
+                remote_path,
+                folder: is_folder,
+                local_destination: destination,
+            });
+        }
+        self.restore_list_focus();
+    }
+
+    pub(super) fn show_list_context_menu(&mut self, screen_x: i32, screen_y: i32, on_item: bool) {
+        let Some(folder) = self.folder.as_ref() else {
+            return;
+        };
+        let mut entries = Vec::new();
+        if on_item && folder.selected > 0 {
+            let acts = &folder.actions.selection_actions;
+            if folder.selected == 1 && acts.contains(&SelectionContextAction::Open) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_OPEN,
+                    label: "Open",
+                });
+            }
+            if acts.contains(&SelectionContextAction::Copy) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_COPY,
+                    label: "Copy",
+                });
+            }
+            if acts.contains(&SelectionContextAction::Cut) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_CUT,
+                    label: "Cut",
+                });
+            }
+            if folder.selected == 1 && acts.contains(&SelectionContextAction::Rename) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_RENAME,
+                    label: "Rename",
+                });
+            }
+            if folder.selected == 1 {
+                entries.push(MenuEntry::Item {
+                    id: MENU_DOWNLOAD,
+                    label: "Download…",
+                });
+            }
+            if acts.contains(&SelectionContextAction::Delete) {
+                entries.push(MenuEntry::Separator);
+                entries.push(MenuEntry::Item {
+                    id: MENU_DELETE,
+                    label: "Delete",
+                });
+            }
+        } else {
+            let acts = &folder.actions.folder_actions;
+            if acts.contains(&FolderContextAction::CreateFile) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_CREATE_FILE,
+                    label: "Create file…",
+                });
+            }
+            if acts.contains(&FolderContextAction::CreateDirectory) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_CREATE_FOLDER,
+                    label: "Create folder…",
+                });
+            }
+            if acts.contains(&FolderContextAction::Paste) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_PASTE,
+                    label: "Paste",
+                });
+            }
+            if acts.contains(&FolderContextAction::CancelClipboard) {
+                entries.push(MenuEntry::Item {
+                    id: MENU_CANCEL_CLIPBOARD,
+                    label: "Cancel clipboard",
+                });
+            }
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Item {
+                id: MENU_UPLOAD_FILES,
+                label: "Upload files…",
+            });
+            entries.push(MenuEntry::Item {
+                id: MENU_UPLOAD_FOLDER,
+                label: "Upload folder…",
+            });
+        }
+        if let Some(choice) = show_context_menu(self.root, screen_x, screen_y, &entries) {
+            self.dispatch_menu_choice(choice);
+        }
+        self.restore_list_focus();
+    }
+
+    pub(super) fn context_menu_anchor(&self) -> (i32, i32) {
+        let area = bounds(self.list);
+        let mut pt = POINT {
+            x: (area.left + area.right) / 3,
+            y: (area.top + area.bottom) / 3,
+        };
+        unsafe {
+            let _ = ClientToScreen(self.list, &raw mut pt);
+        }
+        (pt.x, pt.y)
+    }
+
+    fn dispatch_menu_choice(&mut self, choice: u32) {
+        match choice {
+            MENU_OPEN => {
+                if let Some((row, _)) = self.focused_row()
+                    && row.folder
+                {
+                    self.submit(row.activate());
+                } else if let Some(path) = self
+                    .toolbar
+                    .as_ref()
+                    .and_then(|bar| bar.selected_paths.first())
+                    .cloned()
+                    && self
+                        .folder
+                        .as_ref()
+                        .and_then(|w| w.rows.iter().find(|r| r.path == path))
+                        .is_some_and(|r| r.folder)
+                {
+                    self.submit(SessionAction::NavigateTo { path });
+                }
+            }
+            MENU_COPY => self.submit(SessionAction::CopySelected),
+            MENU_CUT => self.submit(SessionAction::CutSelected),
+            MENU_RENAME => {
+                if let Some(from_path) = self
+                    .toolbar
+                    .as_ref()
+                    .and_then(|bar| bar.selected_paths.first())
+                    .cloned()
+                {
+                    self.open_prompt(PromptKind::Rename { from_path });
+                }
+            }
+            MENU_DELETE => self.send_input(Input::DeleteSelected),
+            MENU_DOWNLOAD => self.start_download_selected(),
+            MENU_CREATE_FILE => self.open_prompt(PromptKind::CreateFile),
+            MENU_CREATE_FOLDER => self.open_prompt(PromptKind::CreateFolder),
+            MENU_PASTE => self.send_input(Input::Paste),
+            MENU_CANCEL_CLIPBOARD => self.send_input(Input::ClearClipboard),
+            MENU_UPLOAD_FILES => self.start_upload_files(),
+            MENU_UPLOAD_FOLDER => self.start_upload_folder(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn trigger_undo(&mut self) {
+        if let Some(undo) = self.ops.undo.take() {
+            self.send_input(Input::RestoreTrash(undo.item_ids));
+            self.layout();
+            self.background();
+        }
+    }
+
+    pub(super) fn ops_click(&mut self, id: usize) -> bool {
+        match id {
+            TRASH_OPEN => self.toggle_trash(!self.ops.trash_open),
+            TRASH_BACK => self.toggle_trash(false),
+            TRASH_EMPTY => {
+                if !self.ops.trash_items.is_empty()
+                    && confirm_destructive(
+                        self.root,
+                        "Empty Trash",
+                        "Permanently delete all items in Trash? This cannot be undone.",
+                    )
+                {
+                    self.ops.undo = None;
+                    self.send_input(Input::EmptyTrash);
+                }
+            }
+            TRASH_PREV => {
+                self.ops.trash_page = self.ops.trash_page.saturating_sub(1);
+                self.layout();
+                self.background();
+            }
+            TRASH_NEXT => {
+                if (self.ops.trash_page + 1) * TRASH_PAGE < self.ops.trash_items.len() {
+                    self.ops.trash_page += 1;
+                    self.layout();
+                    self.background();
+                }
+            }
+            UNDO_BTN => {
+                if self.ops.transfer_text.is_some() {
+                    if let Some(conn) = &self.connection {
+                        conn.cancel_active_transfer();
+                    }
+                } else if self.ops.undo.is_some() {
+                    self.trigger_undo();
+                } else {
+                    self.send_input(Input::Paste);
+                }
+            }
+            UNDO_DISMISS => {
+                if self.ops.undo.is_some() {
+                    self.ops.undo = None;
+                    self.layout();
+                    self.background();
+                } else {
+                    self.send_input(Input::ClearClipboard);
+                }
+            }
+            CLIPBOARD_PASTE => self.send_input(Input::Paste),
+            CLIPBOARD_CANCEL => self.send_input(Input::ClearClipboard),
+            TRANSFER_CANCEL => {
+                if let Some(conn) = &self.connection {
+                    conn.cancel_active_transfer();
+                }
+            }
+            PROMPT_OK => self.submit_prompt(),
+            PROMPT_CANCEL => self.cancel_prompt(),
+            CONFLICT_OVERWRITE => self.resolve_conflict_click(ConflictPolicy::Overwrite),
+            CONFLICT_SKIP => self.resolve_conflict_click(ConflictPolicy::Skip),
+            CONFLICT_RENAME => self.resolve_conflict_click(ConflictPolicy::Rename),
+            CONFLICT_CANCEL => self.cancel_conflict_panel(),
+            TRASH_RESTORE..TRASH_DELETE => {
+                let slot = id - TRASH_RESTORE;
+                if let Some(item) = self
+                    .ops
+                    .trash_items
+                    .get(self.ops.trash_page * TRASH_PAGE + slot)
+                    .cloned()
+                {
+                    self.send_input(Input::RestoreTrash(vec![item.id]));
+                }
+            }
+            TRASH_DELETE.. => {
+                let slot = id - TRASH_DELETE;
+                if let Some(item) = self
+                    .ops
+                    .trash_items
+                    .get(self.ops.trash_page * TRASH_PAGE + slot)
+                    .cloned()
+                    && confirm_destructive(
+                        self.root,
+                        "Delete permanently",
+                        &format!(
+                            "Permanently delete \"{}\"? This cannot be undone.",
+                            item.name
+                        ),
+                    )
+                {
+                    self.send_input(Input::DeleteTrashPermanent(item.id));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
