@@ -1,0 +1,113 @@
+name: Windows Release EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-portable-exe:
+    name: Build and verify portable Windows x64 release EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Markdown policy, source comments, Impact, and clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo run --locked -p zeex-lint -- check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo xtask impact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p zeex-windows -p xtask --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p xtask
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test and build portable static-CRT release ZeEx.exe
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p zeex-windows --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -p zeex-windows --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify PE32+ portability and write SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "target/x86_64-pc-windows-msvc/release/ZeEx.exe"
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Expected release executable missing at $exe"
+          }
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $version = $env:GITHUB_REF_NAME -replace "^v", ""
+          } else {
+            $version = "manual-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $outDir = "temp/reports/release"
+          if (Test-Path -LiteralPath $outDir) {
+            Remove-Item -LiteralPath $outDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $artifactName = "ZeEx-$version-windows-x64.exe"
+          $outExe = Join-Path $outDir $artifactName
+          $outSha = "$outExe.sha256"
+          Copy-Item -LiteralPath $exe -Destination $outExe -Force
+          cargo xtask verify-windows-exe $outExe --write-sha256 $outSha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expectedHash = ((Get-Content -LiteralPath $outSha -Raw).Trim() -split "\s+")[0]
+          $actualHash = (Get-FileHash -LiteralPath $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expectedHash -ne $actualHash) {
+            throw "SHA-256 verification mismatch: expected $expectedHash, got $actualHash"
+          }
+      - name: Upload portable EXE artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zeex-windows-release-exe
+          path: temp/reports/release/ZeEx-*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach portable EXE to GitHub Release
+    needs: build-portable-exe
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download portable EXE artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: zeex-windows-release-exe
+          path: release-assets
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c ./*.sha256)
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          elif ! gh release create "${TAG}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"; then
+            gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          fi
