@@ -31,6 +31,21 @@ private fun JSONArray.stroke(): Path =
         }
     }
 
+private fun JSONObject.iconStrokes(): Map<String, List<Path>> {
+    val map = LinkedHashMap<String, List<Path>>()
+    val keys = keys()
+    while (keys.hasNext()) {
+        val name = keys.next()
+        val array = getJSONArray(name)
+        val paths = ArrayList<Path>(array.length())
+        for (i in 0 until array.length()) {
+            paths.add(array.getJSONArray(i).stroke())
+        }
+        map[name] = paths
+    }
+    return map
+}
+
 internal data class RectDp(
     val x: Int,
     val y: Int,
@@ -144,9 +159,12 @@ internal class RowStyle(
     val muted = palette.color("muted")
     val surface = palette.color("surface")
     val selected = palette.color("selected")
+    val danger = palette.color("danger")
+    val divider = palette.color("divider")
     val folder = data.getJSONArray("folder").stroke()
     val file = data.getJSONArray("file").stroke()
     val check = data.getJSONArray("check").stroke()
+    val actionIcons = data.optJSONObject("actionIcons")?.iconStrokes().orEmpty()
     val dot = data.getInt("dot").toFloat()
     val target = (data.getInt("target") * density).roundToInt()
     val icon = data.getInt("icon").toFloat()
@@ -218,6 +236,10 @@ private class EntryView(
     private var progress = 0f
     private var pressedPart: String? = null
     private var animation: ValueAnimator? = null
+    private var cachedName: String? = null
+    private var cachedWidthPx = -1f
+    private var cachedTextSizePx = -1f
+    private var cachedEllipsized: CharSequence = ""
     private val accessibilityProvider =
         EntryAccessibilityProvider(
             host = this,
@@ -308,6 +330,20 @@ private class EntryView(
         }
     }
 
+    private fun ellipsized(
+        name: String,
+        availableWidth: Float,
+        textSizePx: Float,
+    ): CharSequence {
+        if (cachedName != name || cachedWidthPx != availableWidth || cachedTextSizePx != textSizePx) {
+            cachedName = name
+            cachedWidthPx = availableWidth
+            cachedTextSizePx = textSizePx
+            cachedEllipsized = TextUtils.ellipsize(name, textPaint, availableWidth, TextUtils.TruncateAt.MIDDLE)
+        }
+        return cachedEllipsized
+    }
+
     private fun drawIconAndLabel(
         canvas: Canvas,
         item: BoundRow,
@@ -327,10 +363,11 @@ private class EntryView(
             canvas.restore()
         }
         if (layout.labelRect.width > 0) {
-            textPaint.textSize = layout.textSize * density
+            val textSizePx = layout.textSize * density
+            textPaint.textSize = textSizePx
             textPaint.color = style.ink
             val availableWidth = layout.labelRect.width * density
-            val clipped = TextUtils.ellipsize(item.name, textPaint, availableWidth, TextUtils.TruncateAt.MIDDLE)
+            val clipped = ellipsized(item.name, availableWidth, textSizePx)
             val metrics = textPaint.fontMetrics
             val baseline = layout.labelRect.centerY(density) - (metrics.ascent + metrics.descent) / HALF_DIVISOR
             canvas.drawText(clipped, 0, clipped.length, layout.labelRect.x * density, baseline, textPaint)
@@ -418,7 +455,7 @@ internal class Entries(
     private val onAction: (String, String, JSONObject) -> Unit,
     private val onFocusRequest: (String, String) -> Unit,
 ) : BaseAdapter() {
-    private var rows = JSONArray()
+    private var rows: List<BoundRow> = emptyList()
     private var total = 0
     private var offset = 0
     private var geometry: RowGeometry? = null
@@ -439,9 +476,15 @@ internal class Entries(
         window: JSONObject,
         reduced: Boolean,
     ) {
-        rows = window.getJSONArray("rows")
+        val raw = window.getJSONArray("rows")
+        val nextOffset = window.getInt("offset")
+        val parsed = ArrayList<BoundRow>(raw.length())
+        for (i in 0 until raw.length()) {
+            parsed.add(BoundRow.from(nextOffset + i, raw.getJSONObject(i)))
+        }
+        rows = parsed
         total = window.getInt("total")
-        offset = window.getInt("offset")
+        offset = nextOffset
         geometry = window.optJSONObject("geometry")?.let(RowGeometry::from)
         focus = RowFocus.from(window.optJSONObject("focus"))
         reducedMotion = reduced
@@ -456,11 +499,11 @@ internal class Entries(
     fun covers(
         first: Int,
         visible: Int,
-    ): Boolean = first >= offset && minOf(first + visible, total) <= offset + rows.length()
+    ): Boolean = first >= offset && minOf(first + visible, total) <= offset + rows.size
 
     override fun getCount() = total
 
-    override fun getItem(position: Int): JSONObject? = rows.optJSONObject(position - offset)
+    override fun getItem(position: Int): BoundRow? = rows.getOrNull(position - offset)
 
     override fun getItemId(position: Int) = position.toLong()
 
@@ -470,8 +513,7 @@ internal class Entries(
         parent: ViewGroup,
     ): View =
         (convertView as? EntryView ?: EntryView(parent.context, style, onAction, onFocusRequest)).apply {
-            val raw = getItem(position)
-            val bound = raw?.let { BoundRow.from(position, it) }
+            val bound = getItem(position)
             val focusedPart =
                 bound?.let { item ->
                     focus?.takeIf { it.path == item.path }?.part

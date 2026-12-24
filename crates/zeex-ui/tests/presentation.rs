@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 
-use zeex_core::{MAX_DIRECTORY_ROWS, SessionAction};
+use zeex_core::{
+    BreadcrumbSegment, ClientKind, ClipboardMode, ConflictOperation, ConflictPrompt,
+    FolderContextAction, MAX_DIRECTORY_ROWS, SelectionContextAction, SelectionState, SessionAction,
+    SessionClipboard, SessionContextActions, SessionId, SessionSnapshot, StorageEntryKind, TabId,
+    TabSnapshot, TrashItemId, TrashItemMetadata, TrashReason,
+};
 use zeex_ui::{
-    ColorRole, DrawCommand, FOLDER_LIST_CONTAINER_ID, FocusTarget, FolderSemantics, FolderWindow,
-    IconKind, LayoutConfig, Palette, ROW_STYLE, Row, RowFocusPart, SelectionTransition,
-    SemanticRole, ThemeMode, Viewport, runtime_id_parts, stable_node_id, virtual_node_id,
+    ActionIcon, ColorRole, ConflictDialogView, DrawCommand, FOLDER_LIST_CONTAINER_ID, FocusTarget,
+    FolderSemantics, FolderToolbar, FolderWindow, IconKind, LayoutConfig, Palette, ROW_STYLE, Row,
+    RowFocusPart, SelectionTransition, SemanticRole, ThemeMode, ToolbarActionId, TrashEntryView,
+    Viewport, join_child_path, runtime_id_parts, stable_node_id, virtual_node_id,
 };
 
 fn luminance(rgb: u32) -> f64 {
@@ -32,6 +38,7 @@ fn selection_preserves_contrast_in_both_themes() {
                 ColorRole::Action,
                 ColorRole::Muted,
                 ColorRole::Focus,
+                ColorRole::Danger,
             ] {
                 let foreground = palette.resolve(foreground_role);
                 let a = luminance(background);
@@ -285,4 +292,151 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
         runtime_id_parts("Work/Заявка.txt", RowFocusPart::Row),
         runtime_id_parts("Work/Заявка.txt", RowFocusPart::Toggle)
     );
+}
+
+#[test]
+fn action_icons_fit_within_the_shared_viewbox() {
+    for &icon in ActionIcon::ALL {
+        let strokes = icon.strokes();
+        assert_ne!(strokes.len(), 0);
+        for stroke in strokes {
+            assert!(stroke.len() >= 2);
+            for &(x, y) in *stroke {
+                assert!(x <= ROW_STYLE.icon && y <= ROW_STYLE.icon);
+            }
+        }
+    }
+}
+
+#[test]
+fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std::error::Error>> {
+    let make_session = |selected: Vec<String>,
+                        clipboard: Option<SessionClipboard>,
+                        folder_actions: Vec<FolderContextAction>,
+                        selection_actions: Vec<SelectionContextAction>|
+     -> Result<SessionSnapshot, Box<dyn std::error::Error>> {
+        let tab_id = TabId::new("tab-1")?;
+        Ok(SessionSnapshot {
+            session_id: SessionId::new("android-main")?,
+            client_kind: ClientKind::Android,
+            active_tab_id: tab_id.clone(),
+            tabs: vec![TabSnapshot {
+                tab_id,
+                current_path: "Docs".into(),
+                breadcrumbs: vec![BreadcrumbSegment {
+                    name: "Docs".into(),
+                    relative_path: "Docs".into(),
+                }],
+                selection: SelectionState {
+                    selected_paths: selected,
+                },
+            }],
+            closed_tabs: Vec::new(),
+            clipboard,
+            context_actions: SessionContextActions {
+                folder_actions,
+                selection_actions,
+            },
+            pending_events_count: 0,
+        })
+    };
+
+    let folder_clip = make_session(
+        Vec::new(),
+        Some(SessionClipboard {
+            mode: ClipboardMode::Copy,
+            entries: vec!["a.txt".into()],
+        }),
+        vec![
+            FolderContextAction::CreateFile,
+            FolderContextAction::CreateDirectory,
+            FolderContextAction::Paste,
+            FolderContextAction::CancelClipboard,
+        ],
+        Vec::new(),
+    )?;
+    let toolbar = FolderToolbar::from_session(&folder_clip, 3).ok_or("missing toolbar")?;
+    assert!(!toolbar.selection_mode);
+    assert_eq!(toolbar.clipboard_count, 1);
+    assert!(toolbar.danger.is_none());
+    let ids: Vec<ToolbarActionId> = toolbar.primary.iter().map(|c| c.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            ToolbarActionId::CreateFile,
+            ToolbarActionId::CreateFolder,
+            ToolbarActionId::Paste,
+            ToolbarActionId::CancelClipboard,
+            ToolbarActionId::SelectAll,
+        ]
+    );
+
+    let single_selected = make_session(
+        vec!["Docs/note.txt".into()],
+        None,
+        vec![
+            FolderContextAction::CreateFile,
+            FolderContextAction::CreateDirectory,
+        ],
+        vec![
+            SelectionContextAction::Open,
+            SelectionContextAction::Copy,
+            SelectionContextAction::Cut,
+            SelectionContextAction::Rename,
+            SelectionContextAction::Delete,
+        ],
+    )?;
+    let sel_bar = FolderToolbar::from_session(&single_selected, 3).ok_or("missing sel toolbar")?;
+    assert!(sel_bar.selection_mode);
+    assert!(
+        sel_bar
+            .danger
+            .as_ref()
+            .is_some_and(|d| d.destructive && d.id == ToolbarActionId::Delete)
+    );
+    let sel_ids: Vec<ToolbarActionId> = sel_bar.primary.iter().map(|c| c.id).collect();
+    assert_eq!(
+        sel_ids,
+        vec![
+            ToolbarActionId::Copy,
+            ToolbarActionId::Cut,
+            ToolbarActionId::Rename,
+            ToolbarActionId::SelectAll,
+            ToolbarActionId::ClearSelection,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn conflict_and_trash_views_format_reversible_metadata() -> Result<(), Box<dyn std::error::Error>> {
+    let conflict = ConflictDialogView::from_core(
+        &ConflictPrompt {
+            operation: ConflictOperation::Copy,
+            source_relative_path: "Inbox/report.txt".into(),
+            destination_relative_path: "Docs/report.txt".into(),
+            source_kind: StorageEntryKind::File,
+            existing_kind: StorageEntryKind::File,
+            suggested_rename_relative_path: "Docs/report (1).txt".into(),
+            trash_item_id: None,
+        },
+        2,
+    );
+    assert_eq!(conflict.suggested_rename.as_deref(), Some("report (1).txt"));
+    assert!(conflict.message.contains("Overwrite"));
+
+    let trash_view = TrashEntryView::from_metadata(&TrashItemMetadata {
+        id: TrashItemId::new("trash-1")?,
+        original_relative_path: "Docs/report.txt".into(),
+        original_name: "report.txt".into(),
+        kind: StorageEntryKind::File,
+        size_bytes: 2048,
+        deleted_unix_secs: 100,
+        reason: TrashReason::OverwrittenByCopy,
+    });
+    assert_eq!(trash_view.reason_label, "Overwritten");
+    assert_eq!(trash_view.size_label, "2.0 KB");
+    assert_eq!(join_child_path("Docs", "new.txt"), "Docs/new.txt");
+    assert_eq!(join_child_path("", "new.txt"), "new.txt");
+    Ok(())
 }

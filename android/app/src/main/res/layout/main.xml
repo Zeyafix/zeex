@@ -96,39 +96,184 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1">
-        <FrameLayout
+        <LinearLayout
             android:id="@+id/folder_content"
             android:layout_width="match_parent"
-            android:layout_height="match_parent">
-            <ListView
-                android:id="@+id/files"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:divider="@null" />
+            android:layout_height="match_parent"
+            android:orientation="vertical">
             <LinearLayout
-                android:id="@+id/message"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:orientation="horizontal">
+                <FrameLayout
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1">
+                    <ListView
+                        android:id="@+id/files"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:divider="@null" />
+                    <LinearLayout
+                        android:id="@+id/message"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:orientation="vertical"
+                        android:gravity="center"
+                        android:padding="@dimen/gutter">
+                        <TextView
+                            android:id="@+id/info"
+                            style="@style/Label"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:gravity="center"
+                            android:textColor="@color/muted" />
+                        <Button
+                            android:id="@+id/resolve"
+                            style="@style/Action"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/allow"
+                            android:layout_marginTop="@dimen/gap" />
+                    </LinearLayout>
+                </FrameLayout>
+                <View
+                    android:id="@+id/toolbar_divider"
+                    android:layout_width="1dp"
+                    android:layout_height="match_parent"
+                    android:background="@color/divider"
+                    android:visibility="gone" />
+                <LinearLayout
+                    android:id="@+id/right_toolbar"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="@dimen/edge_safe"
+                    android:paddingVertical="@dimen/gap"
+                    android:visibility="gone">
+                    <ScrollView
+                        android:layout_width="wrap_content"
+                        android:layout_height="0dp"
+                        android:layout_weight="1"
+                        android:fillViewport="false"
+                        android:scrollbars="none">
+                        <LinearLayout
+                            android:id="@+id/toolbar_primary"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_horizontal"
+                            android:orientation="vertical" />
+                    </ScrollView>
+                    <View
+                        android:id="@+id/toolbar_separator"
+                        android:layout_width="32dp"
+                        android:layout_height="1dp"
+                        android:layout_marginVertical="@dimen/gap"
+                        android:background="@color/divider" />
+                    <LinearLayout
+                        android:id="@+id/toolbar_bottom"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_horizontal"
+                        android:orientation="vertical" />
+                </LinearLayout>
+            </LinearLayout>
+            <LinearLayout
+                android:id="@+id/undo_banner"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_gravity="center"
-                android:orientation="vertical"
-                android:gravity="center"
-                android:padding="@dimen/gutter">
+                android:background="@color/selected"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="@dimen/gutter"
+                android:paddingEnd="@dimen/gap"
+                android:paddingVertical="4dp"
+                android:visibility="gone">
                 <TextView
-                    android:id="@+id/info"
+                    android:id="@+id/undo_text"
                     style="@style/Label"
-                    android:layout_width="wrap_content"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:gravity="center"
-                    android:textColor="@color/muted" />
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:textSize="14sp" />
                 <Button
-                    android:id="@+id/resolve"
+                    android:id="@+id/undo_button"
                     style="@style/Action"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/allow"
-                    android:layout_marginTop="@dimen/gap" />
+                    android:text="@string/undo_action" />
+                <Button
+                    android:id="@+id/undo_dismiss"
+                    style="@style/Action"
+                    android:layout_width="@dimen/target"
+                    android:layout_height="@dimen/target"
+                    android:contentDescription="@string/dismiss_action"
+                    android:text="@string/close_symbol" />
             </LinearLayout>
-        </FrameLayout>
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/trash_panel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/surface"
+            android:orientation="vertical"
+            android:paddingHorizontal="@dimen/gap"
+            android:visibility="gone">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <Button
+                    android:id="@+id/trash_back"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/trash_back" />
+                <TextView
+                    android:id="@+id/trash_title"
+                    style="@style/Label"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingStart="@dimen/gap"
+                    android:text="@string/trash_title"
+                    android:textStyle="bold" />
+                <Button
+                    android:id="@+id/trash_empty_action"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/empty_trash"
+                    android:textColor="@color/danger" />
+            </LinearLayout>
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1">
+                <ListView
+                    android:id="@+id/trash_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:divider="@color/divider"
+                    android:dividerHeight="1dp" />
+                <TextView
+                    android:id="@+id/trash_empty_view"
+                    style="@style/Label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:text="@string/trash_empty"
+                    android:textColor="@color/muted"
+                    android:visibility="gone" />
+            </FrameLayout>
+        </LinearLayout>
         <LinearLayout
             android:id="@+id/overview"
             android:layout_width="match_parent"

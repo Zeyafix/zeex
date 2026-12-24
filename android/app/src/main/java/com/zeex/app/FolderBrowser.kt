@@ -130,6 +130,22 @@ internal class FolderBrowser(
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
     private val location = FolderLocation(activity, ::back, ::navigate)
+    private val toolbar =
+        RightToolbar(activity) { actionId ->
+            val state = currentToolbar
+            if (state != null) {
+                operations.dispatch(actionId, folder.orEmpty(), state.selectedPaths, ::navigate)
+            }
+        }
+    private val operations =
+        FolderOperations(
+            activity = activity,
+            onRefreshFolder = { fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true) },
+            onOpenStateChanged = { trashOpen ->
+                if (trashOpen) location.dismiss()
+                location.setSwipeBlocked(trashOpen)
+            },
+        )
     private val theme = activity.findViewById<Button>(R.id.theme)
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
@@ -139,6 +155,8 @@ internal class FolderBrowser(
     private var entries: Entries? = null
     private var folder: String? = null
     private var activeTab: String? = null
+    private var lastLocationSignature: String? = null
+    private var currentToolbar: ToolbarState? = null
     private var rowHeight = 1
     private var lastViewportDp: Pair<Int, Int>? = null
 
@@ -192,15 +210,20 @@ internal class FolderBrowser(
             }
         }
 
-    fun back(): Boolean {
-        if (location.dismiss()) return true
-        if (location.canBack) navigate(JSONObject().put("type", "back"))
-        return location.canBack
-    }
+    fun back(): Boolean =
+        when {
+            operations.closeTrash() -> true
+            location.dismiss() -> true
+            else -> {
+                if (location.canBack) navigate(JSONObject().put("type", "back"))
+                location.canBack
+            }
+        }
 
     fun stop() {
         generation++
         loading = false
+        operations.dismissDialogs()
         observe(false)
     }
 
@@ -223,6 +246,9 @@ internal class FolderBrowser(
     }
 
     private fun navigate(action: JSONObject) {
+        if (operations.isTrashOpen) {
+            operations.closeTrash()
+        }
         val current = ++generation
         loading = true
         val kind = action.getString("type")
@@ -262,6 +288,7 @@ internal class FolderBrowser(
                     } else {
                         val style = RowStyle(activity, data)
                         location.applyStyle(style)
+                        toolbar.applyStyle(style)
                         rowHeight = style.target
                         entries =
                             Entries(
@@ -327,9 +354,18 @@ internal class FolderBrowser(
         window: JSONObject,
         reduced: Boolean,
     ) {
-        location.render(window)
         val current = window.getString("path")
-        val tab = window.getJSONObject("navigation").getString("active")
+        val nav = window.getJSONObject("navigation")
+        val tab = nav.getString("active")
+        val selected = window.getInt("selected")
+        val locationSig = "$current|$selected|$nav"
+        if (locationSig != lastLocationSignature) {
+            lastLocationSignature = locationSig
+            location.render(window)
+        }
+        val nextToolbar = window.optJSONObject("toolbar")?.let(ToolbarState::from)
+        currentToolbar = nextToolbar
+        toolbar.render(nextToolbar)
         revision = window.getString("revision")
         entries?.update(window, reduced)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
@@ -377,7 +413,11 @@ internal class FolderBrowser(
         resolve: () -> Unit,
         window: JSONObject? = null,
     ) {
+        lastLocationSignature = null
         location.render(window)
+        val nextToolbar = window?.optJSONObject("toolbar")?.let(ToolbarState::from)
+        currentToolbar = nextToolbar
+        toolbar.render(nextToolbar)
         revision = null
         restore = null
         entries = null

@@ -8,7 +8,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 internal object NativeBridge {
-    private const val VERSION = 3
+    private const val VERSION = 4
 
     init {
         System.loadLibrary("zeex_android")
@@ -63,12 +63,25 @@ class PhoneApplication : Application() {
         complete: (JSONObject?) -> Unit = {},
     ) {
         worker.execute {
-            val result = runCatching { execute(input) }
+            val result = runCatching { execute(input, preserveErrors = false) }
             main.post { complete(result.getOrNull()) }
         }
     }
 
-    private fun execute(input: JSONObject): JSONObject? {
+    internal fun submitRaw(
+        input: JSONObject,
+        complete: (JSONObject?) -> Unit = {},
+    ) {
+        worker.execute {
+            val result = runCatching { execute(input, preserveErrors = true) }
+            main.post { complete(result.getOrNull()) }
+        }
+    }
+
+    private fun execute(
+        input: JSONObject,
+        preserveErrors: Boolean,
+    ): JSONObject? {
         val operation = input.getString("op")
         if (operation == "close" || !Environment.isExternalStorageManager()) {
             if (opened) NativeBridge.call(request("close"))
@@ -82,7 +95,7 @@ class PhoneApplication : Application() {
         return if (opened) {
             val response = NativeBridge.call(input)
             val folderFailure = operation == "folder" && response.has("path")
-            response.takeUnless { it.has("error") && !folderFailure }
+            response.takeUnless { !preserveErrors && it.has("error") && !folderFailure }
         } else {
             null
         }
