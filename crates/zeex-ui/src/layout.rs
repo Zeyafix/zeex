@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zeex_core::MAX_DIRECTORY_ROWS;
 
-use crate::{ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition};
+use crate::{ActionIcon, ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition};
 
 pub const MIN_FONT_SCALE_PCT: u16 = 50;
 pub const MAX_FONT_SCALE_PCT: u16 = 300;
@@ -348,6 +348,12 @@ pub enum DrawCommand {
         center: Point,
         size: u16,
         scale_permille: u16,
+        color: ColorRole,
+    },
+    StrokeActionIcon {
+        icon: ActionIcon,
+        center: Point,
+        size: u16,
         color: ColorRole,
     },
     FillCircle {

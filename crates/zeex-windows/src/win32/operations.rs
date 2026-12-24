@@ -201,12 +201,14 @@ impl OpsPanel {
         place: impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let [pad, width, h, button, top] = area;
+        let icon_btn = (h + 4).max(36);
+        let gap = pad / 2;
         let show_trash_btn = connected && self.prompt.is_none() && self.conflict.is_none();
         place(
             self.trash_btn,
-            pad + button * 2 + pad / 2,
+            pad + width - icon_btn * 3 - gap * 2,
             pad,
-            button,
+            icon_btn,
             h,
             show_trash_btn,
         );
@@ -273,6 +275,7 @@ impl OpsPanel {
             place(self.banner_primary, pad + width - btn_w, y, btn_w, h, true);
             place(self.banner_secondary, 0, 0, 1, 1, false);
         } else if let Some(undo) = &self.undo {
+            let dismiss_w = (h + 4).max(36);
             text(self.banner_text, &undo.message);
             text(self.banner_primary, "Undo");
             text(self.banner_secondary, "Dismiss");
@@ -280,13 +283,13 @@ impl OpsPanel {
                 self.banner_text,
                 pad,
                 y,
-                width - 2 * btn_w - 2 * pad,
+                width - btn_w - dismiss_w - 2 * pad,
                 h,
                 true,
             );
             place(
                 self.banner_primary,
-                pad + width - 2 * btn_w - pad,
+                pad + width - btn_w - dismiss_w - pad / 2,
                 y,
                 btn_w,
                 h,
@@ -294,9 +297,9 @@ impl OpsPanel {
             );
             place(
                 self.banner_secondary,
-                pad + width - btn_w,
+                pad + width - dismiss_w,
                 y,
-                btn_w,
+                dismiss_w,
                 h,
                 true,
             );
@@ -416,13 +419,14 @@ impl OpsPanel {
         button: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        place(self.trash_back, pad, y, button, h, visible);
-        let empty_w = button;
+        let icon_btn = (h + 4).max(36);
+        place(self.trash_back, pad, y, icon_btn, h, visible);
+        let empty_w = (button + 20).min(width / 3);
         place(
             self.trash_title,
-            pad + button + pad,
+            pad + icon_btn + pad,
             y,
-            width - 2 * button - 2 * pad,
+            (width - icon_btn - empty_w - pad * 2).max(40),
             h,
             visible,
         );

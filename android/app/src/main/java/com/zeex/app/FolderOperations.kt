@@ -17,6 +17,7 @@ import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -674,6 +675,7 @@ private class TrashPanel(
 ) {
     private val folderContent = activity.findViewById<View>(R.id.folder_content)
     private val panel = activity.findViewById<View>(R.id.trash_panel)
+    private val backSlot = activity.findViewById<FrameLayout>(R.id.trash_back_slot)
     private val list = activity.findViewById<ListView>(R.id.trash_list)
     private val emptyView = activity.findViewById<View>(R.id.trash_empty_view)
     private val emptyButton = activity.findViewById<Button>(R.id.trash_empty_action)
@@ -684,8 +686,21 @@ private class TrashPanel(
 
     init {
         list.adapter = adapter
-        activity.findViewById<Button>(R.id.trash_back).setOnClickListener { close() }
         emptyButton.setOnClickListener { confirmEmpty() }
+    }
+
+    fun applyStyle(style: RowStyle) {
+        backSlot.removeAllViews()
+        backSlot.addView(
+            ActionIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons["arrow_left"].orEmpty(),
+                tintColor = style.ink,
+                label = activity.getString(R.string.trash_back),
+                onPress = { close() },
+            ),
+        )
     }
 
     fun open() {
@@ -767,11 +782,25 @@ private class UndoStrip(
 ) {
     private val banner = activity.findViewById<View>(R.id.undo_banner)
     private val text = activity.findViewById<TextView>(R.id.undo_text)
+    private val dismissSlot = activity.findViewById<FrameLayout>(R.id.undo_dismiss_slot)
     private var itemIds: List<String> = emptyList()
 
     init {
         activity.findViewById<Button>(R.id.undo_button).setOnClickListener { trigger() }
-        activity.findViewById<Button>(R.id.undo_dismiss).setOnClickListener { clear() }
+    }
+
+    fun applyStyle(style: RowStyle) {
+        dismissSlot.removeAllViews()
+        dismissSlot.addView(
+            ActionIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons["clear"].orEmpty(),
+                tintColor = style.ink,
+                label = activity.getString(R.string.dismiss_action),
+                onPress = ::clear,
+            ),
+        )
     }
 
     fun show(
@@ -825,6 +854,11 @@ internal class FolderOperations(
 
     val isTrashOpen: Boolean
         get() = trash.isOpen
+
+    fun applyStyle(style: RowStyle) {
+        trash.applyStyle(style)
+        undo.applyStyle(style)
+    }
 
     fun dismissDialogs() = dialogs.dismiss()
 

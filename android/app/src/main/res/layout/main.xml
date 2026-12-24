@@ -40,12 +40,10 @@
         android:gravity="center_vertical"
         android:paddingHorizontal="@dimen/gap"
         android:orientation="horizontal">
-        <Button
-            android:id="@+id/up"
-            style="@style/Action"
+        <FrameLayout
+            android:id="@+id/up_slot"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/parent" />
+            android:layout_height="wrap_content" />
         <HorizontalScrollView
             android:id="@+id/trail"
             android:layout_width="0dp"
@@ -192,13 +190,10 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/undo_action" />
-                <Button
-                    android:id="@+id/undo_dismiss"
-                    style="@style/Action"
-                    android:layout_width="@dimen/target"
-                    android:layout_height="@dimen/target"
-                    android:contentDescription="@string/dismiss_action"
-                    android:text="@string/close_symbol" />
+                <FrameLayout
+                    android:id="@+id/undo_dismiss_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
             </LinearLayout>
         </LinearLayout>
         <LinearLayout
@@ -214,12 +209,10 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
-                <Button
-                    android:id="@+id/trash_back"
-                    style="@style/Action"
+                <FrameLayout
+                    android:id="@+id/trash_back_slot"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/trash_back" />
+                    android:layout_height="wrap_content" />
                 <TextView
                     android:id="@+id/trash_title"
                     style="@style/Label"

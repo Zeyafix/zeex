@@ -472,7 +472,7 @@ impl App {
         );
         y += h * 2 + pad;
 
-        let pair_btn = self.scale(152).min((form - pad) / 2).max(self.scale(100));
+        let pair_btn = self.scale(172).min((form - pad) / 2).max(self.scale(116));
         if showing_qr {
             let qr_top = h + pad * 2;
             self.place(self.transport, left, qr_top, form, h, true);
@@ -555,7 +555,9 @@ impl App {
         let pad = self.scale(i32::from(ROW_STYLE.gutter));
         let width = rect.right - pad * 2;
         let button = self.scale(124).min((width - pad) / 5).max(self.scale(76));
-        let h = self.scale(34);
+        let h = self.scale(36);
+        let icon_btn = self.scale(40);
+        let gap = pad / 2;
         let connected = self.folder.is_some();
         let area = [pad, width, h, button];
 
@@ -571,18 +573,18 @@ impl App {
 
         if connected {
             self.place(
-                self.settings_btn,
-                rect.right - 2 * button - 2 * pad,
+                self.disconnect,
+                rect.right - pad - icon_btn,
                 pad,
-                button,
+                icon_btn,
                 h,
                 true,
             );
             self.place(
-                self.disconnect,
-                rect.right - button - pad,
+                self.settings_btn,
+                rect.right - pad - icon_btn * 2 - gap,
                 pad,
-                button,
+                icon_btn,
                 h,
                 true,
             );
@@ -590,9 +592,9 @@ impl App {
         } else {
             self.place(
                 self.settings_btn,
-                rect.right - button - pad,
+                rect.right - pad - icon_btn,
                 pad,
-                button,
+                icon_btn,
                 h,
                 true,
             );
@@ -608,9 +610,9 @@ impl App {
             });
         self.place(
             self.back,
-            pad + button,
+            pad + button + gap,
             pad,
-            button,
+            icon_btn,
             h,
             connected && !self.tabs.open && !overlay,
         );

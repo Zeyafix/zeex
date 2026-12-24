@@ -496,8 +496,44 @@ pub(crate) fn bench_virtualization(entries: usize, visible: u32, width: u32) -> 
 
 #[cfg(test)]
 mod tests {
+    use zeex_ui::Palette;
+
+    fn extract_android_color(xml: &str, name: &str) -> Option<u32> {
+        let needle = format!("name=\"{name}\">#");
+        let start = xml.find(&needle)?.checked_add(needle.len())?;
+        let hex = xml.get(start..start.checked_add(6)?)?;
+        u32::from_str_radix(hex, 16).ok()
+    }
+
+    fn assert_palette_matches(xml: &str, palette: Palette) {
+        for (name, expected) in [
+            ("ink", palette.ink),
+            ("surface", palette.surface),
+            ("action", palette.action),
+            ("folder", palette.folder),
+            ("muted", palette.muted),
+            ("selected", palette.selected),
+            ("danger", palette.danger),
+            ("divider", palette.divider),
+        ] {
+            assert_eq!(
+                extract_android_color(xml, name),
+                Some(expected),
+                "Android theme token `{name}` drifted from zeex_ui::Palette"
+            );
+        }
+    }
+
     #[test]
     fn independent_presentation_and_virtualization_fixtures_pass() -> super::Result {
         super::verify_fixtures()
+    }
+
+    #[test]
+    fn android_theme_resources_match_shared_zeex_ui_palette() {
+        let light_xml = include_str!("../../android/app/src/main/res/values/themes.xml");
+        let dark_xml = include_str!("../../android/app/src/main/res/values-night/themes.xml");
+        assert_palette_matches(light_xml, Palette::LIGHT);
+        assert_palette_matches(dark_xml, Palette::DARK);
     }
 }

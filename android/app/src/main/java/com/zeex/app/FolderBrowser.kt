@@ -300,6 +300,7 @@ internal class FolderBrowser(
                         onStyleReady(style)
                         location.applyStyle(style)
                         toolbar.applyStyle(style)
+                        operations.applyStyle(style)
                         rowHeight = style.target
                         entries =
                             Entries(

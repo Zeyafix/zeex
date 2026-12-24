@@ -123,11 +123,11 @@ private class Tiles(
 
 internal class FolderLocation(
     private val activity: Activity,
-    onBack: () -> Boolean,
+    private val onBack: () -> Boolean,
     private val navigate: (JSONObject) -> Unit,
 ) {
     private val container = activity.findViewById<View>(R.id.location)
-    private val up = activity.findViewById<Button>(R.id.up)
+    private val upSlot = activity.findViewById<FrameLayout>(R.id.up_slot)
     private val trail = activity.findViewById<HorizontalScrollView>(R.id.trail)
     private val crumbs = activity.findViewById<LinearLayout>(R.id.crumbs)
     private val surface = activity.findViewById<TabSurface>(R.id.surface)
@@ -137,6 +137,8 @@ internal class FolderLocation(
     private val reopen = activity.findViewById<Button>(R.id.restore_tab)
     private val grid = activity.findViewById<GridView>(R.id.tiles)
     private val tiles = Tiles(navigate)
+    private var currentStyle: RowStyle? = null
+    private var lastUpSelected = -1
     private var previous: String? = null
     private var currentPath: String? = null
     private var swipeBlocked = false
@@ -144,7 +146,6 @@ internal class FolderLocation(
         private set
 
     init {
-        up.setOnClickListener { onBack() }
         container.show(false)
         grid.adapter = tiles
         tabs.setOnClickListener { showTabs(overview.visibility != View.VISIBLE) }
@@ -154,7 +155,10 @@ internal class FolderLocation(
     }
 
     fun applyStyle(style: RowStyle) {
+        currentStyle = style
         tiles.style = style
+        lastUpSelected = -1
+        renderUpButton(0)
     }
 
     fun dismiss(): Boolean {
@@ -175,7 +179,7 @@ internal class FolderLocation(
         }
         overview.show(visible)
         tabs.isSelected = visible
-        up.show(canBack && !visible)
+        upSlot.show(canBack && !visible)
         content.visibility = if (visible) View.INVISIBLE else View.VISIBLE
         if (visible) {
             grid.setSelection((0 until tiles.count).firstOrNull { tiles.getItem(it).getString("id") == previous } ?: 0)
@@ -218,13 +222,8 @@ internal class FolderLocation(
         val current = window.getString("path")
         val selected = window.getInt("selected")
         canBack = current.isNotEmpty() || selected > 0
-        up.show(canBack && overview.visibility != View.VISIBLE)
-        up.text =
-            if (selected > 0) {
-                activity.getString(R.string.clear_selection, selected)
-            } else {
-                activity.getString(R.string.parent)
-            }
+        upSlot.show(canBack && overview.visibility != View.VISIBLE)
+        renderUpButton(selected)
         val active = navigation.getString("active")
         if (previous != null && previous != active && overview.visibility != View.VISIBLE) reveal(surface)
         if (current != currentPath || previous != active) renderTrail(navigation.getJSONArray("breadcrumbs"))
@@ -234,6 +233,30 @@ internal class FolderLocation(
         tabs.text = activity.getString(R.string.tab_count, tiles.count)
         reopen.show(navigation.getBoolean("canRestore"))
         bindSwipe()
+    }
+
+    private fun renderUpButton(selected: Int) {
+        val style = currentStyle ?: return
+        if (selected == lastUpSelected) return
+        lastUpSelected = selected
+        val iconName = if (selected > 0) "clear" else "arrow_up"
+        val label =
+            if (selected > 0) {
+                activity.getString(R.string.clear_selection, selected)
+            } else {
+                activity.getString(R.string.parent)
+            }
+        upSlot.removeAllViews()
+        upSlot.addView(
+            ActionIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons[iconName].orEmpty(),
+                tintColor = style.action,
+                label = label,
+                onPress = { onBack() },
+            ),
+        )
     }
 
     private fun renderTrail(parts: JSONArray) {
