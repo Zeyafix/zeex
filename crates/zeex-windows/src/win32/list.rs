@@ -38,18 +38,14 @@ pub(super) const LIST_CLASS: &str = "ZeExFolderList";
 pub(super) fn read_reduced_motion() -> bool {
     let mut enabled = 1_i32;
     unsafe {
-        if SystemParametersInfoW(
+        SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
             0,
             Some((&raw mut enabled).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
         )
         .is_ok()
-        {
-            enabled == 0
-        } else {
-            false
-        }
+            && enabled == 0
     }
 }
 
