@@ -4,8 +4,9 @@ use windows::Win32::{
     Foundation::HWND,
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN,
-            VK_SHIFT, VK_T, VK_TAB, VK_W,
+            GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_LEFT,
+            VK_MENU, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
+            VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_Y, VK_Z,
         },
         WindowsAndMessaging::{
             BS_OWNERDRAW, MSG, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_TABSTOP,
@@ -13,7 +14,10 @@ use windows::Win32::{
     },
 };
 use windows::core::{Result, w};
+use zeex_core::{RotationDirection, TextDocumentSaveMode};
 use zeex_ui::{Navigation, NavigationAction as Action, ROW_STYLE};
+
+use super::editors::CloseTarget;
 
 pub(super) const TABS: usize = 110;
 pub(super) const NEW: usize = 111;
@@ -312,11 +316,30 @@ impl App {
     }
 
     pub(super) fn shortcut(&mut self, msg: &MSG) -> bool {
+        let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
+        let key = VIRTUAL_KEY(u16::try_from(msg.wParam.0).unwrap_or_default());
+        if msg.message == WM_KEYDOWN && self.editors.settings_open {
+            if key == VK_ESCAPE {
+                self.toggle_settings(false);
+                return true;
+            }
+            return false;
+        }
+        if msg.message == WM_KEYDOWN && down(VK_CONTROL) && key == VK_OEM_COMMA {
+            if msg.lParam.0 & (1 << 30) == 0 {
+                self.toggle_settings(!self.editors.settings_open);
+            }
+            return true;
+        }
+        if self.editors.text_mode.is_some() {
+            return self.text_editor_shortcut(msg, key, down);
+        }
+        if self.editors.image_mode.is_some() {
+            return self.image_viewer_shortcut(msg, key, down);
+        }
         let Some(nav) = self.tabs.data.as_ref() else {
             return false;
         };
-        let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
-        let key = VIRTUAL_KEY(u16::try_from(msg.wParam.0).unwrap_or_default());
         if self.ops.prompt.is_some() {
             if msg.message == WM_KEYDOWN && key == VK_RETURN {
                 self.submit_prompt();
@@ -365,6 +388,77 @@ impl App {
             }
         } else {
             return false;
+        }
+        true
+    }
+
+    fn text_editor_shortcut(
+        &mut self,
+        msg: &MSG,
+        key: VIRTUAL_KEY,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        if key == VK_ESCAPE {
+            if self.editors.text_confirm.is_some() {
+                self.editors.text_confirm = None;
+                self.layout();
+                self.background();
+            } else {
+                self.request_close_text_editor(CloseTarget::BackToFiles);
+            }
+            return true;
+        }
+        if !down(VK_CONTROL) {
+            return false;
+        }
+        match key {
+            VK_S => {
+                self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false);
+                true
+            }
+            VK_Z if down(VK_SHIFT) => {
+                self.trigger_text_redo();
+                true
+            }
+            VK_Z => {
+                self.trigger_text_undo();
+                true
+            }
+            VK_Y => {
+                self.trigger_text_redo();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn image_viewer_shortcut(
+        &mut self,
+        msg: &MSG,
+        key: VIRTUAL_KEY,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        match key {
+            VK_ESCAPE => self.close_image_viewer(),
+            VK_OEM_4 => self.rotate_active_image(RotationDirection::Left90),
+            VK_OEM_6 => self.rotate_active_image(RotationDirection::Right90),
+            VK_LEFT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Left90),
+            VK_RIGHT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Right90),
+            VK_OEM_PLUS | VK_ADD => self.zoom_image(true),
+            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_image(false),
+            VK_0 | VK_NUMPAD0 => {
+                self.editors.image_zoom = 100;
+                self.editors.image_pan = (0.0, 0.0);
+                self.update_image_header();
+                invalidate(self.editors.image_view);
+            }
+            _ => return false,
         }
         true
     }

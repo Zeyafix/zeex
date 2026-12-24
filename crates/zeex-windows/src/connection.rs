@@ -7,15 +7,21 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender};
 use zeex_client::{BatchUploadOutcome, Client, Endpoint, RemoteFailure, SessionUpdate};
 use zeex_core::{
-    ConflictResolution, CoreCommand, CoreEvent, DirectoryRange, MAX_DIRECTORY_ROWS, SessionAction,
-    SessionSnapshot, StorageRoot, TransferEntryOutcome, TrashItemId,
+    ConflictActualState, ConflictResolution, CoreCommand, CoreEvent, DirectoryRange,
+    MAX_DIRECTORY_ROWS, OpenedTextDocument, ReadOnlyTextDocument, RotationDirection, SessionAction,
+    SessionSnapshot, StorageRoot, TextDocumentSaveMode, TextEditorSnapshot, TextWindow,
+    TransferEntryOutcome, TrashItemId,
 };
 use zeex_ui::{
-    AcceptOutcome, ConflictDialogView, FolderToolbar, FolderWindow, Navigation, NavigationAction,
-    PendingRequest, RecoveryAction, TrashEntryView, VirtualFolder, cancel_conflict_command,
-    clear_clipboard_command, create_directory_command, create_file_command,
-    delete_trash_item_command, empty_trash_command, list_trash_command, move_to_trash_command,
-    paste_command, rename_command, resolve_conflict_command, restore_from_trash_command,
+    AcceptOutcome, ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView,
+    Navigation, NavigationAction, PendingRequest, RecoveryAction, TextEditorMetaView,
+    TrashEntryView, VirtualFolder, cancel_conflict_command, clear_clipboard_command,
+    close_text_command, create_directory_command, create_file_command, delete_trash_item_command,
+    empty_trash_command, entry_name, format_byte_size, inspect_image_command, list_trash_command,
+    load_image_preview_command, move_to_trash_command, open_text_command, paste_command,
+    read_text_window_command, redo_text_command, rename_command, resolve_conflict_command,
+    restore_from_trash_command, rotate_image_command, save_text_command, text_error_message,
+    undo_text_command, update_text_command, viewer_preview_request,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +91,41 @@ pub(super) struct QrDisplay {
     pub transport: TransportMode,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ConnectedPolicy {
+    pub url: String,
+    pub transport: TransportMode,
+    pub fingerprint: Option<String>,
+    pub session_id: String,
+}
+
+pub(super) enum TextOpenUpdate {
+    Editable {
+        document_id: String,
+        snapshot: TextEditorSnapshot,
+        meta: TextEditorMetaView,
+    },
+    ReadOnly {
+        document: ReadOnlyTextDocument,
+        window: TextWindow,
+        meta: TextEditorMetaView,
+    },
+}
+
+pub(super) struct TextWindowUpdate {
+    pub window: TextWindow,
+    pub window_label: String,
+}
+
+pub(super) struct ImageViewUpdate {
+    pub path: String,
+    pub meta: ImageViewerMetaView,
+    pub width: u32,
+    pub height: u32,
+    pub rgba_bytes: Vec<u8>,
+    pub notice: Option<String>,
+}
+
 pub(super) enum Input {
     Scroll(u32, u32),
     Action(SessionAction),
@@ -111,6 +152,34 @@ pub(super) enum Input {
         folder: bool,
         local_destination: PathBuf,
     },
+    OpenText(String),
+    ReadTextWindow {
+        path: String,
+        offset_bytes: u64,
+    },
+    UpdateText {
+        document_id: String,
+        content: String,
+    },
+    UndoText(String),
+    RedoText(String),
+    SaveText {
+        document_id: String,
+        mode: TextDocumentSaveMode,
+        close_after: bool,
+    },
+    CloseText(String),
+    OpenImage {
+        path: String,
+        max_width: u32,
+        max_height: u32,
+    },
+    RotateImage {
+        path: String,
+        direction: RotationDirection,
+        max_width: u32,
+        max_height: u32,
+    },
 }
 
 pub(super) struct FolderUpdate {
@@ -124,6 +193,7 @@ pub(super) struct FolderUpdate {
 
 pub(super) enum Update {
     QrChallenge(QrDisplay),
+    Connected(ConnectedPolicy),
     Folder(Box<FolderUpdate>),
     Trash(Vec<TrashEntryView>),
     Conflict(ConflictDialogView),
@@ -137,6 +207,28 @@ pub(super) enum Update {
         total_bytes: u64,
     },
     TransferFinished(String),
+    TextOpened(Box<TextOpenUpdate>),
+    TextWindow(Box<TextWindowUpdate>),
+    TextSynced(Box<TextEditorSnapshot>),
+    TextRestored(Box<TextEditorSnapshot>),
+    TextSaved {
+        snapshot: Box<TextEditorSnapshot>,
+        close_after: bool,
+    },
+    TextConflict {
+        document_id: String,
+        deleted: bool,
+        close_after: bool,
+    },
+    TextError {
+        file_name: String,
+        message: String,
+    },
+    ImageLoaded(Box<ImageViewUpdate>),
+    ImageError {
+        file_name: String,
+        message: String,
+    },
     Notice(String),
     Rejected,
     Ended(String),
@@ -189,9 +281,20 @@ impl Connection {
             .build()?;
         let worker = std::thread::Builder::new().spawn(move || {
             let result = runtime.block_on(async {
+                let raw_url = pair.url.trim().to_owned();
+                let raw_fp = pair.fingerprint.trim().to_owned();
+                let transport = TransportMode::detect(&raw_url);
                 let Some(client) = connect(pair, &outgoing, &mut stopped).await? else {
                     return Ok(());
                 };
+                let policy = ConnectedPolicy {
+                    url: raw_url,
+                    transport,
+                    fingerprint: (transport == TransportMode::Https && !raw_fp.is_empty())
+                        .then_some(raw_fp),
+                    session_id: client.session_id().as_str().to_owned(),
+                };
+                let _ = outgoing.send(Update::Connected(policy));
                 let result = tokio::select! {
                     value = browse(&client, &mut incoming, &outgoing, &cancel_worker) => value,
                     _ = &mut stopped => Ok(()),
@@ -1003,7 +1106,7 @@ impl BrowseState<'_> {
         Ok(())
     }
 
-    async fn handle_input(&mut self, value: Input) -> Result<(), String> {
+    async fn handle_session_input(&mut self, value: Input) -> Result<(), String> {
         match value {
             Input::Scroll(start, count) => {
                 self.visible = count.max(1);
@@ -1056,6 +1159,16 @@ impl BrowseState<'_> {
                 }
                 Ok(())
             }
+            _ => Ok(()),
+        }
+    }
+
+    async fn handle_input(&mut self, value: Input) -> Result<(), String> {
+        match value {
+            Input::Scroll(_, _)
+            | Input::Navigate(_, _)
+            | Input::Action(_)
+            | Input::SelectRange(_, _) => self.handle_session_input(value).await,
             Input::CreateFile(_)
             | Input::CreateFolder(_)
             | Input::Rename { .. }
@@ -1081,7 +1194,316 @@ impl BrowseState<'_> {
                 self.run_download(remote_path, folder, local_destination)
                     .await
             }
+            Input::OpenText(_)
+            | Input::ReadTextWindow { .. }
+            | Input::UpdateText { .. }
+            | Input::UndoText(_)
+            | Input::RedoText(_)
+            | Input::SaveText { .. }
+            | Input::CloseText(_) => self.handle_text_editor(value).await,
+            Input::OpenImage {
+                path,
+                max_width,
+                max_height,
+            } => {
+                self.load_image_preview(path, max_width, max_height, None)
+                    .await
+            }
+            Input::RotateImage {
+                path,
+                direction,
+                max_width,
+                max_height,
+            } => {
+                self.rotate_and_reload_image(path, direction, max_width, max_height)
+                    .await
+            }
         }
+    }
+
+    async fn open_text_file(&self, path: &str) {
+        let session_id = self.client.session_id();
+        let file_name = entry_name(path).to_owned();
+        let cmd = open_text_command(session_id, path, None, None);
+        match self.client.execute(&cmd).await {
+            Ok(CoreEvent::TextDocumentOpened { outcome, .. }) => {
+                let opened = match outcome {
+                    OpenedTextDocument::Editable {
+                        document_id,
+                        snapshot,
+                    } => {
+                        let meta = TextEditorMetaView::from_editable(&snapshot);
+                        TextOpenUpdate::Editable {
+                            document_id,
+                            snapshot,
+                            meta,
+                        }
+                    }
+                    OpenedTextDocument::ReadOnlyTooLarge {
+                        document,
+                        initial_window,
+                    } => {
+                        let meta = TextEditorMetaView::from_read_only(&document, &initial_window);
+                        TextOpenUpdate::ReadOnly {
+                            document,
+                            window: initial_window,
+                            meta,
+                        }
+                    }
+                };
+                let _ = self.output.send(Update::TextOpened(Box::new(opened)));
+            }
+            Ok(_) => {
+                let _ = self.output.send(Update::TextError {
+                    file_name,
+                    message: "Unexpected response while opening text file.".into(),
+                });
+            }
+            Err(error) => {
+                let _ = self.output.send(Update::TextError {
+                    file_name,
+                    message: describe_editor_error(&error),
+                });
+            }
+        }
+    }
+
+    async fn save_text_file(
+        &mut self,
+        document_id: &str,
+        mode: TextDocumentSaveMode,
+        close_after: bool,
+    ) -> Result<(), String> {
+        let cmd = save_text_command(self.client.session_id(), document_id, mode);
+        match self.client.execute(&cmd).await {
+            Ok(CoreEvent::TextDocumentSaved { snapshot, .. }) => {
+                let _ = self.output.send(Update::TextSaved {
+                    snapshot: Box::new(snapshot),
+                    close_after,
+                });
+                self.refresh_folder(true).await?;
+            }
+            Ok(CoreEvent::TextDocumentExternalConflict {
+                document_id,
+                actual_state,
+                ..
+            }) => {
+                let deleted = matches!(actual_state, ConflictActualState::Deleted);
+                let _ = self.output.send(Update::TextConflict {
+                    document_id,
+                    deleted,
+                    close_after,
+                });
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let _ = self
+                    .output
+                    .send(Update::Notice(describe_editor_error(&error)));
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_text_editor(&mut self, value: Input) -> Result<(), String> {
+        let session_id = self.client.session_id();
+        match value {
+            Input::OpenText(path) => self.open_text_file(&path).await,
+            Input::ReadTextWindow { path, offset_bytes } => {
+                let cmd = read_text_window_command(session_id, &path, offset_bytes, None);
+                match self.client.execute(&cmd).await {
+                    Ok(CoreEvent::TextWindowRead { window, .. }) => {
+                        let window_label = format!(
+                            "Showing {}–{} of {}",
+                            format_byte_size(window.byte_offset),
+                            format_byte_size(window.next_byte_offset),
+                            format_byte_size(window.total_bytes),
+                        );
+                        let _ = self
+                            .output
+                            .send(Update::TextWindow(Box::new(TextWindowUpdate {
+                                window,
+                                window_label,
+                            })));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = self
+                            .output
+                            .send(Update::Notice(describe_editor_error(&error)));
+                    }
+                }
+            }
+            Input::UpdateText {
+                document_id,
+                content,
+            } => {
+                let cmd = update_text_command(session_id, &document_id, content);
+                match self.client.execute(&cmd).await {
+                    Ok(CoreEvent::TextDocumentUpdated { snapshot, .. }) => {
+                        let _ = self.output.send(Update::TextSynced(Box::new(snapshot)));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = self
+                            .output
+                            .send(Update::Notice(describe_editor_error(&error)));
+                    }
+                }
+            }
+            Input::UndoText(document_id) => {
+                let cmd = undo_text_command(session_id, &document_id);
+                match self.client.execute(&cmd).await {
+                    Ok(CoreEvent::TextDocumentUpdated { snapshot, .. }) => {
+                        let _ = self.output.send(Update::TextRestored(Box::new(snapshot)));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = self
+                            .output
+                            .send(Update::Notice(describe_editor_error(&error)));
+                    }
+                }
+            }
+            Input::RedoText(document_id) => {
+                let cmd = redo_text_command(session_id, &document_id);
+                match self.client.execute(&cmd).await {
+                    Ok(CoreEvent::TextDocumentUpdated { snapshot, .. }) => {
+                        let _ = self.output.send(Update::TextRestored(Box::new(snapshot)));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = self
+                            .output
+                            .send(Update::Notice(describe_editor_error(&error)));
+                    }
+                }
+            }
+            Input::SaveText {
+                document_id,
+                mode,
+                close_after,
+            } => {
+                self.save_text_file(&document_id, mode, close_after).await?;
+            }
+            Input::CloseText(document_id) => {
+                let cmd = close_text_command(session_id, &document_id);
+                let _ = self.client.execute(&cmd).await;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn load_image_preview(
+        &self,
+        path: String,
+        max_width: u32,
+        max_height: u32,
+        notice: Option<String>,
+    ) -> Result<(), String> {
+        let session_id = self.client.session_id();
+        let file_name = entry_name(&path).to_owned();
+        let metadata = match self
+            .client
+            .execute(&inspect_image_command(session_id, &path))
+            .await
+        {
+            Ok(CoreEvent::ImageInspected { metadata, .. }) => metadata,
+            Ok(_) => {
+                let _ = self.output.send(Update::ImageError {
+                    file_name,
+                    message: "Unexpected response while inspecting image.".into(),
+                });
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = self.output.send(Update::ImageError {
+                    file_name,
+                    message: describe_editor_error(&error),
+                });
+                return Ok(());
+            }
+        };
+        let request = viewer_preview_request(max_width, max_height);
+        match self
+            .client
+            .execute(&load_image_preview_command(session_id, &path, request))
+            .await
+        {
+            Ok(CoreEvent::ImagePreviewLoaded { preview, .. }) => {
+                let meta = ImageViewerMetaView::from_metadata(&metadata);
+                let _ = self
+                    .output
+                    .send(Update::ImageLoaded(Box::new(ImageViewUpdate {
+                        path,
+                        meta,
+                        width: preview.width,
+                        height: preview.height,
+                        rgba_bytes: preview.rgba_bytes,
+                        notice,
+                    })));
+            }
+            Ok(_) => {
+                let _ = self.output.send(Update::ImageError {
+                    file_name,
+                    message: "Unexpected response while loading image preview.".into(),
+                });
+            }
+            Err(error) => {
+                let _ = self.output.send(Update::ImageError {
+                    file_name,
+                    message: describe_editor_error(&error),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn rotate_and_reload_image(
+        &mut self,
+        path: String,
+        direction: RotationDirection,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(), String> {
+        let session_id = self.client.session_id();
+        let file_name = entry_name(&path).to_owned();
+        let cmd = rotate_image_command(session_id, &path, direction);
+        match self.client.execute(&cmd).await {
+            Ok(CoreEvent::ImageRotated { .. }) => {
+                let label = match direction {
+                    RotationDirection::Left90 => "Saved · rotated 90° left",
+                    RotationDirection::Right90 => "Saved · rotated 90° right",
+                };
+                self.load_image_preview(path, max_width, max_height, Some(label.to_owned()))
+                    .await?;
+                self.refresh_folder(true).await?;
+            }
+            Ok(_) => {
+                let _ = self.output.send(Update::ImageError {
+                    file_name,
+                    message: "Unexpected response while rotating image.".into(),
+                });
+            }
+            Err(error) => {
+                let _ = self.output.send(Update::ImageError {
+                    file_name,
+                    message: describe_editor_error(&error),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn describe_editor_error(error: &RemoteFailure) -> String {
+    match error {
+        RemoteFailure::Core(core_err) => {
+            text_error_message(core_err).unwrap_or_else(|| core_err.to_string())
+        }
+        RemoteFailure::Api { error, .. } => error.message.clone(),
+        RemoteFailure::Transport(err) => err.message.clone(),
     }
 }
 

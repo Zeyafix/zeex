@@ -34,6 +34,13 @@ use windows::core::{BOOL, Interface};
 use zeex_core::{CoreCommand, SessionAction, SessionId};
 use zeex_server::server::PcAccessServer;
 
+use super::editors::{
+    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW,
+    SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY,
+    SETTINGS_THEME_TOGGLE, TEXT_BACK, TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_PRIMARY, TEXT_DIRTY,
+    TEXT_ERROR_BACK, TEXT_ERROR_LABEL, TEXT_INPUT, TEXT_NEXT_WINDOW, TEXT_REDO, TEXT_SAVE,
+    TEXT_UNDO, TEXT_WINDOW_LABEL,
+};
 use super::operations::{
     CONFLICT_CANCEL, CONFLICT_OVERWRITE, PROMPT_INPUT, PROMPT_OK, TRASH_BACK, TRASH_OPEN,
     TRASH_RESTORE, UNDO_BTN,
@@ -44,7 +51,7 @@ use super::{
     run_for_test, text,
 };
 use crate::connection::{Input, Pairing};
-use crate::tests::{fixture, issue_code};
+use crate::tests::{fixture, issue_code, make_test_png};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -615,6 +622,240 @@ async fn windows_uia_file_operations_trash_undo_and_focus_restoration() -> TestR
             })?;
 
             verify_uia_trash_restore(&uia, root_hwnd, &list)?;
+            CoUninitialize();
+            Ok(())
+        }
+    }
+    .await;
+
+    unsafe {
+        let _ = PostMessageW(Some(root_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = gui_thread.join();
+    server.disable().await;
+    result
+}
+
+fn invoke_dialog_button(uia: &IUIAutomation, root: HWND, id: usize) -> TestResult {
+    unsafe {
+        let hwnd = GetDlgItem(Some(root), i32::try_from(id)?)?;
+        wait_until("button_visible", Duration::from_secs(5), || {
+            IsWindowVisible(hwnd).as_bool().then_some(())
+        })?;
+        let elem = uia.ElementFromHandle(hwnd)?;
+        let pattern: IUIAutomationInvokePattern =
+            elem.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        pattern.Invoke()?;
+    }
+    Ok(())
+}
+
+fn verify_uia_text_editor(
+    uia: &IUIAutomation,
+    root: HWND,
+    list: &IUIAutomationElement,
+    storage_dir: &Path,
+) -> TestResult {
+    let notes_row = wait_until("notes_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:000-notes.txt")
+    })?;
+    unsafe {
+        let invoke: IUIAutomationInvokePattern =
+            notes_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke.Invoke()?;
+
+        let input_hwnd = GetDlgItem(Some(root), i32::try_from(TEXT_INPUT)?)?;
+        let dirty_hwnd = GetDlgItem(Some(root), i32::try_from(TEXT_DIRTY)?)?;
+        let confirm_primary = GetDlgItem(Some(root), i32::try_from(TEXT_CONFIRM_PRIMARY)?)?;
+        wait_until("richedit_visible", Duration::from_secs(5), || {
+            IsWindowVisible(input_hwnd).as_bool().then_some(())
+        })?;
+        assert!(!IsWindowVisible(dirty_hwnd).as_bool());
+
+        text(input_hwnd, "first\r\nedited");
+        wait_until("unsaved_indicator_visible", Duration::from_secs(5), || {
+            IsWindowVisible(dirty_hwnd).as_bool().then_some(())
+        })?;
+
+        invoke_dialog_button(uia, root, TEXT_BACK)?;
+        wait_until("unsaved_prompt_visible", Duration::from_secs(5), || {
+            IsWindowVisible(confirm_primary).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root, TEXT_CONFIRM_CANCEL)?;
+        wait_until("unsaved_prompt_closed", Duration::from_secs(5), || {
+            (!IsWindowVisible(confirm_primary).as_bool()).then_some(())
+        })?;
+
+        invoke_dialog_button(uia, root, TEXT_UNDO)?;
+        wait_until("text_undone", Duration::from_secs(5), || {
+            (!IsWindowVisible(dirty_hwnd).as_bool()).then_some(())
+        })?;
+        invoke_dialog_button(uia, root, TEXT_REDO)?;
+        wait_until("text_redone", Duration::from_secs(5), || {
+            IsWindowVisible(dirty_hwnd).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root, TEXT_SAVE)?;
+        wait_until("text_saved", Duration::from_secs(5), || {
+            (!IsWindowVisible(dirty_hwnd).as_bool()).then_some(())
+        })?;
+        assert_eq!(
+            fs::read(storage_dir.join("000-notes.txt"))?,
+            b"first\r\nedited"
+        );
+
+        fs::write(storage_dir.join("000-notes.txt"), b"external\r\nchange")?;
+        text(input_hwnd, "pc\r\nfinal");
+        wait_until("dirty_before_conflict", Duration::from_secs(5), || {
+            IsWindowVisible(dirty_hwnd).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root, TEXT_SAVE)?;
+        wait_until("conflict_banner_visible", Duration::from_secs(5), || {
+            IsWindowVisible(confirm_primary).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root, TEXT_CONFIRM_PRIMARY)?;
+        wait_until("conflict_overwritten", Duration::from_secs(5), || {
+            (!IsWindowVisible(dirty_hwnd).as_bool()).then_some(())
+        })?;
+        assert_eq!(fs::read(storage_dir.join("000-notes.txt"))?, b"pc\r\nfinal");
+        invoke_dialog_button(uia, root, TEXT_BACK)?;
+    }
+
+    verify_uia_binary_and_oversized_text(uia, root, list)
+}
+
+fn verify_uia_binary_and_oversized_text(
+    uia: &IUIAutomation,
+    root: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    let binary_row = wait_until("binary_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:001-binary.txt")
+    })?;
+    unsafe {
+        let invoke: IUIAutomationInvokePattern =
+            binary_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke.Invoke()?;
+        let err_hwnd = GetDlgItem(Some(root), i32::try_from(TEXT_ERROR_LABEL)?)?;
+        wait_until("binary_error_visible", Duration::from_secs(5), || {
+            IsWindowVisible(err_hwnd).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root, TEXT_ERROR_BACK)?;
+    }
+
+    let big_row = wait_until("big_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:002-large.txt")
+    })?;
+    unsafe {
+        let invoke: IUIAutomationInvokePattern =
+            big_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke.Invoke()?;
+        let win_label = GetDlgItem(Some(root), i32::try_from(TEXT_WINDOW_LABEL)?)?;
+        wait_until("oversized_pager_visible", Duration::from_secs(5), || {
+            IsWindowVisible(win_label).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root, TEXT_NEXT_WINDOW)?;
+        invoke_dialog_button(uia, root, TEXT_BACK)?;
+    }
+    Ok(())
+}
+
+fn verify_uia_image_and_settings(
+    uia: &IUIAutomation,
+    root: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    let img_row = wait_until("img_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:003-photo.png")
+    })?;
+    unsafe {
+        let invoke: IUIAutomationInvokePattern =
+            img_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke.Invoke()?;
+        let view_hwnd = GetDlgItem(Some(root), i32::try_from(IMAGE_VIEW)?)?;
+        let title_hwnd = GetDlgItem(Some(root), i32::try_from(IMAGE_TITLE)?)?;
+        wait_until("image_view_visible", Duration::from_secs(5), || {
+            if !IsWindowVisible(view_hwnd).as_bool() {
+                return None;
+            }
+            let title = uia.ElementFromHandle(title_hwnd).ok()?.CurrentName().ok()?;
+            title.to_string().contains("6 × 4").then_some(())
+        })?;
+        invoke_dialog_button(uia, root, IMAGE_ROTATE_RIGHT)?;
+        wait_until("image_rotated_right", Duration::from_secs(5), || {
+            let title = uia.ElementFromHandle(title_hwnd).ok()?.CurrentName().ok()?;
+            title.to_string().contains("4 × 6").then_some(())
+        })?;
+        invoke_dialog_button(uia, root, IMAGE_ROTATE_LEFT)?;
+        wait_until("image_rotated_left", Duration::from_secs(5), || {
+            let title = uia.ElementFromHandle(title_hwnd).ok()?.CurrentName().ok()?;
+            title.to_string().contains("6 × 4").then_some(())
+        })?;
+        invoke_dialog_button(uia, root, IMAGE_BACK)?;
+
+        invoke_dialog_button(uia, root, SETTINGS_OPEN)?;
+        let summary_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_POLICY_SUMMARY)?)?;
+        let note_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_POLICY_NOTE)?)?;
+        let theme_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_THEME_TOGGLE)?)?;
+        wait_until("settings_visible", Duration::from_secs(5), || {
+            IsWindowVisible(summary_hwnd).as_bool().then_some(())
+        })?;
+        let summary = uia
+            .ElementFromHandle(summary_hwnd)?
+            .CurrentName()?
+            .to_string();
+        assert!(summary.contains("HTTPS"));
+        assert!(summary.contains("Pinned TLS SHA-256"));
+        let note = uia.ElementFromHandle(note_hwnd)?.CurrentName()?.to_string();
+        assert!(note.contains("exclusively on the phone"));
+
+        invoke_dialog_button(uia, root, SETTINGS_THEME_TOGGLE)?;
+        wait_until("dark_theme_enabled", Duration::from_secs(5), || {
+            let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
+            name.to_string().contains("Light theme").then_some(())
+        })?;
+        invoke_dialog_button(uia, root, SETTINGS_THEME_TOGGLE)?;
+        wait_until("light_theme_restored", Duration::from_secs(5), || {
+            let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
+            name.to_string().contains("Dark theme").then_some(())
+        })?;
+
+        invoke_dialog_button(uia, root, SETTINGS_DISCONNECT)?;
+        let address_hwnd = GetDlgItem(Some(root), i32::try_from(ADDRESS_INPUT)?)?;
+        wait_until("settings_disconnected", Duration::from_secs(5), || {
+            IsWindowVisible(address_hwnd).as_bool().then_some(())
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_uia_text_editor_image_viewer_and_settings_parity() -> TestResult {
+    let _guard = UIA_TEST_LOCK.lock().await;
+    let (root_dir, server, pair) = fixture("uia-editors").await?;
+    let storage = root_dir.0.join("storage");
+    fs::write(storage.join("000-notes.txt"), b"first\r\nsecond")?;
+    fs::write(storage.join("001-binary.txt"), b"bad\0data")?;
+    fs::write(
+        storage.join("002-large.txt"),
+        vec![b'a'; 2 * 1024 * 1024 + 128],
+    )?;
+    fs::write(storage.join("003-photo.png"), make_test_png(6, 4))?;
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let gui_thread = thread::spawn(move || {
+        let _ = run_for_test(Some(pair), ready_tx);
+    });
+    let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let root_hwnd = HWND(handle.root as *mut _);
+    let list_hwnd = HWND(handle.list as *mut _);
+
+    let result: TestResult = async {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let list = uia.ElementFromHandle(list_hwnd)?;
+            verify_uia_text_editor(&uia, root_hwnd, &list, &storage)?;
+            verify_uia_image_and_settings(&uia, root_hwnd, &list)?;
             CoUninitialize();
             Ok(())
         }
