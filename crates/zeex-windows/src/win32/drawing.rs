@@ -1,10 +1,10 @@
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::{
     Direct2D::{
-        Common::{D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
-        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        D2D1_RENDER_TARGET_PROPERTIES, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
-        ID2D1SolidColorBrush,
+        Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     },
     DirectWrite::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -284,4 +284,124 @@ impl Drawing {
             self.dc.EndDraw(None, None)
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_image(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+        zoom_pct: u32,
+        pan_dip: (f32, f32),
+        focused: bool,
+    ) -> Result<()> {
+        let dpi_f = f32::from(dpi.max(1));
+        let view_w =
+            f32::from(u16::try_from((bounds.right - bounds.left).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let view_h =
+            f32::from(u16::try_from((bounds.bottom - bounds.top).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let expected_len = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4));
+
+        let bgra = expected_len
+            .filter(|&len| len > 0 && rgba_bytes.len() == len)
+            .map(|len| composite_rgba_to_bgra(rgba_bytes, palette.surface, len));
+
+        unsafe {
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(palette.surface)));
+            if let Some(bgra_bytes) = bgra {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let pitch = width.saturating_mul(4);
+                let size = D2D_SIZE_U { width, height };
+                if let Ok(bitmap) = self.dc.CreateBitmap(
+                    size,
+                    Some(bgra_bytes.as_ptr().cast()),
+                    pitch,
+                    &raw const props,
+                ) {
+                    let img_w = f32::from(u16::try_from(width).unwrap_or(u16::MAX)).max(1.0);
+                    let img_h = f32::from(u16::try_from(height).unwrap_or(u16::MAX)).max(1.0);
+                    let margin = 16.0_f32;
+                    let avail_w = (view_w - margin * 2.0).max(1.0);
+                    let avail_h = (view_h - margin * 2.0).max(1.0);
+                    let base_scale = (avail_w / img_w).min(avail_h / img_h);
+                    let zoom =
+                        f32::from(u16::try_from(zoom_pct.clamp(100, 400)).unwrap_or(100)) / 100.0;
+                    let draw_w = img_w * base_scale * zoom;
+                    let draw_h = img_h * base_scale * zoom;
+                    let max_pan_x = ((draw_w - view_w) / 2.0).max(0.0);
+                    let max_pan_y = ((draw_h - view_h) / 2.0).max(0.0);
+                    let pan_x = pan_dip.0.clamp(-max_pan_x, max_pan_x);
+                    let pan_y = pan_dip.1.clamp(-max_pan_y, max_pan_y);
+                    let left = (view_w - draw_w) / 2.0 + pan_x;
+                    let top = (view_h - draw_h) / 2.0 + pan_y;
+                    let dest = D2D_RECT_F {
+                        left,
+                        top,
+                        right: left + draw_w,
+                        bottom: top + draw_h,
+                    };
+                    self.dc.DrawBitmap(
+                        &bitmap,
+                        Some(&raw const dest),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            }
+            if focused {
+                self.brush.SetColor(&color(palette.folder));
+                let focus_rect = D2D_RECT_F {
+                    left: 2.0,
+                    top: 2.0,
+                    right: (view_w - 2.0).max(2.0),
+                    bottom: (view_h - 2.0).max(2.0),
+                };
+                self.dc
+                    .DrawRectangle(&raw const focus_rect, &self.brush, 2.0, None);
+            }
+            self.dc.EndDraw(None, None)
+        }
+    }
+}
+
+fn composite_rgba_to_bgra(rgba: &[u8], surface_rgb: u32, len: usize) -> Vec<u8> {
+    let [_, sr, sg, sb] = surface_rgb.to_be_bytes();
+    let mut out = Vec::with_capacity(len);
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        let r = u16::from(r);
+        let g = u16::from(g);
+        let b = u16::from(b);
+        let a = u16::from(a);
+        let inv = 255_u16.saturating_sub(a);
+        let out_b = u8::try_from((b * a + u16::from(sb) * inv) / 255).unwrap_or(0);
+        let out_g = u8::try_from((g * a + u16::from(sg) * inv) / 255).unwrap_or(0);
+        let out_r = u8::try_from((r * a + u16::from(sr) * inv) / 255).unwrap_or(0);
+        out.push(out_b);
+        out.push(out_g);
+        out.push(out_r);
+        out.push(255);
+    }
+    out
 }

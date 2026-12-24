@@ -30,7 +30,7 @@ use zeex_ui::{
     reconcile_focus,
 };
 
-use super::uia::WM_APP_UIA_FOCUS;
+use super::uia::{WM_APP_UIA_FOCUS, WM_APP_UIA_OPEN_FILE};
 use super::{APP, App, Drawing, FolderUpdate, Input, bounds, invalidate, text};
 
 pub(super) const LIST_CLASS: &str = "ZeExFolderList";
@@ -171,6 +171,12 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     app.apply_uia_focus(&path, part);
                 }
             }
+            WM_APP_UIA_OPEN_FILE => {
+                if let Some(path) = app.uia.take_pending_open() {
+                    let name = zeex_ui::entry_name(&path).to_owned();
+                    let _ = app.open_file_if_supported(&path, &name);
+                }
+            }
             _ => return None,
         }
         Some(LRESULT(0))
@@ -216,7 +222,9 @@ impl App {
         let semantics = self
             .folder
             .as_ref()
-            .filter(|_| !self.tabs.open && !self.ops.overlay_active())
+            .filter(|_| {
+                !self.tabs.open && !self.ops.overlay_active() && !self.editors.overlay_active()
+            })
             .map(|folder| {
                 FolderSemantics::from_window(
                     folder,
@@ -287,7 +295,7 @@ impl App {
             self.transport,
             self.pair,
             self.pair_qr,
-            self.theme,
+            self.settings_btn,
             self.disconnect,
             self.back,
             self.status,
@@ -295,6 +303,7 @@ impl App {
             invalidate(control);
         }
         self.ops.invalidate_all();
+        self.editors.invalidate_all();
     }
 
     fn ensure_index_visible(&mut self, index: u32) {
@@ -612,6 +621,8 @@ impl App {
                 if double_click {
                     if row.folder {
                         self.submit(row.activate());
+                    } else {
+                        let _ = self.open_file_if_supported(&row.path, &row.name);
                     }
                 } else if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
                     let anchor = self.selection_anchor.unwrap_or(index);
@@ -755,11 +766,14 @@ impl App {
             }
             VK_RETURN => {
                 if let Some((row, part)) = self.focused_row() {
-                    let action = match part {
-                        RowFocusPart::Row => row.activate(),
-                        RowFocusPart::Toggle => row.toggle(),
-                    };
-                    self.submit(action);
+                    match part {
+                        RowFocusPart::Row => {
+                            if row.folder || !self.open_file_if_supported(&row.path, &row.name) {
+                                self.submit(row.activate());
+                            }
+                        }
+                        RowFocusPart::Toggle => self.submit(row.toggle()),
+                    }
                 }
             }
             VK_A if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {

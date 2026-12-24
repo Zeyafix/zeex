@@ -1,4 +1,6 @@
-use super::connection::{Connection, FolderUpdate, Input, Pairing, TransportMode, Update};
+use super::connection::{
+    Connection, FolderUpdate, Input, Pairing, TextOpenUpdate, TransportMode, Update,
+};
 use super::qr::QrCode;
 use std::{
     fs,
@@ -8,7 +10,8 @@ use std::{
 };
 use zeex_core::{
     ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, CoreRuntime, FolderContextAction,
-    SelectionContextAction, SessionAction, SessionId, TransportSecurityMode,
+    RotationDirection, SelectionContextAction, SessionAction, SessionId, TextDocumentSaveMode,
+    TransportSecurityMode,
 };
 use zeex_server::{
     auth::QrPairingPayload,
@@ -91,13 +94,23 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     loop {
         match next(client)? {
             Update::Folder(data) => return Ok(*data),
-            Update::Notice(_)
+            Update::Connected(_)
+            | Update::Notice(_)
             | Update::TransferProgress { .. }
             | Update::TransferFinished(_)
             | Update::UndoAvailable { .. } => {}
             Update::Trash(_) => return Err("unexpected trash update".into()),
             Update::Conflict(_) => return Err("unexpected conflict".into()),
             Update::QrChallenge(_) => return Err("unexpected qr challenge".into()),
+            Update::TextOpened(_)
+            | Update::TextWindow(_)
+            | Update::TextSynced(_)
+            | Update::TextRestored(_)
+            | Update::TextSaved { .. }
+            | Update::TextConflict { .. }
+            | Update::TextError { .. }
+            | Update::ImageLoaded(_)
+            | Update::ImageError { .. } => return Err("unexpected editor update".into()),
             Update::Rejected => return Err("action rejected".into()),
             Update::Ended(message) => return Err(message.into()),
         }
@@ -718,6 +731,266 @@ async fn uploads_downloads_streaming_zip_conflicts_cancellation_and_long_paths()
     let dl_dir = root.0.join("downloads");
     fs::create_dir(&dl_dir)?;
     verify_downloads_and_cancel(&client, &root.0.join("storage"), &dl_dir, &long_name)?;
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+pub(super) fn make_test_png(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(bytes: &[u8]) -> u32 {
+        const MOD: u32 = 65_521;
+        let mut s1 = 1_u32;
+        let mut s2 = 0_u32;
+        for &byte in bytes {
+            s1 = (s1 + u32::from(byte)) % MOD;
+            s2 = (s2 + s1) % MOD;
+        }
+        (s2 << 16) | s1
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+        let len = u32::try_from(data.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(data);
+        let checksum = crc32(out.get(start..).unwrap_or(&[]));
+        out.extend_from_slice(&checksum.to_be_bytes());
+    }
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_chunk(&mut out, *b"IHDR", &ihdr);
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            raw.push(u8::try_from((x * 45) % 256).unwrap_or(0));
+            raw.push(u8::try_from((y * 70) % 256).unwrap_or(0));
+            raw.push(160);
+        }
+    }
+    let raw_len = u16::try_from(raw.len()).unwrap_or(0);
+    let mut zlib = Vec::with_capacity(raw.len() + 11);
+    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+    zlib.extend_from_slice(&raw_len.to_le_bytes());
+    zlib.extend_from_slice(&(!raw_len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    push_chunk(&mut out, *b"IDAT", &zlib);
+    push_chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_editor_edits_undo_redo_saves_handles_conflicts_binary_and_oversized() -> Result {
+    let (root, server, pair) = fixture("editors-text").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("notes.txt"), b"alpha\r\nbeta")?;
+    fs::write(storage.join("binary.txt"), b"bad\0bytes")?;
+    fs::write(storage.join("big.txt"), vec![b'x'; 2 * 1024 * 1024 + 64])?;
+
+    let client = Connection::start(pair)?;
+    let _ = folder(&client)?;
+
+    client.input.try_send(Input::OpenText("notes.txt".into()))?;
+    let doc_id = loop {
+        if let Update::TextOpened(opened) = next(&client)? {
+            let TextOpenUpdate::Editable {
+                document_id,
+                snapshot,
+                meta,
+            } = *opened
+            else {
+                return Err("expected editable text".into());
+            };
+            assert_eq!(meta.line_ending_label, "CRLF");
+            assert_eq!(snapshot.content, "alpha\nbeta");
+            break document_id;
+        }
+    };
+
+    client.input.try_send(Input::UpdateText {
+        document_id: doc_id.clone(),
+        content: "alpha\nupdated".into(),
+    })?;
+    loop {
+        if let Update::TextSynced(snap) = next(&client)? {
+            assert!(snap.is_dirty);
+            assert!(snap.can_undo);
+            break;
+        }
+    }
+
+    client.input.try_send(Input::UndoText(doc_id.clone()))?;
+    loop {
+        if let Update::TextRestored(snap) = next(&client)? {
+            assert_eq!(snap.content, "alpha\nbeta");
+            assert!(snap.can_redo);
+            break;
+        }
+    }
+
+    client.input.try_send(Input::RedoText(doc_id.clone()))?;
+    loop {
+        if let Update::TextRestored(snap) = next(&client)? {
+            assert_eq!(snap.content, "alpha\nupdated");
+            break;
+        }
+    }
+
+    client.input.try_send(Input::SaveText {
+        document_id: doc_id.clone(),
+        mode: TextDocumentSaveMode::StrictRevision,
+        close_after: false,
+    })?;
+    loop {
+        if let Update::TextSaved { snapshot, .. } = next(&client)? {
+            assert!(!snapshot.is_dirty);
+            break;
+        }
+    }
+    assert_eq!(fs::read(storage.join("notes.txt"))?, b"alpha\r\nupdated");
+
+    fs::write(storage.join("notes.txt"), b"external\r\nedit")?;
+    client.input.try_send(Input::UpdateText {
+        document_id: doc_id.clone(),
+        content: "pc\noverwrite".into(),
+    })?;
+    loop {
+        if matches!(next(&client)?, Update::TextSynced(_)) {
+            break;
+        }
+    }
+    client.input.try_send(Input::SaveText {
+        document_id: doc_id.clone(),
+        mode: TextDocumentSaveMode::StrictRevision,
+        close_after: false,
+    })?;
+    loop {
+        if let Update::TextConflict { deleted, .. } = next(&client)? {
+            assert!(!deleted);
+            break;
+        }
+    }
+    client.input.try_send(Input::SaveText {
+        document_id: doc_id.clone(),
+        mode: TextDocumentSaveMode::ForceOverwrite,
+        close_after: false,
+    })?;
+    loop {
+        if matches!(next(&client)?, Update::TextSaved { .. }) {
+            break;
+        }
+    }
+    assert_eq!(fs::read(storage.join("notes.txt"))?, b"pc\r\noverwrite");
+    client.input.try_send(Input::CloseText(doc_id))?;
+    verify_binary_and_oversized_text(&client)?;
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+fn verify_binary_and_oversized_text(client: &Connection) -> Result {
+    client
+        .input
+        .try_send(Input::OpenText("binary.txt".into()))?;
+    loop {
+        if let Update::TextError { message, .. } = next(client)? {
+            assert!(message.contains("binary"));
+            break;
+        }
+    }
+
+    client.input.try_send(Input::OpenText("big.txt".into()))?;
+    let next_offset = loop {
+        if let Update::TextOpened(opened) = next(client)? {
+            let TextOpenUpdate::ReadOnly { window, .. } = *opened else {
+                return Err("expected oversized read-only".into());
+            };
+            assert!(window.has_more);
+            break window.next_byte_offset;
+        }
+    };
+    client.input.try_send(Input::ReadTextWindow {
+        path: "big.txt".into(),
+        offset_bytes: next_offset,
+    })?;
+    loop {
+        if let Update::TextWindow(win) = next(client)? {
+            assert_eq!(win.window.byte_offset, next_offset);
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> Result {
+    let (root, server, pair) = fixture("editors-image").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("diagram.png"), make_test_png(6, 4))?;
+
+    let client = Connection::start(pair)?;
+    let _ = folder(&client)?;
+
+    client.input.try_send(Input::OpenImage {
+        path: "diagram.png".into(),
+        max_width: 800,
+        max_height: 600,
+    })?;
+    loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            assert_eq!(view.width, 6);
+            assert_eq!(view.height, 4);
+            assert_eq!(view.rgba_bytes.len(), 6 * 4 * 4);
+            break;
+        }
+    }
+
+    client.input.try_send(Input::RotateImage {
+        path: "diagram.png".into(),
+        direction: RotationDirection::Right90,
+        max_width: 800,
+        max_height: 600,
+    })?;
+    loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            assert_eq!(view.width, 4);
+            assert_eq!(view.height, 6);
+            assert!(view.notice.as_deref().is_some_and(|n| n.contains("right")));
+            break;
+        }
+    }
+
+    client.input.try_send(Input::RotateImage {
+        path: "diagram.png".into(),
+        direction: RotationDirection::Left90,
+        max_width: 800,
+        max_height: 600,
+    })?;
+    loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            assert_eq!(view.width, 6);
+            assert_eq!(view.height, 4);
+            assert!(view.notice.as_deref().is_some_and(|n| n.contains("left")));
+            break;
+        }
+    }
+
     client.close();
     server.disable().await;
     Ok(())

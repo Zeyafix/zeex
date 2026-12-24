@@ -15,7 +15,10 @@ use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, FolderContextAction, SelectionContextAction,
     SessionAction, TrashItemId,
 };
-use zeex_ui::{ConflictDialogView, FolderToolbar, TrashEntryView, entry_name, format_byte_size};
+use zeex_ui::{
+    ConflictDialogView, FileViewerKind, FolderToolbar, TrashEntryView, entry_name,
+    file_viewer_kind, format_byte_size,
+};
 
 use super::shell::{
     MenuEntry, confirm_destructive, pick_download_destination, pick_upload_files,
@@ -51,6 +54,8 @@ const MENU_CUT: u32 = 3;
 const MENU_RENAME: u32 = 4;
 const MENU_DELETE: u32 = 5;
 const MENU_DOWNLOAD: u32 = 6;
+const MENU_EDIT_TEXT: u32 = 7;
+const MENU_VIEW_IMAGE: u32 = 8;
 const MENU_CREATE_FILE: u32 = 10;
 const MENU_CREATE_FOLDER: u32 = 11;
 const MENU_PASTE: u32 = 12;
@@ -538,7 +543,11 @@ impl App {
     }
 
     pub(super) fn restore_list_focus(&mut self) {
-        if self.folder.is_some() && !self.tabs.open && !self.ops.overlay_active() {
+        if self.folder.is_some()
+            && !self.tabs.open
+            && !self.ops.overlay_active()
+            && !self.editors.overlay_active()
+        {
             unsafe {
                 let _ = SetFocus(Some(self.list));
             }
@@ -737,9 +746,9 @@ impl App {
         self.restore_list_focus();
     }
 
-    pub(super) fn show_list_context_menu(&mut self, screen_x: i32, screen_y: i32, on_item: bool) {
+    fn build_list_menu_entries(&self, on_item: bool) -> Vec<MenuEntry> {
         let Some(folder) = self.folder.as_ref() else {
-            return;
+            return Vec::new();
         };
         let mut entries = Vec::new();
         if on_item && folder.selected > 0 {
@@ -749,6 +758,24 @@ impl App {
                     id: MENU_OPEN,
                     label: "Open",
                 });
+            }
+            if folder.selected == 1
+                && let Some(path) = self
+                    .toolbar
+                    .as_ref()
+                    .and_then(|bar| bar.selected_paths.first())
+            {
+                match file_viewer_kind(entry_name(path)) {
+                    Some(FileViewerKind::Text) => entries.push(MenuEntry::Item {
+                        id: MENU_EDIT_TEXT,
+                        label: "Edit text",
+                    }),
+                    Some(FileViewerKind::Image) => entries.push(MenuEntry::Item {
+                        id: MENU_VIEW_IMAGE,
+                        label: "View image",
+                    }),
+                    None => {}
+                }
             }
             if acts.contains(&SelectionContextAction::Copy) {
                 entries.push(MenuEntry::Item {
@@ -817,6 +844,14 @@ impl App {
                 label: "Upload folder…",
             });
         }
+        entries
+    }
+
+    pub(super) fn show_list_context_menu(&mut self, screen_x: i32, screen_y: i32, on_item: bool) {
+        let entries = self.build_list_menu_entries(on_item);
+        if entries.is_empty() {
+            return;
+        }
         if let Some(choice) = show_context_menu(self.root, screen_x, screen_y, &entries) {
             self.dispatch_menu_choice(choice);
         }
@@ -870,6 +905,26 @@ impl App {
             }
             MENU_DELETE => self.send_input(Input::DeleteSelected),
             MENU_DOWNLOAD => self.start_download_selected(),
+            MENU_EDIT_TEXT => {
+                if let Some(path) = self
+                    .toolbar
+                    .as_ref()
+                    .and_then(|bar| bar.selected_paths.first())
+                    .cloned()
+                {
+                    self.open_text_editor(&path);
+                }
+            }
+            MENU_VIEW_IMAGE => {
+                if let Some(path) = self
+                    .toolbar
+                    .as_ref()
+                    .and_then(|bar| bar.selected_paths.first())
+                    .cloned()
+                {
+                    self.open_image_viewer(&path);
+                }
+            }
             MENU_CREATE_FILE => self.open_prompt(PromptKind::CreateFile),
             MENU_CREATE_FOLDER => self.open_prompt(PromptKind::CreateFolder),
             MENU_PASTE => self.send_input(Input::Paste),

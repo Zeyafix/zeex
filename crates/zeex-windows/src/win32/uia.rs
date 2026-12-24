@@ -42,12 +42,13 @@ use windows_core::IUnknownImpl;
 use zeex_core::SessionAction;
 use zeex_ui::{
     FOLDER_LIST_CONTAINER_ID, FOLDER_LIST_CONTAINER_NAME, FolderSemantics, Rect, RowFocusPart,
-    SemanticNode, runtime_id_parts, stable_node_id,
+    SemanticNode, entry_name, file_viewer_kind, runtime_id_parts, stable_node_id,
 };
 
 use crate::connection::Input;
 
 pub(super) const WM_APP_UIA_FOCUS: u32 = WM_APP + 1;
+pub(super) const WM_APP_UIA_OPEN_FILE: u32 = WM_APP + 2;
 
 #[derive(Default)]
 pub(super) struct UiaSnapshot {
@@ -56,6 +57,7 @@ pub(super) struct UiaSnapshot {
     pub has_window_focus: bool,
     pub semantics: Option<FolderSemantics>,
     pub pending_focus: Option<(String, RowFocusPart)>,
+    pub pending_open: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -73,6 +75,7 @@ impl UiaBridge {
                 has_window_focus: false,
                 semantics: None,
                 pending_focus: None,
+                pending_open: None,
             })),
             actions: Arc::new(Mutex::new(None)),
         }
@@ -99,6 +102,25 @@ impl UiaBridge {
 
     pub(super) fn take_pending_focus(&self) -> Option<(String, RowFocusPart)> {
         self.state.lock().ok()?.pending_focus.take()
+    }
+
+    pub(super) fn take_pending_open(&self) -> Option<String> {
+        self.state.lock().ok()?.pending_open.take()
+    }
+
+    fn request_open_file(&self, path: &str) {
+        let hwnd = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            guard.pending_open = Some(path.to_owned());
+            HWND(guard.hwnd as *mut _)
+        };
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_UIA_OPEN_FILE, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     fn hwnd(&self) -> HWND {
@@ -654,7 +676,13 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
 impl IInvokeProvider_Impl for RowProvider_Impl {
     fn Invoke(&self) -> Result<()> {
         if let Some((node, _, _)) = self.bridge.find_node(&self.path, RowFocusPart::Row) {
-            self.bridge.dispatch(node.primary_action);
+            if !matches!(node.primary_action, SessionAction::NavigateTo { .. })
+                && file_viewer_kind(entry_name(&self.path)).is_some()
+            {
+                self.bridge.request_open_file(&self.path);
+            } else {
+                self.bridge.dispatch(node.primary_action);
+            }
         }
         Ok(())
     }

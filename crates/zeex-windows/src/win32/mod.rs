@@ -1,4 +1,5 @@
 mod drawing;
+mod editors;
 mod list;
 mod navigation;
 mod operations;
@@ -35,9 +36,9 @@ use windows::Win32::{
             HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
             SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
             SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-            WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER,
-            WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
+            WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+            WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
+            WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
@@ -48,7 +49,7 @@ use zeex_ui::{
 };
 
 use crate::connection::{
-    Connection, FolderUpdate, Input, Pairing, QrDisplay, TransportMode, Update,
+    ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, QrDisplay, TransportMode, Update,
 };
 use crate::qr::QrCode;
 use drawing::Drawing;
@@ -62,7 +63,6 @@ thread_local! {
 const LIST: usize = 100;
 pub(super) const PAIR: usize = 101;
 const BACK: usize = 102;
-const THEME: usize = 103;
 const EXIT: usize = 104;
 pub(super) const PAIR_QR: usize = 105;
 const ADDRESS_INPUT: usize = 106;
@@ -219,12 +219,13 @@ struct App {
     pair_qr: HWND,
     qr_view: HWND,
     back: HWND,
-    theme: HWND,
+    settings_btn: HWND,
     disconnect: HWND,
     status: HWND,
     list: HWND,
     tabs: navigation::TabBar,
     ops: operations::OpsPanel,
+    editors: editors::EditorsPanel,
     drawing: Drawing,
     palette: Palette,
     dpi: u16,
@@ -232,6 +233,7 @@ struct App {
     reduced_motion: bool,
     font: HFONT,
     connection: Option<Connection>,
+    connected_policy: Option<ConnectedPolicy>,
     qr: Option<QrState>,
     folder: Option<FolderWindow>,
     toolbar: Option<FolderToolbar>,
@@ -298,7 +300,7 @@ impl App {
             pair_qr: button(w!("Show QR code"), PAIR_QR)?,
             qr_view,
             back: button(w!("Up"), BACK)?,
-            theme: button(w!("Dark theme"), THEME)?,
+            settings_btn: button(w!("Settings"), editors::SETTINGS_OPEN)?,
             disconnect: button(w!("Disconnect"), EXIT)?,
             status: control(
                 root,
@@ -312,6 +314,7 @@ impl App {
             list,
             tabs: navigation::TabBar::new(root)?,
             ops: operations::OpsPanel::new(root)?,
+            editors: editors::EditorsPanel::new(root)?,
             drawing: Drawing::new()?,
             palette: Palette::LIGHT,
             dpi: 96,
@@ -319,6 +322,7 @@ impl App {
             reduced_motion: read_reduced_motion(),
             font: HFONT::default(),
             connection: None,
+            connected_policy: None,
             qr: None,
             folder: None,
             toolbar: None,
@@ -394,6 +398,8 @@ impl App {
                 w!("Segoe UI"),
             );
             let previous = std::mem::replace(&mut self.font, font);
+            self.editors.apply_theme(self.palette, self.font_scale_pct);
+            self.refresh_settings_copy();
             self.layout();
             if !previous.is_invalid() {
                 let _ = DeleteObject(previous.into());
@@ -402,6 +408,7 @@ impl App {
             self.sync_uia();
             invalidate(self.list);
             invalidate(self.qr_view);
+            invalidate(self.editors.image_view);
         }
     }
 
@@ -496,6 +503,53 @@ impl App {
         }
     }
 
+    fn hide_pairing_controls(&self) {
+        for hidden in [
+            self.address.label,
+            self.address.input,
+            self.transport,
+            self.fingerprint.label,
+            self.fingerprint.input,
+            self.code.label,
+            self.code.input,
+            self.pair,
+            self.pair_qr,
+            self.qr_view,
+        ] {
+            self.place(hidden, 0, 0, 1, 1, false);
+        }
+    }
+
+    fn layout_editor_overlay(&self, rect: RECT, area: [i32; 4], connected: bool) {
+        let [pad, width, h, button] = area;
+        for hidden in [
+            self.settings_btn,
+            self.disconnect,
+            self.back,
+            self.status,
+            self.list,
+        ] {
+            self.place(hidden, 0, 0, 1, 1, false);
+        }
+        self.hide_pairing_controls();
+        self.tabs.place(area, |item, _, _, _, _, _| {
+            self.place(item, 0, 0, 1, 1, false);
+        });
+        self.ops.place(
+            false,
+            false,
+            None,
+            [pad, width, h, button, h + 2 * pad],
+            |item, x, y, w, height, vis| self.place(item, x, y, w, height, vis),
+        );
+        self.editors
+            .place(rect, area, connected, &|item, x, y, w, height, vis| {
+                self.place(item, x, y, w, height, vis);
+            });
+        self.sync_scrollbar();
+        self.sync_uia();
+    }
+
     fn layout(&self) {
         let rect = bounds(self.root);
         let pad = self.scale(i32::from(ROW_STYLE.gutter));
@@ -503,10 +557,21 @@ impl App {
         let button = self.scale(124).min((width - pad) / 5).max(self.scale(76));
         let h = self.scale(34);
         let connected = self.folder.is_some();
+        let area = [pad, width, h, button];
+
+        if self.editors.overlay_active() {
+            self.layout_editor_overlay(rect, area, connected);
+            return;
+        }
+
+        self.editors
+            .place(rect, area, connected, &|item, x, y, w, height, vis| {
+                self.place(item, x, y, w, height, vis);
+            });
 
         if connected {
             self.place(
-                self.theme,
+                self.settings_btn,
                 rect.right - 2 * button - 2 * pad,
                 pad,
                 button,
@@ -521,22 +586,16 @@ impl App {
                 h,
                 true,
             );
-            for hidden in [
-                self.address.label,
-                self.address.input,
-                self.transport,
-                self.fingerprint.label,
-                self.fingerprint.input,
-                self.code.label,
-                self.code.input,
-                self.pair,
-                self.pair_qr,
-                self.qr_view,
-            ] {
-                self.place(hidden, 0, 0, 1, 1, false);
-            }
+            self.hide_pairing_controls();
         } else {
-            self.place(self.theme, rect.right - button - pad, pad, button, h, true);
+            self.place(
+                self.settings_btn,
+                rect.right - button - pad,
+                pad,
+                button,
+                h,
+                true,
+            );
             self.place(self.disconnect, 0, 0, 1, 1, false);
             self.layout_pairing(rect, pad, width, h);
         }
@@ -654,8 +713,11 @@ impl App {
             connection.close();
         }
         self.qr = None;
+        self.connected_policy = None;
         self.tabs.reset();
         self.ops.reset();
+        self.editors.reset_connected_views();
+        self.refresh_settings_copy();
         self.folder = None;
         self.toolbar = None;
         self.selection_anchor = None;
@@ -700,28 +762,16 @@ impl App {
                 self.connect_with(pair);
             }
             PAIR_QR => self.start_qr_pairing(),
-            PAIR | EXIT => self.end("Disconnected. Pair again with a new code or QR challenge."),
-            BACK => self.submit(FolderWindow::back()),
-            THEME => {
-                self.palette = if self.palette == Palette::LIGHT {
-                    Palette::DARK
+            PAIR | EXIT => {
+                if self.editors.has_unsaved_text() {
+                    self.request_close_text_editor(editors::CloseTarget::Disconnect);
                 } else {
-                    Palette::LIGHT
-                };
-                text(
-                    self.theme,
-                    if self.palette == Palette::LIGHT {
-                        "Dark theme"
-                    } else {
-                        "Light theme"
-                    },
-                );
-                self.layout();
-                self.background();
-                invalidate(self.qr_view);
+                    self.end("Disconnected. Pair again with a new code or QR challenge.");
+                }
             }
+            BACK => self.submit(FolderWindow::back()),
             _ => {
-                if !self.ops_click(id) {
+                if !self.editors_click(id) && !self.ops_click(id) {
                     self.tab_click(id);
                 }
             }
@@ -754,6 +804,10 @@ impl App {
         {
             match update {
                 Update::QrChallenge(display) => self.show_qr(&display),
+                Update::Connected(policy) => {
+                    self.connected_policy = Some(policy);
+                    self.refresh_settings_copy();
+                }
                 Update::Folder(folder) => {
                     self.qr = None;
                     self.display(*folder);
@@ -771,11 +825,32 @@ impl App {
                     total_bytes,
                 } => self.show_transfer_progress(&label, done_bytes, total_bytes),
                 Update::TransferFinished(message) => self.finish_transfer(&message),
+                Update::TextOpened(opened) => self.handle_text_opened(*opened),
+                Update::TextWindow(window) => self.handle_text_window(&window),
+                Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),
+                Update::TextRestored(snapshot) => self.handle_text_updated(&snapshot, true),
+                Update::TextSaved {
+                    snapshot,
+                    close_after,
+                } => self.handle_text_saved(&snapshot, close_after),
+                Update::TextConflict {
+                    document_id,
+                    deleted,
+                    close_after,
+                } => self.handle_text_conflict(document_id, deleted, close_after),
+                Update::TextError { file_name, message } => {
+                    self.handle_text_error(&file_name, &message);
+                }
+                Update::ImageLoaded(view) => self.handle_image_loaded(*view),
+                Update::ImageError { file_name, message } => {
+                    self.handle_image_error(&file_name, &message);
+                }
                 Update::Notice(message) => text(self.status, &message),
                 Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
                 Update::Ended(reason) => self.end(&reason),
             }
         }
+        self.flush_pending_text_sync(false);
         self.update_qr_countdown();
         self.animate_tabs();
         self.refresh();
@@ -805,6 +880,9 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
         match msg {
+            WM_CLOSE if app.editors.has_unsaved_text() => {
+                app.request_close_text_editor(editors::CloseTarget::CloseWindow);
+            }
             WM_DPICHANGED if l.0 != 0 => unsafe {
                 let r = *(l.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -824,7 +902,12 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             WM_SIZE => app.layout(),
             WM_TIMER => app.tick(),
-            WM_DROPFILES if app.folder.is_some() && !app.tabs.open && !app.ops.overlay_active() => {
+            WM_DROPFILES
+                if app.folder.is_some()
+                    && !app.tabs.open
+                    && !app.ops.overlay_active()
+                    && !app.editors.overlay_active() =>
+            {
                 let paths = shell::read_dropped_paths(HDROP(w.0 as *mut _));
                 if !paths.is_empty() {
                     app.send_input(Input::UploadPaths(paths));
@@ -835,10 +918,14 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 let notify = (w.0 >> 16) & 0xffff;
                 if notify == 0 {
                     app.click(id);
-                } else if notify == usize::try_from(EN_CHANGE).unwrap_or(0x0300)
-                    && id == ADDRESS_INPUT
-                {
-                    app.sync_transport_mode();
+                } else if notify == usize::try_from(EN_CHANGE).unwrap_or(0x0300) {
+                    if id == ADDRESS_INPUT {
+                        app.sync_transport_mode();
+                    } else if id == editors::TEXT_INPUT {
+                        app.on_text_input_changed();
+                    } else {
+                        return None;
+                    }
                 } else {
                     return None;
                 }
@@ -866,8 +953,10 @@ fn run_window(
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        editors::init_richedit();
         register_list_class(instance)?;
         register_qr_class(instance)?;
+        editors::register_image_class(instance)?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,

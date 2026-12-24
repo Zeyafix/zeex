@@ -1,4 +1,4 @@
-use super::{App, PAIR, PAIR_QR, bounds, navigation, operations, read};
+use super::{App, PAIR, PAIR_QR, bounds, editors, navigation, operations, read};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
@@ -35,16 +35,24 @@ fn button(item: &DRAWITEMSTRUCT, theme: Palette, tabs: &navigation::TabBar) {
     let id = item.CtlID as usize;
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
     let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
+    let trash_del = (operations::TRASH_DELETE..operations::TRASH_DELETE + 10).contains(&id);
+    let trash_res = (operations::TRASH_RESTORE..operations::TRASH_DELETE).contains(&id);
     let danger_btn = id == operations::TRASH_EMPTY
         || id == operations::CONFLICT_OVERWRITE
-        || id >= operations::TRASH_DELETE;
+        || id == editors::SETTINGS_DISCONNECT
+        || trash_del;
+    let primary_btn = id == PAIR
+        || id == operations::PROMPT_OK
+        || id == editors::TEXT_SAVE
+        || id == editors::TEXT_CONFIRM_PRIMARY;
+    let secondary_accent = id == PAIR_QR || id == editors::SETTINGS_THEME_TOGGLE;
     let (background, foreground) = if item.itemState.0 & ODS_SELECTED.0 != 0 {
         (theme.folder, theme.surface)
     } else if disabled {
         (theme.surface, theme.muted)
-    } else if id == PAIR || id == operations::PROMPT_OK {
+    } else if primary_btn {
         (theme.action, theme.surface)
-    } else if id == PAIR_QR {
+    } else if secondary_accent {
         (theme.folder, theme.surface)
     } else if danger_btn {
         (theme.surface, theme.danger)
@@ -60,8 +68,10 @@ fn button(item: &DRAWITEMSTRUCT, theme: Palette, tabs: &navigation::TabBar) {
     let align = if crumb { DT_LEFT } else { DT_CENTER };
     let caption = match id {
         _ if crumb && id != navigation::CRUMB => format!("›   {}", read(item.hwndItem)),
-        navigation::CLOSE..operations::TRASH_OPEN | operations::TRASH_DELETE.. => "×".to_owned(),
-        operations::TRASH_RESTORE..operations::TRASH_DELETE => "Restore".to_owned(),
+        _ if (navigation::CLOSE..operations::TRASH_OPEN).contains(&id) || trash_del => {
+            "×".to_owned()
+        }
+        _ if trash_res => "Restore".to_owned(),
         navigation::EARLIER => "‹".to_owned(),
         navigation::LATER => "›".to_owned(),
         _ => read(item.hwndItem),
