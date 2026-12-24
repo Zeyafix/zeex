@@ -15,7 +15,8 @@ use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
         BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW,
-        DEFAULT_CHARSET, DeleteObject, EndPaint, GetSysColorBrush, HFONT, InvalidateRect,
+        DEFAULT_CHARSET, DeleteObject, EndPaint, GetMonitorInfoW, GetSysColorBrush, HFONT,
+        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     },
     System::{
@@ -34,11 +35,12 @@ use windows::Win32::{
             BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
             EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW,
             HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-            SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-            SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-            WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
-            WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
+            SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+            SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+            WM_DROPFILES, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+            WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+            WS_VSCROLL,
         },
     },
 };
@@ -542,10 +544,16 @@ impl App {
             [pad, width, h, button, h + 2 * pad],
             |item, x, y, w, height, vis| self.place(item, x, y, w, height, vis),
         );
-        self.editors
-            .place(rect, area, connected, &|item, x, y, w, height, vis| {
+        self.editors.place(
+            rect,
+            area,
+            self.dpi,
+            self.font_scale_pct,
+            connected,
+            &|item, x, y, w, height, vis| {
                 self.place(item, x, y, w, height, vis);
-            });
+            },
+        );
         self.sync_scrollbar();
         self.sync_uia();
     }
@@ -555,8 +563,8 @@ impl App {
         let pad = self.scale(i32::from(ROW_STYLE.gutter));
         let width = rect.right - pad * 2;
         let button = self.scale(124).min((width - pad) / 5).max(self.scale(76));
-        let h = self.scale(36);
-        let icon_btn = self.scale(40);
+        let h = editors::scaled_control_height(self.dpi, self.font_scale_pct);
+        let icon_btn = self.scale(40).max(h);
         let gap = pad / 2;
         let connected = self.folder.is_some();
         let area = [pad, width, h, button];
@@ -566,10 +574,16 @@ impl App {
             return;
         }
 
-        self.editors
-            .place(rect, area, connected, &|item, x, y, w, height, vis| {
+        self.editors.place(
+            rect,
+            area,
+            self.dpi,
+            self.font_scale_pct,
+            connected,
+            &|item, x, y, w, height, vis| {
                 self.place(item, x, y, w, height, vis);
-            });
+            },
+        );
 
         if connected {
             self.place(
@@ -990,6 +1004,28 @@ fn run_window(
         let mut app = App::new(root)?;
         DragAcceptFiles(root, true);
         app.resize();
+        if app.dpi > 96 {
+            let mut info = MONITORINFO {
+                cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+                ..Default::default()
+            };
+            let ok = GetMonitorInfoW(
+                MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST),
+                &raw mut info,
+            )
+            .as_bool();
+            let (win_w, win_h) = initial_window_size_for_monitor(app.dpi, ok, &info);
+            let _ = SetWindowPos(
+                root,
+                None,
+                0,
+                0,
+                win_w,
+                win_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            app.layout();
+        }
         #[cfg(test)]
         let test_handle = TestWindowHandle {
             root: root.0 as isize,
@@ -1017,16 +1053,7 @@ fn run_window(
         }
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
-            if matches!(
-                msg.message,
-                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-                    | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
-            ) && APP.with(|state| {
-                state
-                    .borrow_mut()
-                    .as_mut()
-                    .is_some_and(|app| app.shortcut(&msg))
-            }) {
+            if handle_window_shortcut(&msg) {
                 continue;
             }
             if !IsDialogMessageW(root, &raw const msg).as_bool() {
@@ -1057,4 +1084,51 @@ fn run_for_test(
     ready: std::sync::mpsc::Sender<TestWindowHandle>,
 ) -> Result<()> {
     run_window(pair, Some(ready), false)
+}
+
+fn handle_window_shortcut(msg: &MSG) -> bool {
+    matches!(
+        msg.message,
+        windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+            | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
+    ) && APP.with(|state| {
+        state
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|app| app.shortcut(msg))
+    })
+}
+
+fn initial_window_size_for_monitor(dpi: u16, has_monitor: bool, info: &MONITORINFO) -> (i32, i32) {
+    let (work_w, work_h) = if has_monitor {
+        (
+            info.rcWork.right - info.rcWork.left,
+            info.rcWork.bottom - info.rcWork.top,
+        )
+    } else {
+        (1920, 1040)
+    };
+    initial_window_size(dpi, work_w, work_h)
+}
+
+fn initial_window_size(dpi: u16, work_w: i32, work_h: i32) -> (i32, i32) {
+    let dpi_i = i32::from(dpi.max(96));
+    let desired_w = 840 * dpi_i / 96;
+    let desired_h = 650 * dpi_i / 96;
+    let max_w = (work_w - 40).max(456);
+    let max_h = (work_h - 40).max(512);
+    (desired_w.min(max_w), desired_h.min(max_h))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::initial_window_size;
+
+    #[test]
+    fn initial_window_size_scales_with_dpi_and_clamps_to_work_area() {
+        assert_eq!(initial_window_size(96, 1920, 1040), (840, 650));
+        assert_eq!(initial_window_size(144, 1920, 1040), (1260, 975));
+        assert_eq!(initial_window_size(144, 1024, 728), (984, 688));
+        assert_eq!(initial_window_size(192, 1280, 800), (1240, 760));
+    }
 }

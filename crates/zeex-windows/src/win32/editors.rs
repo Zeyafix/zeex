@@ -24,10 +24,12 @@ use windows::Win32::{
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 use zeex_core::{RotationDirection, TextDocumentSaveMode, TextEditorSnapshot};
-use zeex_ui::{DEFAULT_FONT_SCALE_PCT, FileViewerKind, Palette, entry_name, file_viewer_kind};
+use zeex_ui::{
+    DEFAULT_FONT_SCALE_PCT, FileViewerKind, Palette, ROW_STYLE, entry_name, file_viewer_kind,
+};
 
 use super::theme::bgr;
-use super::{APP, App, Drawing, Input, bounds, control, invalidate, send, text};
+use super::{APP, App, Drawing, Input, bounds, control, invalidate, read, send, text};
 use crate::connection::{
     ConnectedPolicy, ImageViewUpdate, TextOpenUpdate, TextWindowUpdate, TransportMode,
 };
@@ -507,13 +509,15 @@ impl EditorsPanel {
         &self,
         rect: windows::Win32::Foundation::RECT,
         area: [i32; 4],
+        dpi: u16,
+        font_scale_pct: u16,
         connected: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let [pad, width, h, button] = area;
         self.place_text_editor(rect, [pad, width, h, button], place);
         self.place_image_viewer(rect, pad, width, h, button, place);
-        self.place_settings(pad, width, h, button, connected, place);
+        self.place_settings(rect, area, dpi, font_scale_pct, connected, place);
     }
 
     fn place_text_header(
@@ -802,50 +806,98 @@ impl EditorsPanel {
 
     fn place_settings(
         &self,
-        pad: i32,
-        width: i32,
-        h: i32,
-        button: i32,
+        rect: windows::Win32::Foundation::RECT,
+        area: [i32; 4],
+        dpi: u16,
+        font_scale_pct: u16,
         connected: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let visible = self.settings_open;
-        let form = width.min(640);
-        let left = pad + (width - form) / 2;
-        let icon_btn = (h + 4).max(36);
-        let mut y = pad;
+        let [pad, width, _h, button] = area;
+        let summary_text = read(self.settings_policy_summary);
+        let note_text = read(self.settings_policy_note);
+        let layout = compute_settings_layout(&SettingsLayoutInput {
+            client_height: rect.bottom,
+            width,
+            pad,
+            button,
+            dpi,
+            font_scale_pct,
+            summary_text: &summary_text,
+            note_text: &note_text,
+        });
 
-        place(self.settings_back, pad, y, icon_btn, h, visible);
         place(
-            self.settings_heading,
-            pad + icon_btn + pad,
-            y,
-            (width - icon_btn - pad).max(60),
-            h,
+            self.settings_back,
+            layout.back[0],
+            layout.back[1],
+            layout.back[2],
+            layout.back[3],
             visible,
         );
-        y += h + pad * 2;
-
-        let toggle_w = (button * 2 + 24).min(form).max(200);
-        place(self.settings_theme_label, left, y, form, h, visible);
-        y += h;
-        place(self.settings_theme_toggle, left, y, toggle_w, h, visible);
-        y += h + pad;
-        place(self.settings_display_info, left, y, form, h, visible);
-        y += h + pad * 2;
-
-        place(self.settings_policy_heading, left, y, form, h, visible);
-        y += h;
-        place(self.settings_policy_summary, left, y, form, h * 5, visible);
-        y += h * 5 + pad / 2;
-        place(self.settings_policy_note, left, y, form, h * 2, visible);
-        y += h * 2 + pad;
+        place(
+            self.settings_heading,
+            layout.heading[0],
+            layout.heading[1],
+            layout.heading[2],
+            layout.heading[3],
+            visible,
+        );
+        place(
+            self.settings_theme_label,
+            layout.theme_label[0],
+            layout.theme_label[1],
+            layout.theme_label[2],
+            layout.theme_label[3],
+            visible,
+        );
+        place(
+            self.settings_theme_toggle,
+            layout.theme_toggle[0],
+            layout.theme_toggle[1],
+            layout.theme_toggle[2],
+            layout.theme_toggle[3],
+            visible,
+        );
+        place(
+            self.settings_display_info,
+            layout.display_info[0],
+            layout.display_info[1],
+            layout.display_info[2],
+            layout.display_info[3],
+            visible,
+        );
+        place(
+            self.settings_policy_heading,
+            layout.policy_heading[0],
+            layout.policy_heading[1],
+            layout.policy_heading[2],
+            layout.policy_heading[3],
+            visible,
+        );
+        place(
+            self.settings_policy_summary,
+            layout.policy_summary[0],
+            layout.policy_summary[1],
+            layout.policy_summary[2],
+            layout.policy_summary[3],
+            visible,
+        );
+        place(
+            self.settings_policy_note,
+            layout.policy_note[0],
+            layout.policy_note[1],
+            layout.policy_note[2],
+            layout.policy_note[3],
+            visible,
+        );
         place(
             self.settings_disconnect,
-            left,
-            y,
-            toggle_w,
-            h,
+            layout.disconnect[0],
+            layout.disconnect[1],
+            layout.disconnect[2],
+            layout.disconnect[3],
             visible && connected,
         );
     }
@@ -1607,4 +1659,244 @@ fn format_policy_summary(policy: Option<&ConnectedPolicy>) -> String {
         }
     }
     lines.join("\r\n")
+}
+
+fn scale_dpi(value: i32, dpi: u16) -> i32 {
+    value * i32::from(dpi.max(96)) / 96
+}
+
+pub(super) fn scaled_line_height(dpi: u16, font_scale_pct: u16) -> i32 {
+    let text_dip =
+        i32::from(ROW_STYLE.text) * i32::from(font_scale_pct.max(DEFAULT_FONT_SCALE_PCT)) / 100;
+    let line_dip = (text_dip * 11 + 7) / 8;
+    scale_dpi(line_dip, dpi)
+}
+
+pub(super) fn scaled_control_height(dpi: u16, font_scale_pct: u16) -> i32 {
+    scale_dpi(36, dpi).max(scaled_line_height(dpi, font_scale_pct) + scale_dpi(10, dpi))
+}
+
+fn wrapped_line_count(text: &str, max_width_px: i32, dpi: u16, font_scale_pct: u16) -> i32 {
+    let text_dip =
+        i32::from(ROW_STYLE.text) * i32::from(font_scale_pct.max(DEFAULT_FONT_SCALE_PCT)) / 100;
+    let avg_char_dip = (text_dip * 11 + 15) / 20;
+    let avg_char_px = scale_dpi(avg_char_dip, dpi).max(1);
+    let chars_per_line = (max_width_px / avg_char_px).max(12);
+    let mut total = 0_i32;
+    for raw in text.split('\n') {
+        let chars = i32::try_from(raw.trim_end_matches('\r').chars().count())
+            .unwrap_or(1)
+            .max(1);
+        total += (chars + chars_per_line - 1) / chars_per_line;
+    }
+    total.max(1)
+}
+
+struct SettingsLayoutInput<'a> {
+    client_height: i32,
+    width: i32,
+    pad: i32,
+    button: i32,
+    dpi: u16,
+    font_scale_pct: u16,
+    summary_text: &'a str,
+    note_text: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SettingsLayout {
+    back: [i32; 4],
+    heading: [i32; 4],
+    theme_label: [i32; 4],
+    theme_toggle: [i32; 4],
+    display_info: [i32; 4],
+    policy_heading: [i32; 4],
+    policy_summary: [i32; 4],
+    policy_note: [i32; 4],
+    disconnect: [i32; 4],
+    disconnect_in_header: bool,
+}
+
+fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
+    let scale = i32::from(input.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT));
+    let line_h = scaled_line_height(input.dpi, input.font_scale_pct);
+    let btn_h = scaled_control_height(input.dpi, input.font_scale_pct);
+    let label_h = if scale > 100 { line_h } else { btn_h };
+    let compact = scale > 100;
+    let top_y = if compact {
+        (input.pad * 5) / 8
+    } else {
+        input.pad
+    };
+    let section_gap = if compact {
+        (input.pad * 3) / 8
+    } else {
+        input.pad * 2
+    };
+    let item_gap = if compact { input.pad / 4 } else { input.pad };
+    let tight_gap = if compact { scale_dpi(2, input.dpi) } else { 0 };
+    let scaled_form = scale_dpi(640, input.dpi) * scale / 100;
+    let form = input
+        .width
+        .min(scaled_form)
+        .max(scale_dpi(260, input.dpi).min(input.width));
+    let left = input.pad + (input.width - form) / 2;
+    let icon_btn = (btn_h + scale_dpi(4, input.dpi)).max(scale_dpi(36, input.dpi));
+    let toggle_w = ((input.button * 2 + scale_dpi(24, input.dpi)) * scale / 100)
+        .min(form)
+        .max(scale_dpi(200, input.dpi).min(form));
+
+    let summary_lines =
+        wrapped_line_count(input.summary_text, form, input.dpi, input.font_scale_pct);
+    let note_lines = wrapped_line_count(input.note_text, form, input.dpi, input.font_scale_pct);
+    let block_pad = scale_dpi(4, input.dpi);
+    let summary_h = if compact {
+        summary_lines * line_h + block_pad
+    } else {
+        (summary_lines * line_h + block_pad).max(btn_h * 5)
+    };
+    let note_h = if compact {
+        note_lines * line_h + block_pad
+    } else {
+        (note_lines * line_h + block_pad).max(btn_h * 2)
+    };
+
+    let mut y = top_y + btn_h + section_gap;
+    let theme_label = [left, y, form, label_h];
+    y += label_h + tight_gap;
+    let theme_toggle = [left, y, toggle_w, btn_h];
+    y += btn_h + item_gap;
+    let display_info = [left, y, form, label_h];
+    y += label_h + section_gap;
+    let policy_heading = [left, y, form, label_h];
+    y += label_h + tight_gap;
+    let policy_summary = [left, y, form, summary_h];
+    y += summary_h + item_gap;
+    let policy_note = [left, y, form, note_h];
+    let disconnect_y = y + note_h + item_gap;
+
+    let disconnect_in_header = disconnect_y + btn_h > input.client_height - (input.pad / 4);
+    let header_disconnect_w = toggle_w.min((input.width - icon_btn - input.pad * 3).max(80));
+    let heading_w = if disconnect_in_header {
+        (input.width - icon_btn - input.pad * 2 - header_disconnect_w).max(60)
+    } else {
+        (input.width - icon_btn - input.pad).max(60)
+    };
+    let disconnect = if disconnect_in_header {
+        [
+            input.pad + input.width - header_disconnect_w,
+            top_y,
+            header_disconnect_w,
+            btn_h,
+        ]
+    } else {
+        [left, disconnect_y, toggle_w, btn_h]
+    };
+
+    SettingsLayout {
+        back: [input.pad, top_y, icon_btn, btn_h],
+        heading: [input.pad + icon_btn + input.pad, top_y, heading_w, btn_h],
+        theme_label,
+        theme_toggle,
+        display_info,
+        policy_heading,
+        policy_summary,
+        policy_note,
+        disconnect,
+        disconnect_in_header,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected_policy_summary() -> String {
+        format_policy_summary(Some(&ConnectedPolicy {
+            url: "https://192.168.1.73:8443".to_owned(),
+            transport: TransportMode::Https,
+            fingerprint: Some(
+                "91:AA:99:BD:54:AC:88:E8:48:CC:A6:2A:A9:0A:96:2F:6E:A9:E2:6F:F4:E7:CC:D4:14:7E:13:B9:2A:2B:3F:EF"
+                    .to_owned(),
+            ),
+            session_id: "pc-91fa511bcd0440dd00e17232ada77ac7".to_owned(),
+        }))
+    }
+
+    fn policy_note_text() -> &'static str {
+        "Transport security (TLS or Trusted HTTP), automatic TLS reset rules, and revoking other PC sessions are managed exclusively on the phone."
+    }
+
+    fn assert_vertical_stack_non_overlapping(rects: &[[i32; 4]]) {
+        for pair in rects.windows(2) {
+            if let [upper, lower] = pair {
+                assert!(
+                    upper[1] + upper[3] <= lower[1],
+                    "overlapping rects: upper={upper:?} lower={lower:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_layout_fits_connected_tls_summary_and_note_at_100_150_and_200_scale() {
+        let summary = connected_policy_summary();
+        let note = policy_note_text();
+
+        for (client_w, client_h, dpi, font_scale_pct, expect_header_disconnect) in [
+            (824, 611, 96_u16, 100_u16, false),
+            (824, 611, 96_u16, 150_u16, false),
+            (1236, 916, 144_u16, 100_u16, false),
+            (824, 611, 96_u16, 200_u16, true),
+        ] {
+            let pad = scale_dpi(i32::from(ROW_STYLE.gutter), dpi);
+            let width = client_w - pad * 2;
+            let button = scale_dpi(124, dpi)
+                .min((width - pad) / 5)
+                .max(scale_dpi(76, dpi));
+            let layout = compute_settings_layout(&SettingsLayoutInput {
+                client_height: client_h,
+                width,
+                pad,
+                button,
+                dpi,
+                font_scale_pct,
+                summary_text: &summary,
+                note_text: note,
+            });
+            let line_h = scaled_line_height(dpi, font_scale_pct);
+            let summary_lines =
+                wrapped_line_count(&summary, layout.policy_summary[2], dpi, font_scale_pct);
+            let note_lines = wrapped_line_count(note, layout.policy_note[2], dpi, font_scale_pct);
+
+            assert!(layout.policy_summary[3] >= summary_lines * line_h);
+            assert!(layout.policy_note[3] >= note_lines * line_h);
+            assert_eq!(layout.disconnect_in_header, expect_header_disconnect);
+            assert!(layout.disconnect[1] + layout.disconnect[3] <= client_h);
+
+            if layout.disconnect_in_header {
+                assert!(layout.heading[0] + layout.heading[2] <= layout.disconnect[0]);
+                assert_vertical_stack_non_overlapping(&[
+                    layout.heading,
+                    layout.theme_label,
+                    layout.theme_toggle,
+                    layout.display_info,
+                    layout.policy_heading,
+                    layout.policy_summary,
+                    layout.policy_note,
+                ]);
+            } else {
+                assert_vertical_stack_non_overlapping(&[
+                    layout.heading,
+                    layout.theme_label,
+                    layout.theme_toggle,
+                    layout.display_info,
+                    layout.policy_heading,
+                    layout.policy_summary,
+                    layout.policy_note,
+                    layout.disconnect,
+                ]);
+            }
+        }
+    }
 }
