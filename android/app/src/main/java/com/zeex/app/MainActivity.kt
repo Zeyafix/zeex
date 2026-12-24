@@ -16,47 +16,66 @@ private data class RetainedState(
     val openText: OpenTextState?,
     val openImagePath: String?,
     val settingsOpen: Boolean,
+    val qrScannerOpen: Boolean,
 )
 
 private class FileOverlays(
     activity: Activity,
     private val browserRoot: View,
     retained: RetainedState?,
+    permissions: Permissions,
     onTogglePcAccess: () -> Unit,
     private val onVisibility: (Boolean, Boolean) -> Unit,
 ) {
     private val textEditor = TextEditorPanel(activity, ::onChanged)
     private val imageViewer = ImageViewerPanel(activity, ::onChanged)
     private lateinit var settings: SettingsPanel
+    private lateinit var qrScanner: QrScannerPanel
     private var pendingText: OpenTextState? = retained?.openText
     private var pendingImage: String? = retained?.openImagePath
     private var pendingSettings: Boolean = retained?.settingsOpen == true
+    private var pendingQrScanner: Boolean = retained?.qrScannerOpen == true
 
     init {
         settings =
             SettingsPanel(
                 activity = activity,
                 onTogglePcAccess = onTogglePcAccess,
-                onOpenQrScanner = { settings.showQrPendingPrompt() },
-                onVisibilityChanged = { open -> onChanged(open, false) },
+                onOpenQrScanner = { qrScanner.open() },
+                onVisibilityChanged = { onChanged(isOpen, false) },
+            )
+        qrScanner =
+            QrScannerPanel(
+                activity = activity,
+                onRequestCameraPermission = permissions::camera,
+                onOpenAppSettings = permissions::settings,
+                onUseOneTimeCode = { settings.triggerOneTimeCode() },
+                onPairingChanged = { settings.refreshAfterPairing() },
+                onVisibilityChanged = { onChanged(isOpen, false) },
             )
     }
 
     val isOpen: Boolean
-        get() = textEditor.isOpen || imageViewer.isOpen || settings.isOpen
+        get() = textEditor.isOpen || imageViewer.isOpen || settings.isOpen || qrScanner.isOpen
 
     fun applyStyle(style: RowStyle) {
         textEditor.applyStyle(style)
         imageViewer.applyStyle(style)
         settings.applyStyle(style)
+        qrScanner.applyStyle(style)
         val savedText = pendingText
         val savedImage = pendingImage
         val reopenSettings = pendingSettings
+        val reopenQr = pendingQrScanner
         pendingText = null
         pendingImage = null
         pendingSettings = false
+        pendingQrScanner = false
         when {
-            reopenSettings -> settings.open()
+            reopenSettings -> {
+                settings.open()
+                if (reopenQr) qrScanner.open()
+            }
             savedText != null -> textEditor.restore(savedText)
             savedImage != null -> imageViewer.open(savedImage)
         }
@@ -81,14 +100,25 @@ private class FileOverlays(
         access: Access?,
         transportSettings: TransportSettings,
     ) {
+        qrScanner.renderAccess(allowed, access)
         settings.renderAccess(allowed, access, transportSettings)
     }
 
+    fun onResume() {
+        qrScanner.onResume()
+    }
+
     fun onPause() {
+        qrScanner.onPause()
         settings.onPause()
     }
 
-    fun handleBack(): Boolean = settings.handleBack() || textEditor.handleBack() || imageViewer.handleBack()
+    fun onCameraPermissionResult(granted: Boolean) {
+        qrScanner.onPermissionResult(granted)
+    }
+
+    fun handleBack(): Boolean =
+        qrScanner.handleBack() || settings.handleBack() || textEditor.handleBack() || imageViewer.handleBack()
 
     fun capture(folder: FolderPosition?): RetainedState =
         RetainedState(
@@ -96,9 +126,11 @@ private class FileOverlays(
             openText = textEditor.captureState(),
             openImagePath = imageViewer.capturePath(),
             settingsOpen = settings.isOpen,
+            qrScannerOpen = qrScanner.isOpen,
         )
 
     fun release(closeNativeDocument: Boolean) {
+        qrScanner.release()
         settings.release()
         textEditor.release(closeNativeDocument)
         imageViewer.release()
@@ -110,6 +142,12 @@ private class FileOverlays(
         refreshFolder: Boolean,
     ) {
         browserRoot.show(!open)
+        settings.panel.importantForAccessibility =
+            if (qrScanner.isOpen) {
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            } else {
+                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            }
         onVisibility(open, refreshFolder)
     }
 }
@@ -141,6 +179,7 @@ class MainActivity : Activity() {
                 activity = this,
                 browserRoot = findViewById(R.id.browser_root),
                 retained = retained,
+                permissions = permissions,
                 onTogglePcAccess = ::toggleAccess,
             ) { open, refreshFolder ->
                 browser.observe(!open && Environment.isExternalStorageManager() && phone.access != null)
@@ -175,6 +214,8 @@ class MainActivity : Activity() {
             phone.refreshStatus()
             if (!overlays.isOpen) {
                 browser.load()
+            } else {
+                overlays.onResume()
             }
         } else {
             overlays.release(closeNativeDocument = true)
@@ -240,17 +281,19 @@ class MainActivity : Activity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == Permissions.NOTIFICATIONS) {
-            if (permitted(Manifest.permission.POST_NOTIFICATIONS)) {
-                toggleAccess()
-            } else {
-                AlertDialog
-                    .Builder(this)
-                    .setMessage(R.string.notifications_info)
-                    .setPositiveButton(R.string.open_settings) { _, _ -> this.permissions.settings() }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
-            }
+        when (requestCode) {
+            Permissions.NOTIFICATIONS ->
+                if (permitted(Manifest.permission.POST_NOTIFICATIONS)) {
+                    toggleAccess()
+                } else {
+                    AlertDialog
+                        .Builder(this)
+                        .setMessage(R.string.notifications_info)
+                        .setPositiveButton(R.string.open_settings) { _, _ -> this.permissions.settings() }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
+                }
+            Permissions.CAMERA -> overlays.onCameraPermissionResult(permitted(Manifest.permission.CAMERA))
         }
     }
 }

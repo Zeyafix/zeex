@@ -18,6 +18,7 @@ zeex-server.workspace = true
 zeex-ui = { path = "../zeex-ui" }
 
 [dev-dependencies]
+qrcodegen = "1.8.0"
 zeex-client.workspace = true
 
 [lints.rust]
