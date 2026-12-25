@@ -3,8 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::size::SizeBaseline;
-use crate::{LintError, check_repository_with_baseline};
+use crate::{LintError, check_repository};
 
 fn gradle_program(android_dir: &Path) -> PathBuf {
     if cfg!(windows) {
@@ -210,15 +209,8 @@ fn run_android_checks(repo_root: &Path) -> Result<(), LintError> {
 }
 
 pub fn run_all_checks(repo_root: &Path) -> Result<(), LintError> {
-    run_all_checks_with_baseline(repo_root, &SizeBaseline::Auto)
-}
-
-pub fn run_all_checks_with_baseline(
-    repo_root: &Path,
-    baseline: &SizeBaseline,
-) -> Result<(), LintError> {
     println!("==> zeex-lint zero-comment, Kotlin and file-size guard");
-    let report = check_repository_with_baseline(repo_root, baseline)?;
+    let report = check_repository(repo_root)?;
     for warning in &report.size_warnings {
         eprintln!("warning: {warning}");
     }

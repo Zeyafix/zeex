@@ -16,8 +16,7 @@ use std::process::Command;
 
 use clap::{Parser, Subcommand};
 use zeex_lint::default_repo_root;
-use zeex_lint::runner::run_all_checks_with_baseline;
-use zeex_lint::size::SizeBaseline;
+use zeex_lint::runner::run_all_checks;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -74,10 +73,7 @@ enum Action {
         write_sha256: Option<PathBuf>,
     },
     #[command(about = "Check Impact and run all repository checks")]
-    Check {
-        #[arg(long)]
-        base: Option<String>,
-    },
+    Check,
 }
 
 fn main() -> Result {
@@ -86,10 +82,9 @@ fn main() -> Result {
     }
     match Cli::parse().action {
         Action::Impact { update } => impact(update),
-        Action::Check { base } => {
+        Action::Check => {
             impact(false)?;
-            let baseline = base.map_or(SizeBaseline::Auto, SizeBaseline::GitRev);
-            run_all_checks_with_baseline(Path::new("."), &baseline)?;
+            run_all_checks(Path::new("."))?;
             Ok(())
         }
         Action::Compare {
