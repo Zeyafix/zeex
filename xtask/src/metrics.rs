@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use syn::visit::{self, Visit};
 use zeex_core::contract_export::render_json_schema_files;
+use zeex_lint::size::{collect_source_inventory, count_physical_lines};
 
 use crate::Result;
 
@@ -191,7 +192,7 @@ impl Quality {
             } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
                 let source = fs::read_to_string(&path)?;
                 self.rust_files += 1;
-                self.rust_lines_including_tests += source.lines().count();
+                self.rust_lines_including_tests += count_physical_lines(&source);
                 self.visit_file(
                     &syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?,
                 );
@@ -481,8 +482,23 @@ pub(crate) fn collect(protocol: &BTreeMap<&str, String>) -> Result<BTreeMap<&'st
         }
         dependencies.insert(&package.name, direct);
     }
+    let source_size = collect_source_inventory(Path::new("."))?;
+    let quality_rust_files: usize = quality.values().map(|counts| counts.rust_files).sum();
+    let quality_rust_lines: usize = quality
+        .values()
+        .map(|counts| counts.rust_lines_including_tests)
+        .sum();
+    if quality_rust_files != source_size.rust_files || quality_rust_lines != source_size.rust_lines
+    {
+        return Err(format!(
+            "Rust source inventory mismatch: quality.yaml has {quality_rust_files} files / {quality_rust_lines} lines, source-size.yaml has {} files / {} lines",
+            source_size.rust_files, source_size.rust_lines
+        )
+        .into());
+    }
     Ok(BTreeMap::from([
         ("quality.yaml", serde_yaml_ng::to_string(&quality)?),
+        ("source-size.yaml", serde_yaml_ng::to_string(&source_size)?),
         ("presentation.yaml", presentation()?),
         (
             "dependencies.yaml",

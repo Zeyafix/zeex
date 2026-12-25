@@ -30,8 +30,26 @@ jobs:
           components: rustfmt, clippy
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
-      - name: Check Markdown policy, source comments and Kotlin tokens
-        run: cargo run -p zeex-lint -- check
+      - name: Check Markdown policy, source comments, Kotlin tokens and file size
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            BASE="${PR_BASE_SHA}"
+          elif [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            BASE="${PUSH_BEFORE_SHA}"
+          elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+            BASE="HEAD~1"
+          else
+            BASE="HEAD"
+          fi
+          if ! git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "${BASE}"
+          fi
+          cargo run -p zeex-lint -- check --base "${BASE}"
       - name: Verify deterministic Impact and behavioral fixtures
         run: cargo xtask impact
       - name: Summarize PR Impact
@@ -79,8 +97,34 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check Markdown policy, source comments and Kotlin tokens
-        run: cargo run --locked -p zeex-lint -- check
+      - name: Check Markdown policy, source comments, Kotlin tokens and file size
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:EVENT_NAME -eq "pull_request") {
+            $base = $env:PR_BASE_SHA
+          } elseif ($env:PUSH_BEFORE_SHA -and $env:PUSH_BEFORE_SHA -ne "0000000000000000000000000000000000000000") {
+            $base = $env:PUSH_BEFORE_SHA
+          } else {
+            git fetch --no-tags --depth=2 origin HEAD
+            git rev-parse --verify --quiet "HEAD~1^{commit}" *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $base = "HEAD~1"
+            } else {
+              $base = "HEAD"
+            }
+          }
+          git rev-parse --verify --quiet "$base^{commit}" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            git fetch --no-tags --depth=1 origin $base
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo run --locked -p zeex-lint -- check --base $base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify deterministic Impact and behavioral fixtures
         run: cargo xtask impact
       - name: Build without server fixtures

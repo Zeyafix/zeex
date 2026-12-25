@@ -20,17 +20,24 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - name: Check Markdown policy, source comments, Impact, and clippy
+      - name: Check Markdown policy, source comments, file size, Impact, and clippy
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo run --locked -p zeex-lint -- check
+          git rev-parse --verify --quiet "HEAD~1^{commit}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $base = "HEAD~1"
+          } else {
+            $base = "HEAD"
+          }
+          cargo run --locked -p zeex-lint -- check --base $base
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo xtask impact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
