@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
 
 use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
-use super::{
-    BACK, DISCOVERED_DEVICE, EXIT, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
-    bounds, editors, invalidate, navigation, operations, read, volumes,
+use super::pairing::{
+    DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
+use super::{BACK, EXIT, bounds, editors, invalidate, navigation, operations, read, volumes};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{

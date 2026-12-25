@@ -55,12 +55,10 @@ use super::operations::{
     CONFLICT_CANCEL, CONFLICT_OVERWRITE, PROMPT_INPUT, PROMPT_OK, TRASH_BACK, TRASH_OPEN,
     TRASH_RESTORE, UNDO_BTN,
 };
+use super::pairing::{ADDRESS_INPUT, PAIR, PAIR_QR, QR_VIEW, SAS_VIEW, TRANSPORT_LABEL};
 use super::theme::bgr;
 use super::uia::UiaBridge;
-use super::{
-    ADDRESS_INPUT, EXIT, PAIR, PAIR_QR, QR_VIEW, SAS_VIEW, STATUS_LABEL, TRANSPORT_LABEL,
-    run_for_test, text,
-};
+use super::{EXIT, STATUS_LABEL, run_for_test, text};
 use crate::connection::Input;
 use crate::tests::{
     approve_next_manual_pairing, fixture, make_test_png, wait_pending_manual_pairing,

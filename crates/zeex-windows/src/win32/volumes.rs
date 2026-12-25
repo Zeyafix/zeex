@@ -219,3 +219,145 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use zeex_core::{StorageVolumeInfo, VolumeId};
+
+    use super::*;
+
+    fn fake_hwnd(id: usize) -> HWND {
+        HWND(std::ptr::without_provenance_mut(id))
+    }
+
+    fn sample_volumes(active_sd: bool) -> Vec<StorageVolumeView> {
+        let primary = VolumeId::primary();
+        let sd = VolumeId::new("sd-card").unwrap_or_else(|_| VolumeId::primary());
+        let active = if active_sd {
+            sd.clone()
+        } else {
+            primary.clone()
+        };
+        StorageVolumeView::from_list(
+            &[
+                StorageVolumeInfo {
+                    volume_id: primary,
+                    label: "Internal storage".to_owned(),
+                    is_primary: true,
+                    removable: false,
+                    readonly: false,
+                    total_bytes: 128_000_000,
+                    used_bytes: 64_000_000,
+                    free_bytes: 64_000_000,
+                },
+                StorageVolumeInfo {
+                    volume_id: sd,
+                    label: "SD Card".to_owned(),
+                    is_primary: false,
+                    removable: true,
+                    readonly: true,
+                    total_bytes: 32_000_000,
+                    used_bytes: 31_000_000,
+                    free_bytes: 1_000_000,
+                },
+            ],
+            &active,
+        )
+    }
+
+    fn fake_panel(open: bool, items: Vec<StorageVolumeView>) -> VolumesPanel {
+        VolumesPanel {
+            open,
+            items,
+            trigger: fake_hwnd(1),
+            back: fake_hwnd(2),
+            title: fake_hwnd(3),
+            slots: (0..MAX_VOLUME_SLOTS)
+                .map(|idx| fake_hwnd(10 + idx))
+                .collect(),
+        }
+    }
+
+    fn collect_visibility(
+        panel: &VolumesPanel,
+        connected: bool,
+        other_overlay: bool,
+    ) -> BTreeMap<isize, bool> {
+        let state = RefCell::new(BTreeMap::new());
+        panel.place(
+            connected,
+            other_overlay,
+            [20, 784, 36, 124],
+            40,
+            74,
+            &|hwnd, _, _, _, _, visible| {
+                state.borrow_mut().insert(hwnd.0 as isize, visible);
+            },
+        );
+        state.into_inner()
+    }
+
+    #[test]
+    fn storage_switcher_tracks_active_volume_capacity_and_open_close_visibility() {
+        let mut panel = fake_panel(false, sample_volumes(false));
+        assert!(panel.active_volume().is_some_and(|vol| {
+            vol.label == "Internal storage" && vol.active && vol.accessible_label.contains("used")
+        }));
+
+        let closed = collect_visibility(&panel, true, false);
+        assert_eq!(closed.get(&(panel.trigger.0 as isize)), Some(&true));
+        assert_eq!(closed.get(&(panel.back.0 as isize)), Some(&false));
+        assert_eq!(closed.get(&(panel.title.0 as isize)), Some(&false));
+        assert_eq!(
+            panel
+                .slots
+                .first()
+                .and_then(|hwnd| closed.get(&(hwnd.0 as isize))),
+            Some(&false)
+        );
+
+        panel.open = true;
+        panel.items = sample_volumes(true);
+        assert!(panel.active_volume().is_some_and(|vol| {
+            vol.label == "SD Card" && vol.active && vol.readonly && vol.high_usage
+        }));
+
+        let opened = collect_visibility(&panel, true, false);
+        assert_eq!(opened.get(&(panel.trigger.0 as isize)), Some(&true));
+        assert_eq!(opened.get(&(panel.back.0 as isize)), Some(&true));
+        assert_eq!(opened.get(&(panel.title.0 as isize)), Some(&true));
+        assert_eq!(
+            panel
+                .slots
+                .first()
+                .and_then(|hwnd| opened.get(&(hwnd.0 as isize))),
+            Some(&true)
+        );
+        assert_eq!(
+            panel
+                .slots
+                .get(1)
+                .and_then(|hwnd| opened.get(&(hwnd.0 as isize))),
+            Some(&true)
+        );
+        assert_eq!(
+            panel
+                .slots
+                .get(2)
+                .and_then(|hwnd| opened.get(&(hwnd.0 as isize))),
+            Some(&false)
+        );
+
+        let blocked = collect_visibility(&panel, true, true);
+        assert_eq!(blocked.get(&(panel.trigger.0 as isize)), Some(&false));
+
+        let hidden = RefCell::new(BTreeMap::new());
+        panel.hide_all(&|hwnd, _, _, _, _, visible| {
+            hidden.borrow_mut().insert(hwnd.0 as isize, visible);
+        });
+        assert!(hidden.into_inner().values().all(|&visible| !visible));
+    }
+}

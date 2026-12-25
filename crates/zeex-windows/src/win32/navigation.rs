@@ -330,7 +330,7 @@ impl App {
     pub(super) fn shortcut(&mut self, msg: &MSG) -> bool {
         let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
         let key = VIRTUAL_KEY(u16::try_from(msg.wParam.0).unwrap_or_default());
-        if msg.message == WM_KEYDOWN && self.editors.settings_open {
+        if msg.message == WM_KEYDOWN && self.editors.settings_open() {
             if key == VK_ESCAPE {
                 self.toggle_settings(false);
                 return true;
@@ -339,20 +339,20 @@ impl App {
         }
         if msg.message == WM_KEYDOWN && down(VK_CONTROL) && key == VK_OEM_COMMA {
             if msg.lParam.0 & (1 << 30) == 0 {
-                self.toggle_settings(!self.editors.settings_open);
+                self.toggle_settings(!self.editors.settings_open());
             }
             return true;
         }
-        if self.editors.text_mode.is_some() {
+        if self.editors.text_active() {
             return self.text_editor_shortcut(msg, key, down);
         }
-        if self.editors.image_mode.is_some() {
+        if self.editors.image_active() {
             return self.image_viewer_shortcut(msg, key, down);
         }
         if self.folder.is_none() {
             if msg.message == WM_KEYDOWN
                 && key == VK_RETURN
-                && unsafe { GetFocus() } == self.address.input
+                && unsafe { GetFocus() } == self.pairing.address_input()
             {
                 return self.handle_pairing_enter();
             }
@@ -434,8 +434,7 @@ impl App {
             return false;
         }
         if key == VK_ESCAPE {
-            if self.editors.text_confirm.is_some() {
-                self.editors.text_confirm = None;
+            if self.editors.dismiss_text_confirm() {
                 self.layout();
             } else {
                 self.request_close_text_editor(CloseTarget::BackToFiles);
@@ -483,12 +482,7 @@ impl App {
             VK_RIGHT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Right90),
             VK_OEM_PLUS | VK_ADD => self.zoom_image(true),
             VK_OEM_MINUS | VK_SUBTRACT => self.zoom_image(false),
-            VK_0 | VK_NUMPAD0 => {
-                self.editors.image_zoom = 100;
-                self.editors.image_pan = (0.0, 0.0);
-                self.update_image_header();
-                invalidate(self.editors.image_view);
-            }
+            VK_0 | VK_NUMPAD0 => self.reset_image_zoom(),
             _ => return false,
         }
         true
