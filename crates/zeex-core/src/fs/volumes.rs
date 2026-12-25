@@ -157,11 +157,8 @@ impl MountedVolumeSpec {
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn query_os_capacity(root: &StorageRoot) -> Option<VolumeCapacity> {
     let stat = rustix::fs::fstatvfs(root.root_dir()).ok()?;
-    let block_size = u64::try_from(stat.f_frsize).unwrap_or(0);
-    let total_blocks = u64::try_from(stat.f_blocks).unwrap_or(0);
-    let avail_blocks = u64::try_from(stat.f_bavail).unwrap_or(0);
-    let total_bytes = total_blocks.saturating_mul(block_size);
-    let free_bytes = avail_blocks.saturating_mul(block_size);
+    let total_bytes = stat.f_blocks.saturating_mul(stat.f_frsize);
+    let free_bytes = stat.f_bavail.saturating_mul(stat.f_frsize);
     Some(VolumeCapacity::new(total_bytes, free_bytes))
 }
 
