@@ -18,11 +18,13 @@ use zeex_ui::{
     NavigationAction, StorageVolumeView, TextEditorMetaView, TrashEntryView,
 };
 
+#[cfg(windows)]
+pub(super) use pairing::PairingMethod;
 #[allow(unused_imports)]
 pub(super) use pairing::PairingValidationError;
 pub(super) use pairing::{
-    LanDiscovery, ManualPendingDisplay, Pairing, PairingFocusTarget, PairingMethod, QrDisplay,
-    TransportMode, validate_manual_address,
+    LanDiscovery, ManualPendingDisplay, Pairing, PairingFocusTarget, QrDisplay, TransportMode,
+    validate_manual_address,
 };
 
 #[derive(Debug, Clone)]
