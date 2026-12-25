@@ -402,6 +402,7 @@ async fn qr_pairing_verifies_cert_approves_rejects_cancels_and_requires_fresh_co
     let Update::QrChallenge(display) = next(&qr_client)? else {
         return Err("expected qr challenge".into());
     };
+    assert_eq!(display.url, pair.url);
     assert_eq!(display.transport, TransportMode::Https);
     assert_eq!(display.device_name.as_deref(), Some("Phone"));
     assert!(display.transport.label().contains("HTTPS"));
@@ -457,7 +458,10 @@ async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Resul
     let Update::ManualPending(pending_cancel) = next(&cancelled)? else {
         return Err("expected manual pending".into());
     };
+    assert_eq!(pending_cancel.url, pair.url);
+    assert_eq!(pending_cancel.transport, TransportMode::Https);
     assert!(pending_cancel.verification_code.is_some());
+    assert!(pending_cancel.expires_at_unix_secs > 0);
     let phone_pending = wait_pending_manual_pairing(&server).await?;
     assert_eq!(
         pending_cancel.verification_code,

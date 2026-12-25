@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender};
+#[cfg(windows)]
+use zeex_client::discover_lan_phones;
 #[cfg(test)]
 use zeex_client::discover_lan_phones_at;
 use zeex_client::{
     BatchUploadOutcome, Client, DiscoveredPhoneEndpoint, Endpoint, RemoteFailure, SessionUpdate,
-    discover_lan_phones,
 };
 use zeex_core::{
     ConflictActualState, ConflictResolution, CoreCommand, CoreEvent, DirectoryRange,
@@ -160,6 +161,7 @@ pub(super) struct LanDiscovery {
 }
 
 impl LanDiscovery {
+    #[cfg(windows)]
     pub(super) fn start(timeout: Duration) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
