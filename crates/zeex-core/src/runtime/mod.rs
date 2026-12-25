@@ -343,6 +343,12 @@ impl CoreRuntime {
                 path,
                 request,
             } => self.handle_load_image_preview(session_id, &path, request),
+            CoreCommand::LoadImageAnimation {
+                session_id,
+                path,
+                request,
+                reduced_motion,
+            } => self.handle_load_image_animation(session_id, &path, request, reduced_motion),
             CoreCommand::RotateImage {
                 session_id,
                 path,

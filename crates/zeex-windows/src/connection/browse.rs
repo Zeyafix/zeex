@@ -502,6 +502,7 @@ impl<'a> BrowseState<'a> {
                 path,
                 max_width,
                 max_height,
+                reduced_motion,
             } => {
                 editors::load_image_preview(
                     self.client,
@@ -509,6 +510,7 @@ impl<'a> BrowseState<'a> {
                     path,
                     max_width,
                     max_height,
+                    reduced_motion,
                     None,
                 )
                 .await;

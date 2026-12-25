@@ -6,7 +6,8 @@ use thiserror::Error;
 
 use crate::fs::{StorageEntryMetadata, StorageVolumeInfo, VolumeId};
 use crate::image::{
-    ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
+    ImageAnimation, ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest,
+    RotationDirection,
 };
 use crate::session::{
     BackActionOutcome, ClipboardMode, NavigateUpOutcome, SessionClipboard, SessionEvent,
@@ -514,6 +515,15 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    LoadImageAnimation {
+        session_id: SessionId,
+        path: String,
+        request: PreviewRequest,
+        #[serde(default)]
+        reduced_motion: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
     RotateImage {
         session_id: SessionId,
         path: String,
@@ -704,6 +714,7 @@ impl CoreCommand {
             | Self::CancelConflict { session_id, .. }
             | Self::InspectImage { session_id, .. }
             | Self::LoadImagePreview { session_id, .. }
+            | Self::LoadImageAnimation { session_id, .. }
             | Self::RotateImage { session_id, .. }
             | Self::OpenTextDocument { session_id, .. }
             | Self::ReadTextWindow { session_id, .. }
@@ -883,6 +894,13 @@ pub enum CoreEvent {
         relative_path: String,
         preview: ImagePreview,
         cache_hit: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImageAnimationLoaded {
+        session_id: SessionId,
+        relative_path: String,
+        animation: ImageAnimation,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -1097,6 +1115,7 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::CancelConflict { .. }
         | CoreCommand::InspectImage { .. }
         | CoreCommand::LoadImagePreview { .. }
+        | CoreCommand::LoadImageAnimation { .. }
         | CoreCommand::RotateImage { .. }
         | CoreCommand::OpenTextDocument { .. }
         | CoreCommand::ReadTextWindow { .. }

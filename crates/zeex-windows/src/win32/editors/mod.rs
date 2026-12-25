@@ -188,6 +188,7 @@ impl App {
             path: path.to_owned(),
             max_width: max_w,
             max_height: max_h,
+            reduced_motion: self.reduced_motion,
         });
         self.layout();
     }

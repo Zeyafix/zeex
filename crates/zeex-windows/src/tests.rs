@@ -1112,6 +1112,7 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         path: "diagram.png".into(),
         max_width: 800,
         max_height: 600,
+        reduced_motion: false,
     })?;
     loop {
         if let Update::ImageLoaded(view) = next(&client)? {
@@ -1119,7 +1120,11 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
             assert_eq!(view.meta.file_name, "diagram.png");
             assert_eq!(view.width, 6);
             assert_eq!(view.height, 4);
-            assert_eq!(view.rgba_bytes.len(), 6 * 4 * 4);
+            assert_eq!(view.frames.len(), 1);
+            assert_eq!(
+                view.frames.first().map(|frame| frame.rgba_bytes.len()),
+                Some(6 * 4 * 4)
+            );
             break;
         }
     }
@@ -1158,6 +1163,7 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         path: "missing.png".into(),
         max_width: 800,
         max_height: 600,
+        reduced_motion: false,
     })?;
     loop {
         if let Update::ImageError { file_name, message } = next(&client)? {
@@ -1172,6 +1178,7 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         path: "corrupt.png".into(),
         max_width: 800,
         max_height: 600,
+        reduced_motion: false,
     })?;
     loop {
         if let Update::ImageError { file_name, message } = next(&client)? {
@@ -1252,6 +1259,85 @@ async fn volumes_update_switch_and_heal_on_unmount() -> Result {
     }
     assert!(healed_vols);
     assert!(healed_folder);
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("editors-image-formats").await?;
+    let storage = root.0.join("storage");
+    let fixtures_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images");
+    for name in [
+        "valid.webp",
+        "oriented.webp",
+        "animated.webp",
+        "valid.avif",
+        "oriented.avif",
+        "valid.heic",
+        "valid.heif",
+        "oriented.heic",
+        "valid.gif",
+        "animated.gif",
+        "valid.svg",
+    ] {
+        fs::copy(fixtures_dir.join(name), storage.join(name))?;
+    }
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    for (name, expected_dims, expected_frames, expected_total, reduced) in [
+        ("valid.webp", (32_u32, 16_u32), 1_usize, 1_u32, false),
+        ("oriented.webp", (16, 32), 1, 1, false),
+        ("valid.avif", (32, 16), 1, 1, false),
+        ("oriented.avif", (16, 32), 1, 1, false),
+        ("valid.heic", (32, 16), 1, 1, false),
+        ("valid.heif", (32, 16), 1, 1, false),
+        ("oriented.heic", (16, 32), 1, 1, false),
+        ("valid.gif", (32, 16), 1, 1, false),
+        ("valid.svg", (800, 400), 1, 1, false),
+        ("animated.gif", (24, 16), 3, 3, false),
+        ("animated.gif", (24, 16), 1, 3, true),
+        ("animated.webp", (24, 16), 3, 3, false),
+        ("animated.webp", (24, 16), 1, 3, true),
+    ] {
+        client.input.try_send(Input::OpenImage {
+            path: name.into(),
+            max_width: 800,
+            max_height: 600,
+            reduced_motion: reduced,
+        })?;
+        loop {
+            match next(&client)? {
+                Update::ImageLoaded(view) => {
+                    assert_eq!(view.path, name);
+                    assert!(!view.meta.can_rotate);
+                    assert!(!view.meta.supports_lossless_rotation);
+                    assert_eq!((view.width, view.height), expected_dims);
+                    assert_eq!(view.frames.len(), expected_frames);
+                    assert_eq!(view.total_frame_count, expected_total);
+                    assert_eq!(view.truncated, reduced);
+                    if expected_total == 1 {
+                        assert_eq!(view.loop_count, Some(1));
+                    } else {
+                        assert_ne!(view.loop_count, Some(0));
+                    }
+                    if reduced {
+                        assert!(view.static_fallback);
+                    }
+                    break;
+                }
+                Update::ImageError { file_name, message } => {
+                    return Err(format!("unexpected ImageError for {file_name}: {message}").into());
+                }
+                _ => {}
+            }
+        }
+    }
 
     client.close();
     server.disable().await;

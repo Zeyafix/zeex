@@ -16,8 +16,9 @@ use crate::fs::{
     CopyReport, MoveReport, PathProtection, StorageEntryMetadata, StorageVolumeInfo, VolumeId,
 };
 use crate::image::{
-    ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
-    ImageRotationReport, JpegRotationMode, PreviewRequest, RotationDirection,
+    ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent, ImageFormat,
+    ImageMetadata, ImagePreview, ImageRotationReport, JpegRotationMode, PreviewRequest,
+    RotationDirection,
 };
 use crate::session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
@@ -136,6 +137,8 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<PreviewRequest>("preview-request.schema.json", &mut files)?;
     export_json_schema::<ImageMetadata>("image-metadata.schema.json", &mut files)?;
     export_json_schema::<ImagePreview>("image-preview.schema.json", &mut files)?;
+    export_json_schema::<ImageAnimationFrame>("image-animation-frame.schema.json", &mut files)?;
+    export_json_schema::<ImageAnimation>("image-animation.schema.json", &mut files)?;
     export_json_schema::<ImageChangeEvent>("image-change-event.schema.json", &mut files)?;
     export_json_schema::<ImageRotationReport>("image-rotation-report.schema.json", &mut files)?;
     export_json_schema::<LineEndingStyle>("line-ending-style.schema.json", &mut files)?;

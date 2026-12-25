@@ -21,6 +21,20 @@
     "format": {
       "$ref": "#/$defs/ImageFormat"
     },
+    "frameCount": {
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 0
+    },
+    "isAnimated": {
+      "type": "boolean",
+      "default": false
+    },
+    "isVector": {
+      "type": "boolean",
+      "default": false
+    },
     "orientation": {
       "$ref": "#/$defs/ExifOrientation"
     },
@@ -49,6 +63,10 @@
       "type": "integer",
       "format": "uint32",
       "minimum": 0
+    },
+    "supportsLosslessRotation": {
+      "type": "boolean",
+      "default": false
     }
   },
   "required": [
@@ -80,7 +98,12 @@
       "type": "string",
       "enum": [
         "png",
-        "jpeg"
+        "jpeg",
+        "webp",
+        "avif",
+        "heif",
+        "gif",
+        "svg"
       ]
     },
     "PathProtection": {

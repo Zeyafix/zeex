@@ -26,6 +26,8 @@
     "folder-context-action.schema.json",
     "fs-change-event.schema.json",
     "fs-change-kind.schema.json",
+    "image-animation-frame.schema.json",
+    "image-animation.schema.json",
     "image-change-event.schema.json",
     "image-format.schema.json",
     "image-metadata.schema.json",

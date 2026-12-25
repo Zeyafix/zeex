@@ -504,6 +504,34 @@
     {
       "type": "object",
       "properties": {
+        "path": {
+          "type": "string"
+        },
+        "reducedMotion": {
+          "type": "boolean",
+          "default": false
+        },
+        "request": {
+          "$ref": "#/$defs/PreviewRequest"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "load_image_animation"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path",
+        "request"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "direction": {
           "$ref": "#/$defs/RotationDirection"
         },

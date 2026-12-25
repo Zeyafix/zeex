@@ -161,6 +161,58 @@ impl CommandTargetArgs {
     }
 }
 
+#[derive(Args)]
+struct ImageInspectArgs {
+    #[command(flatten)]
+    target: CommandTargetArgs,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    path: String,
+}
+
+#[derive(Args)]
+struct ImagePreviewArgs {
+    #[command(flatten)]
+    target: CommandTargetArgs,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    path: String,
+    #[arg(long, default_value_t = 1024)]
+    max_width: u32,
+    #[arg(long, default_value_t = 1024)]
+    max_height: u32,
+}
+
+#[derive(Args)]
+struct ImageAnimationArgs {
+    #[command(flatten)]
+    target: CommandTargetArgs,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    path: String,
+    #[arg(long, default_value_t = 800)]
+    max_width: u32,
+    #[arg(long, default_value_t = 800)]
+    max_height: u32,
+    #[arg(long, default_value_t = false)]
+    reduced_motion: bool,
+}
+
+#[derive(Args)]
+struct ImageRotateArgs {
+    #[command(flatten)]
+    target: CommandTargetArgs,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    path: String,
+    #[arg(long, value_enum)]
+    direction: CliRotationDirection,
+}
+
 #[derive(Parser)]
 #[command(name = "zeex-cli", version)]
 struct Cli {
@@ -398,36 +450,10 @@ enum CliCommand {
         #[arg(long)]
         conflict_id: String,
     },
-    ImageInspect {
-        #[command(flatten)]
-        target: CommandTargetArgs,
-        #[arg(long)]
-        session_id: Option<String>,
-        #[arg(long)]
-        path: String,
-    },
-    ImagePreview {
-        #[command(flatten)]
-        target: CommandTargetArgs,
-        #[arg(long)]
-        session_id: Option<String>,
-        #[arg(long)]
-        path: String,
-        #[arg(long, default_value_t = 1024)]
-        max_width: u32,
-        #[arg(long, default_value_t = 1024)]
-        max_height: u32,
-    },
-    ImageRotate {
-        #[command(flatten)]
-        target: CommandTargetArgs,
-        #[arg(long)]
-        session_id: Option<String>,
-        #[arg(long)]
-        path: String,
-        #[arg(long, value_enum)]
-        direction: CliRotationDirection,
-    },
+    ImageInspect(Box<ImageInspectArgs>),
+    ImagePreview(Box<ImagePreviewArgs>),
+    ImageAnimation(Box<ImageAnimationArgs>),
+    ImageRotate(Box<ImageRotateArgs>),
     TextOpen {
         #[arg(long, alias = "local")]
         root: PathBuf,
@@ -1089,11 +1115,12 @@ fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> R
 
 fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
     match command {
-        CliCommand::ImageInspect {
-            target,
-            session_id,
-            path,
-        } => {
+        CliCommand::ImageInspect(args) => {
+            let ImageInspectArgs {
+                target,
+                session_id,
+                path,
+            } = *args;
             let execution_target = target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
@@ -1105,13 +1132,14 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
                 json_mode,
             )
         }
-        CliCommand::ImagePreview {
-            target,
-            session_id,
-            path,
-            max_width,
-            max_height,
-        } => {
+        CliCommand::ImagePreview(args) => {
+            let ImagePreviewArgs {
+                target,
+                session_id,
+                path,
+                max_width,
+                max_height,
+            } = *args;
             let execution_target = target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
@@ -1124,12 +1152,35 @@ fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String>
                 json_mode,
             )
         }
-        CliCommand::ImageRotate {
-            target,
-            session_id,
-            path,
-            direction,
-        } => {
+        CliCommand::ImageAnimation(args) => {
+            let ImageAnimationArgs {
+                target,
+                session_id,
+                path,
+                max_width,
+                max_height,
+                reduced_motion,
+            } = *args;
+            let execution_target = target.into_target(json_mode)?;
+            execute_target_session_command(
+                &execution_target,
+                session_id.as_deref(),
+                |session| CoreCommand::LoadImageAnimation {
+                    session_id: session,
+                    path,
+                    request: PreviewRequest::new(max_width, max_height),
+                    reduced_motion,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::ImageRotate(args) => {
+            let ImageRotateArgs {
+                target,
+                session_id,
+                path,
+                direction,
+            } = *args;
             let execution_target = target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
@@ -1297,9 +1348,10 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::Paste { .. }
         | CliCommand::ResolveConflict { .. }
         | CliCommand::CancelConflict { .. }
-        | CliCommand::ImageInspect { .. }
-        | CliCommand::ImagePreview { .. }
-        | CliCommand::ImageRotate { .. }
+        | CliCommand::ImageInspect(_)
+        | CliCommand::ImagePreview(_)
+        | CliCommand::ImageAnimation(_)
+        | CliCommand::ImageRotate(_)
         | CliCommand::TextOpen { .. }
         | CliCommand::TextWindow { .. }
         | CliCommand::TextEdit { .. } => Ok(()),

@@ -27,11 +27,16 @@ pub use fs::{
     VolumeSyncDiff, default_primary_volume_label, is_protected_internal_path, validate_entry_name,
 };
 pub use image::{
-    DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation, ImageChangeEvent, ImageEngine,
-    ImageEngineConfig, ImageFormat, ImageMetadata, ImagePreview, ImagePreviewCache,
-    ImageRotationReport, JpegRotationMode, MAX_JPEG_DCT_ROTATION_MEMORY_BYTES,
-    MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES, MAX_PREVIEW_DIMENSION,
-    MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
+    DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation,
+    ImageAnimation, ImageAnimationFrame, ImageChangeEvent, ImageEngine, ImageEngineConfig,
+    ImageFormat, ImageMetadata, ImagePreview, ImagePreviewCache, ImageRotationReport,
+    JpegRotationMode, MAX_ANIMATION_FRAME_DELAY_MS, MAX_ANIMATION_FRAMES,
+    MAX_ANIMATION_PREVIEW_DIMENSION, MAX_ANIMATION_TOTAL_RGBA_BYTES, MAX_GIF_DECODE_BYTES,
+    MAX_HEIF_CANVAS_PIXELS, MAX_HEIF_DECODE_BYTES, MAX_HEIF_SINGLE_DECODE_PIXELS,
+    MAX_JPEG_DCT_ROTATION_MEMORY_BYTES, MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES,
+    MAX_PREVIEW_DIMENSION, MAX_PREVIEW_RGBA_BYTES, MAX_SVG_ELEMENTS, MAX_SVG_FILE_BYTES,
+    MAX_SVG_FILTER_ELEMENTS, MAX_SVG_USE_ELEMENTS, MAX_SVG_XML_DEPTH, MAX_WEBP_DECODE_BYTES,
+    MIN_ANIMATION_FRAME_DELAY_MS, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
     PreviewRequest, RotationDirection,
 };
 pub use runtime::{

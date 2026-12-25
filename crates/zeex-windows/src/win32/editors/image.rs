@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
@@ -11,7 +13,7 @@ use windows::Win32::{
     },
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
-use zeex_core::RotationDirection;
+use zeex_core::{ImageAnimationFrame, RotationDirection};
 use zeex_ui::{Palette, entry_name};
 
 use super::super::theme;
@@ -133,9 +135,14 @@ enum ImageMode {
         path: String,
         meta_subtitle: String,
         readonly: bool,
+        can_rotate: bool,
         width: u32,
         height: u32,
-        rgba_bytes: Vec<u8>,
+        frames: Vec<ImageAnimationFrame>,
+        frame_index: usize,
+        loop_count: Option<u32>,
+        completed_loops: u32,
+        next_frame_at: Option<Instant>,
     },
     Error,
 }
@@ -209,28 +216,103 @@ impl ImageViewerState {
         self.mode = Some(ImageMode::Loading);
     }
 
-    fn apply_loaded(&mut self, update: ImageViewUpdate) -> HWND {
+    fn apply_loaded(&mut self, update: ImageViewUpdate, reduced_motion: bool) -> HWND {
         let notice = update.notice;
         let readonly = update.meta.readonly;
+        let can_rotate = update.meta.can_rotate;
         let read_only_banner = update.meta.read_only_banner;
+        let is_multi_frame = update.frames.len() > 1;
+        let next_frame_at = if is_multi_frame && !reduced_motion {
+            let first_delay = update
+                .frames
+                .first()
+                .map_or(100_u32, |frame| frame.delay_ms.max(20));
+            Some(Instant::now() + Duration::from_millis(u64::from(first_delay)))
+        } else {
+            None
+        };
+        let status_text = if let Some(msg) = notice {
+            msg
+        } else if readonly {
+            read_only_banner.unwrap_or_else(|| String::from("Read-only — view and zoom only"))
+        } else if update.static_fallback && reduced_motion {
+            String::from("Reduced motion — showing first frame")
+        } else if update.static_fallback {
+            String::from("Animated image — showing static preview within memory limit")
+        } else if update.truncated && is_multi_frame {
+            format!(
+                "Playing first {} of {} frames · Use zoom controls to inspect",
+                update.frames.len(),
+                update.total_frame_count
+            )
+        } else if !can_rotate {
+            String::from("Ready · View and zoom only (lossless rotation is for PNG and JPEG)")
+        } else {
+            String::from("Ready · Use arrows or buttons to rotate and zoom")
+        };
         self.mode = Some(ImageMode::Loaded {
             path: update.path,
             meta_subtitle: update.meta.subtitle,
             readonly,
+            can_rotate,
             width: update.width,
             height: update.height,
-            rgba_bytes: update.rgba_bytes,
+            frames: update.frames,
+            frame_index: 0,
+            loop_count: update.loop_count,
+            completed_loops: 0,
+            next_frame_at,
         });
         self.update_header();
-        let default_status = if readonly {
-            read_only_banner
-                .as_deref()
-                .unwrap_or("Read-only — view and zoom only")
-        } else {
-            "Ready · Use arrows or buttons to rotate and zoom"
-        };
-        text(self.status, notice.as_deref().unwrap_or(default_status));
+        text(self.status, &status_text);
         self.view
+    }
+
+    pub(super) fn tick_animation(&mut self, now: Instant, reduced_motion: bool) -> bool {
+        let Some(ImageMode::Loaded {
+            frames,
+            frame_index,
+            loop_count,
+            completed_loops,
+            next_frame_at,
+            ..
+        }) = &mut self.mode
+        else {
+            return false;
+        };
+        if frames.len() <= 1 {
+            return false;
+        }
+        if reduced_motion {
+            *next_frame_at = None;
+            return false;
+        }
+        let Some(due) = *next_frame_at else {
+            let delay = frames
+                .get(*frame_index)
+                .map_or(100_u32, |frame| frame.delay_ms.max(20));
+            *next_frame_at = Some(now + Duration::from_millis(u64::from(delay)));
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        let next_index = frame_index.saturating_add(1);
+        if next_index >= frames.len() {
+            *completed_loops = completed_loops.saturating_add(1);
+            if loop_count.is_some_and(|limit| *completed_loops >= limit) {
+                *next_frame_at = None;
+                return false;
+            }
+            *frame_index = 0;
+        } else {
+            *frame_index = next_index;
+        }
+        let delay = frames
+            .get(*frame_index)
+            .map_or(100_u32, |frame| frame.delay_ms.max(20));
+        *next_frame_at = Some(now + Duration::from_millis(u64::from(delay)));
+        true
     }
 
     fn apply_error(&mut self, file_name: &str, message: &str) -> HWND {
@@ -316,16 +398,27 @@ impl ImageViewerState {
         if let Some(ImageMode::Loaded {
             width,
             height,
-            rgba_bytes,
+            frames,
+            frame_index,
             ..
         }) = &self.mode
+            && let Some(frame) = frames.get(*frame_index).or_else(|| frames.first())
         {
             let zoom = self.zoom;
             let pan = self.pan;
             let focused = self.focused;
             theme::with_renderer(|drawing| {
                 drawing.render_image(
-                    hdc, &rect, dpi, palette, *width, *height, rgba_bytes, zoom, pan, focused,
+                    hdc,
+                    &rect,
+                    dpi,
+                    palette,
+                    *width,
+                    *height,
+                    &frame.rgba_bytes,
+                    zoom,
+                    pan,
+                    focused,
                 )
             });
         }
@@ -417,7 +510,7 @@ impl ImageViewerState {
         let can_rotate = matches!(
             self.mode,
             Some(ImageMode::Loaded {
-                readonly: false,
+                can_rotate: true,
                 ..
             })
         );
@@ -467,10 +560,20 @@ impl App {
     }
 
     pub(in crate::win32) fn handle_image_loaded(&mut self, update: ImageViewUpdate) {
-        let view = self.editors.image.apply_loaded(update);
+        let view = self.editors.image.apply_loaded(update, self.reduced_motion);
         self.layout();
         invalidate(view);
         focus_control(view);
+    }
+
+    pub(in crate::win32) fn tick_image_animation(&mut self) {
+        if self
+            .editors
+            .image
+            .tick_animation(Instant::now(), self.reduced_motion)
+        {
+            invalidate(self.editors.image.view);
+        }
     }
 
     pub(in crate::win32) fn handle_image_error(&mut self, file_name: &str, message: &str) {
@@ -488,14 +591,26 @@ impl App {
     }
 
     pub(in crate::win32) fn rotate_active_image(&mut self, direction: RotationDirection) {
-        let (path, readonly) = match &self.editors.image.mode {
-            Some(ImageMode::Loaded { path, readonly, .. }) => (path.clone(), *readonly),
+        let (path, readonly, can_rotate) = match &self.editors.image.mode {
+            Some(ImageMode::Loaded {
+                path,
+                readonly,
+                can_rotate,
+                ..
+            }) => (path.clone(), *readonly, *can_rotate),
             _ => return,
         };
         if readonly {
             text(
                 self.editors.image.status,
                 "Cannot rotate — this image is read-only.",
+            );
+            return;
+        }
+        if !can_rotate {
+            text(
+                self.editors.image.status,
+                "Lossless rotation is only supported for PNG and JPEG images.",
             );
             return;
         }
@@ -534,15 +649,23 @@ mod tests {
         HWND(std::ptr::without_provenance_mut(id))
     }
 
-    fn fake_image_state(readonly: bool) -> ImageViewerState {
+    fn fake_image_state(readonly: bool, can_rotate: bool) -> ImageViewerState {
         ImageViewerState {
             mode: Some(ImageMode::Loaded {
                 path: "photo.png".to_owned(),
                 meta_subtitle: "6 × 4".to_owned(),
                 readonly,
+                can_rotate,
                 width: 6,
                 height: 4,
-                rgba_bytes: Vec::new(),
+                frames: vec![ImageAnimationFrame {
+                    rgba_bytes: Vec::new(),
+                    delay_ms: 100,
+                }],
+                frame_index: 0,
+                loop_count: None,
+                completed_loops: 0,
+                next_frame_at: None,
             }),
             zoom: MIN_ZOOM_PCT,
             pan: (12.0, -8.0),
@@ -582,8 +705,8 @@ mod tests {
     }
 
     #[test]
-    fn readonly_image_hides_rotation_actions_while_preserving_zoom_and_status() {
-        let readonly_state = fake_image_state(true);
+    fn readonly_or_non_rotatable_image_hides_rotation_actions_while_preserving_zoom_and_status() {
+        let readonly_state = fake_image_state(true, false);
         let vis = collect_visibility(&readonly_state, false);
         assert_eq!(
             vis.get(&(readonly_state.rotate_left.0 as isize)),
@@ -602,7 +725,18 @@ mod tests {
         assert_eq!(vis.get(&(readonly_state.view.0 as isize)), Some(&true));
         assert_eq!(vis.get(&(readonly_state.status.0 as isize)), Some(&true));
 
-        let editable_state = fake_image_state(false);
+        let webp_state = fake_image_state(false, false);
+        let webp_vis = collect_visibility(&webp_state, false);
+        assert_eq!(
+            webp_vis.get(&(webp_state.rotate_left.0 as isize)),
+            Some(&false)
+        );
+        assert_eq!(
+            webp_vis.get(&(webp_state.rotate_right.0 as isize)),
+            Some(&false)
+        );
+
+        let editable_state = fake_image_state(false, true);
         let edit_vis = collect_visibility(&editable_state, false);
         assert_eq!(
             edit_vis.get(&(editable_state.rotate_left.0 as isize)),
@@ -616,7 +750,7 @@ mod tests {
 
     #[test]
     fn image_zoom_clamps_bounds_and_resets_pan_at_minimum_zoom() {
-        let mut state = fake_image_state(false);
+        let mut state = fake_image_state(false, true);
         state.apply_zoom_step(true);
         assert_eq!(state.zoom, 150);
         assert_eq!(state.pan, (12.0, -8.0));
@@ -631,5 +765,49 @@ mod tests {
         }
         assert_eq!(state.zoom, MIN_ZOOM_PCT);
         assert_eq!(state.pan, (0.0, 0.0));
+    }
+
+    #[test]
+    fn image_animation_ticks_frames_respecting_loop_count_and_reduced_motion() {
+        let mut state = fake_image_state(false, false);
+        let start = Instant::now();
+        state.mode = Some(ImageMode::Loaded {
+            path: "anim.gif".to_owned(),
+            meta_subtitle: "GIF · Animated (2 frames)".to_owned(),
+            readonly: false,
+            can_rotate: false,
+            width: 4,
+            height: 4,
+            frames: vec![
+                ImageAnimationFrame {
+                    rgba_bytes: vec![255; 64],
+                    delay_ms: 50,
+                },
+                ImageAnimationFrame {
+                    rgba_bytes: vec![0; 64],
+                    delay_ms: 50,
+                },
+            ],
+            frame_index: 0,
+            loop_count: Some(1),
+            completed_loops: 0,
+            next_frame_at: Some(start + Duration::from_millis(50)),
+        });
+
+        assert!(!state.tick_animation(start + Duration::from_millis(20), false));
+        assert!(state.tick_animation(start + Duration::from_millis(60), false));
+        assert!(matches!(
+            state.mode,
+            Some(ImageMode::Loaded { frame_index: 1, .. })
+        ));
+        assert!(!state.tick_animation(start + Duration::from_millis(120), false));
+        assert!(matches!(
+            state.mode,
+            Some(ImageMode::Loaded {
+                next_frame_at: None,
+                ..
+            })
+        ));
+        assert!(!state.tick_animation(start + Duration::from_millis(200), true));
     }
 }

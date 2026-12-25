@@ -606,6 +606,7 @@ fn validate_reply(
         | CoreEvent::ConflictCancelled { session_id, .. }
         | CoreEvent::ImageInspected { session_id, .. }
         | CoreEvent::ImagePreviewLoaded { session_id, .. }
+        | CoreEvent::ImageAnimationLoaded { session_id, .. }
         | CoreEvent::ImageRotated { session_id, .. }
         | CoreEvent::TextDocumentOpened { session_id, .. }
         | CoreEvent::TextWindowRead { session_id, .. }

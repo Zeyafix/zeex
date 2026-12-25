@@ -54,6 +54,35 @@ impl CoreRuntime {
         })
     }
 
+    pub(super) fn handle_load_image_animation(
+        &mut self,
+        session_id: SessionId,
+        path: &str,
+        request: PreviewRequest,
+        reduced_motion: bool,
+    ) -> Result<CoreEvent, ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let validated = root.resolve_non_root(path)?;
+        let relative_path = validated.relative_path().to_owned();
+        let animation = self.image_engine.decode_animation_for_volume(
+            &volume_id,
+            &root,
+            &relative_path,
+            request,
+            reduced_motion,
+        )?;
+        Ok(CoreEvent::ImageAnimationLoaded {
+            session_id,
+            relative_path,
+            animation,
+        })
+    }
+
     pub(super) fn handle_rotate_image(
         &mut self,
         session_id: SessionId,

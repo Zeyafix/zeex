@@ -109,10 +109,12 @@ private class FileOverlays(
 
     fun onResume() {
         qrScanner.onResume()
+        imageViewer.onResume()
     }
 
     fun onPause() {
         qrScanner.onPause()
+        imageViewer.onPause()
     }
 
     fun onCameraPermissionResult(granted: Boolean) {

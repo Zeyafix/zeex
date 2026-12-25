@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImageAnimationFrame",
+  "type": "object",
+  "properties": {
+    "delayMs": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "rgbaBytes": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "rgbaBytes",
+    "delayMs"
+  ]
+}

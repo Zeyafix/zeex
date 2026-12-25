@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod contracts_and_dispatch;
+mod images_formats;
 mod images_local;
 mod images_remote;
 mod session_parity;

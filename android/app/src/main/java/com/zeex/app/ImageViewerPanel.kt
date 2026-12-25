@@ -1,5 +1,6 @@
 package com.zeex.app
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
@@ -7,6 +8,8 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -16,6 +19,8 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
@@ -184,6 +189,17 @@ class ImageCanvasView(
         }
         transform.reset(bitmap)
         notifyZoom()
+        invalidate()
+    }
+
+    internal fun updateBitmapPixels(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+    ) {
+        val current = bitmap ?: return
+        if (current.isRecycled) return
+        current.copyPixelsFromBuffer(ByteBuffer.wrap(bytes, offset, length))
         invalidate()
     }
 
@@ -379,6 +395,153 @@ private class ImageViewerChrome(
     }
 }
 
+private const val MIN_PREVIEW_PX = 256
+private const val MAX_PREVIEW_PX = 1600
+private const val DEFAULT_FRAME_DELAY_MS = 100L
+private const val MIN_FRAME_DELAY_MS = 20L
+
+private data class AnimationFrameSlice(
+    val offset: Int,
+    val length: Int,
+    val delayMs: Long,
+)
+
+private class AnimationPlayback(
+    bytes: ByteArray,
+    private val frames: List<AnimationFrameSlice>,
+    loopCount: Int?,
+    onFrame: (ByteArray, Int, Int) -> Unit,
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private var frameIndex = 0
+    private var completedLoops = 0
+    private var running = false
+
+    private val tick =
+        object : Runnable {
+            override fun run() {
+                if (!running || frames.size <= 1) return
+                val nextIndex = frameIndex + 1
+                if (nextIndex >= frames.size) {
+                    completedLoops++
+                    if (loopCount != null && completedLoops >= loopCount) {
+                        running = false
+                        return
+                    }
+                    frameIndex = 0
+                } else {
+                    frameIndex = nextIndex
+                }
+                val slice = frames[frameIndex]
+                onFrame(bytes, slice.offset, slice.length)
+                handler.postDelayed(this, slice.delayMs)
+            }
+        }
+
+    fun start() {
+        if (running || frames.size <= 1) return
+        running = true
+        handler.postDelayed(tick, frames[frameIndex].delayMs)
+    }
+
+    fun pause() {
+        running = false
+        handler.removeCallbacks(tick)
+    }
+
+    fun stop() {
+        running = false
+        handler.removeCallbacks(tick)
+        frameIndex = 0
+        completedLoops = 0
+    }
+}
+
+private fun parseAnimationSlices(
+    framesArray: JSONArray?,
+    baseOffset: Int,
+    totalLength: Int,
+    expectedFrameBytes: Int,
+): List<AnimationFrameSlice> {
+    if (framesArray == null || framesArray.length() == 0) return emptyList()
+    val slices = ArrayList<AnimationFrameSlice>(framesArray.length())
+    var cursor = baseOffset
+    val limit = baseOffset + totalLength
+    for (idx in 0 until framesArray.length()) {
+        val item = framesArray.getJSONObject(idx)
+        val byteLen = item.optInt("byteLength", expectedFrameBytes)
+        val delayMs = item.optLong("delayMs", DEFAULT_FRAME_DELAY_MS).coerceAtLeast(MIN_FRAME_DELAY_MS)
+        if (byteLen != expectedFrameBytes || cursor + byteLen > limit) break
+        slices.add(AnimationFrameSlice(cursor, byteLen, delayMs))
+        cursor += byteLen
+    }
+    return slices
+}
+
+private fun createAnimationPlayback(
+    response: NativeBinaryResponse,
+    expectedFrameBytes: Int,
+    reducedMotion: Boolean,
+    onFrame: (ByteArray, Int, Int) -> Unit,
+): AnimationPlayback? {
+    val bytes = response.bytes
+    val slices =
+        if (bytes != null && !reducedMotion && response.json.optBoolean("animated", false)) {
+            parseAnimationSlices(
+                framesArray = response.json.optJSONArray("frames"),
+                baseOffset = response.offset,
+                totalLength = response.length,
+                expectedFrameBytes = expectedFrameBytes,
+            )
+        } else {
+            emptyList()
+        }
+    val loopCount =
+        if (response.json.isNull("loopCount")) {
+            null
+        } else {
+            response.json.optInt("loopCount", 0).takeIf { it > 0 }
+        }
+    return if (bytes != null && slices.size > 1) {
+        AnimationPlayback(bytes, slices, loopCount, onFrame)
+    } else {
+        null
+    }
+}
+
+private fun formatImageStatusBanner(
+    activity: Activity,
+    response: NativeBinaryResponse,
+    meta: JSONObject,
+    statusRes: Int?,
+    reducedMotion: Boolean,
+): String {
+    val readOnly = meta.optBoolean("readonly", false)
+    val staticFallback = response.json.optBoolean("staticFallback", false)
+    val truncated = response.json.optBoolean("truncated", false)
+    val decodedFrames = response.json.optJSONArray("frames")?.length() ?: 0
+    val totalFrames = response.json.optInt("totalFrameCount", decodedFrames)
+    return when {
+        statusRes != null -> activity.getString(statusRes)
+        readOnly -> meta.optString("readOnlyBanner", "")
+        staticFallback && reducedMotion -> activity.getString(R.string.image_animation_reduced_motion)
+        staticFallback -> activity.getString(R.string.image_animation_static_fallback)
+        truncated && decodedFrames > 1 ->
+            activity.getString(R.string.image_animation_truncated, decodedFrames, totalFrames)
+        else -> ""
+    }
+}
+
+private fun previewBoundsPx(
+    activity: Activity,
+    canvas: View,
+): Pair<Int, Int> {
+    val metrics = activity.resources.displayMetrics
+    val w = if (canvas.width > 0) canvas.width else metrics.widthPixels
+    val h = if (canvas.height > 0) canvas.height else metrics.heightPixels
+    return w.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX) to h.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX)
+}
+
 internal class ImageViewerPanel(
     private val activity: Activity,
     private val onVisibilityChanged: (Boolean, Boolean) -> Unit,
@@ -395,10 +558,12 @@ internal class ImageViewerPanel(
     private var currentPath: String? = null
     private var baseSubtitle: String = ""
     private var readOnly = false
+    private var canRotateFormat = false
     private var busy = false
     private var rotatedOnDisk = false
     private var generation = 0
     private var zoomPercent = DEFAULT_ZOOM_PERCENT
+    private var playback: AnimationPlayback? = null
 
     val isOpen: Boolean
         get() = chrome.panel.visibility == View.VISIBLE
@@ -408,9 +573,9 @@ internal class ImageViewerPanel(
             zoomPercent = percent
             updateSubtitleAndDescription()
             chrome.setControlsEnabled(
-                canRotate = !busy && !readOnly && baseSubtitle.isNotEmpty(),
+                canRotate = !busy && canRotateFormat && !readOnly && baseSubtitle.isNotEmpty(),
                 canResetZoom = percent > DEFAULT_ZOOM_PERCENT,
-                showRotate = !readOnly,
+                showRotate = canRotateFormat && !readOnly,
             )
         }
     }
@@ -418,10 +583,13 @@ internal class ImageViewerPanel(
     fun applyStyle(style: RowStyle) = chrome.applyStyle(style)
 
     fun open(path: String) {
+        playback?.stop()
+        playback = null
         val current = ++generation
         currentPath = path
         baseSubtitle = ""
         readOnly = false
+        canRotateFormat = false
         rotatedOnDisk = false
         zoomPercent = DEFAULT_ZOOM_PERCENT
         busy = true
@@ -434,18 +602,30 @@ internal class ImageViewerPanel(
         chrome.canvas.setBitmap(null)
         chrome.canvas.show(true)
         chrome.progress.show(true)
-        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = true)
-        val (maxW, maxH) = previewBoundsPx()
+        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = false)
+        val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
+        val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
         val payload =
             request("image_preview")
                 .put("path", path)
                 .put("maxWidth", maxW)
                 .put("maxHeight", maxH)
+                .put("reducedMotion", reducedMotion)
         activity.phone.submitBinary(payload) { response ->
             if (current != generation || !isOpen) return@submitBinary
             busy = false
             chrome.progress.show(false)
-            applyPreviewResponse(path, response, statusRes = null)
+            applyPreviewResponse(path, response, statusRes = null, reducedMotion = reducedMotion)
+        }
+    }
+
+    fun onPause() {
+        playback?.pause()
+    }
+
+    fun onResume() {
+        if (isOpen && ValueAnimator.areAnimatorsEnabled()) {
+            playback?.start()
         }
     }
 
@@ -454,11 +634,14 @@ internal class ImageViewerPanel(
     fun handleBack(): Boolean {
         if (!isOpen) return false
         val refresh = rotatedOnDisk
+        playback?.stop()
+        playback = null
         generation++
         busy = false
         currentPath = null
         baseSubtitle = ""
         readOnly = false
+        canRotateFormat = false
         rotatedOnDisk = false
         chrome.canvas.setBitmap(null)
         chrome.panel.show(false)
@@ -467,6 +650,8 @@ internal class ImageViewerPanel(
     }
 
     fun release() {
+        playback?.stop()
+        playback = null
         generation++
         busy = false
         currentPath = null
@@ -475,12 +660,14 @@ internal class ImageViewerPanel(
 
     private fun rotate(direction: String) {
         val path = currentPath ?: return
-        if (busy || readOnly) return
+        if (busy || readOnly || !canRotateFormat) return
+        playback?.stop()
+        playback = null
         val current = ++generation
         busy = true
         chrome.progress.show(true)
-        chrome.setControlsEnabled(canRotate = false, canResetZoom = false)
-        val (maxW, maxH) = previewBoundsPx()
+        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = true)
+        val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
         val payload =
             request("rotate_image")
                 .put("path", path)
@@ -503,12 +690,13 @@ internal class ImageViewerPanel(
                 chrome.status.text = detail
                 chrome.status.show(true)
                 chrome.setControlsEnabled(
-                    canRotate = baseSubtitle.isNotEmpty(),
+                    canRotate = canRotateFormat && !readOnly && baseSubtitle.isNotEmpty(),
                     canResetZoom = zoomPercent > DEFAULT_ZOOM_PERCENT,
+                    showRotate = canRotateFormat && !readOnly,
                 )
             } else {
                 rotatedOnDisk = true
-                applyPreviewResponse(path, response, statusRes = statusRes)
+                applyPreviewResponse(path, response, statusRes = statusRes, reducedMotion = false)
             }
         }
     }
@@ -517,7 +705,10 @@ internal class ImageViewerPanel(
         path: String,
         response: NativeBinaryResponse?,
         statusRes: Int?,
+        reducedMotion: Boolean,
     ) {
+        playback?.stop()
+        playback = null
         val fileName = path.substringAfterLast('/')
         if (response == null || response.json.has("error") || response.bytes == null) {
             val detail =
@@ -542,24 +733,27 @@ internal class ImageViewerPanel(
         chrome.title.text = meta.getString("fileName")
         baseSubtitle = meta.getString("subtitle")
         readOnly = meta.optBoolean("readonly", false)
+        canRotateFormat = meta.optBoolean("supportsLosslessRotation", !readOnly)
+        val allowRotate = meta.optBoolean("canRotate", canRotateFormat && !readOnly)
         chrome.errorContainer.show(false)
         chrome.canvas.show(true)
         chrome.canvas.setBitmap(bitmap)
-        if (statusRes != null) {
-            chrome.status.setText(statusRes)
-            chrome.status.show(true)
-        } else if (readOnly) {
-            val banner = meta.optString("readOnlyBanner", "")
-            chrome.status.text = banner
-            chrome.status.show(banner.isNotEmpty())
-        } else {
-            chrome.status.show(false)
-        }
+
+        val player =
+            createAnimationPlayback(response, expectedBytes, reducedMotion) { buf, off, len ->
+                chrome.canvas.updateBitmapPixels(buf, off, len)
+            }
+        playback = player
+        player?.start()
+
+        val message = formatImageStatusBanner(activity, response, meta, statusRes, reducedMotion)
+        chrome.status.text = message
+        chrome.status.show(message.isNotEmpty())
         updateSubtitleAndDescription()
         chrome.setControlsEnabled(
-            canRotate = !readOnly,
+            canRotate = allowRotate,
             canResetZoom = false,
-            showRotate = !readOnly,
+            showRotate = allowRotate,
         )
     }
 
@@ -567,7 +761,10 @@ internal class ImageViewerPanel(
         fileName: String,
         detail: String,
     ) {
+        playback?.stop()
+        playback = null
         baseSubtitle = ""
+        canRotateFormat = false
         chrome.canvas.setBitmap(null)
         chrome.canvas.show(false)
         chrome.status.show(false)
@@ -575,7 +772,7 @@ internal class ImageViewerPanel(
         chrome.errorTitle.text = activity.getString(R.string.cannot_open_image, fileName)
         chrome.errorMessage.text = detail
         chrome.errorContainer.show(true)
-        chrome.setControlsEnabled(canRotate = false, canResetZoom = false)
+        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = false)
     }
 
     private fun updateSubtitleAndDescription() {
@@ -588,17 +785,8 @@ internal class ImageViewerPanel(
             activity.getString(R.string.image_canvas_description, fileName, zoomPercent)
     }
 
-    private fun previewBoundsPx(): Pair<Int, Int> {
-        val metrics = activity.resources.displayMetrics
-        val w = if (chrome.canvas.width > 0) chrome.canvas.width else metrics.widthPixels
-        val h = if (chrome.canvas.height > 0) chrome.canvas.height else metrics.heightPixels
-        return w.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX) to h.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX)
-    }
-
     private companion object {
         const val DEFAULT_ZOOM_PERCENT = 100
         const val RGBA_BYTES_PER_PIXEL = 4
-        const val MIN_PREVIEW_PX = 256
-        const val MAX_PREVIEW_PX = 1600
     }
 }

@@ -2,14 +2,15 @@ use std::sync::mpsc;
 
 use zeex_client::{Client, RemoteFailure};
 use zeex_core::{
-    ConflictActualState, CoreEvent, OpenedTextDocument, RotationDirection, TextDocumentSaveMode,
+    ConflictActualState, CoreEvent, DEFAULT_ANIMATION_FRAME_DELAY_MS, ImageAnimationFrame,
+    OpenedTextDocument, RotationDirection, TextDocumentSaveMode,
 };
 use zeex_ui::{
     ImageViewerMetaView, TextEditorMetaView, close_text_command, entry_name, format_byte_size,
-    image_error_message, inspect_image_command, load_image_preview_command, open_text_command,
-    operation_error_message, read_text_window_command, redo_text_command, rotate_image_command,
-    save_text_command, text_error_message, undo_text_command, update_text_command,
-    viewer_preview_request,
+    image_error_message, inspect_image_command, load_image_animation_command,
+    load_image_preview_command, open_text_command, operation_error_message,
+    read_text_window_command, redo_text_command, rotate_image_command, save_text_command,
+    text_error_message, undo_text_command, update_text_command, viewer_preview_request,
 };
 
 use super::{ImageViewUpdate, Input, TextOpenUpdate, TextWindowUpdate, Update};
@@ -210,6 +211,7 @@ pub(super) async fn load_image_preview(
     path: String,
     max_width: u32,
     max_height: u32,
+    reduced_motion: bool,
     notice: Option<String>,
 ) {
     let session_id = client.session_id();
@@ -235,18 +237,65 @@ pub(super) async fn load_image_preview(
         }
     };
     let request = viewer_preview_request(max_width, max_height);
+    let meta = ImageViewerMetaView::from_metadata(&metadata);
+    if metadata.is_animated && metadata.format.supports_animation() {
+        match client
+            .execute(&load_image_animation_command(
+                session_id,
+                &path,
+                request,
+                reduced_motion,
+            ))
+            .await
+        {
+            Ok(CoreEvent::ImageAnimationLoaded { animation, .. }) => {
+                let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
+                    path,
+                    meta,
+                    width: animation.width,
+                    height: animation.height,
+                    frames: animation.frames,
+                    total_frame_count: animation.total_frame_count,
+                    loop_count: animation.loop_count,
+                    truncated: animation.truncated,
+                    static_fallback: animation.static_fallback,
+                    notice,
+                })));
+            }
+            Ok(_) => {
+                let _ = output.send(Update::ImageError {
+                    file_name,
+                    message: "Unexpected response while loading animated image.".into(),
+                });
+            }
+            Err(error) => {
+                let _ = output.send(Update::ImageError {
+                    file_name,
+                    message: describe_editor_error(&error),
+                });
+            }
+        }
+        return;
+    }
+
     match client
         .execute(&load_image_preview_command(session_id, &path, request))
         .await
     {
         Ok(CoreEvent::ImagePreviewLoaded { preview, .. }) => {
-            let meta = ImageViewerMetaView::from_metadata(&metadata);
             let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
                 path,
                 meta,
                 width: preview.width,
                 height: preview.height,
-                rgba_bytes: preview.rgba_bytes,
+                frames: vec![ImageAnimationFrame {
+                    rgba_bytes: preview.rgba_bytes,
+                    delay_ms: DEFAULT_ANIMATION_FRAME_DELAY_MS,
+                }],
+                total_frame_count: 1,
+                loop_count: Some(1),
+                truncated: false,
+                static_fallback: false,
                 notice,
             })));
         }
@@ -288,6 +337,7 @@ pub(super) async fn rotate_and_reload_image(
                 path,
                 max_width,
                 max_height,
+                false,
                 Some(label.to_owned()),
             )
             .await;

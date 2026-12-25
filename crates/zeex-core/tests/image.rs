@@ -957,11 +957,18 @@ fn rejects_unsupported_formats_corrupt_files_and_oversized_png_rotation() -> Tes
         Err(ZeexError::UnsupportedImageFormat { .. })
     ));
 
-    let webp_path = root.resolve_non_root("image.webp")?;
-    root.atomic_write_bytes(&webp_path, b"RIFF\x00\x00\x00\x00WEBP")?;
+    let bmp_path = root.resolve_non_root("image.bmp")?;
+    root.atomic_write_bytes(&bmp_path, b"BM\x00\x00\x00\x00")?;
     assert!(matches!(
-        engine.decode_preview(&root, "image.webp", PreviewRequest::new(64, 64)),
+        engine.decode_preview(&root, "image.bmp", PreviewRequest::new(64, 64)),
         Err(ZeexError::UnsupportedImageFormat { .. })
+    ));
+
+    let truncated_webp_path = root.resolve_non_root("truncated.webp")?;
+    root.atomic_write_bytes(&truncated_webp_path, b"RIFF\x00\x00\x00\x00WEBP")?;
+    assert!(matches!(
+        engine.decode_preview(&root, "truncated.webp", PreviewRequest::new(64, 64)),
+        Err(ZeexError::InvalidImageData { .. })
     ));
 
     assert!(matches!(

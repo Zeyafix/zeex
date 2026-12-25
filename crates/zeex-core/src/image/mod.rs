@@ -1,283 +1,49 @@
 mod base64_serde;
 mod cache;
+mod detect;
 mod exif;
+mod gif_codec;
+mod heif_codec;
 mod jpeg_codec;
 mod jpeg_dct;
 mod png_codec;
+mod svg_codec;
 mod transform;
+mod types;
+mod webp_codec;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use cap_std::fs::Metadata as CapMetadata;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
 use crate::fs::path::{classify_path_protection, parse_non_root_segments};
 use crate::fs::{PathProtection, StorageRoot, VolumeId};
-use crate::image::jpeg_codec::{
-    JPEG_SOI_SIGNATURE, decode_jpeg_preview, inspect_jpeg_header, rotate_jpeg_bytes,
-};
-use crate::image::png_codec::{
-    PNG_SIGNATURE, decode_png_preview, inspect_png_header, rotate_png_bytes,
-};
+use crate::image::detect::{detect_supported_format, map_fs_error};
+use crate::image::gif_codec::{decode_gif_animation, decode_gif_preview, inspect_gif_header};
+use crate::image::heif_codec::{decode_heif_preview, inspect_heif_header};
+use crate::image::jpeg_codec::{decode_jpeg_preview, inspect_jpeg_header, rotate_jpeg_bytes};
+use crate::image::png_codec::{decode_png_preview, inspect_png_header, rotate_png_bytes};
+use crate::image::svg_codec::{decode_svg_preview, inspect_svg_header};
+use crate::image::webp_codec::{decode_webp_animation, decode_webp_preview, inspect_webp_header};
 
 pub use cache::{ImagePreviewCache, PreviewCacheKey, PreviewCacheStats};
-
-pub const DEFAULT_PREVIEW_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
-pub const MIN_PREVIEW_DIMENSION: u32 = 1;
-pub const MAX_PREVIEW_DIMENSION: u32 = 4_096;
-pub const MAX_PREVIEW_RGBA_BYTES: usize = 24 * 1024 * 1024;
-pub const MAX_PNG_ROTATION_RGBA_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_JPEG_PREVIEW_DECODE_BYTES: usize = 48 * 1024 * 1024;
-pub const MAX_JPEG_DCT_ROTATION_MEMORY_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageFormat {
-    Png,
-    Jpeg,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RotationDirection {
-    Left90,
-    Right90,
-}
-
-impl RotationDirection {
-    #[must_use]
-    pub const fn opposite(self) -> Self {
-        match self {
-            Self::Left90 => Self::Right90,
-            Self::Right90 => Self::Left90,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ExifOrientation {
-    Normal,
-    FlipHorizontal,
-    Rotate180,
-    FlipVertical,
-    Transpose,
-    Rotate90Cw,
-    Transverse,
-    Rotate270Cw,
-}
-
-impl ExifOrientation {
-    #[must_use]
-    pub const fn from_exif_tag(tag: u16) -> Option<Self> {
-        match tag {
-            1 => Some(Self::Normal),
-            2 => Some(Self::FlipHorizontal),
-            3 => Some(Self::Rotate180),
-            4 => Some(Self::FlipVertical),
-            5 => Some(Self::Transpose),
-            6 => Some(Self::Rotate90Cw),
-            7 => Some(Self::Transverse),
-            8 => Some(Self::Rotate270Cw),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn to_exif_tag(self) -> u16 {
-        match self {
-            Self::Normal => 1,
-            Self::FlipHorizontal => 2,
-            Self::Rotate180 => 3,
-            Self::FlipVertical => 4,
-            Self::Transpose => 5,
-            Self::Rotate90Cw => 6,
-            Self::Transverse => 7,
-            Self::Rotate270Cw => 8,
-        }
-    }
-
-    #[must_use]
-    pub const fn swaps_dimensions(self) -> bool {
-        matches!(
-            self,
-            Self::Transpose | Self::Rotate90Cw | Self::Transverse | Self::Rotate270Cw
-        )
-    }
-
-    #[must_use]
-    pub const fn oriented_dimensions(self, width: u32, height: u32) -> (u32, u32) {
-        if self.swaps_dimensions() {
-            (height, width)
-        } else {
-            (width, height)
-        }
-    }
-
-    #[must_use]
-    pub const fn compose_rotation(self, direction: RotationDirection) -> Self {
-        match (self, direction) {
-            (Self::Normal, RotationDirection::Right90)
-            | (Self::Rotate180, RotationDirection::Left90) => Self::Rotate90Cw,
-            (Self::Normal, RotationDirection::Left90)
-            | (Self::Rotate180, RotationDirection::Right90) => Self::Rotate270Cw,
-            (Self::FlipHorizontal, RotationDirection::Right90)
-            | (Self::FlipVertical, RotationDirection::Left90) => Self::Transverse,
-            (Self::FlipHorizontal, RotationDirection::Left90)
-            | (Self::FlipVertical, RotationDirection::Right90) => Self::Transpose,
-            (Self::Transpose, RotationDirection::Right90)
-            | (Self::Transverse, RotationDirection::Left90) => Self::FlipHorizontal,
-            (Self::Transpose, RotationDirection::Left90)
-            | (Self::Transverse, RotationDirection::Right90) => Self::FlipVertical,
-            (Self::Rotate90Cw, RotationDirection::Right90)
-            | (Self::Rotate270Cw, RotationDirection::Left90) => Self::Rotate180,
-            (Self::Rotate90Cw, RotationDirection::Left90)
-            | (Self::Rotate270Cw, RotationDirection::Right90) => Self::Normal,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum JpegRotationMode {
-    LosslessDct,
-    LosslessExifOrientation,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageMetadata {
-    pub relative_path: String,
-    pub format: ImageFormat,
-    pub stored_width: u32,
-    pub stored_height: u32,
-    pub display_width: u32,
-    pub display_height: u32,
-    pub orientation: ExifOrientation,
-    pub file_size_bytes: u64,
-    pub revision: u64,
-    #[serde(default)]
-    pub readonly: bool,
-    #[serde(default)]
-    pub protection: PathProtection,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewRequest {
-    pub max_width: u32,
-    pub max_height: u32,
-}
-
-impl PreviewRequest {
-    #[must_use]
-    pub const fn new(max_width: u32, max_height: u32) -> Self {
-        Self {
-            max_width,
-            max_height,
-        }
-    }
-
-    #[must_use]
-    pub const fn clamped(self) -> Self {
-        Self {
-            max_width: clamp_dimension(self.max_width),
-            max_height: clamp_dimension(self.max_height),
-        }
-    }
-}
-
-#[must_use]
-const fn clamp_dimension(value: u32) -> u32 {
-    if value < MIN_PREVIEW_DIMENSION {
-        MIN_PREVIEW_DIMENSION
-    } else if value > MAX_PREVIEW_DIMENSION {
-        MAX_PREVIEW_DIMENSION
-    } else {
-        value
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ImagePreview {
-    pub width: u32,
-    pub height: u32,
-    #[serde(with = "crate::image::base64_serde")]
-    #[schemars(with = "String")]
-    pub rgba_bytes: Vec<u8>,
-    pub source_width: u32,
-    pub source_height: u32,
-    pub format: ImageFormat,
-    pub revision: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageChangeEvent {
-    pub relative_path: String,
-    pub format: ImageFormat,
-    pub width: u32,
-    pub height: u32,
-    pub file_size_bytes: u64,
-    pub revision: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageRotationReport {
-    pub relative_path: String,
-    pub format: ImageFormat,
-    pub direction: RotationDirection,
-    pub jpeg_rotation_mode: Option<JpegRotationMode>,
-    pub width: u32,
-    pub height: u32,
-    pub orientation: ExifOrientation,
-    pub file_size_bytes: u64,
-    pub revision: u64,
-    pub invalidated_cache_entries: u64,
-}
-
-impl ImageRotationReport {
-    #[must_use]
-    pub fn change_event(&self) -> ImageChangeEvent {
-        ImageChangeEvent {
-            relative_path: self.relative_path.clone(),
-            format: self.format,
-            width: self.width,
-            height: self.height,
-            file_size_bytes: self.file_size_bytes,
-            revision: self.revision,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ImageEngineConfig {
-    pub preview_cache_max_bytes: usize,
-    pub max_preview_rgba_bytes: usize,
-    pub max_png_rotation_rgba_bytes: usize,
-    pub max_jpeg_preview_decode_bytes: usize,
-    pub max_jpeg_dct_rotation_memory_bytes: usize,
-}
-
-impl Default for ImageEngineConfig {
-    fn default() -> Self {
-        Self {
-            preview_cache_max_bytes: DEFAULT_PREVIEW_CACHE_MAX_BYTES,
-            max_preview_rgba_bytes: MAX_PREVIEW_RGBA_BYTES,
-            max_png_rotation_rgba_bytes: MAX_PNG_ROTATION_RGBA_BYTES,
-            max_jpeg_preview_decode_bytes: MAX_JPEG_PREVIEW_DECODE_BYTES,
-            max_jpeg_dct_rotation_memory_bytes: MAX_JPEG_DCT_ROTATION_MEMORY_BYTES,
-        }
-    }
-}
+pub(crate) use types::clamp_frame_delay_ms;
+pub use types::{
+    DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation,
+    ImageAnimation, ImageAnimationFrame, ImageChangeEvent, ImageEngineConfig, ImageFormat,
+    ImageMetadata, ImagePreview, ImageRotationReport, JpegRotationMode,
+    MAX_ANIMATION_FRAME_DELAY_MS, MAX_ANIMATION_FRAMES, MAX_ANIMATION_PREVIEW_DIMENSION,
+    MAX_ANIMATION_TOTAL_RGBA_BYTES, MAX_GIF_DECODE_BYTES, MAX_HEIF_CANVAS_PIXELS,
+    MAX_HEIF_DECODE_BYTES, MAX_HEIF_SINGLE_DECODE_PIXELS, MAX_JPEG_DCT_ROTATION_MEMORY_BYTES,
+    MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES, MAX_PREVIEW_DIMENSION,
+    MAX_PREVIEW_RGBA_BYTES, MAX_SVG_ELEMENTS, MAX_SVG_FILE_BYTES, MAX_SVG_FILTER_ELEMENTS,
+    MAX_SVG_USE_ELEMENTS, MAX_SVG_XML_DEPTH, MAX_WEBP_DECODE_BYTES, MIN_ANIMATION_FRAME_DELAY_MS,
+    MIN_PREVIEW_DIMENSION, PreviewRequest, RotationDirection,
+};
 
 #[derive(Debug)]
 struct EngineState {
@@ -446,44 +212,95 @@ impl ImageEngine {
         };
         let readonly = protection != PathProtection::None;
 
+        let (stored_width, stored_height, orientation, is_animated, frame_count) =
+            self.inspect_format_header(&mut file, format, canonical_relative)?;
+        let (display_width, display_height) =
+            orientation.oriented_dimensions(stored_width, stored_height);
+
+        Ok(ImageMetadata {
+            relative_path: canonical_relative.to_owned(),
+            format,
+            stored_width,
+            stored_height,
+            display_width,
+            display_height,
+            orientation,
+            file_size_bytes: file_meta.len(),
+            revision,
+            readonly,
+            protection,
+            supports_lossless_rotation: format.supports_lossless_rotation(),
+            is_animated,
+            is_vector: format.is_vector(),
+            frame_count,
+        })
+    }
+
+    fn inspect_format_header<R: Read + Seek>(
+        &self,
+        file: &mut R,
+        format: ImageFormat,
+        canonical_relative: &str,
+    ) -> Result<(u32, u32, ExifOrientation, bool, u32), ZeexError> {
         match format {
             ImageFormat::Png => {
-                let header = inspect_png_header(&mut file, canonical_relative)?;
-                let (display_width, display_height) = header
-                    .orientation
-                    .oriented_dimensions(header.width, header.height);
-                Ok(ImageMetadata {
-                    relative_path: canonical_relative.to_owned(),
-                    format,
-                    stored_width: header.width,
-                    stored_height: header.height,
-                    display_width,
-                    display_height,
-                    orientation: header.orientation,
-                    file_size_bytes: file_meta.len(),
-                    revision,
-                    readonly,
-                    protection,
-                })
+                let header = inspect_png_header(file, canonical_relative)?;
+                Ok((header.width, header.height, header.orientation, false, 1))
             }
             ImageFormat::Jpeg => {
-                let header = inspect_jpeg_header(&mut file, canonical_relative)?;
-                let (display_width, display_height) = header
-                    .orientation
-                    .oriented_dimensions(header.width, header.height);
-                Ok(ImageMetadata {
-                    relative_path: canonical_relative.to_owned(),
+                let header = inspect_jpeg_header(file, canonical_relative)?;
+                Ok((header.width, header.height, header.orientation, false, 1))
+            }
+            ImageFormat::Webp => {
+                let header = inspect_webp_header(
+                    file,
+                    canonical_relative,
+                    self.config.max_webp_decode_bytes,
+                )?;
+                Ok((
+                    header.width,
+                    header.height,
+                    header.orientation,
+                    header.is_animated,
+                    header.frame_count,
+                ))
+            }
+            ImageFormat::Avif | ImageFormat::Heif => {
+                let header = inspect_heif_header(
+                    file,
                     format,
-                    stored_width: header.width,
-                    stored_height: header.height,
-                    display_width,
-                    display_height,
-                    orientation: header.orientation,
-                    file_size_bytes: file_meta.len(),
-                    revision,
-                    readonly,
-                    protection,
-                })
+                    canonical_relative,
+                    self.config.max_heif_decode_bytes,
+                )?;
+                Ok((
+                    header.width,
+                    header.height,
+                    ExifOrientation::Normal,
+                    false,
+                    1,
+                ))
+            }
+            ImageFormat::Gif => {
+                let header =
+                    inspect_gif_header(file, canonical_relative, self.config.max_gif_decode_bytes)?;
+                Ok((
+                    header.width,
+                    header.height,
+                    ExifOrientation::Normal,
+                    header.is_animated,
+                    header.frame_count,
+                ))
+            }
+            ImageFormat::Svg => {
+                let header =
+                    inspect_svg_header(file, canonical_relative, self.config.max_svg_file_bytes)?;
+                Ok((
+                    header.width,
+                    header.height,
+                    ExifOrientation::Normal,
+                    false,
+                    1,
+                ))
             }
         }
     }
@@ -495,12 +312,21 @@ impl ImageEngine {
         request: PreviewRequest,
     ) -> Result<usize, ZeexError> {
         let metadata = self.inspect_image(root, relative_path)?;
-        let (target_width, target_height) = transform::compute_preview_dimensions(
-            metadata.display_width,
-            metadata.display_height,
-            request,
-            self.config.max_preview_rgba_bytes,
-        )?;
+        let (target_width, target_height) = if metadata.is_vector {
+            transform::compute_vector_preview_dimensions(
+                metadata.display_width,
+                metadata.display_height,
+                request,
+                self.config.max_preview_rgba_bytes,
+            )?
+        } else {
+            transform::compute_preview_dimensions(
+                metadata.display_width,
+                metadata.display_height,
+                request,
+                self.config.max_preview_rgba_bytes,
+            )?
+        };
         let pixel_bytes = u64::from(target_width)
             .saturating_mul(u64::from(target_height))
             .saturating_mul(4);
@@ -509,6 +335,35 @@ impl ImageEngine {
             required_bytes: pixel_bytes,
             limit_bytes: u64::try_from(self.config.max_preview_rgba_bytes).unwrap_or(u64::MAX),
         })
+    }
+
+    pub fn estimate_animation_rgba_bytes(
+        &self,
+        root: &StorageRoot,
+        relative_path: &str,
+        request: PreviewRequest,
+        reduced_motion: bool,
+    ) -> Result<usize, ZeexError> {
+        let metadata = self.inspect_image(root, relative_path)?;
+        if reduced_motion || !metadata.is_animated || !metadata.format.supports_animation() {
+            return self.estimate_preview_rgba_bytes(root, relative_path, request);
+        }
+        let capped_frames = metadata
+            .frame_count
+            .min(self.config.max_animation_frames.max(1));
+        let (target_width, target_height) = transform::compute_animation_dimensions(
+            metadata.display_width,
+            metadata.display_height,
+            request,
+            capped_frames,
+            self.config.max_animation_total_rgba_bytes,
+        )?;
+        let estimated = u64::from(target_width)
+            .saturating_mul(u64::from(target_height))
+            .saturating_mul(4)
+            .saturating_mul(u64::from(capped_frames))
+            .min(u64::try_from(self.config.max_animation_total_rgba_bytes).unwrap_or(u64::MAX));
+        Ok(usize::try_from(estimated).unwrap_or(self.config.max_animation_total_rgba_bytes))
     }
 
     pub fn decode_preview(
@@ -569,59 +424,13 @@ impl ImageEngine {
             .seek(SeekFrom::Start(0))
             .map_err(|error| map_fs_error(canonical_relative, &error))?;
 
-        let preview = match format {
-            ImageFormat::Png => {
-                let header = inspect_png_header(&mut file, canonical_relative)?;
-                let _ = file
-                    .seek(SeekFrom::Start(0))
-                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
-                let (source_width, source_height) = header
-                    .orientation
-                    .oriented_dimensions(header.width, header.height);
-                let (width, height, rgba_bytes) = decode_png_preview(
-                    &mut file,
-                    canonical_relative,
-                    &header,
-                    clamped_request,
-                    self.config.max_preview_rgba_bytes,
-                )?;
-                ImagePreview {
-                    width,
-                    height,
-                    rgba_bytes,
-                    source_width,
-                    source_height,
-                    format,
-                    revision,
-                }
-            }
-            ImageFormat::Jpeg => {
-                let header = inspect_jpeg_header(&mut file, canonical_relative)?;
-                let _ = file
-                    .seek(SeekFrom::Start(0))
-                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
-                let (source_width, source_height) = header
-                    .orientation
-                    .oriented_dimensions(header.width, header.height);
-                let (width, height, rgba_bytes) = decode_jpeg_preview(
-                    &mut file,
-                    canonical_relative,
-                    &header,
-                    clamped_request,
-                    self.config.max_preview_rgba_bytes,
-                    self.config.max_jpeg_preview_decode_bytes,
-                )?;
-                ImagePreview {
-                    width,
-                    height,
-                    rgba_bytes,
-                    source_width,
-                    source_height,
-                    format,
-                    revision,
-                }
-            }
-        };
+        let preview = self.decode_preview_uncached(
+            &mut file,
+            format,
+            canonical_relative,
+            clamped_request,
+            revision,
+        )?;
 
         {
             let mut guard = self.lock_state()?;
@@ -636,6 +445,329 @@ impl ImageEngine {
         }
 
         Ok((preview, false))
+    }
+
+    fn decode_preview_uncached<R: Read + Seek>(
+        &self,
+        file: &mut R,
+        format: ImageFormat,
+        canonical_relative: &str,
+        clamped_request: PreviewRequest,
+        revision: u64,
+    ) -> Result<ImagePreview, ZeexError> {
+        let (width, height, rgba_bytes, source_width, source_height) = match format {
+            ImageFormat::Png | ImageFormat::Jpeg => self.decode_legacy_raster_preview(
+                file,
+                format,
+                canonical_relative,
+                clamped_request,
+            )?,
+            ImageFormat::Webp
+            | ImageFormat::Avif
+            | ImageFormat::Heif
+            | ImageFormat::Gif
+            | ImageFormat::Svg => self.decode_extended_format_preview(
+                file,
+                format,
+                canonical_relative,
+                clamped_request,
+            )?,
+        };
+
+        Ok(ImagePreview {
+            width,
+            height,
+            rgba_bytes,
+            source_width,
+            source_height,
+            format,
+            revision,
+        })
+    }
+
+    fn decode_legacy_raster_preview<R: Read + Seek>(
+        &self,
+        file: &mut R,
+        format: ImageFormat,
+        canonical_relative: &str,
+        clamped_request: PreviewRequest,
+    ) -> Result<(u32, u32, Vec<u8>, u32, u32), ZeexError> {
+        match format {
+            ImageFormat::Png => {
+                let header = inspect_png_header(&mut *file, canonical_relative)?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
+                let (src_w, src_h) = header
+                    .orientation
+                    .oriented_dimensions(header.width, header.height);
+                let (w, h, rgba) = decode_png_preview(
+                    &mut *file,
+                    canonical_relative,
+                    &header,
+                    clamped_request,
+                    self.config.max_preview_rgba_bytes,
+                )?;
+                Ok((w, h, rgba, src_w, src_h))
+            }
+            ImageFormat::Jpeg => {
+                let header = inspect_jpeg_header(&mut *file, canonical_relative)?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
+                let (src_w, src_h) = header
+                    .orientation
+                    .oriented_dimensions(header.width, header.height);
+                let (w, h, rgba) = decode_jpeg_preview(
+                    &mut *file,
+                    canonical_relative,
+                    &header,
+                    clamped_request,
+                    self.config.max_preview_rgba_bytes,
+                    self.config.max_jpeg_preview_decode_bytes,
+                )?;
+                Ok((w, h, rgba, src_w, src_h))
+            }
+            _ => Err(ZeexError::Internal {
+                detail: String::from("unexpected format in legacy raster decoder"),
+            }),
+        }
+    }
+
+    fn decode_extended_format_preview<R: Read + Seek>(
+        &self,
+        file: &mut R,
+        format: ImageFormat,
+        canonical_relative: &str,
+        clamped_request: PreviewRequest,
+    ) -> Result<(u32, u32, Vec<u8>, u32, u32), ZeexError> {
+        match format {
+            ImageFormat::Webp => {
+                let header = inspect_webp_header(
+                    &mut *file,
+                    canonical_relative,
+                    self.config.max_webp_decode_bytes,
+                )?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
+                let (src_w, src_h) = header
+                    .orientation
+                    .oriented_dimensions(header.width, header.height);
+                let (w, h, rgba) = decode_webp_preview(
+                    &mut *file,
+                    canonical_relative,
+                    &header,
+                    clamped_request,
+                    self.config.max_preview_rgba_bytes,
+                    self.config.max_webp_decode_bytes,
+                )?;
+                Ok((w, h, rgba, src_w, src_h))
+            }
+            ImageFormat::Avif | ImageFormat::Heif => {
+                let header = inspect_heif_header(
+                    &mut *file,
+                    format,
+                    canonical_relative,
+                    self.config.max_heif_decode_bytes,
+                )?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
+                let (w, h, rgba) = decode_heif_preview(
+                    &mut *file,
+                    canonical_relative,
+                    header,
+                    clamped_request,
+                    self.config.max_preview_rgba_bytes,
+                    self.config.max_heif_decode_bytes,
+                )?;
+                Ok((w, h, rgba, header.width, header.height))
+            }
+            ImageFormat::Gif => {
+                let header = inspect_gif_header(
+                    &mut *file,
+                    canonical_relative,
+                    self.config.max_gif_decode_bytes,
+                )?;
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| map_fs_error(canonical_relative, &error))?;
+                let (w, h, rgba) = decode_gif_preview(
+                    &mut *file,
+                    canonical_relative,
+                    &header,
+                    clamped_request,
+                    self.config.max_preview_rgba_bytes,
+                    self.config.max_gif_decode_bytes,
+                )?;
+                Ok((w, h, rgba, header.width, header.height))
+            }
+            ImageFormat::Svg => {
+                let (w, h, src_w, src_h, rgba) = decode_svg_preview(
+                    &mut *file,
+                    canonical_relative,
+                    clamped_request,
+                    self.config.max_preview_rgba_bytes,
+                    self.config.max_svg_file_bytes,
+                )?;
+                Ok((w, h, rgba, src_w, src_h))
+            }
+            ImageFormat::Png | ImageFormat::Jpeg => Err(ZeexError::Internal {
+                detail: String::from("unexpected format in extended image decoder"),
+            }),
+        }
+    }
+
+    pub fn decode_animation(
+        &self,
+        root: &StorageRoot,
+        relative_path: &str,
+        request: PreviewRequest,
+        reduced_motion: bool,
+    ) -> Result<ImageAnimation, ZeexError> {
+        self.decode_animation_for_volume(
+            &VolumeId::primary(),
+            root,
+            relative_path,
+            request,
+            reduced_motion,
+        )
+    }
+
+    pub fn decode_animation_for_volume(
+        &self,
+        volume_id: &VolumeId,
+        root: &StorageRoot,
+        relative_path: &str,
+        request: PreviewRequest,
+        reduced_motion: bool,
+    ) -> Result<ImageAnimation, ZeexError> {
+        let validated = root.resolve_non_root(relative_path)?;
+        let canonical_relative = validated.relative_path();
+        let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
+        let format = detect_supported_format(&mut file, canonical_relative)?;
+        let clamped_request = request.clamped();
+        let generation = self.path_generation(volume_id, canonical_relative)?;
+        let revision = compute_file_revision(&file_meta, generation);
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| map_fs_error(canonical_relative, &error))?;
+
+        match format {
+            ImageFormat::Gif => self.decode_gif_animation_result(
+                &mut file,
+                canonical_relative,
+                clamped_request,
+                reduced_motion,
+                revision,
+            ),
+            ImageFormat::Webp => self.decode_webp_animation_result(
+                &mut file,
+                canonical_relative,
+                clamped_request,
+                reduced_motion,
+                revision,
+            ),
+            ImageFormat::Png
+            | ImageFormat::Jpeg
+            | ImageFormat::Avif
+            | ImageFormat::Heif
+            | ImageFormat::Svg => {
+                drop(file);
+                let (preview, _) = self.decode_preview_with_cache_status_for_volume(
+                    volume_id,
+                    root,
+                    canonical_relative,
+                    clamped_request,
+                )?;
+                Ok(static_preview_as_animation(preview))
+            }
+        }
+    }
+
+    fn decode_gif_animation_result<R: Read + Seek>(
+        &self,
+        file: &mut R,
+        canonical_relative: &str,
+        clamped_request: PreviewRequest,
+        reduced_motion: bool,
+        revision: u64,
+    ) -> Result<ImageAnimation, ZeexError> {
+        let header = inspect_gif_header(
+            &mut *file,
+            canonical_relative,
+            self.config.max_gif_decode_bytes,
+        )?;
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| map_fs_error(canonical_relative, &error))?;
+        let decoded = decode_gif_animation(
+            file,
+            canonical_relative,
+            &header,
+            clamped_request,
+            reduced_motion,
+            self.config.max_preview_rgba_bytes,
+            self.config.max_gif_decode_bytes,
+            self.config.max_animation_total_rgba_bytes,
+            self.config.max_animation_frames,
+        )?;
+        Ok(ImageAnimation {
+            width: decoded.width,
+            height: decoded.height,
+            source_width: decoded.source_width,
+            source_height: decoded.source_height,
+            format: ImageFormat::Gif,
+            revision,
+            total_frame_count: decoded.total_frame_count,
+            loop_count: decoded.loop_count,
+            truncated: decoded.truncated,
+            static_fallback: decoded.static_fallback,
+            frames: decoded.frames,
+        })
+    }
+
+    fn decode_webp_animation_result<R: Read + Seek>(
+        &self,
+        file: &mut R,
+        canonical_relative: &str,
+        clamped_request: PreviewRequest,
+        reduced_motion: bool,
+        revision: u64,
+    ) -> Result<ImageAnimation, ZeexError> {
+        let header = inspect_webp_header(
+            &mut *file,
+            canonical_relative,
+            self.config.max_webp_decode_bytes,
+        )?;
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| map_fs_error(canonical_relative, &error))?;
+        let decoded = decode_webp_animation(
+            file,
+            canonical_relative,
+            &header,
+            clamped_request,
+            reduced_motion,
+            self.config.max_preview_rgba_bytes,
+            self.config.max_webp_decode_bytes,
+            self.config.max_animation_total_rgba_bytes,
+            self.config.max_animation_frames,
+        )?;
+        Ok(ImageAnimation {
+            width: decoded.width,
+            height: decoded.height,
+            source_width: decoded.source_width,
+            source_height: decoded.source_height,
+            format: ImageFormat::Webp,
+            revision,
+            total_frame_count: decoded.total_frame_count,
+            loop_count: decoded.loop_count,
+            truncated: decoded.truncated,
+            static_fallback: decoded.static_fallback,
+            frames: decoded.frames,
+        })
     }
 
     pub fn rotate_image(
@@ -660,6 +792,12 @@ impl ImageEngine {
         root.ensure_writable_existing_entry(&segments, canonical_relative, "rotate image")?;
         let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
         let format = detect_supported_format(&mut file, canonical_relative)?;
+        if !format.supports_lossless_rotation() {
+            return Err(ZeexError::UnsupportedImageFormat {
+                path: canonical_relative.to_owned(),
+                reason: String::from("lossless rotation is only supported for PNG and JPEG images"),
+            });
+        }
         let _ = file
             .seek(SeekFrom::Start(0))
             .map_err(|error| map_fs_error(canonical_relative, &error))?;
@@ -699,6 +837,18 @@ impl ImageEngine {
                     rotated.orientation,
                     rotated.bytes,
                 )
+            }
+            ImageFormat::Webp
+            | ImageFormat::Avif
+            | ImageFormat::Heif
+            | ImageFormat::Gif
+            | ImageFormat::Svg => {
+                return Err(ZeexError::UnsupportedImageFormat {
+                    path: canonical_relative.to_owned(),
+                    reason: String::from(
+                        "lossless rotation is only supported for PNG and JPEG images",
+                    ),
+                });
             }
         };
 
@@ -750,75 +900,23 @@ impl ImageEngine {
     }
 }
 
-fn detect_supported_format<R: Read>(
-    reader: &mut R,
-    reported_path: &str,
-) -> Result<ImageFormat, ZeexError> {
-    let expected_format = format_from_extension(Path::new(reported_path)).ok_or_else(|| {
-        ZeexError::UnsupportedImageFormat {
-            path: reported_path.to_owned(),
-            reason: String::from(
-                "unsupported image format: only .png, .jpeg, and .jpg are supported",
-            ),
-        }
-    })?;
-
-    let mut header_bytes = [0_u8; 8];
-    let bytes_read = read_up_to(reader, &mut header_bytes)
-        .map_err(|error| map_fs_error(reported_path, &error))?;
-    let magic = header_bytes
-        .get(..bytes_read)
-        .ok_or_else(|| ZeexError::Internal {
-            detail: String::from("header byte count exceeded buffer length"),
-        })?;
-
-    match expected_format {
-        ImageFormat::Png => {
-            if magic != PNG_SIGNATURE {
-                return Err(ZeexError::InvalidImageData {
-                    path: reported_path.to_owned(),
-                    reason: String::from("file content does not match PNG signature"),
-                });
-            }
-            Ok(ImageFormat::Png)
-        }
-        ImageFormat::Jpeg => {
-            if magic.get(..2) != Some(&JPEG_SOI_SIGNATURE) {
-                return Err(ZeexError::InvalidImageData {
-                    path: reported_path.to_owned(),
-                    reason: String::from("file content does not match JPEG signature"),
-                });
-            }
-            Ok(ImageFormat::Jpeg)
-        }
+fn static_preview_as_animation(preview: ImagePreview) -> ImageAnimation {
+    ImageAnimation {
+        width: preview.width,
+        height: preview.height,
+        source_width: preview.source_width,
+        source_height: preview.source_height,
+        format: preview.format,
+        revision: preview.revision,
+        total_frame_count: 1,
+        loop_count: Some(1),
+        truncated: false,
+        static_fallback: false,
+        frames: vec![ImageAnimationFrame {
+            rgba_bytes: preview.rgba_bytes,
+            delay_ms: DEFAULT_ANIMATION_FRAME_DELAY_MS,
+        }],
     }
-}
-
-fn format_from_extension(path: &Path) -> Option<ImageFormat> {
-    let ext = path.extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("png") {
-        Some(ImageFormat::Png)
-    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
-        Some(ImageFormat::Jpeg)
-    } else {
-        None
-    }
-}
-
-fn read_up_to<R: Read>(reader: &mut R, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut total = 0_usize;
-    while total < buffer.len() {
-        let Some(slice) = buffer.get_mut(total..) else {
-            break;
-        };
-        match reader.read(slice) {
-            Ok(0) => break,
-            Ok(count) => total += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(total)
 }
 
 fn compute_file_revision(metadata: &CapMetadata, generation: u64) -> u64 {
@@ -839,149 +937,5 @@ fn compute_file_revision(metadata: &CapMetadata, generation: u64) -> u64 {
     hash
 }
 
-fn map_fs_error(reported_path: &str, error: &std::io::Error) -> ZeexError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => ZeexError::NotFound {
-            path: reported_path.to_owned(),
-        },
-        std::io::ErrorKind::PermissionDenied => ZeexError::PermissionDenied {
-            path: reported_path.to_owned(),
-        },
-        std::io::ErrorKind::InvalidInput
-        | std::io::ErrorKind::NotADirectory
-        | std::io::ErrorKind::IsADirectory => ZeexError::InvalidPath {
-            path: reported_path.to_owned(),
-            reason: error.to_string(),
-        },
-        _ => ZeexError::Internal {
-            detail: format!("{reported_path}: {error}"),
-        },
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::image::exif::{
-        build_minimal_exif_app1_payload, parse_exif_orientation_from_app1,
-        update_exif_app1_orientation,
-    };
-    use crate::image::transform::apply_orientation_to_pixels;
-
-    #[test]
-    fn exif_orientation_rotation_composition_forms_reversible_group() {
-        let all = [
-            ExifOrientation::Normal,
-            ExifOrientation::FlipHorizontal,
-            ExifOrientation::Rotate180,
-            ExifOrientation::FlipVertical,
-            ExifOrientation::Transpose,
-            ExifOrientation::Rotate90Cw,
-            ExifOrientation::Transverse,
-            ExifOrientation::Rotate270Cw,
-        ];
-
-        for orientation in all {
-            assert_eq!(
-                orientation
-                    .compose_rotation(RotationDirection::Right90)
-                    .compose_rotation(RotationDirection::Left90),
-                orientation
-            );
-            assert_eq!(
-                orientation
-                    .compose_rotation(RotationDirection::Left90)
-                    .compose_rotation(RotationDirection::Right90),
-                orientation
-            );
-            let four_right = orientation
-                .compose_rotation(RotationDirection::Right90)
-                .compose_rotation(RotationDirection::Right90)
-                .compose_rotation(RotationDirection::Right90)
-                .compose_rotation(RotationDirection::Right90);
-            assert_eq!(four_right, orientation);
-        }
-    }
-
-    #[test]
-    fn pixel_orientation_matches_composed_rotations_across_all_eight_states()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let pixels = vec![10_u8, 20, 30, 40, 50, 60];
-        let all = [
-            ExifOrientation::Normal,
-            ExifOrientation::FlipHorizontal,
-            ExifOrientation::Rotate180,
-            ExifOrientation::FlipVertical,
-            ExifOrientation::Transpose,
-            ExifOrientation::Rotate90Cw,
-            ExifOrientation::Transverse,
-            ExifOrientation::Rotate270Cw,
-        ];
-
-        for orientation in all {
-            let (w1, h1, oriented) = apply_orientation_to_pixels(&pixels, 3, 2, 1, orientation)?;
-            let (w_right_seq, h_right_seq, right_seq) =
-                apply_orientation_to_pixels(&oriented, w1, h1, 1, ExifOrientation::Rotate90Cw)?;
-            let composed_right = orientation.compose_rotation(RotationDirection::Right90);
-            let (w_right_cmp, h_right_cmp, right_cmp) =
-                apply_orientation_to_pixels(&pixels, 3, 2, 1, composed_right)?;
-            assert_eq!(
-                (w_right_seq, h_right_seq, right_seq),
-                (w_right_cmp, h_right_cmp, right_cmp)
-            );
-
-            let (w_left_seq, h_left_seq, left_seq) =
-                apply_orientation_to_pixels(&oriented, w1, h1, 1, ExifOrientation::Rotate270Cw)?;
-            let composed_left = orientation.compose_rotation(RotationDirection::Left90);
-            let (w_left_cmp, h_left_cmp, left_cmp) =
-                apply_orientation_to_pixels(&pixels, 3, 2, 1, composed_left)?;
-            assert_eq!(
-                (w_left_seq, h_left_seq, left_seq),
-                (w_left_cmp, h_left_cmp, left_cmp)
-            );
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn exif_app1_updater_updates_in_place_and_relocates_when_tag_missing() {
-        let minimal = build_minimal_exif_app1_payload(ExifOrientation::Rotate90Cw);
-        assert_eq!(
-            parse_exif_orientation_from_app1(&minimal),
-            Some(ExifOrientation::Rotate90Cw)
-        );
-        let updated = update_exif_app1_orientation(&minimal, ExifOrientation::Rotate270Cw);
-        assert_eq!(
-            updated
-                .as_deref()
-                .and_then(parse_exif_orientation_from_app1),
-            Some(ExifOrientation::Rotate270Cw)
-        );
-
-        let mut big_endian_no_orientation = Vec::new();
-        big_endian_no_orientation.extend_from_slice(b"Exif\0\0");
-        big_endian_no_orientation.extend_from_slice(b"MM");
-        big_endian_no_orientation.extend_from_slice(&0x002A_u16.to_be_bytes());
-        big_endian_no_orientation.extend_from_slice(&8_u32.to_be_bytes());
-        big_endian_no_orientation.extend_from_slice(&1_u16.to_be_bytes());
-        big_endian_no_orientation.extend_from_slice(&0x010F_u16.to_be_bytes());
-        big_endian_no_orientation.extend_from_slice(&2_u16.to_be_bytes());
-        big_endian_no_orientation.extend_from_slice(&4_u32.to_be_bytes());
-        big_endian_no_orientation.extend_from_slice(b"ZEX\0");
-        big_endian_no_orientation.extend_from_slice(&0_u32.to_be_bytes());
-
-        assert_eq!(
-            parse_exif_orientation_from_app1(&big_endian_no_orientation),
-            None
-        );
-        let relocated =
-            update_exif_app1_orientation(&big_endian_no_orientation, ExifOrientation::Rotate180);
-        assert_eq!(
-            relocated
-                .as_deref()
-                .and_then(parse_exif_orientation_from_app1),
-            Some(ExifOrientation::Rotate180)
-        );
-    }
-}
+mod tests;

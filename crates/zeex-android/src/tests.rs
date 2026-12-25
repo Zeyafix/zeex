@@ -726,3 +726,119 @@ async fn qr_pairing_verifies_cert_rejects_mitm_and_works_alongside_sas_and_http(
     );
     Ok(())
 }
+
+async fn assert_phone_animated_format(phone: &mut Phone, animated_name: &str) -> Result {
+    let (header, bytes) = phone
+        .image_preview(animated_name.into(), 256, 256, false)
+        .await?;
+    assert_eq!(header.get("animated"), Some(&json!(true)));
+    assert_eq!(header.get("staticFallback"), Some(&json!(false)));
+    let frames = header
+        .get("frames")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing animation frames")?;
+    assert_eq!(frames.len(), 3);
+    let expected_total: usize = frames
+        .iter()
+        .map(|item| {
+            usize::try_from(
+                item.get("byteLength")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .unwrap_or(0)
+        })
+        .sum();
+    assert_eq!(bytes.len(), expected_total);
+
+    let (reduced_header, reduced_bytes) = phone
+        .image_preview(animated_name.into(), 256, 256, true)
+        .await?;
+    assert_eq!(reduced_header.get("animated"), Some(&json!(true)));
+    assert_eq!(reduced_header.get("staticFallback"), Some(&json!(true)));
+    assert_eq!(
+        reduced_header
+            .get("frames")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(reduced_bytes.len(), 24 * 16 * 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phone_image_viewer_supports_webp_avif_heif_gif_svg_and_bounded_animation() -> Result {
+    let fixture = Fixture::new("image-formats")?;
+    let mut phone = fixture.phone().await?;
+    let fixtures_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images");
+    let storage = fixture.0.join("storage");
+    for name in [
+        "valid.webp",
+        "oriented.webp",
+        "animated.webp",
+        "valid.avif",
+        "oriented.avif",
+        "valid.heic",
+        "valid.heif",
+        "oriented.heic",
+        "valid.gif",
+        "animated.gif",
+        "valid.svg",
+    ] {
+        fs::copy(fixtures_dir.join(name), storage.join(name))?;
+    }
+
+    let page = phone.folder(FolderQuery::simple(0, 32)).await?;
+    let rows = page
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing folder rows")?;
+    assert_eq!(rows.len(), 11);
+    for row in rows {
+        assert_eq!(row.get("viewer"), Some(&json!("image")));
+    }
+
+    for (name, expected_fmt, expected_dims, expected_vector) in [
+        ("valid.webp", "webp", (32_u64, 16_u64), false),
+        ("oriented.webp", "webp", (16, 32), false),
+        ("valid.avif", "avif", (32, 16), false),
+        ("oriented.avif", "avif", (16, 32), false),
+        ("valid.heic", "heif", (32, 16), false),
+        ("valid.heif", "heif", (32, 16), false),
+        ("oriented.heic", "heif", (16, 32), false),
+        ("valid.gif", "gif", (32, 16), false),
+        ("valid.svg", "svg", (256, 128), true),
+    ] {
+        let (header, rgba) = phone.image_preview(name.into(), 256, 256, false).await?;
+        assert_eq!(header.get("format"), Some(&json!(expected_fmt)));
+        assert_eq!(header.get("width"), Some(&json!(expected_dims.0)));
+        assert_eq!(header.get("height"), Some(&json!(expected_dims.1)));
+        assert_eq!(
+            header.pointer("/meta/supportsLosslessRotation"),
+            Some(&json!(false))
+        );
+        assert_eq!(header.pointer("/meta/canRotate"), Some(&json!(false)));
+        assert_eq!(
+            header.pointer("/meta/isVector"),
+            Some(&json!(expected_vector))
+        );
+        assert_eq!(
+            u64::try_from(rgba.len())?,
+            expected_dims.0 * expected_dims.1 * 4
+        );
+        assert!(
+            phone
+                .rotate_image(name.into(), zeex_core::RotationDirection::Right90, 256, 256)
+                .await
+                .is_err()
+        );
+    }
+
+    for animated_name in ["animated.gif", "animated.webp"] {
+        assert_phone_animated_format(&mut phone, animated_name).await?;
+    }
+
+    Ok(())
+}
