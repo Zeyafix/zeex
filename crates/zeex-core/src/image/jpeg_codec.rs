@@ -5,14 +5,18 @@ use jpeg_decoder::{Decoder as JpegDecoder, PixelFormat};
 use crate::contracts::ZeexError;
 use crate::image::exif::{is_exif_app1_payload, parse_exif_orientation_from_app1};
 use crate::image::jpeg_dct::{
-    DctTransformOutcome, rewrite_jpeg_exif_orientation, try_lossless_dct_transform,
+    DctTransformOutcome, MARKER_APP1, MARKER_DAC, MARKER_EOI, MARKER_PREFIX, MARKER_SOF0,
+    MARKER_SOF2, MARKER_SOI, MARKER_SOS, is_standalone_marker, is_unsupported_sof_coding_marker,
+    rewrite_jpeg_exif_orientation, try_lossless_dct_transform,
 };
 use crate::image::transform::{
     apply_orientation_to_pixels, compute_preview_dimensions, downsample_rgba_box,
 };
-use crate::image::{ExifOrientation, JpegRotationMode, PreviewRequest, RotationDirection};
+use crate::image::{
+    ExifOrientation, JpegRotationMode, PreviewRequest, RotationDirection, map_fs_error,
+};
 
-pub(crate) const JPEG_SOI_SIGNATURE: [u8; 2] = [0xFF, 0xD8];
+pub(crate) use crate::image::jpeg_dct::JPEG_SOI_SIGNATURE;
 const MAX_JPEG_HEADER_SEGMENTS: usize = 4_096;
 const MAX_JPEG_ROTATION_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -54,20 +58,6 @@ fn jpeg_memory_limit_error(
     }
 }
 
-fn map_io_open_error(reported_path: &str, error: &std::io::Error) -> ZeexError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => ZeexError::NotFound {
-            path: reported_path.to_owned(),
-        },
-        std::io::ErrorKind::PermissionDenied => ZeexError::PermissionDenied {
-            path: reported_path.to_owned(),
-        },
-        _ => ZeexError::Internal {
-            detail: format!("{reported_path}: {error}"),
-        },
-    }
-}
-
 pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
     source: R,
     reported_path: &str,
@@ -90,13 +80,13 @@ pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
             break;
         };
 
-        if marker == 0xD9 || marker == 0xDA {
+        if marker == MARKER_EOI || marker == MARKER_SOS {
             break;
         }
-        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+        if is_standalone_marker(marker) {
             continue;
         }
-        if marker == 0xD8 {
+        if marker == MARKER_SOI {
             return Err(jpeg_error(
                 reported_path,
                 "unexpected nested JPEG SOI marker",
@@ -117,7 +107,7 @@ pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
         let payload_len = usize::from(seg_len - 2);
 
         match marker {
-            0xE1 => {
+            MARKER_APP1 => {
                 let mut payload = vec![0_u8; payload_len];
                 reader
                     .read_exact(&mut payload)
@@ -128,18 +118,18 @@ pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
                     orientation = parsed;
                 }
             }
-            0xC0..=0xC2 => {
+            MARKER_SOF0..=MARKER_SOF2 => {
                 let mut payload = vec![0_u8; payload_len];
                 reader
                     .read_exact(&mut payload)
                     .map_err(|_| jpeg_error(reported_path, "truncated JPEG SOF segment"))?;
                 parsed_frame = Some(parse_sof_header_info(
-                    marker == 0xC2,
+                    marker == MARKER_SOF2,
                     &payload,
                     reported_path,
                 )?);
             }
-            0xCC | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+            m if m == MARKER_DAC || is_unsupported_sof_coding_marker(m) => {
                 return Err(jpeg_error(reported_path, "unsupported JPEG coding process"));
             }
             _ => {
@@ -172,10 +162,10 @@ fn read_next_stream_marker<R: Read>(
     match reader.read(&mut byte) {
         Ok(0) => return Ok(None),
         Ok(_) => {}
-        Err(error) => return Err(map_io_open_error(reported_path, &error)),
+        Err(error) => return Err(map_fs_error(reported_path, &error)),
     }
     let [first] = byte;
-    if first != 0xFF {
+    if first != MARKER_PREFIX {
         return Err(jpeg_error(reported_path, "invalid JPEG marker alignment"));
     }
 
@@ -185,7 +175,7 @@ fn read_next_stream_marker<R: Read>(
             .read_exact(&mut next)
             .map_err(|_| jpeg_error(reported_path, "truncated JPEG marker"))?;
         let [candidate] = next;
-        if candidate != 0xFF {
+        if candidate != MARKER_PREFIX {
             return Ok(Some(candidate));
         }
     }
@@ -452,7 +442,7 @@ pub(crate) fn rotate_jpeg_bytes<R: Read>(
     source
         .take(MAX_JPEG_ROTATION_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut raw_bytes)
-        .map_err(|error| map_io_open_error(reported_path, &error))?;
+        .map_err(|error| map_fs_error(reported_path, &error))?;
     if u64::try_from(raw_bytes.len()).is_ok_and(|len| len > MAX_JPEG_ROTATION_FILE_BYTES) {
         return Err(jpeg_memory_limit_error(
             reported_path,
