@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,9 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::LintError;
 use crate::lexer::Language;
-use crate::size_baseline::{
-    detect_git_renames, load_base_snapshots, match_renamed_base_paths, resolve_baseline_commit,
-};
 
 pub const COMFORTABLE_MAX_LINES: usize = 500;
 pub const ACCEPTABLE_MAX_LINES: usize = 1_000;
@@ -42,7 +38,6 @@ pub enum FileSizeBand {
 pub enum FileSizeRule {
     ReviewThreshold,
     MaxLines,
-    NoGrowthAboveLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,53 +46,22 @@ pub struct FileSizeDiagnostic {
     pub language: Language,
     pub lines: usize,
     pub threshold: usize,
-    pub base_lines: Option<usize>,
-    pub base_path: Option<String>,
     pub rule: FileSizeRule,
 }
 
 impl fmt::Display for FileSizeDiagnostic {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rename_note = self
-            .base_path
-            .as_deref()
-            .map_or_else(String::new, |old| format!(" (renamed from {old})"));
         match self.rule {
             FileSizeRule::ReviewThreshold => write!(
                 formatter,
-                "{}: {} lines exceeds {}-line review threshold (limit {}){}",
-                self.path, self.lines, self.threshold, HARD_MAX_LINES, rename_note
+                "{}: {} lines exceeds {}-line review threshold (limit {})",
+                self.path, self.lines, self.threshold, HARD_MAX_LINES
             ),
-            FileSizeRule::MaxLines => {
-                if let Some(previous) = self.base_lines {
-                    write!(
-                        formatter,
-                        "{}: {} lines exceeds {}-line limit (was {} in base){}",
-                        self.path, self.lines, self.threshold, previous, rename_note
-                    )
-                } else {
-                    write!(
-                        formatter,
-                        "{}: {} lines exceeds {}-line limit{}",
-                        self.path, self.lines, self.threshold, rename_note
-                    )
-                }
-            }
-            FileSizeRule::NoGrowthAboveLimit => {
-                if self.lines > self.threshold {
-                    write!(
-                        formatter,
-                        "{}: {} lines grew above {}-line base ceiling (limit {}){}",
-                        self.path, self.lines, self.threshold, HARD_MAX_LINES, rename_note
-                    )
-                } else {
-                    write!(
-                        formatter,
-                        "{}: {} lines remains above {}-line limit (base ceiling {}){}",
-                        self.path, self.lines, HARD_MAX_LINES, self.threshold, rename_note
-                    )
-                }
-            }
+            FileSizeRule::MaxLines => write!(
+                formatter,
+                "{}: {} lines exceeds {}-line limit",
+                self.path, self.lines, self.threshold
+            ),
         }
     }
 }
@@ -130,13 +94,6 @@ pub struct SourceSizeSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SizeBaseline {
-    Auto,
-    GitRev(String),
-    Strict,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFileRecord {
     pub path: String,
     pub language: Language,
@@ -145,7 +102,6 @@ pub struct SourceFileRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SizeCheckOutcome {
-    pub baseline: Option<String>,
     pub warnings: Vec<FileSizeDiagnostic>,
     pub violations: Vec<FileSizeDiagnostic>,
 }
@@ -376,8 +332,6 @@ fn record_file_size_diagnostic(
     path: &str,
     language: Language,
     lines: usize,
-    base_lines: Option<usize>,
-    base_path: Option<String>,
     warnings: &mut Vec<FileSizeDiagnostic>,
     violations: &mut Vec<FileSizeDiagnostic>,
 ) {
@@ -389,59 +343,23 @@ fn record_file_size_diagnostic(
                 language,
                 lines,
                 threshold: ACCEPTABLE_MAX_LINES,
-                base_lines,
-                base_path,
                 rule: FileSizeRule::ReviewThreshold,
             });
         }
         FileSizeBand::OverLimit => {
-            if let Some(previous) = base_lines
-                && previous > HARD_MAX_LINES
-            {
-                let diagnostic = FileSizeDiagnostic {
-                    path: path.to_owned(),
-                    language,
-                    lines,
-                    threshold: previous,
-                    base_lines: Some(previous),
-                    base_path,
-                    rule: FileSizeRule::NoGrowthAboveLimit,
-                };
-                if lines > previous {
-                    violations.push(diagnostic);
-                } else {
-                    warnings.push(diagnostic);
-                }
-            } else {
-                violations.push(FileSizeDiagnostic {
-                    path: path.to_owned(),
-                    language,
-                    lines,
-                    threshold: HARD_MAX_LINES,
-                    base_lines,
-                    base_path,
-                    rule: FileSizeRule::MaxLines,
-                });
-            }
+            violations.push(FileSizeDiagnostic {
+                path: path.to_owned(),
+                language,
+                lines,
+                threshold: HARD_MAX_LINES,
+                rule: FileSizeRule::MaxLines,
+            });
         }
     }
 }
 
-pub fn evaluate_file_sizes(
-    root: &Path,
-    current_files: &[(String, Language, String)],
-    baseline: &SizeBaseline,
-) -> Result<SizeCheckOutcome, LintError> {
-    let resolved_sha = resolve_baseline_commit(root, baseline)?;
-    let base_snapshots = match resolved_sha.as_deref() {
-        Some(sha) => load_base_snapshots(root, sha)?,
-        None => BTreeMap::new(),
-    };
-    let git_renames = resolved_sha
-        .as_deref()
-        .map_or_else(BTreeMap::new, |sha| detect_git_renames(root, sha));
-    let matched_renames = match_renamed_base_paths(current_files, &base_snapshots, &git_renames);
-
+#[must_use]
+pub fn evaluate_file_sizes(current_files: &[(String, Language, String)]) -> SizeCheckOutcome {
     let mut warnings = Vec::new();
     let mut violations = Vec::new();
     for (path, language, content) in current_files {
@@ -449,30 +367,11 @@ pub fn evaluate_file_sizes(
             continue;
         }
         let lines = count_physical_lines(content);
-        let (base_lines, base_path) = if let Some(snapshot) = base_snapshots.get(path) {
-            (Some(snapshot.lines), None)
-        } else if let Some(old_path) = matched_renames.get(path) {
-            (
-                base_snapshots.get(old_path).map(|snapshot| snapshot.lines),
-                Some(old_path.clone()),
-            )
-        } else {
-            (None, None)
-        };
-        record_file_size_diagnostic(
-            path,
-            *language,
-            lines,
-            base_lines,
-            base_path,
-            &mut warnings,
-            &mut violations,
-        );
+        record_file_size_diagnostic(path, *language, lines, &mut warnings, &mut violations);
     }
 
-    Ok(SizeCheckOutcome {
-        baseline: resolved_sha,
+    SizeCheckOutcome {
         warnings,
         violations,
-    })
+    }
 }

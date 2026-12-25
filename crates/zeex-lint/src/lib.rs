@@ -3,7 +3,6 @@
 pub mod lexer;
 pub mod runner;
 pub mod size;
-mod size_baseline;
 
 #[cfg(test)]
 mod size_tests;
@@ -19,8 +18,7 @@ use thiserror::Error;
 
 use crate::lexer::{Language, ViolationKind, scan_source};
 use crate::size::{
-    FileSizeDiagnostic, SizeBaseline, evaluate_file_sizes, is_ignored_directory,
-    is_ignored_relative_file,
+    FileSizeDiagnostic, evaluate_file_sizes, is_ignored_directory, is_ignored_relative_file,
 };
 
 #[derive(Debug, Error)]
@@ -59,7 +57,6 @@ impl fmt::Display for Violation {
 pub struct LintReport {
     pub files_scanned: usize,
     pub violations: Vec<Violation>,
-    pub size_baseline: Option<String>,
     pub size_warnings: Vec<FileSizeDiagnostic>,
     pub size_violations: Vec<FileSizeDiagnostic>,
 }
@@ -157,13 +154,6 @@ fn collect_candidate_files(
 }
 
 pub fn check_repository(root: &Path) -> Result<LintReport, LintError> {
-    check_repository_with_baseline(root, &SizeBaseline::Auto)
-}
-
-pub fn check_repository_with_baseline(
-    root: &Path,
-    baseline: &SizeBaseline,
-) -> Result<LintReport, LintError> {
     let mut candidate_files = Vec::new();
     collect_candidate_files(root, root, &mut candidate_files)?;
     candidate_files.sort_by(|left, right| left.1.cmp(&right.1));
@@ -187,12 +177,11 @@ pub fn check_repository_with_baseline(
         loaded_sources.push((relative.clone(), *language, content));
     }
 
-    let size_outcome = evaluate_file_sizes(root, &loaded_sources, baseline)?;
+    let size_outcome = evaluate_file_sizes(&loaded_sources);
 
     Ok(LintReport {
         files_scanned: candidate_files.len(),
         violations,
-        size_baseline: size_outcome.baseline,
         size_warnings: size_outcome.warnings,
         size_violations: size_outcome.violations,
     })

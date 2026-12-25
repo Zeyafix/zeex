@@ -5,9 +5,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use zeex_lint::runner::run_all_checks_with_baseline;
-use zeex_lint::size::{SizeBaseline, collect_source_inventory};
-use zeex_lint::{check_repository_with_baseline, default_repo_root};
+use zeex_lint::runner::run_all_checks;
+use zeex_lint::size::collect_source_inventory;
+use zeex_lint::{check_repository, default_repo_root};
 
 #[derive(Debug, Parser)]
 #[command(name = "zeex-lint", version)]
@@ -24,16 +24,10 @@ enum CliCommand {
 
         #[arg(long)]
         json: bool,
-
-        #[arg(long)]
-        base: Option<String>,
     },
     CheckAll {
         #[arg(long)]
         root: Option<PathBuf>,
-
-        #[arg(long)]
-        base: Option<String>,
     },
     Inventory {
         #[arg(long)]
@@ -44,13 +38,8 @@ enum CliCommand {
     },
 }
 
-fn baseline_from_arg(base: Option<String>) -> SizeBaseline {
-    base.map_or(SizeBaseline::Auto, SizeBaseline::GitRev)
-}
-
-fn run_check(target_root: &Path, json: bool, base: Option<String>) -> ExitCode {
-    let baseline = baseline_from_arg(base);
-    match check_repository_with_baseline(target_root, &baseline) {
+fn run_check(target_root: &Path, json: bool) -> ExitCode {
+    match check_repository(target_root) {
         Ok(report) => {
             if json {
                 match serde_json::to_string_pretty(&report) {
@@ -141,14 +130,13 @@ fn run_inventory(target_root: &Path, json: bool) -> ExitCode {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        CliCommand::Check { root, json, base } => {
+        CliCommand::Check { root, json } => {
             let target_root = root.unwrap_or_else(default_repo_root);
-            run_check(&target_root, json, base)
+            run_check(&target_root, json)
         }
-        CliCommand::CheckAll { root, base } => {
+        CliCommand::CheckAll { root } => {
             let target_root = root.unwrap_or_else(default_repo_root);
-            let baseline = baseline_from_arg(base);
-            match run_all_checks_with_baseline(&target_root, &baseline) {
+            match run_all_checks(&target_root) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");
