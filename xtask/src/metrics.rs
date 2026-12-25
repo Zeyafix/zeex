@@ -179,6 +179,17 @@ impl<'ast> Visit<'ast> for Quality {
 }
 
 impl Quality {
+    fn scan_file(&mut self, path: &Path) -> Result {
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let source = fs::read_to_string(path)?;
+        self.rust_files += 1;
+        self.rust_lines_including_tests += count_physical_lines(&source);
+        self.visit_file(&syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?);
+        Ok(())
+    }
+
     fn scan(&mut self, directory: &Path) -> Result {
         if !directory.try_exists()? {
             return Ok(());
@@ -190,12 +201,7 @@ impl Quality {
             if kind.is_dir() {
                 self.scan(&path)?;
             } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
-                let source = fs::read_to_string(&path)?;
-                self.rust_files += 1;
-                self.rust_lines_including_tests += count_physical_lines(&source);
-                self.visit_file(
-                    &syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?,
-                );
+                self.scan_file(&path)?;
             }
         }
         Ok(())
@@ -467,6 +473,7 @@ pub(crate) fn collect(protocol: &BTreeMap<&str, String>) -> Result<BTreeMap<&'st
         let mut counts = Quality::default();
         counts.scan(&root.join("src"))?;
         counts.scan(&root.join("tests"))?;
+        counts.scan_file(&root.join("build.rs"))?;
         let manifest_content = fs::read_to_string(&package.manifest_path)?;
         check_unsafe_policy(&package.name, &manifest_content, &counts)?;
         quality.insert(&package.name, counts);

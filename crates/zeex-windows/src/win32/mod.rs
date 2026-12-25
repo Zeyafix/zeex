@@ -1,5 +1,6 @@
 mod drawing;
 mod editors;
+mod icon;
 mod layout;
 mod list;
 mod navigation;
@@ -37,11 +38,11 @@ use windows::Win32::{
             BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
             EN_CHANGE, GetClientRect, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU,
             IDC_ARROW, IsDialogMessageW, IsWindowVisible, LoadCursorW, MSG, PostQuitMessage,
-            RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
             TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
             WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
-            WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+            WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
             WS_VSCROLL,
         },
     },
@@ -177,6 +178,7 @@ struct App {
     editors: editors::EditorsPanel,
     volumes: volumes::VolumesPanel,
     layout_state: layout::LayoutState,
+    icons: icon::WindowIcons,
     palette: Palette,
     dpi: u16,
     font_scale_pct: u16,
@@ -226,6 +228,7 @@ impl App {
             editors: editors::EditorsPanel::new(root)?,
             volumes: volumes::VolumesPanel::new(root)?,
             layout_state: layout::LayoutState::new(),
+            icons: icon::WindowIcons::new(),
             palette: Palette::LIGHT,
             dpi: 96,
             font_scale_pct: read_font_scale_pct(),
@@ -273,6 +276,7 @@ impl App {
             self.dpi = u16::try_from(GetDpiForWindow(self.root))
                 .unwrap_or(96)
                 .max(1);
+            self.icons.apply(self.root, self.dpi);
             let font_size = i32::from(ROW_STYLE.text)
                 * i32::from(self.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT))
                 / 100;
@@ -546,16 +550,20 @@ struct TestWindowHandle {
 }
 
 fn register_root_class(instance: HINSTANCE) -> Result<()> {
-    let class = WNDCLASSW {
+    let (h_icon, h_icon_sm) = icon::load_class_icons(instance);
+    let class = WNDCLASSEXW {
+        cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(80),
         lpfnWndProc: Some(procedure),
         hInstance: instance,
+        hIcon: h_icon,
+        hIconSm: h_icon_sm,
         lpszClassName: w!("ZeExFolder"),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         hbrBackground: HBRUSH::default(),
         ..Default::default()
     };
     unsafe {
-        if RegisterClassW(&raw const class) == 0 {
+        if RegisterClassExW(&raw const class) == 0 {
             let err = Error::from_thread();
             if err.code().0 != -2_147_023_486_i32 {
                 return Err(err);
