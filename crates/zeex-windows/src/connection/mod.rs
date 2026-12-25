@@ -1,0 +1,269 @@
+mod browse;
+mod editors;
+mod pairing;
+mod transfers;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+use tokio::sync::Notify;
+use tokio::sync::mpsc::Sender;
+use zeex_core::{
+    ConflictResolution, ReadOnlyTextDocument, RotationDirection, SessionAction,
+    TextDocumentSaveMode, TextEditorSnapshot, TextWindow, TrashItemId,
+};
+use zeex_ui::{
+    ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView, Navigation,
+    NavigationAction, StorageVolumeView, TextEditorMetaView, TrashEntryView,
+};
+
+#[cfg(windows)]
+pub(super) use pairing::PairingMethod;
+#[allow(unused_imports)]
+pub(super) use pairing::PairingValidationError;
+pub(super) use pairing::{
+    LanDiscovery, ManualPendingDisplay, Pairing, PairingFocusTarget, QrDisplay, TransportMode,
+    validate_manual_address,
+};
+
+#[derive(Debug, Clone)]
+pub(super) struct ConnectedPolicy {
+    pub url: String,
+    pub transport: TransportMode,
+    pub fingerprint: Option<String>,
+    pub session_id: String,
+}
+
+pub(super) enum TextOpenUpdate {
+    Editable {
+        document_id: String,
+        snapshot: TextEditorSnapshot,
+        meta: TextEditorMetaView,
+    },
+    ReadOnly {
+        document: ReadOnlyTextDocument,
+        window: TextWindow,
+        meta: TextEditorMetaView,
+    },
+}
+
+pub(super) struct TextWindowUpdate {
+    pub window: TextWindow,
+    pub window_label: String,
+}
+
+pub(super) struct ImageViewUpdate {
+    pub path: String,
+    pub meta: ImageViewerMetaView,
+    pub width: u32,
+    pub height: u32,
+    pub rgba_bytes: Vec<u8>,
+    pub notice: Option<String>,
+}
+
+pub(super) enum Input {
+    Scroll(u32, u32),
+    Action(SessionAction),
+    Navigate(NavigationAction, u32),
+    SelectRange(u32, u32),
+    CreateFile(String),
+    CreateFolder(String),
+    Rename {
+        from_path: String,
+        new_name: String,
+    },
+    ClearClipboard,
+    Paste,
+    DeleteSelected,
+    ListTrash,
+    RestoreTrash(Vec<TrashItemId>),
+    DeleteTrashPermanent(TrashItemId),
+    EmptyTrash,
+    ResolveConflict(ConflictResolution),
+    CancelConflict,
+    UploadPaths(Vec<PathBuf>),
+    DownloadEntry {
+        remote_path: String,
+        folder: bool,
+        local_destination: PathBuf,
+    },
+    OpenText(String),
+    ReadTextWindow {
+        path: String,
+        offset_bytes: u64,
+    },
+    UpdateText {
+        document_id: String,
+        content: String,
+    },
+    UndoText(String),
+    RedoText(String),
+    SaveText {
+        document_id: String,
+        mode: TextDocumentSaveMode,
+        close_after: bool,
+    },
+    CloseText(String),
+    OpenImage {
+        path: String,
+        max_width: u32,
+        max_height: u32,
+    },
+    RotateImage {
+        path: String,
+        direction: RotationDirection,
+        max_width: u32,
+        max_height: u32,
+    },
+}
+
+pub(super) struct FolderUpdate {
+    pub window: FolderWindow,
+    pub navigation: Navigation,
+    pub toolbar: FolderToolbar,
+    pub volumes: Vec<StorageVolumeView>,
+    pub first: u32,
+    pub scroll_to: Option<u32>,
+    pub revision_changed: bool,
+}
+
+pub(super) enum Update {
+    QrChallenge(QrDisplay),
+    ManualPending(ManualPendingDisplay),
+    Connected(ConnectedPolicy),
+    Folder(Box<FolderUpdate>),
+    Volumes(Vec<StorageVolumeView>),
+    Trash(Vec<TrashEntryView>),
+    Conflict(ConflictDialogView),
+    UndoAvailable {
+        message: String,
+        item_ids: Vec<TrashItemId>,
+    },
+    TransferProgress {
+        label: String,
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+    TransferFinished(String),
+    TextOpened(Box<TextOpenUpdate>),
+    TextWindow(Box<TextWindowUpdate>),
+    TextSynced(Box<TextEditorSnapshot>),
+    TextRestored(Box<TextEditorSnapshot>),
+    TextSaved {
+        snapshot: Box<TextEditorSnapshot>,
+        close_after: bool,
+    },
+    TextConflict {
+        document_id: String,
+        deleted: bool,
+        close_after: bool,
+    },
+    TextError {
+        file_name: String,
+        message: String,
+    },
+    ImageLoaded(Box<ImageViewUpdate>),
+    ImageError {
+        file_name: String,
+        message: String,
+    },
+    Notice(String),
+    Rejected,
+    Ended(String),
+}
+
+struct TransferCancel {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl TransferCancel {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn reset(&self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+
+    fn trigger(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        self.notify.notified().await;
+    }
+}
+
+pub(super) struct Connection {
+    pub input: Sender<Input>,
+    pub updates: mpsc::Receiver<Update>,
+    cancel_transfer: Arc<TransferCancel>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl Connection {
+    pub(super) fn start(pair: Pairing) -> std::io::Result<Self> {
+        let (input, mut incoming) = tokio::sync::mpsc::channel(64);
+        let (outgoing, updates) = mpsc::channel();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let cancel_transfer = Arc::new(TransferCancel::new());
+        let cancel_worker = Arc::clone(&cancel_transfer);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let worker = std::thread::Builder::new().spawn(move || {
+            let result = runtime.block_on(async {
+                let raw_url = pair.url.trim().to_owned();
+                let transport = TransportMode::detect(&raw_url);
+                let Some(client) = pairing::connect(pair, &outgoing, &mut stopped).await? else {
+                    return Ok(());
+                };
+                let policy = ConnectedPolicy {
+                    url: raw_url,
+                    transport,
+                    fingerprint: client.pinned_fingerprint(),
+                    session_id: client.session_id().as_str().to_owned(),
+                };
+                let _ = outgoing.send(Update::Connected(policy));
+                let result = tokio::select! {
+                    value = browse::browse(&client, &mut incoming, &outgoing, &cancel_worker) => value,
+                    _ = &mut stopped => Ok(()),
+                };
+                client.disconnect().await;
+                result
+            });
+            let message = result
+                .err()
+                .unwrap_or_else(|| "Disconnected. Pair again to reconnect.".to_owned());
+            let _ = outgoing.send(Update::Ended(message));
+        })?;
+        Ok(Self {
+            input,
+            updates,
+            cancel_transfer,
+            stop,
+            worker,
+        })
+    }
+
+    pub(super) fn cancel_active_transfer(&self) {
+        self.cancel_transfer.trigger();
+    }
+
+    pub(super) fn close(self) {
+        self.cancel_transfer.trigger();
+        let _ = self.stop.send(());
+        let _ = self.worker.join();
+    }
+}
