@@ -72,9 +72,9 @@ zeex-ui:
   unsafe_exports: 0
 zeex-windows:
   rust_files: 14
-  rust_lines_including_tests: 11473
-  test_functions: 17
+  rust_lines_including_tests: 12265
+  test_functions: 21
   ignored_tests: 0
-  unsafe_blocks: 145
+  unsafe_blocks: 157
   unsafe_declarations: 0
   unsafe_exports: 0

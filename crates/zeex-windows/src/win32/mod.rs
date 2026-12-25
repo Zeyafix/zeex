@@ -10,14 +10,14 @@ mod uia;
 mod uia_test;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW,
-        DEFAULT_CHARSET, DeleteObject, EndPaint, GetMonitorInfoW, GetSysColorBrush, HFONT,
-        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET,
+        DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH, HFONT, InvalidateRect,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     },
     System::{
         Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
@@ -29,13 +29,15 @@ use windows::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetProcessDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus},
         Shell::{DragAcceptFiles, HDROP},
         WindowsAndMessaging::{
-            BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-            EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW,
-            HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-            SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+            BS_OWNERDRAW, BeginDeferWindowPos, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+            DeferWindowPos, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD,
+            EndDeferWindowPos, GetClientRect, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
+            HMENU, IDC_ARROW, IsDialogMessageW, IsWindowVisible, LoadCursorW, MSG, PostQuitMessage,
+            RegisterClassW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
             SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
             WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
             WM_DROPFILES, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
@@ -54,7 +56,6 @@ use crate::connection::{
     ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, QrDisplay, TransportMode, Update,
 };
 use crate::qr::QrCode;
-use drawing::Drawing;
 use list::{LIST_CLASS, read_font_scale_pct, read_reduced_motion, register_list_class};
 use uia::UiaBridge;
 
@@ -81,7 +82,30 @@ fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
 
 fn text(hwnd: HWND, value: &str) {
     unsafe {
+        if value.len() < 500 {
+            let current_len = GetWindowTextLengthW(hwnd);
+            if current_len >= 0
+                && usize::try_from(current_len).ok() == Some(value.encode_utf16().count())
+                && read(hwnd) == value
+            {
+                return;
+            }
+        }
         let _ = SetWindowTextW(hwnd, &HSTRING::from(value));
+        if IsWindowVisible(hwnd).as_bool() {
+            invalidate(hwnd);
+        }
+    }
+}
+
+pub(super) fn set_enabled(hwnd: HWND, enabled: bool) {
+    unsafe {
+        if IsWindowEnabled(hwnd).as_bool() != enabled {
+            let _ = EnableWindow(hwnd, enabled);
+            if IsWindowVisible(hwnd).as_bool() {
+                invalidate(hwnd);
+            }
+        }
     }
 }
 
@@ -171,16 +195,94 @@ extern "system" fn qr_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
     }
     if msg == WM_PAINT {
         let painted = APP.with(|state| {
-            let mut state = state.try_borrow_mut().ok()?;
-            let app = state.as_mut()?;
+            let state = state.try_borrow().ok()?;
+            let app = state.as_ref()?;
             app.paint_qr(hwnd);
             Some(())
         });
-        if painted.is_some() {
-            return LRESULT(0);
+        if painted.is_none() {
+            theme::paint_surface_fallback(hwnd);
         }
+        return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ControlPlacement {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    visible: bool,
+    font: isize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacementAction {
+    Noop,
+    Hide,
+    Update {
+        set_font: bool,
+        move_resize: bool,
+        show: bool,
+        redraw_for_font: bool,
+    },
+}
+
+struct PlacementRequest {
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    visible: bool,
+}
+
+struct WindowUpdate {
+    hwnd: HWND,
+    desired: ControlPlacement,
+    move_resize: bool,
+    show: bool,
+}
+
+struct PlannedLayout {
+    hides: Vec<HWND>,
+    updates: Vec<WindowUpdate>,
+    redraw_only: Vec<HWND>,
+}
+
+fn diff_placement(
+    previous: Option<ControlPlacement>,
+    desired: ControlPlacement,
+) -> PlacementAction {
+    if !desired.visible {
+        if previous.is_some_and(|prev| prev.visible) {
+            return PlacementAction::Hide;
+        }
+        return PlacementAction::Noop;
+    }
+    let set_font = previous.is_none_or(|prev| prev.font != desired.font);
+    let move_resize = previous.is_none_or(|prev| {
+        prev.x != desired.x || prev.y != desired.y || prev.w != desired.w || prev.h != desired.h
+    });
+    let show = previous.is_none_or(|prev| !prev.visible);
+    if !set_font && !move_resize && !show {
+        PlacementAction::Noop
+    } else {
+        PlacementAction::Update {
+            set_font,
+            move_resize,
+            show,
+            redraw_for_font: set_font && !move_resize && !show,
+        }
+    }
+}
+
+fn should_layout_for_size(size_type: usize, rect: RECT) -> bool {
+    size_type != usize::try_from(SIZE_MINIMIZED).unwrap_or(1)
+        && rect.right > rect.left
+        && rect.bottom > rect.top
 }
 
 struct Field {
@@ -228,7 +330,7 @@ struct App {
     tabs: navigation::TabBar,
     ops: operations::OpsPanel,
     editors: editors::EditorsPanel,
-    drawing: Drawing,
+    placements: BTreeMap<isize, ControlPlacement>,
     palette: Palette,
     dpi: u16,
     font_scale_pct: u16,
@@ -317,7 +419,7 @@ impl App {
             tabs: navigation::TabBar::new(root)?,
             ops: operations::OpsPanel::new(root)?,
             editors: editors::EditorsPanel::new(root)?,
-            drawing: Drawing::new()?,
+            placements: BTreeMap::new(),
             palette: Palette::LIGHT,
             dpi: 96,
             font_scale_pct: read_font_scale_pct(),
@@ -343,32 +445,48 @@ impl App {
         n * i32::from(self.dpi) / 96
     }
 
+    pub(super) fn sync_chrome(&self) -> theme::ChromeDelta {
+        theme::sync_chrome(theme::ChromeState {
+            palette: self.palette,
+            dpi: self.dpi,
+            font_scale_pct: self.font_scale_pct,
+            connected: self.folder.is_some(),
+            current_crumb: self.tabs.current_crumb_id(),
+            current_tile: self.tabs.current_tile_slot(),
+        })
+    }
+
+    pub(super) fn repaint_all_visible(&self) {
+        invalidate(self.root);
+        for (&raw, placement) in &self.placements {
+            if placement.visible {
+                let hwnd = HWND(raw as *mut _);
+                let erase = hwnd == self.address.input
+                    || hwnd == self.fingerprint.input
+                    || hwnd == self.code.input
+                    || self.ops.needs_theme_erase(hwnd);
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, erase);
+                }
+            }
+        }
+    }
+
     fn sync_transport_mode(&self) {
         let mode = TransportMode::detect(&read(self.address.input));
         text(self.transport, mode.label());
         let need_fingerprint = mode != TransportMode::TrustedHttp;
-        unsafe {
-            let _ = EnableWindow(self.fingerprint.input, need_fingerprint);
-        }
-        invalidate(self.transport);
-        invalidate(self.fingerprint.input);
+        set_enabled(self.fingerprint.input, need_fingerprint);
     }
 
-    fn paint_qr(&mut self, hwnd: HWND) {
+    fn paint_qr(&self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
-        if let Some(qr) = self.qr.as_ref()
-            && self
-                .drawing
-                .render_qr(hdc, &rect, self.dpi, self.palette, &qr.code)
-                .is_err()
-            && let Ok(rebuilt) = Drawing::new()
-        {
-            self.drawing = rebuilt;
-            let _ = self
-                .drawing
-                .render_qr(hdc, &rect, self.dpi, self.palette, &qr.code);
+        if let Some(qr) = self.qr.as_ref() {
+            let dpi = self.dpi;
+            let palette = self.palette;
+            theme::with_renderer(|drawing| drawing.render_qr(hdc, &rect, dpi, palette, &qr.code));
         }
         unsafe {
             let _ = EndPaint(hwnd, &raw const ps);
@@ -400,47 +518,105 @@ impl App {
                 w!("Segoe UI"),
             );
             let previous = std::mem::replace(&mut self.font, font);
+            let font_raw = self.font.0 as isize;
+            let _ = self.sync_chrome();
             self.editors.apply_theme(self.palette, self.font_scale_pct);
             self.refresh_settings_copy();
             self.layout();
+            for (&raw, placement) in &mut self.placements {
+                if !placement.visible && placement.font != font_raw {
+                    send(HWND(raw as *mut _), WM_SETFONT, self.font.0 as usize, 0);
+                    placement.font = font_raw;
+                }
+            }
             if !previous.is_invalid() {
                 let _ = DeleteObject(previous.into());
             }
             self.sync_scrollbar();
             self.sync_uia();
-            invalidate(self.list);
-            invalidate(self.qr_view);
-            invalidate(self.editors.image_view);
+            self.repaint_all_visible();
         }
     }
 
-    fn place(&self, item: HWND, x: i32, y: i32, w: i32, height: i32, visible: bool) {
-        unsafe {
-            send(item, WM_SETFONT, self.font.0 as usize, 1);
-            let _ = SetWindowPos(
-                item,
-                None,
-                x,
-                y,
-                w.max(1),
-                height.max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            show(item, visible);
-            if visible {
-                invalidate(item);
+    fn apply_layout(&mut self, requests: Vec<PlacementRequest>) {
+        let ordered = deduplicate_placements(requests);
+        let planned = self.plan_placement_changes(ordered);
+        apply_window_positions(&planned.hides, &planned.updates);
+        for hwnd in planned.redraw_only {
+            invalidate(hwnd);
+        }
+    }
+
+    fn plan_placement_changes(&mut self, ordered: Vec<PlacementRequest>) -> PlannedLayout {
+        let font_raw = self.font.0 as isize;
+        let mut hides = Vec::new();
+        let mut updates = Vec::new();
+        let mut redraw_only = Vec::new();
+
+        for req in ordered {
+            let key = req.hwnd.0 as isize;
+            let previous = self.placements.get(&key).copied();
+            let desired = ControlPlacement {
+                x: req.x,
+                y: req.y,
+                w: req.w.max(1),
+                h: req.h.max(1),
+                visible: req.visible,
+                font: font_raw,
+            };
+            match diff_placement(previous, desired) {
+                PlacementAction::Noop => {}
+                PlacementAction::Hide => {
+                    if let Some(entry) = self.placements.get_mut(&key) {
+                        entry.visible = false;
+                    }
+                    hides.push(req.hwnd);
+                }
+                PlacementAction::Update {
+                    set_font,
+                    move_resize,
+                    show: should_show,
+                    redraw_for_font,
+                } => {
+                    if set_font {
+                        send(req.hwnd, WM_SETFONT, self.font.0 as usize, 0);
+                    }
+                    self.placements.insert(key, desired);
+                    if move_resize || should_show {
+                        updates.push(WindowUpdate {
+                            hwnd: req.hwnd,
+                            desired,
+                            move_resize,
+                            show: should_show,
+                        });
+                    } else if redraw_for_font {
+                        redraw_only.push(req.hwnd);
+                    }
+                }
             }
         }
+        PlannedLayout {
+            hides,
+            updates,
+            redraw_only,
+        }
     }
 
-    fn layout_pairing(&self, rect: RECT, pad: i32, width: i32, h: i32) {
+    fn layout_pairing(
+        &self,
+        rect: RECT,
+        pad: i32,
+        width: i32,
+        h: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
         let showing_qr = self.qr.is_some();
         let showing_form = !showing_qr;
         let form = width.min(self.scale(580));
         let left = (rect.right - form) / 2;
         let mut y = h + pad * 2;
-        self.place(self.address.label, left, y, form, h, showing_form);
-        self.place(
+        place(self.address.label, left, y, form, h, showing_form);
+        place(
             self.address.input,
             left,
             y + h - pad / 2,
@@ -450,11 +626,11 @@ impl App {
         );
         y += h * 2;
         if showing_form {
-            self.place(self.transport, left, y, form, h, true);
+            place(self.transport, left, y, form, h, true);
         }
         y += h + pad / 2;
-        self.place(self.fingerprint.label, left, y, form, h, showing_form);
-        self.place(
+        place(self.fingerprint.label, left, y, form, h, showing_form);
+        place(
             self.fingerprint.input,
             left,
             y + h - pad / 2,
@@ -463,8 +639,8 @@ impl App {
             showing_form,
         );
         y += h * 2 + pad / 2;
-        self.place(self.code.label, left, y, form, h, showing_form);
-        self.place(
+        place(self.code.label, left, y, form, h, showing_form);
+        place(
             self.code.input,
             left,
             y + h - pad / 2,
@@ -477,7 +653,7 @@ impl App {
         let pair_btn = self.scale(172).min((form - pad) / 2).max(self.scale(116));
         if showing_qr {
             let qr_top = h + pad * 2;
-            self.place(self.transport, left, qr_top, form, h, true);
+            place(self.transport, left, qr_top, form, h, true);
             let reserved = qr_top + h * 4 + pad * 4;
             let qr_side = (rect.bottom - reserved)
                 .min(form)
@@ -485,10 +661,10 @@ impl App {
                 .max(self.scale(160));
             let qr_y = qr_top + h + pad;
             let qr_x = left + (form - qr_side) / 2;
-            self.place(self.qr_view, qr_x, qr_y, qr_side, qr_side, true);
+            place(self.qr_view, qr_x, qr_y, qr_side, qr_side, true);
             let btn_y = qr_y + qr_side + pad;
-            self.place(self.pair, left, btn_y, pair_btn, h, true);
-            self.place(
+            place(self.pair, left, btn_y, pair_btn, h, true);
+            place(
                 self.pair_qr,
                 left + pair_btn + pad,
                 btn_y,
@@ -496,16 +672,16 @@ impl App {
                 h,
                 true,
             );
-            self.place(self.status, left, btn_y + h + pad, form, h * 2, true);
+            place(self.status, left, btn_y + h + pad, form, h * 2, true);
         } else {
-            self.place(self.qr_view, 0, 0, 1, 1, false);
-            self.place(self.pair, left, y, pair_btn, h, true);
-            self.place(self.pair_qr, left + pair_btn + pad, y, pair_btn, h, true);
-            self.place(self.status, left, y + h + pad, form, h * 2, true);
+            place(self.qr_view, 0, 0, 1, 1, false);
+            place(self.pair, left, y, pair_btn, h, true);
+            place(self.pair_qr, left + pair_btn + pad, y, pair_btn, h, true);
+            place(self.status, left, y + h + pad, form, h * 2, true);
         }
     }
 
-    fn hide_pairing_controls(&self) {
+    fn hide_pairing_controls(&self, place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
         for hidden in [
             self.address.label,
             self.address.input,
@@ -518,11 +694,17 @@ impl App {
             self.pair_qr,
             self.qr_view,
         ] {
-            self.place(hidden, 0, 0, 1, 1, false);
+            place(hidden, 0, 0, 1, 1, false);
         }
     }
 
-    fn layout_editor_overlay(&self, rect: RECT, area: [i32; 4], connected: bool) {
+    fn collect_editor_overlay(
+        &self,
+        rect: RECT,
+        area: [i32; 4],
+        connected: bool,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
         let [pad, width, h, button] = area;
         for hidden in [
             self.settings_btn,
@@ -531,62 +713,38 @@ impl App {
             self.status,
             self.list,
         ] {
-            self.place(hidden, 0, 0, 1, 1, false);
+            place(hidden, 0, 0, 1, 1, false);
         }
-        self.hide_pairing_controls();
+        self.hide_pairing_controls(place);
         self.tabs.place(area, |item, _, _, _, _, _| {
-            self.place(item, 0, 0, 1, 1, false);
+            place(item, 0, 0, 1, 1, false);
         });
         self.ops.place(
             false,
             false,
             None,
             [pad, width, h, button, h + 2 * pad],
-            |item, x, y, w, height, vis| self.place(item, x, y, w, height, vis),
+            place,
         );
-        self.editors.place(
-            rect,
-            area,
-            self.dpi,
-            self.font_scale_pct,
-            connected,
-            &|item, x, y, w, height, vis| {
-                self.place(item, x, y, w, height, vis);
-            },
-        );
-        self.sync_scrollbar();
-        self.sync_uia();
+        self.editors
+            .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
     }
 
-    fn layout(&self) {
-        let rect = bounds(self.root);
-        let pad = self.scale(i32::from(ROW_STYLE.gutter));
-        let width = rect.right - pad * 2;
-        let button = self.scale(124).min((width - pad) / 5).max(self.scale(76));
-        let h = editors::scaled_control_height(self.dpi, self.font_scale_pct);
+    fn collect_main_layout(
+        &self,
+        rect: RECT,
+        area: [i32; 4],
+        connected: bool,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, width, h, button] = area;
         let icon_btn = self.scale(40).max(h);
         let gap = pad / 2;
-        let connected = self.folder.is_some();
-        let area = [pad, width, h, button];
-
-        if self.editors.overlay_active() {
-            self.layout_editor_overlay(rect, area, connected);
-            return;
-        }
-
-        self.editors.place(
-            rect,
-            area,
-            self.dpi,
-            self.font_scale_pct,
-            connected,
-            &|item, x, y, w, height, vis| {
-                self.place(item, x, y, w, height, vis);
-            },
-        );
+        self.editors
+            .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
 
         if connected {
-            self.place(
+            place(
                 self.disconnect,
                 rect.right - pad - icon_btn,
                 pad,
@@ -594,7 +752,7 @@ impl App {
                 h,
                 true,
             );
-            self.place(
+            place(
                 self.settings_btn,
                 rect.right - pad - icon_btn * 2 - gap,
                 pad,
@@ -602,9 +760,9 @@ impl App {
                 h,
                 true,
             );
-            self.hide_pairing_controls();
+            self.hide_pairing_controls(place);
         } else {
-            self.place(
+            place(
                 self.settings_btn,
                 rect.right - pad - icon_btn,
                 pad,
@@ -612,17 +770,14 @@ impl App {
                 h,
                 true,
             );
-            self.place(self.disconnect, 0, 0, 1, 1, false);
-            self.layout_pairing(rect, pad, width, h);
+            place(self.disconnect, 0, 0, 1, 1, false);
+            self.layout_pairing(rect, pad, width, h, place);
         }
 
         let overlay = self.ops.overlay_active();
         let top = h + 2 * pad;
-        self.tabs
-            .place([pad, width, h, button], |item, x, y, w, height, vis| {
-                self.place(item, x, y, w, height, vis);
-            });
-        self.place(
+        self.tabs.place([pad, width, h, button], place);
+        place(
             self.back,
             pad + button + gap,
             pad,
@@ -635,7 +790,7 @@ impl App {
             self.tabs.open,
             self.toolbar.as_ref(),
             [pad, width, h, button, top],
-            |item, x, y, w, height, vis| self.place(item, x, y, w, height, vis),
+            place,
         );
         let has_banner = connected
             && !self.tabs.open
@@ -644,7 +799,7 @@ impl App {
         let status_y = if has_banner { top + 2 * h } else { top + h };
         let list_y = status_y + h;
         if connected {
-            self.place(
+            place(
                 self.status,
                 pad,
                 status_y,
@@ -653,7 +808,7 @@ impl App {
                 !self.tabs.open && !overlay,
             );
         }
-        self.place(
+        place(
             self.list,
             0,
             list_y,
@@ -661,6 +816,42 @@ impl App {
             rect.bottom - list_y,
             connected && !self.tabs.open && !overlay,
         );
+    }
+
+    fn layout(&mut self) {
+        let delta = self.sync_chrome();
+        let rect = bounds(self.root);
+        let pad = self.scale(i32::from(ROW_STYLE.gutter));
+        let width = rect.right - pad * 2;
+        let button = self.scale(124).min((width - pad) / 5).max(self.scale(76));
+        let h = editors::scaled_control_height(self.dpi, self.font_scale_pct);
+        let connected = self.folder.is_some();
+        let area = [pad, width, h, button];
+        let queue = RefCell::new(Vec::with_capacity(96));
+        let place = |hwnd, x, y, w, height, visible| {
+            queue.borrow_mut().push(PlacementRequest {
+                hwnd,
+                x,
+                y,
+                w,
+                h: height,
+                visible,
+            });
+        };
+
+        if self.editors.overlay_active() {
+            self.collect_editor_overlay(rect, area, connected, &place);
+        } else {
+            self.collect_main_layout(rect, area, connected, &place);
+        }
+
+        self.apply_layout(queue.into_inner());
+        if delta.tab_highlight_changed {
+            self.tabs.invalidate_highlights();
+        }
+        if delta.connected_changed {
+            invalidate(self.status);
+        }
         self.sync_scrollbar();
         self.sync_uia();
     }
@@ -719,7 +910,6 @@ impl App {
             last_remaining: remaining,
         });
         self.layout();
-        self.background();
         invalidate(self.qr_view);
     }
 
@@ -745,12 +935,12 @@ impl App {
         self.sync_scrollbar();
         self.sync_uia();
         self.uia.raise_structure_changed();
+        let _ = self.sync_chrome();
         text(self.status, reason);
         text(self.pair, "Connect");
         text(self.pair_qr, "Show QR code");
         self.sync_transport_mode();
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.code.input));
         }
@@ -833,7 +1023,6 @@ impl App {
                 Update::UndoAvailable { message, item_ids } => {
                     self.ops.undo = Some(operations::UndoBanner { message, item_ids });
                     self.layout();
-                    self.background();
                 }
                 Update::TransferProgress {
                     label,
@@ -892,6 +1081,9 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         return LRESULT(0);
     }
+    if let Some(handled) = theme::handle_chrome_message(hwnd, msg, w, l) {
+        return handled;
+    }
     let result = APP.with(|state| {
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
@@ -916,7 +1108,13 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 app.refresh_accessibility_settings();
                 app.resize();
             }
-            WM_SIZE => app.layout(),
+            WM_SIZE => {
+                let rect = bounds(hwnd);
+                if should_layout_for_size(w.0, rect) {
+                    app.layout();
+                    invalidate(hwnd);
+                }
+            }
             WM_TIMER => app.tick(),
             WM_DROPFILES
                 if app.folder.is_some()
@@ -946,11 +1144,23 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     return None;
                 }
             }
-            _ => return app.chrome(hwnd, msg, w, l),
+            _ => return None,
         }
         Some(LRESULT(0))
     });
     result.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
+}
+
+struct ThreadStateGuard;
+
+impl Drop for ThreadStateGuard {
+    fn drop(&mut self) {
+        APP.with(RefCell::take);
+        theme::clear_thread_resources();
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -960,6 +1170,100 @@ struct TestWindowHandle {
     uia: UiaBridge,
 }
 
+fn deduplicate_placements(requests: Vec<PlacementRequest>) -> Vec<PlacementRequest> {
+    let mut ordered = Vec::with_capacity(requests.len());
+    let mut positions = BTreeMap::new();
+    for req in requests {
+        let key = req.hwnd.0 as isize;
+        if let Some(&slot) = positions.get(&key) {
+            if let Some(existing) = ordered.get_mut(slot) {
+                *existing = req;
+            }
+        } else {
+            positions.insert(key, ordered.len());
+            ordered.push(req);
+        }
+    }
+    ordered
+}
+
+fn apply_window_positions(hides: &[HWND], updates: &[WindowUpdate]) {
+    let total_swp = hides.len() + updates.len();
+    if total_swp == 0 {
+        return;
+    }
+    unsafe {
+        let mut hdwp = BeginDeferWindowPos(i32::try_from(total_swp).unwrap_or(64)).ok();
+        for &hwnd in hides {
+            let flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            if let Some(handle) = hdwp {
+                hdwp = DeferWindowPos(handle, hwnd, None, 0, 0, 0, 0, flags).ok();
+            }
+            if hdwp.is_none() {
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+            }
+        }
+        for update in updates {
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if update.move_resize {
+                flags |= SWP_NOCOPYBITS;
+            } else {
+                flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+            if update.show {
+                flags |= SWP_SHOWWINDOW;
+            }
+            if let Some(handle) = hdwp {
+                hdwp = DeferWindowPos(
+                    handle,
+                    update.hwnd,
+                    None,
+                    update.desired.x,
+                    update.desired.y,
+                    update.desired.w,
+                    update.desired.h,
+                    flags,
+                )
+                .ok();
+            }
+            if hdwp.is_none() {
+                let _ = SetWindowPos(
+                    update.hwnd,
+                    None,
+                    update.desired.x,
+                    update.desired.y,
+                    update.desired.w,
+                    update.desired.h,
+                    flags,
+                );
+            }
+        }
+        if let Some(handle) = hdwp {
+            let _ = EndDeferWindowPos(handle);
+        }
+    }
+}
+
+fn register_root_class(instance: HINSTANCE) -> Result<()> {
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(procedure),
+        hInstance: instance,
+        lpszClassName: w!("ZeExFolder"),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        hbrBackground: HBRUSH::default(),
+        ..Default::default()
+    };
+    unsafe {
+        if RegisterClassW(&raw const class) == 0 {
+            let err = Error::from_thread();
+            if err.code().0 != -2_147_023_486_i32 {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_window(
     initial_pair: Option<Pairing>,
     #[cfg(test)] ready: Option<std::sync::mpsc::Sender<TestWindowHandle>>,
@@ -967,29 +1271,22 @@ fn run_window(
 ) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _guard = ThreadStateGuard;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = theme::sync_chrome(theme::ChromeState {
+            font_scale_pct: read_font_scale_pct(),
+            ..theme::ChromeState::INITIAL
+        });
+        theme::init_renderer()?;
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         editors::init_richedit();
         register_list_class(instance)?;
         register_qr_class(instance)?;
         editors::register_image_class(instance)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(procedure),
-            hInstance: instance,
-            lpszClassName: w!("ZeExFolder"),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-            ..Default::default()
-        };
-        if RegisterClassW(&raw const class) == 0 {
-            let err = Error::from_thread();
-            if err.code().0 != -2_147_023_486_i32 {
-                return Err(err);
-            }
-        }
+        register_root_class(instance)?;
         let root = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            class.lpszClassName,
+            w!("ZeExFolder"),
             w!("ZeEx"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
@@ -1061,8 +1358,6 @@ fn run_window(
                 DispatchMessageW(&raw const msg);
             }
         }
-        APP.with(RefCell::take);
-        CoUninitialize();
         Ok(())
     }
 }
@@ -1122,7 +1417,10 @@ fn initial_window_size(dpi: u16, work_w: i32, work_h: i32) -> (i32, i32) {
 
 #[cfg(test)]
 mod layout_tests {
-    use super::initial_window_size;
+    use super::{
+        ControlPlacement, PlacementAction, RECT, SIZE_MINIMIZED, diff_placement,
+        initial_window_size, should_layout_for_size,
+    };
 
     #[test]
     fn initial_window_size_scales_with_dpi_and_clamps_to_work_area() {
@@ -1130,5 +1428,94 @@ mod layout_tests {
         assert_eq!(initial_window_size(144, 1920, 1040), (1260, 975));
         assert_eq!(initial_window_size(144, 1024, 728), (984, 688));
         assert_eq!(initial_window_size(192, 1280, 800), (1240, 760));
+    }
+
+    #[test]
+    fn wm_size_skips_layout_when_minimized_or_zero_client_rect() {
+        let zero = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let restored = RECT {
+            left: 0,
+            top: 0,
+            right: 824,
+            bottom: 611,
+        };
+        let minimized = usize::try_from(SIZE_MINIMIZED).unwrap_or(1);
+        assert!(!should_layout_for_size(minimized, zero));
+        assert!(!should_layout_for_size(minimized, restored));
+        assert!(!should_layout_for_size(0, zero));
+        assert!(should_layout_for_size(0, restored));
+        assert!(should_layout_for_size(2, restored));
+    }
+
+    #[test]
+    fn placement_diff_skips_unchanged_controls_and_hides_in_place() {
+        let hidden = ControlPlacement {
+            x: 24,
+            y: 48,
+            w: 180,
+            h: 36,
+            visible: false,
+            font: 10,
+        };
+        assert_eq!(diff_placement(None, hidden), PlacementAction::Noop);
+        assert_eq!(diff_placement(Some(hidden), hidden), PlacementAction::Noop);
+
+        let visible = ControlPlacement {
+            visible: true,
+            ..hidden
+        };
+        assert_eq!(
+            diff_placement(None, visible),
+            PlacementAction::Update {
+                set_font: true,
+                move_resize: true,
+                show: true,
+                redraw_for_font: false,
+            }
+        );
+        assert_eq!(
+            diff_placement(Some(hidden), visible),
+            PlacementAction::Update {
+                set_font: false,
+                move_resize: false,
+                show: true,
+                redraw_for_font: false,
+            }
+        );
+        assert_eq!(
+            diff_placement(Some(visible), visible),
+            PlacementAction::Noop
+        );
+        assert_eq!(diff_placement(Some(visible), hidden), PlacementAction::Hide);
+
+        let new_font = ControlPlacement {
+            font: 20,
+            ..visible
+        };
+        assert_eq!(
+            diff_placement(Some(visible), new_font),
+            PlacementAction::Update {
+                set_font: true,
+                move_resize: false,
+                show: false,
+                redraw_for_font: true,
+            }
+        );
+
+        let moved = ControlPlacement { x: 40, ..visible };
+        assert_eq!(
+            diff_placement(Some(visible), moved),
+            PlacementAction::Update {
+                set_font: false,
+                move_resize: true,
+                show: false,
+                redraw_for_font: false,
+            }
+        );
     }
 }
