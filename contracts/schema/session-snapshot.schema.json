@@ -91,6 +91,16 @@
         },
         "relativePath": {
           "type": "string"
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -153,6 +163,16 @@
         },
         "mode": {
           "$ref": "#/$defs/ClipboardMode"
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -212,6 +232,14 @@
         },
         "tabId": {
           "$ref": "#/$defs/TabId"
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId",
+          "default": "primary"
+        },
+        "volumeLabel": {
+          "type": "string",
+          "default": "Internal storage"
         }
       },
       "required": [
@@ -220,6 +248,9 @@
         "breadcrumbs",
         "selection"
       ]
+    },
+    "VolumeId": {
+      "type": "string"
     }
   }
 }

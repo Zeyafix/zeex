@@ -141,6 +141,7 @@ internal class FolderLocation(
     private var lastUpSelected = -1
     private var previous: String? = null
     private var currentPath: String? = null
+    private var currentVolumeId: String? = null
     private var swipeBlocked = false
     var canBack = false
         private set
@@ -175,6 +176,7 @@ internal class FolderLocation(
     private fun showTabs(visible: Boolean) {
         if (visible) {
             activity.findViewById<View>(R.id.trash_panel).show(false)
+            activity.findViewById<View>(R.id.volumes_panel).show(false)
             swipeBlocked = false
         }
         overview.show(visible)
@@ -217,18 +219,23 @@ internal class FolderLocation(
             surface.switchTab = null
             previous = null
             currentPath = null
+            currentVolumeId = null
             return
         }
         val current = window.getString("path")
+        val volumeId = navigation.optString("volumeId", "primary")
         val selected = window.getInt("selected")
         canBack = current.isNotEmpty() || selected > 0
         upSlot.show(canBack && overview.visibility != View.VISIBLE)
         renderUpButton(selected)
         val active = navigation.getString("active")
         if (previous != null && previous != active && overview.visibility != View.VISIBLE) reveal(surface)
-        if (current != currentPath || previous != active) renderTrail(navigation.getJSONArray("breadcrumbs"))
+        if (current != currentPath || previous != active || volumeId != currentVolumeId) {
+            renderTrail(navigation.getJSONArray("breadcrumbs"))
+        }
         previous = active
         currentPath = current
+        currentVolumeId = volumeId
         tiles.update(navigation)
         tabs.text = activity.getString(R.string.tab_count, tiles.count)
         reopen.show(navigation.getBoolean("canRestore"))

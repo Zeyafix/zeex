@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{CoreCommand, CoreEvent, SessionId, ZeexError};
-use crate::fs::StorageRoot;
+use crate::fs::{VolumeId, VolumeRegistry};
 use crate::runtime::{CoreRuntime, collect_parent_directories, count_as_u64};
 use crate::session::{FsChangeKind, ValidatedSessionManagerState};
 use crate::text::{
@@ -20,6 +20,7 @@ pub const MAX_OPEN_TEXT_DOCUMENTS: usize = 64;
 #[derive(Debug, Clone)]
 pub(crate) struct OpenTextDocumentEntry {
     pub(crate) session_id: SessionId,
+    pub(crate) volume_id: VolumeId,
     pub(crate) buffer: TextEditorBuffer,
 }
 
@@ -27,6 +28,8 @@ pub(crate) struct OpenTextDocumentEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PersistedOpenTextDocument {
     pub(crate) session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) volume_id: Option<VolumeId>,
     pub(crate) buffer: PersistedTextEditorBuffer,
 }
 
@@ -35,6 +38,7 @@ pub(crate) fn parse_text_document_sequence(document_id: &str) -> Option<u64> {
 }
 
 pub(crate) fn export_open_text_documents(
+    volumes: &VolumeRegistry,
     open_documents: &BTreeMap<String, OpenTextDocumentEntry>,
 ) -> BTreeMap<String, PersistedOpenTextDocument> {
     open_documents
@@ -44,6 +48,7 @@ pub(crate) fn export_open_text_documents(
                 document_id.clone(),
                 PersistedOpenTextDocument {
                     session_id: entry.session_id.clone(),
+                    volume_id: volumes.persisted_volume_id(&entry.volume_id),
                     buffer: entry.buffer.export_persisted(),
                 },
             )
@@ -52,7 +57,7 @@ pub(crate) fn export_open_text_documents(
 }
 
 pub(crate) fn validate_open_text_documents(
-    root: &StorageRoot,
+    volumes: &VolumeRegistry,
     validated_sessions: &ValidatedSessionManagerState,
     raw_documents: BTreeMap<String, PersistedOpenTextDocument>,
     initial_sequence: u64,
@@ -77,6 +82,9 @@ pub(crate) fn validate_open_text_documents(
             });
         }
         let _ = SessionId::new(persisted.session_id.as_str())?;
+        if let Some(vid) = &persisted.volume_id {
+            VolumeId::validate_str(vid.as_str())?;
+        }
         if !validated_sessions.contains_session(&persisted.session_id) {
             return Err(ZeexError::Internal {
                 detail: format!(
@@ -89,6 +97,10 @@ pub(crate) fn validate_open_text_documents(
             max_sequence = max_sequence.max(seq);
         }
 
+        let volume_id = volumes.resolve_volume_id(persisted.volume_id.as_ref());
+        let Ok(root) = volumes.require_root(&volume_id) else {
+            continue;
+        };
         let buffer = TextEditorBuffer::from_persisted(root, persisted.buffer)?;
         total_memory_bytes = total_memory_bytes.saturating_add(buffer.memory_bytes());
         if total_memory_bytes > MAX_OPEN_TEXT_MEMORY_BYTES {
@@ -102,6 +114,7 @@ pub(crate) fn validate_open_text_documents(
             document_id,
             OpenTextDocumentEntry {
                 session_id: persisted.session_id,
+                volume_id,
                 buffer,
             },
         );
@@ -319,13 +332,15 @@ impl CoreRuntime {
         window_bytes: Option<u64>,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
+        let volume_id = self.sessions.active_volume_id(&session_id)?;
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
         let effective_window_bytes = resolve_window_bytes(path, window_bytes, "window_bytes")?;
         let effective_max_editable_bytes = resolve_max_editable_bytes(max_editable_bytes)?;
         let options = TextOpenOptions {
             max_editable_bytes: effective_max_editable_bytes,
         };
 
-        let outcome = match open_text_document_with_options(self.sessions.root(), path, options)
+        let outcome = match open_text_document_with_options(&root, path, options)
             .map_err(map_text_error)?
         {
             TextOpenOutcome::Editable(document) => {
@@ -358,6 +373,7 @@ impl CoreRuntime {
                     document_id.clone(),
                     OpenTextDocumentEntry {
                         session_id: session_id.clone(),
+                        volume_id,
                         buffer,
                     },
                 );
@@ -367,26 +383,18 @@ impl CoreRuntime {
                 }
             }
             TextOpenOutcome::ReadOnlyTooLarge(document) => {
-                let initial_window = read_text_window(
-                    self.sessions.root(),
-                    &document.relative_path,
-                    0,
-                    effective_window_bytes,
-                )
-                .map_err(map_text_error)?;
+                let initial_window =
+                    read_text_window(&root, &document.relative_path, 0, effective_window_bytes)
+                        .map_err(map_text_error)?;
                 OpenedTextDocument::ReadOnlyTooLarge {
                     document,
                     initial_window,
                 }
             }
             TextOpenOutcome::ReadOnlyProtected(document) => {
-                let initial_window = read_text_window(
-                    self.sessions.root(),
-                    &document.relative_path,
-                    0,
-                    effective_window_bytes,
-                )
-                .map_err(map_text_error)?;
+                let initial_window =
+                    read_text_window(&root, &document.relative_path, 0, effective_window_bytes)
+                        .map_err(map_text_error)?;
                 OpenedTextDocument::ReadOnlyProtected {
                     document,
                     initial_window,
@@ -408,14 +416,10 @@ impl CoreRuntime {
         max_bytes: Option<u64>,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
+        let root = self.sessions.active_root(&session_id)?.clone();
         let effective_max_bytes = resolve_window_bytes(path, max_bytes, "max_bytes")?;
-        let window = read_text_window(
-            self.sessions.root(),
-            path,
-            offset_bytes,
-            effective_max_bytes,
-        )
-        .map_err(map_text_error)?;
+        let window = read_text_window(&root, path, offset_bytes, effective_max_bytes)
+            .map_err(map_text_error)?;
         Ok(CoreEvent::TextWindowRead { session_id, window })
     }
 
@@ -501,15 +505,17 @@ impl CoreRuntime {
         mode: TextDocumentSaveMode,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let save_request = {
+        let (volume_id, save_request) = {
             let entry = self.owned_text_document_mut(&session_id, &document_id)?;
-            match mode {
+            let req = match mode {
                 TextDocumentSaveMode::StrictRevision => entry.buffer.save_request_if_unmodified(),
                 TextDocumentSaveMode::ForceOverwrite => entry.buffer.save_request_force_overwrite(),
-            }
+            };
+            (entry.volume_id.clone(), req)
         };
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
 
-        match save_text_document(self.sessions.root(), &save_request) {
+        match save_text_document(&root, &save_request) {
             Ok(report) => {
                 let affected_paths = vec![report.relative_path.clone()];
                 let parent_dirs = collect_parent_directories(&affected_paths);
@@ -518,8 +524,9 @@ impl CoreRuntime {
                     entry.buffer.mark_saved(report.revision.clone());
                     entry.buffer.snapshot()
                 };
-                self.sessions.publish_fs_change(
+                self.sessions.publish_fs_change_in_volume(
                     &session_id,
+                    &volume_id,
                     FsChangeKind::Modified,
                     affected_paths,
                     parent_dirs,

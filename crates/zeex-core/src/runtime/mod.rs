@@ -10,6 +10,7 @@ pub use upload::UploadOutcome;
 pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
 pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -17,7 +18,8 @@ use crate::contracts::{
     ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, PcAccessTransportSettings,
     SessionId, TabId, ZeexError,
 };
-use crate::fs::StorageRoot;
+use crate::fs::cross_volume::{copy_entries_across_volumes, move_entries_across_volumes};
+use crate::fs::{MountedVolumeSpec, StorageRoot, VolumeId, VolumeRegistry, VolumeSyncDiff};
 use crate::image::{ImageEngine, ImageEngineConfig};
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
@@ -28,8 +30,17 @@ use crate::session::{
 };
 use crate::trash::{
     BatchTransferOutcome, ConflictActionInput, ConflictOperation, RestoreEntryOutcome,
-    RestoreOutcome, TransferEntryOutcome, TransferItem, TrashItemId, TrashReason,
+    RestoreOutcome, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
+    TrashReason,
 };
+
+struct TransferBatchContext {
+    session_id: SessionId,
+    operation: ConflictOperation,
+    source_volume_id: VolumeId,
+    destination_volume_id: VolumeId,
+    clear_clipboard_on_complete: bool,
+}
 
 #[derive(Debug)]
 pub struct CoreRuntime {
@@ -49,6 +60,11 @@ impl CoreRuntime {
         Ok(Self::from_storage_root(root))
     }
 
+    pub fn open_volumes(specs: Vec<MountedVolumeSpec>) -> Result<Self, ZeexError> {
+        let registry = VolumeRegistry::from_specs(specs)?;
+        Ok(Self::from_volumes(registry))
+    }
+
     #[must_use]
     pub fn from_storage_root(storage_root: StorageRoot) -> Self {
         Self::from_storage_root_with_image_config(storage_root, ImageEngineConfig::default())
@@ -59,8 +75,24 @@ impl CoreRuntime {
         storage_root: StorageRoot,
         image_config: ImageEngineConfig,
     ) -> Self {
+        Self::from_volumes_with_image_config(
+            VolumeRegistry::single_root(storage_root),
+            image_config,
+        )
+    }
+
+    #[must_use]
+    pub fn from_volumes(volumes: VolumeRegistry) -> Self {
+        Self::from_volumes_with_image_config(volumes, ImageEngineConfig::default())
+    }
+
+    #[must_use]
+    pub fn from_volumes_with_image_config(
+        volumes: VolumeRegistry,
+        image_config: ImageEngineConfig,
+    ) -> Self {
         Self {
-            sessions: SessionManager::new(storage_root),
+            sessions: SessionManager::with_volumes(volumes),
             image_engine: ImageEngine::with_config(image_config),
             transport_settings: PcAccessTransportSettings::secure_default(),
             pending_conflicts: BTreeMap::new(),
@@ -72,8 +104,35 @@ impl CoreRuntime {
     }
 
     #[must_use]
-    pub fn root(&self) -> &StorageRoot {
+    pub const fn root(&self) -> &StorageRoot {
         self.sessions.root()
+    }
+
+    #[must_use]
+    pub const fn volumes(&self) -> &VolumeRegistry {
+        self.sessions.volumes()
+    }
+
+    pub fn sync_volumes(
+        &mut self,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<VolumeSyncDiff, ZeexError> {
+        let diff = self.sessions.sync_volumes(specs)?;
+        if !diff.removed_ids.is_empty() {
+            let primary_id = self.sessions.volumes().primary_id().clone();
+            for removed_id in &diff.removed_ids {
+                let _ = self.image_engine.invalidate_volume(removed_id);
+            }
+            self.open_text_documents
+                .retain(|_, doc| !diff.removed_ids.contains(&doc.volume_id));
+            self.pending_conflicts.retain(|_, conflict| {
+                !diff
+                    .removed_ids
+                    .iter()
+                    .any(|removed| conflict.references_volume(&primary_id, removed))
+            });
+        }
+        Ok(diff)
     }
 
     #[must_use]
@@ -165,6 +224,7 @@ impl CoreRuntime {
             CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {
                 version: crate::contracts::ContractVersion::current(),
             }),
+            CoreCommand::ListVolumes { session_id } => self.handle_list_volumes(session_id),
             CoreCommand::Session { session_id, action } => {
                 self.execute_session_action(&session_id, action)
             }
@@ -303,9 +363,15 @@ impl CoreRuntime {
         self.sessions.ensure_session(session_id, ClientKind::Cli)
     }
 
-    fn invalidate_image_cache_for_paths(&self, paths: &[String]) {
+    pub(super) fn invalidate_image_cache_for_paths_in_volume(
+        &self,
+        volume_id: &VolumeId,
+        paths: &[String],
+    ) {
         for path in paths {
-            let _ = self.image_engine.invalidate_path_or_prefix(path);
+            let _ = self
+                .image_engine
+                .invalidate_path_or_prefix_in_volume(volume_id, path);
         }
     }
 
@@ -317,6 +383,17 @@ impl CoreRuntime {
                 return candidate;
             }
         }
+    }
+
+    fn handle_list_volumes(&mut self, session_id: SessionId) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let active_volume_id = self.sessions.active_volume_id(&session_id)?;
+        let volumes = self.sessions.list_volumes();
+        Ok(CoreEvent::VolumesListed {
+            session_id,
+            volumes,
+            active_volume_id,
+        })
     }
 
     fn handle_open_tab(
@@ -351,9 +428,10 @@ impl CoreRuntime {
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
         self.sessions.verify_tab_in_session(&session_id, &tab_id)?;
-        let validated_dir = self.sessions.root().resolve(path)?;
+        let root = self.sessions.tab_root(&session_id, &tab_id)?.clone();
+        let validated_dir = root.resolve(path)?;
         let normalized_path = validated_dir.relative_path().to_owned();
-        let entries = self.sessions.root().list_directory(&normalized_path)?;
+        let entries = root.list_directory(&normalized_path)?;
         Ok(CoreEvent::DirectoryListed {
             session_id,
             tab_id,
@@ -368,12 +446,17 @@ impl CoreRuntime {
         path: &str,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let entry = self.sessions.root().create_file(path)?;
+        let volume_id = self.sessions.active_volume_id(&session_id)?;
+        let entry = self
+            .sessions
+            .root_for_volume(&volume_id)?
+            .create_file(path)?;
         let affected_paths = vec![entry.relative_path.clone()];
-        self.invalidate_image_cache_for_paths(&affected_paths);
+        self.invalidate_image_cache_for_paths_in_volume(&volume_id, &affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
-        self.sessions.publish_fs_change(
+        self.sessions.publish_fs_change_in_volume(
             &session_id,
+            &volume_id,
             FsChangeKind::Created,
             affected_paths,
             parent_dirs,
@@ -387,12 +470,17 @@ impl CoreRuntime {
         path: &str,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let entry = self.sessions.root().create_directory(path)?;
+        let volume_id = self.sessions.active_volume_id(&session_id)?;
+        let entry = self
+            .sessions
+            .root_for_volume(&volume_id)?
+            .create_directory(path)?;
         let affected_paths = vec![entry.relative_path.clone()];
-        self.invalidate_image_cache_for_paths(&affected_paths);
+        self.invalidate_image_cache_for_paths_in_volume(&volume_id, &affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
-        self.sessions.publish_fs_change(
+        self.sessions.publish_fs_change_in_volume(
             &session_id,
+            &volume_id,
             FsChangeKind::Created,
             affected_paths,
             parent_dirs,
@@ -407,17 +495,17 @@ impl CoreRuntime {
         to_path: &str,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let validated_from = self.sessions.root().resolve_non_root(from_path)?;
+        let volume_id = self.sessions.active_volume_id(&session_id)?;
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let validated_from = root.resolve_non_root(from_path)?;
         let normalized_from = validated_from.relative_path().to_owned();
-        let entry = self
-            .sessions
-            .root()
-            .rename_entry(&normalized_from, to_path)?;
+        let entry = root.rename_entry(&normalized_from, to_path)?;
         let affected_paths = vec![normalized_from.clone(), entry.relative_path.clone()];
-        self.invalidate_image_cache_for_paths(&affected_paths);
+        self.invalidate_image_cache_for_paths_in_volume(&volume_id, &affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
-        self.sessions.publish_fs_change(
+        self.sessions.publish_fs_change_in_volume(
             &session_id,
+            &volume_id,
             FsChangeKind::Renamed,
             affected_paths,
             parent_dirs,
@@ -466,17 +554,24 @@ impl CoreRuntime {
             .ok_or_else(|| ZeexError::NotFound {
                 path: String::from("clipboard"),
             })?;
+        let source_volume_id = clipboard.effective_volume_id(self.sessions.volumes().primary_id());
+        let destination_volume_id = self.sessions.active_volume_id(&session_id)?;
         let (operation, clear_clipboard_on_complete) = match clipboard.mode {
             ClipboardMode::Copy => (ConflictOperation::Copy, false),
             ClipboardMode::Cut => (ConflictOperation::Move, true),
         };
-        self.handle_transfer_entries(
+        let context = TransferBatchContext {
             session_id,
             operation,
+            source_volume_id,
+            destination_volume_id,
+            clear_clipboard_on_complete,
+        };
+        self.handle_transfer_entries_in_context(
+            context,
             &clipboard.entries,
             destination_dir,
             conflict_resolution,
-            clear_clipboard_on_complete,
         )
     }
 
@@ -490,9 +585,39 @@ impl CoreRuntime {
         clear_clipboard_on_complete: bool,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let validated_dest_dir =
-            validate_existing_directory(self.sessions.root(), destination_dir)?;
-        if self.sessions.root().is_path_read_only(&validated_dest_dir) {
+        let volume_id = self.sessions.active_volume_id(&session_id)?;
+        let context = TransferBatchContext {
+            session_id,
+            operation,
+            source_volume_id: volume_id.clone(),
+            destination_volume_id: volume_id,
+            clear_clipboard_on_complete,
+        };
+        self.handle_transfer_entries_in_context(
+            context,
+            sources,
+            destination_dir,
+            conflict_resolution,
+        )
+    }
+
+    fn handle_transfer_entries_in_context(
+        &mut self,
+        context: TransferBatchContext,
+        sources: &[String],
+        destination_dir: &str,
+        conflict_resolution: Option<ConflictResolution>,
+    ) -> Result<CoreEvent, ZeexError> {
+        let source_root = self
+            .sessions
+            .root_for_volume(&context.source_volume_id)?
+            .clone();
+        let dest_root = self
+            .sessions
+            .root_for_volume(&context.destination_volume_id)?
+            .clone();
+        let validated_dest_dir = validate_existing_directory(&dest_root, destination_dir)?;
+        if dest_root.is_path_read_only(&validated_dest_dir) {
             return Err(ZeexError::ReadOnlyPath {
                 path: validated_dest_dir,
                 reason: String::from("cannot write into read-only folder"),
@@ -500,7 +625,7 @@ impl CoreRuntime {
         }
         let mut items = Vec::with_capacity(sources.len());
         for source in sources {
-            let validated_source = self.sessions.root().resolve_non_root(source)?;
+            let validated_source = source_root.resolve_non_root(source)?;
             let entry_name =
                 validated_source
                     .file_name()
@@ -519,65 +644,115 @@ impl CoreRuntime {
             Some(resolution) => ConflictActionInput::Single(resolution),
             None => ConflictActionInput::Prompt,
         };
-        self.run_transfer_batch(
-            session_id,
-            operation,
-            clear_clipboard_on_complete,
-            Vec::new(),
-            &items,
-            input,
-        )
+        self.run_transfer_batch(context, Vec::new(), &items, input)
     }
 
-    fn run_transfer_batch(
+    fn publish_transfer_effects(
         &mut self,
-        session_id: SessionId,
-        operation: ConflictOperation,
-        clear_clipboard_on_complete: bool,
-        mut prior_completed: Vec<TransferEntryOutcome>,
-        items: &[TransferItem],
-        input: ConflictActionInput,
-    ) -> Result<CoreEvent, ZeexError> {
-        let outcome = match operation {
-            ConflictOperation::Copy => self
-                .sessions
-                .root()
-                .copy_entries_with_conflicts(items, input)?,
-            ConflictOperation::Move => self
-                .sessions
-                .root()
-                .move_entries_with_conflicts(items, input)?,
-            ConflictOperation::Restore => {
-                return Err(ZeexError::Internal {
-                    detail: String::from("restore operation cannot execute as a transfer batch"),
-                });
-            }
-        };
-
-        let change_kind = match operation {
+        context: &TransferBatchContext,
+        entries: &[TransferEntryOutcome],
+    ) {
+        let change_kind = match context.operation {
             ConflictOperation::Copy => FsChangeKind::Copied,
             ConflictOperation::Move => FsChangeKind::Moved,
             ConflictOperation::Restore => FsChangeKind::RestoredFromTrash,
         };
+        if context.source_volume_id == context.destination_volume_id {
+            let (affected_paths, parent_dirs) = collect_transfer_mutation_paths(entries);
+            self.invalidate_image_cache_for_paths_in_volume(
+                &context.destination_volume_id,
+                &affected_paths,
+            );
+            self.sessions.publish_fs_change_in_volume(
+                &context.session_id,
+                &context.destination_volume_id,
+                change_kind,
+                affected_paths,
+                parent_dirs,
+            );
+        } else {
+            let mutations = collect_transfer_mutation_paths_by_side(entries);
+            self.invalidate_image_cache_for_paths_in_volume(
+                &context.destination_volume_id,
+                &mutations.destination_paths,
+            );
+            self.sessions.publish_fs_change_in_volume(
+                &context.session_id,
+                &context.destination_volume_id,
+                change_kind,
+                mutations.destination_paths,
+                mutations.destination_parents,
+            );
+            self.invalidate_image_cache_for_paths_in_volume(
+                &context.source_volume_id,
+                &mutations.source_paths,
+            );
+            self.sessions.publish_fs_change_in_volume(
+                &context.session_id,
+                &context.source_volume_id,
+                change_kind,
+                mutations.source_paths,
+                mutations.source_parents,
+            );
+        }
+    }
+
+    fn execute_transfer_batch(
+        &self,
+        context: &TransferBatchContext,
+        items: &[TransferItem],
+        input: ConflictActionInput,
+    ) -> Result<BatchTransferOutcome, ZeexError> {
+        let source_root = self
+            .sessions
+            .root_for_volume(&context.source_volume_id)?
+            .clone();
+        let dest_root = self
+            .sessions
+            .root_for_volume(&context.destination_volume_id)?
+            .clone();
+        if context.source_volume_id == context.destination_volume_id {
+            match context.operation {
+                ConflictOperation::Copy => dest_root.copy_entries_with_conflicts(items, input),
+                ConflictOperation::Move => dest_root.move_entries_with_conflicts(items, input),
+                ConflictOperation::Restore => Err(ZeexError::Internal {
+                    detail: String::from("restore operation cannot execute as a transfer batch"),
+                }),
+            }
+        } else {
+            match context.operation {
+                ConflictOperation::Copy => {
+                    copy_entries_across_volumes(&source_root, &dest_root, items, input)
+                }
+                ConflictOperation::Move => {
+                    move_entries_across_volumes(&source_root, &dest_root, items, input)
+                }
+                ConflictOperation::Restore => Err(ZeexError::Internal {
+                    detail: String::from("restore operation cannot execute as a transfer batch"),
+                }),
+            }
+        }
+    }
+
+    fn run_transfer_batch(
+        &mut self,
+        context: TransferBatchContext,
+        mut prior_completed: Vec<TransferEntryOutcome>,
+        items: &[TransferItem],
+        input: ConflictActionInput,
+    ) -> Result<CoreEvent, ZeexError> {
+        let outcome = self.execute_transfer_batch(&context, items, input)?;
 
         match outcome {
             BatchTransferOutcome::Completed(report) => {
-                let (affected_paths, parent_dirs) =
-                    collect_transfer_mutation_paths(&report.entries);
-                self.invalidate_image_cache_for_paths(&affected_paths);
-                self.sessions.publish_fs_change(
-                    &session_id,
-                    change_kind,
-                    affected_paths,
-                    parent_dirs,
-                );
-                if clear_clipboard_on_complete {
-                    self.sessions.clear_clipboard(&session_id)?;
+                self.publish_transfer_effects(&context, &report.entries);
+                if context.clear_clipboard_on_complete {
+                    self.sessions.clear_clipboard(&context.session_id)?;
                 }
                 prior_completed.extend(report.entries);
                 Ok(CoreEvent::TransferCompleted {
-                    session_id,
-                    operation,
+                    session_id: context.session_id,
+                    operation: context.operation,
                     entries: prior_completed,
                     applied_to_all_policy: report.applied_to_all_policy,
                 })
@@ -587,48 +762,56 @@ impl CoreRuntime {
                 conflict,
                 remaining,
             } => {
-                let (affected_paths, parent_dirs) = collect_transfer_mutation_paths(&completed);
-                self.invalidate_image_cache_for_paths(&affected_paths);
-                self.sessions.publish_fs_change(
-                    &session_id,
-                    change_kind,
-                    affected_paths,
-                    parent_dirs,
-                );
-                if clear_clipboard_on_complete {
+                self.publish_transfer_effects(&context, &completed);
+                if context.clear_clipboard_on_complete {
                     let remaining_sources: Vec<String> = remaining
                         .iter()
                         .map(|item| item.source_relative_path.clone())
                         .collect();
+                    let clip_volume = self
+                        .sessions
+                        .volumes()
+                        .persisted_volume_id(&context.source_volume_id);
                     let next_clipboard = if remaining_sources.is_empty() {
                         None
                     } else {
                         Some(SessionClipboard {
                             mode: ClipboardMode::Cut,
+                            volume_id: clip_volume,
                             entries: remaining_sources,
                         })
                     };
                     self.sessions
-                        .replace_clipboard_raw(&session_id, next_clipboard)?;
+                        .replace_clipboard_raw(&context.session_id, next_clipboard)?;
                 }
                 prior_completed.extend(completed);
                 let completed_count = count_as_u64(prior_completed.len());
                 let remaining_items = count_as_u64(remaining.len());
                 let conflict_id = self.allocate_conflict_id();
+                let persisted_src = self
+                    .sessions
+                    .volumes()
+                    .persisted_volume_id(&context.source_volume_id);
+                let persisted_dst = self
+                    .sessions
+                    .volumes()
+                    .persisted_volume_id(&context.destination_volume_id);
                 self.pending_conflicts.insert(
                     conflict_id.clone(),
                     PendingConflict {
-                        session_id: session_id.clone(),
+                        session_id: context.session_id.clone(),
                         kind: PendingConflictKind::Transfer(PendingTransferBatch {
-                            operation,
-                            clear_clipboard_on_complete,
+                            operation: context.operation,
+                            clear_clipboard_on_complete: context.clear_clipboard_on_complete,
+                            source_volume_id: persisted_src,
+                            destination_volume_id: persisted_dst,
                             completed: prior_completed,
                             remaining,
                         }),
                     },
                 );
                 Ok(CoreEvent::ConflictRequired {
-                    session_id,
+                    session_id: context.session_id,
                     conflict_id,
                     prompt: conflict,
                     completed_count,
@@ -644,19 +827,27 @@ impl CoreRuntime {
         paths: &[String],
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
+        let volume_id = self.sessions.active_volume_id(&session_id)?;
         let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let items = self
+        let items: Vec<TrashItemMetadata> = self
             .sessions
-            .root()
-            .move_many_to_trash(&path_refs, TrashReason::Deleted)?;
+            .root_for_volume(&volume_id)?
+            .move_many_to_trash(&path_refs, TrashReason::Deleted)?
+            .into_iter()
+            .map(|mut item| {
+                item.volume_id = volume_id.clone();
+                item
+            })
+            .collect();
         let affected_paths: Vec<String> = items
             .iter()
             .map(|item| item.original_relative_path.clone())
             .collect();
-        self.invalidate_image_cache_for_paths(&affected_paths);
+        self.invalidate_image_cache_for_paths_in_volume(&volume_id, &affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
-        self.sessions.publish_fs_change(
+        self.sessions.publish_fs_change_in_volume(
             &session_id,
+            &volume_id,
             FsChangeKind::MovedToTrash,
             affected_paths,
             parent_dirs,
@@ -666,8 +857,23 @@ impl CoreRuntime {
 
     fn handle_list_trash(&mut self, session_id: SessionId) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let items = self.sessions.root().list_trash()?;
-        Ok(CoreEvent::TrashListed { session_id, items })
+        let mut all_items = Vec::new();
+        for volume_id in self.sessions.volumes().volume_ids() {
+            let root = self.sessions.root_for_volume(&volume_id)?;
+            for mut item in root.list_trash()? {
+                item.volume_id = volume_id.clone();
+                all_items.push(item);
+            }
+        }
+        all_items.sort_by(|left, right| {
+            Reverse(left.deleted_unix_secs)
+                .cmp(&Reverse(right.deleted_unix_secs))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(CoreEvent::TrashListed {
+            session_id,
+            items: all_items,
+        })
     }
 
     fn handle_restore_from_trash(
@@ -690,6 +896,23 @@ impl CoreRuntime {
         self.run_restore_batch(session_id, Vec::new(), item_ids, conflict_resolution)
     }
 
+    fn flush_restore_effects(
+        &mut self,
+        session_id: &SessionId,
+        restored_by_volume: BTreeMap<VolumeId, (Vec<String>, BTreeSet<String>)>,
+    ) {
+        for (volume_id, (paths, parents)) in restored_by_volume {
+            self.invalidate_image_cache_for_paths_in_volume(&volume_id, &paths);
+            self.sessions.publish_fs_change_in_volume(
+                session_id,
+                &volume_id,
+                FsChangeKind::RestoredFromTrash,
+                paths,
+                parents.into_iter().collect(),
+            );
+        }
+    }
+
     fn run_restore_batch(
         &mut self,
         session_id: SessionId,
@@ -699,8 +922,8 @@ impl CoreRuntime {
     ) -> Result<CoreEvent, ZeexError> {
         let mut sticky_policy: Option<ConflictPolicy> = None;
         let mut next_resolution = initial_resolution;
-        let mut newly_restored_paths = Vec::new();
-        let mut parent_dirs = BTreeSet::new();
+        let mut restored_by_volume: BTreeMap<VolumeId, (Vec<String>, BTreeSet<String>)> =
+            BTreeMap::new();
 
         for (index, item_id) in item_ids.iter().enumerate() {
             let active_resolution = sticky_policy.map_or(next_resolution, |policy| {
@@ -710,38 +933,35 @@ impl CoreRuntime {
                 })
             });
 
-            let extra_parents = self.sessions.root().get_trash_item(item_id).map_or_else(
+            let volume_id = self.sessions.find_trash_item_volume(item_id)?;
+            let root = self.sessions.root_for_volume(&volume_id)?.clone();
+            let extra_parents = root.get_trash_item(item_id).map_or_else(
                 |_| Vec::new(),
-                |item| {
-                    missing_ancestor_parents_for_restore(
-                        self.sessions.root(),
-                        &item.original_relative_path,
-                    )
-                },
+                |item| missing_ancestor_parents_for_restore(&root, &item.original_relative_path),
             );
 
-            match self
-                .sessions
-                .root()
-                .restore_from_trash(item_id, active_resolution)?
-            {
+            match root.restore_from_trash(item_id, active_resolution)? {
                 RestoreOutcome::Restored {
-                    item,
+                    mut item,
                     restored_relative_path,
                     applied_policy,
                     overwritten_trash_item_id,
                 } => {
+                    item.volume_id = volume_id.clone();
                     if applied_policy.is_some()
                         && let Some(consumed) = next_resolution.take()
                         && consumed.apply_to_all
                     {
                         sticky_policy = Some(consumed.policy);
                     }
-                    parent_dirs.insert(parent_of_relative_path(&restored_relative_path));
+                    let entry = restored_by_volume.entry(volume_id).or_default();
+                    entry
+                        .1
+                        .insert(parent_of_relative_path(&restored_relative_path));
                     for extra_parent in extra_parents {
-                        parent_dirs.insert(extra_parent);
+                        entry.1.insert(extra_parent);
                     }
-                    newly_restored_paths.push(restored_relative_path.clone());
+                    entry.0.push(restored_relative_path.clone());
                     prior_completed.push(RestoreEntryOutcome::Restored {
                         item,
                         restored_relative_path,
@@ -750,9 +970,10 @@ impl CoreRuntime {
                     });
                 }
                 RestoreOutcome::Skipped {
-                    item,
+                    mut item,
                     existing_relative_path,
                 } => {
+                    item.volume_id = volume_id;
                     if let Some(consumed) = next_resolution.take()
                         && consumed.apply_to_all
                     {
@@ -764,13 +985,7 @@ impl CoreRuntime {
                     });
                 }
                 RestoreOutcome::Conflict { prompt } => {
-                    self.invalidate_image_cache_for_paths(&newly_restored_paths);
-                    self.sessions.publish_fs_change(
-                        &session_id,
-                        FsChangeKind::RestoredFromTrash,
-                        newly_restored_paths,
-                        parent_dirs.into_iter().collect(),
-                    );
+                    self.flush_restore_effects(&session_id, restored_by_volume);
                     let remaining_item_ids = item_ids
                         .get(index..)
                         .map_or_else(Vec::new, <[TrashItemId]>::to_vec);
@@ -784,13 +999,7 @@ impl CoreRuntime {
             }
         }
 
-        self.invalidate_image_cache_for_paths(&newly_restored_paths);
-        self.sessions.publish_fs_change(
-            &session_id,
-            FsChangeKind::RestoredFromTrash,
-            newly_restored_paths,
-            parent_dirs.into_iter().collect(),
-        );
+        self.flush_restore_effects(&session_id, restored_by_volume);
         Ok(CoreEvent::TrashRestored {
             session_id,
             entries: prior_completed,
@@ -833,8 +1042,9 @@ impl CoreRuntime {
         item_id: TrashItemId,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
+        let volume_id = self.sessions.find_trash_item_volume(&item_id)?;
         self.sessions
-            .root()
+            .root_for_volume(&volume_id)?
             .delete_trash_item_permanently(&item_id)?;
         Ok(CoreEvent::TrashItemDeletedPermanently {
             session_id,
@@ -844,7 +1054,14 @@ impl CoreRuntime {
 
     fn handle_empty_trash(&mut self, session_id: SessionId) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let removed_count = self.sessions.root().empty_trash()?;
+        let mut removed_count: u64 = 0;
+        for volume_id in self.sessions.volumes().volume_ids() {
+            let root = self.sessions.root_for_volume(&volume_id)?;
+            if root.is_path_read_only("") {
+                continue;
+            }
+            removed_count = removed_count.saturating_add(root.empty_trash()?);
+        }
         Ok(CoreEvent::TrashEmptied {
             session_id,
             removed_count,
@@ -893,14 +1110,29 @@ impl CoreRuntime {
         let rollback_copy = pending.clone();
 
         let result = match pending.kind {
-            PendingConflictKind::Transfer(batch) => self.run_transfer_batch(
-                session_id,
-                batch.operation,
-                batch.clear_clipboard_on_complete,
-                batch.completed,
-                &batch.remaining,
-                ConflictActionInput::Single(resolution),
-            ),
+            PendingConflictKind::Transfer(batch) => {
+                let source_volume_id = self
+                    .sessions
+                    .volumes()
+                    .resolve_volume_id(batch.source_volume_id.as_ref());
+                let destination_volume_id = self
+                    .sessions
+                    .volumes()
+                    .resolve_volume_id(batch.destination_volume_id.as_ref());
+                let context = TransferBatchContext {
+                    session_id,
+                    operation: batch.operation,
+                    source_volume_id,
+                    destination_volume_id,
+                    clear_clipboard_on_complete: batch.clear_clipboard_on_complete,
+                };
+                self.run_transfer_batch(
+                    context,
+                    batch.completed,
+                    &batch.remaining,
+                    ConflictActionInput::Single(resolution),
+                )
+            }
             PendingConflictKind::Restore(batch) => self.run_restore_batch(
                 session_id,
                 batch.completed,
@@ -995,27 +1227,55 @@ fn collect_parent_directories(paths: &[String]) -> Vec<String> {
     parents.into_iter().collect()
 }
 
-fn collect_transfer_mutation_paths(entries: &[TransferEntryOutcome]) -> (Vec<String>, Vec<String>) {
-    let mut affected_paths = Vec::new();
-    let mut parent_dirs = BTreeSet::new();
+struct TransferMutationPaths {
+    source_paths: Vec<String>,
+    source_parents: Vec<String>,
+    destination_paths: Vec<String>,
+    destination_parents: Vec<String>,
+}
+
+fn collect_transfer_mutation_paths_by_side(
+    entries: &[TransferEntryOutcome],
+) -> TransferMutationPaths {
+    let mut source_paths = Vec::new();
+    let mut source_parents = BTreeSet::new();
+    let mut dest_paths = Vec::new();
+    let mut dest_parents = BTreeSet::new();
 
     for entry in entries {
         match entry {
             TransferEntryOutcome::Copied { report, .. } => {
-                parent_dirs.insert(parent_of_relative_path(&report.destination_relative_path));
-                affected_paths.push(report.destination_relative_path.clone());
+                dest_parents.insert(parent_of_relative_path(&report.destination_relative_path));
+                dest_paths.push(report.destination_relative_path.clone());
             }
             TransferEntryOutcome::Moved { report, .. } => {
-                parent_dirs.insert(parent_of_relative_path(&report.source_relative_path));
-                parent_dirs.insert(parent_of_relative_path(&report.destination_relative_path));
-                affected_paths.push(report.source_relative_path.clone());
-                affected_paths.push(report.destination_relative_path.clone());
+                source_parents.insert(parent_of_relative_path(&report.source_relative_path));
+                source_paths.push(report.source_relative_path.clone());
+                dest_parents.insert(parent_of_relative_path(&report.destination_relative_path));
+                dest_paths.push(report.destination_relative_path.clone());
             }
             TransferEntryOutcome::Skipped { .. } => {}
         }
     }
 
-    (affected_paths, parent_dirs.into_iter().collect())
+    TransferMutationPaths {
+        source_paths,
+        source_parents: source_parents.into_iter().collect(),
+        destination_paths: dest_paths,
+        destination_parents: dest_parents.into_iter().collect(),
+    }
+}
+
+fn collect_transfer_mutation_paths(entries: &[TransferEntryOutcome]) -> (Vec<String>, Vec<String>) {
+    let mutations = collect_transfer_mutation_paths_by_side(entries);
+    let mut affected_paths =
+        Vec::with_capacity(mutations.source_paths.len() + mutations.destination_paths.len());
+    affected_paths.extend(mutations.source_paths);
+    affected_paths.extend(mutations.destination_paths);
+    let mut parents = BTreeSet::new();
+    parents.extend(mutations.source_parents);
+    parents.extend(mutations.destination_parents);
+    (affected_paths, parents.into_iter().collect())
 }
 
 fn is_existing_directory(root: &StorageRoot, relative_dir: &str) -> bool {

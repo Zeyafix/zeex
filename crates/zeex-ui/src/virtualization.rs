@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use zeex_core::{
-    CoreCommand, CoreEvent, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot, TabId, ZeexError,
+    CoreCommand, CoreEvent, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot, TabId, VolumeId,
+    ZeexError,
 };
 
 use crate::{FolderSemantics, FolderView, FolderWindow, LayoutConfig, Row, RowFocusPart};
@@ -107,8 +108,9 @@ pub fn reconcile_focus(
 
 #[derive(Debug, Default, Clone)]
 pub struct VirtualFolder {
-    positions: HashMap<TabId, (String, u32)>,
+    positions: HashMap<TabId, (VolumeId, String, u32)>,
     tab_id: Option<TabId>,
+    volume_id: Option<VolumeId>,
     path: Option<String>,
     window: Option<FolderWindow>,
     first_visible: u32,
@@ -129,6 +131,11 @@ impl VirtualFolder {
     #[must_use]
     pub fn active_tab(&self) -> Option<&TabId> {
         self.tab_id.as_ref()
+    }
+
+    #[must_use]
+    pub fn active_volume(&self) -> Option<&VolumeId> {
+        self.volume_id.as_ref()
     }
 
     #[must_use]
@@ -185,9 +192,10 @@ impl VirtualFolder {
     }
 
     pub fn remember_position(&mut self, first: u32) {
-        if let (Some(id), Some(path)) = (&self.tab_id, &self.path) {
+        if let (Some(id), Some(volume), Some(path)) = (&self.tab_id, &self.volume_id, &self.path) {
             self.first_visible = first;
-            self.positions.insert(id.clone(), (path.clone(), first));
+            self.positions
+                .insert(id.clone(), (volume.clone(), path.clone(), first));
         }
     }
 
@@ -200,18 +208,21 @@ impl VirtualFolder {
     ) -> Option<PendingRequest> {
         let view = FolderView::new(session)?;
         let tab_id = view.active_tab().tab_id.clone();
+        let volume_id = view.active_tab().volume_id.clone();
         let current_path = view.current_path().to_owned();
-        let location_changed =
-            self.tab_id.as_ref() != Some(&tab_id) || self.path.as_deref() != Some(&current_path);
+        let location_changed = self.tab_id.as_ref() != Some(&tab_id)
+            || self.volume_id.as_ref() != Some(&volume_id)
+            || self.path.as_deref() != Some(&current_path);
         if location_changed {
             let open: HashSet<_> = session.tabs.iter().map(|tab| &tab.tab_id).collect();
             self.positions.retain(|id, _| open.contains(id));
             let first = self
                 .positions
                 .remove(&tab_id)
-                .filter(|(path, _)| path == &current_path)
-                .map_or(0, |(_, position)| position);
+                .filter(|(vol, path, _)| vol == &volume_id && path == &current_path)
+                .map_or(0, |(_, _, position)| position);
             self.tab_id = Some(tab_id);
+            self.volume_id = Some(volume_id);
             self.path = Some(current_path);
             self.window = None;
             self.first_visible = first;

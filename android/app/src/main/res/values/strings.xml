@@ -12,6 +12,13 @@
     <string name="notifications_info">Enable notifications to see connected PCs and stop access from the notification.</string>
     <string name="open_settings">Open settings</string>
     <string name="root">Internal storage</string>
+    <string name="storage_title">Storage</string>
+    <string name="storage_back">Back</string>
+    <string name="storage_switcher_description">Storage: %1$s. Open storage switcher</string>
+    <string name="volume_active_badge">Active</string>
+    <string name="volume_removable_badge">Removable</string>
+    <string name="volume_readonly_badge">Read-only</string>
+    <string name="volume_unmounted_notice">Storage removed — returned to Internal storage</string>
     <string name="parent">Up</string>
     <string name="empty">Empty folder</string>
     <string name="failed">Cannot open this folder. Check file access and try again.</string>

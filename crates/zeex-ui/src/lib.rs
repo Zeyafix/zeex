@@ -8,6 +8,7 @@ mod operations;
 mod presentation;
 mod semantics;
 mod virtualization;
+mod volumes;
 
 pub use editors::*;
 pub use icons::*;
@@ -17,6 +18,7 @@ pub use operations::*;
 pub use presentation::*;
 pub use semantics::*;
 pub use virtualization::*;
+pub use volumes::*;
 
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS, SelectionState,

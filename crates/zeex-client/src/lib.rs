@@ -589,6 +589,7 @@ fn validate_reply(
         | CoreEvent::NavigateUpHandled { snapshot, .. } => &snapshot.session_id,
         CoreEvent::TabOpened { session_id, .. }
         | CoreEvent::TabClosed { session_id, .. }
+        | CoreEvent::VolumesListed { session_id, .. }
         | CoreEvent::DirectoryListed { session_id, .. }
         | CoreEvent::DirectoryRangeListed { session_id, .. }
         | CoreEvent::SessionEvents { session_id, .. }
@@ -697,7 +698,8 @@ impl Client {
                         SessionAction::NavigateTo { .. }
                         | SessionAction::NavigateToBreadcrumb { .. }
                         | SessionAction::NavigateUp
-                        | SessionAction::Back,
+                        | SessionAction::Back
+                        | SessionAction::SwitchVolume { .. },
                     ..
                 } => {
                     let _ = cancellations.send(None);

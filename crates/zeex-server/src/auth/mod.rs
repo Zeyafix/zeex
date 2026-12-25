@@ -516,6 +516,25 @@ impl PcAuthManager {
         is_directory: bool,
         now_unix_secs: u64,
     ) -> Result<IssuedDownloadToken, AuthError> {
+        self.issue_download_token_for_volume(
+            bearer_token,
+            ws_binding_token,
+            None,
+            relative_path,
+            is_directory,
+            now_unix_secs,
+        )
+    }
+
+    pub fn issue_download_token_for_volume(
+        &mut self,
+        bearer_token: &str,
+        ws_binding_token: &str,
+        volume_id: Option<zeex_core::VolumeId>,
+        relative_path: &str,
+        is_directory: bool,
+        now_unix_secs: u64,
+    ) -> Result<IssuedDownloadToken, AuthError> {
         let summary = self.sessions.authenticate_bound_session(
             bearer_token,
             Some(ws_binding_token),
@@ -524,9 +543,12 @@ impl PcAuthManager {
             &self.config,
         )?;
         self.download_tokens.issue_token(
-            summary.session_id,
-            relative_path,
-            is_directory,
+            download_token::DownloadTokenRequest {
+                session_id: summary.session_id,
+                volume_id,
+                relative_path,
+                is_directory,
+            },
             now_unix_secs,
             &self.config,
             &self.sessions,

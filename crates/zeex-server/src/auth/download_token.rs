@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use zeex_core::SessionId;
+use zeex_core::{SessionId, VolumeId};
 use zeex_protocol::IssuedDownloadToken;
 
 use super::crypto::{TokenDigest, digest_download_token, generate_random_hex};
@@ -18,6 +18,8 @@ const MAX_RELATIVE_PATH_LEN: usize = 4096;
 #[serde(rename_all = "camelCase")]
 pub struct DownloadAuthorization {
     pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<VolumeId>,
     pub relative_path: String,
     pub is_directory: bool,
 }
@@ -25,6 +27,7 @@ pub struct DownloadAuthorization {
 #[derive(Debug, Clone)]
 struct DownloadTokenRecord {
     session_id: SessionId,
+    volume_id: Option<VolumeId>,
     relative_path: String,
     is_directory: bool,
     expires_at_unix_secs: u64,
@@ -41,16 +44,27 @@ pub(crate) struct DownloadTokenStore {
     tokens: HashMap<TokenDigest, DownloadTokenRecord>,
 }
 
+pub(crate) struct DownloadTokenRequest<'a> {
+    pub(crate) session_id: SessionId,
+    pub(crate) volume_id: Option<VolumeId>,
+    pub(crate) relative_path: &'a str,
+    pub(crate) is_directory: bool,
+}
+
 impl DownloadTokenStore {
     pub(crate) fn issue_token(
         &mut self,
-        session_id: SessionId,
-        relative_path: &str,
-        is_directory: bool,
+        request: DownloadTokenRequest<'_>,
         now_unix_secs: u64,
         config: &AuthConfig,
         sessions: &SessionRegistry,
     ) -> Result<IssuedDownloadToken, AuthError> {
+        let DownloadTokenRequest {
+            session_id,
+            volume_id,
+            relative_path,
+            is_directory,
+        } = request;
         validate_download_relative_path(relative_path, is_directory)?;
         self.evict_stale(now_unix_secs, config, sessions);
 
@@ -69,6 +83,7 @@ impl DownloadTokenStore {
 
         let record = DownloadTokenRecord {
             session_id: session_id.clone(),
+            volume_id,
             relative_path: relative_path.to_owned(),
             is_directory,
             expires_at_unix_secs,
@@ -115,6 +130,7 @@ impl DownloadTokenStore {
         };
         Ok(DownloadAuthorization {
             session_id: consumed.session_id,
+            volume_id: consumed.volume_id,
             relative_path: consumed.relative_path,
             is_directory: consumed.is_directory,
         })

@@ -154,14 +154,31 @@ internal class FolderBrowser(
                 operations.dispatch(actionId, folder.orEmpty(), state.selectedPaths, ::navigate)
             }
         }
-    private val operations =
+    private val operations: FolderOperations =
         FolderOperations(
             activity = activity,
             onRefreshFolder = { fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true) },
             onOpenFile = onOpenFile,
             onOpenStateChanged = { trashOpen ->
-                if (trashOpen) location.dismiss()
-                location.setSwipeBlocked(trashOpen)
+                if (trashOpen) {
+                    location.dismiss()
+                    volumesPanel.close()
+                }
+                location.setSwipeBlocked(trashOpen || volumesPanel.isOpen)
+            },
+        )
+    internal val volumesPanel: VolumesPanel =
+        VolumesPanel(
+            activity = activity,
+            onSwitchVolume = { volumeId ->
+                navigate(JSONObject().put("type", "switch_volume").put("id", volumeId))
+            },
+            onOpenStateChanged = { open ->
+                if (open) {
+                    location.dismiss()
+                    operations.closeTrash()
+                }
+                location.setSwipeBlocked(open || operations.isTrashOpen)
             },
         )
     private val main = Handler(Looper.getMainLooper())
@@ -172,6 +189,8 @@ internal class FolderBrowser(
     private var entries: Entries? = null
     private var folder: String? = null
     private var activeTab: String? = null
+    internal var activeVolume: String? = null
+        private set
     private var lastLocationSignature: String? = null
     private var currentToolbar: ToolbarState? = null
     private var rowHeight = 1
@@ -222,6 +241,7 @@ internal class FolderBrowser(
 
     fun back(): Boolean =
         when {
+            volumesPanel.close() -> true
             operations.closeTrash() -> true
             location.dismiss() -> true
             else -> {
@@ -256,6 +276,9 @@ internal class FolderBrowser(
     }
 
     private fun navigate(action: JSONObject) {
+        if (volumesPanel.isOpen) {
+            volumesPanel.close()
+        }
         if (operations.isTrashOpen) {
             operations.closeTrash()
         }
@@ -301,6 +324,7 @@ internal class FolderBrowser(
                         location.applyStyle(style)
                         toolbar.applyStyle(style)
                         operations.applyStyle(style)
+                        volumesPanel.applyStyle(style)
                         rowHeight = style.target
                         entries =
                             Entries(
@@ -372,12 +396,14 @@ internal class FolderBrowser(
         val current = window.getString("path")
         val nav = window.getJSONObject("navigation")
         val tab = nav.getString("active")
+        val volumeId = nav.optString("volumeId", "primary")
         val selected = window.getInt("selected")
-        val locationSig = "$current|$selected|$nav"
+        val locationSig = "$volumeId|$current|$selected|$nav"
         if (locationSig != lastLocationSignature) {
             lastLocationSignature = locationSig
             location.render(window)
         }
+        volumesPanel.render(window.optJSONArray("volumes"))
         val nextToolbar = window.optJSONObject("toolbar")?.let(ToolbarState::from)
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
@@ -391,7 +417,7 @@ internal class FolderBrowser(
             saved != null && saved.path == current && saved.revision == revision -> {
                 files.setSelectionFromTop(saved.first, saved.top)
             }
-            folder != current || activeTab != tab -> {
+            folder != current || activeTab != tab || activeVolume != volumeId -> {
                 files.setSelection(window.getInt("first"))
             }
             scrollTo != null -> {
@@ -400,6 +426,7 @@ internal class FolderBrowser(
         }
         folder = current
         activeTab = tab
+        activeVolume = volumeId
         val isReadOnly = window.optBoolean("readonly", false)
         activity.findViewById<View>(R.id.readonly_banner).show(isReadOnly)
         activity.findViewById<View>(R.id.readonly_banner_divider).show(isReadOnly)
@@ -433,6 +460,7 @@ internal class FolderBrowser(
     ) {
         lastLocationSignature = null
         location.render(window)
+        volumesPanel.render(window?.optJSONArray("volumes"))
         val nextToolbar = window?.optJSONObject("toolbar")?.let(ToolbarState::from)
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
@@ -455,7 +483,8 @@ internal class FolderBrowser(
         const val REFRESH_INTERVAL = 1000L
         const val MIN_ROWS = 16
         const val SCALE_PERCENT = 100f
-        val NAVIGATION = setOf("new", "switch", "close", "restore", "next", "previous", "breadcrumb")
+        val NAVIGATION =
+            setOf("new", "switch", "switch_volume", "close", "restore", "next", "previous", "breadcrumb")
         val SELECTION_ACTIONS =
             setOf("toggle_selection", "select_only", "select_many", "select_all", "clear_selection")
     }

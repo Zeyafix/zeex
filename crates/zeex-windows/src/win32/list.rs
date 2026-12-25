@@ -229,7 +229,10 @@ impl App {
             .folder
             .as_ref()
             .filter(|_| {
-                !self.tabs.open && !self.ops.overlay_active() && !self.editors.overlay_active()
+                !self.tabs.open
+                    && !self.volumes.open
+                    && !self.ops.overlay_active()
+                    && !self.editors.overlay_active()
             })
             .map(|folder| {
                 FolderSemantics::from_window(
@@ -365,9 +368,15 @@ impl App {
         let prev_clip = self.toolbar.as_ref().map_or(0, |bar| bar.clipboard_count);
         let next_clip = update.toolbar.clipboard_count;
         self.toolbar = Some(update.toolbar);
+        let volumes_changed = self.volumes.update(update.volumes);
+        let prev_volume_id = self.tabs.data.as_ref().map(|nav| nav.volume_id.clone());
+        let volume_switched = prev_volume_id
+            .as_ref()
+            .is_some_and(|prev| *prev != update.navigation.volume_id);
         let changed = self.tabs.data.as_ref() != Some(&update.navigation)
-            || (prev_clip == 0) != (next_clip == 0);
-        let switched = self.tabs.update(update.navigation);
+            || (prev_clip == 0) != (next_clip == 0)
+            || volumes_changed;
+        let switched = self.tabs.update(update.navigation) || volume_switched;
         let previous = self.folder.replace(update.window);
         let old_focus = self.focus.clone();
         let Some(folder) = self.folder.as_ref() else {

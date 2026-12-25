@@ -540,6 +540,7 @@ impl App {
     pub(super) fn restore_list_focus(&mut self) {
         if self.folder.is_some()
             && !self.tabs.open
+            && !self.volumes.open
             && !self.ops.overlay_active()
             && !self.editors.overlay_active()
         {
@@ -565,6 +566,7 @@ impl App {
         text(self.ops.prompt_ok, ok_label);
         self.ops.prompt = Some(kind);
         self.tabs.open = false;
+        self.volumes.open = false;
         self.list_focused = false;
         self.layout();
         unsafe {
@@ -647,6 +649,7 @@ impl App {
         self.ops.trash_page = 0;
         if open {
             self.tabs.open = false;
+            self.volumes.open = false;
             self.list_focused = false;
             self.send_input(Input::ListTrash);
         }

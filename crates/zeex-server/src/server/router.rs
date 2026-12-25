@@ -346,9 +346,10 @@ async fn handle_issue_download_token(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = authenticate_request(&state, &headers, context).await {
-        return *response;
-    }
+    let summary = match authenticate_request(&state, &headers, context).await {
+        Ok(summary) => summary,
+        Err(response) => return *response,
+    };
     let Some(token) = extract_bearer_token(&headers) else {
         return auth_error_response(&AuthError::UnauthorizedSession);
     };
@@ -367,6 +368,14 @@ async fn handle_issue_download_token(
         }
     };
 
+    let active_volume_id = {
+        let runtime = state.runtime.read().await;
+        runtime
+            .sessions()
+            .active_volume_id(&summary.session_id)
+            .ok()
+    };
+
     let now = current_unix_secs();
     let issued = {
         let mut coordinator = state.coordinator.write().await;
@@ -376,9 +385,10 @@ async fn handle_issue_download_token(
             context.transport_mode,
             now,
         ) {
-            Ok(_) => coordinator.auth_mut().issue_download_token(
+            Ok(_) => coordinator.auth_mut().issue_download_token_for_volume(
                 token,
                 ws_binding_token,
+                active_volume_id,
                 &request.relative_path,
                 request.is_directory,
                 now,
@@ -460,9 +470,13 @@ fn reserve_command_response_budget(
     let CoreCommand::LoadImagePreview { path, request, .. } = command else {
         return Ok(None);
     };
+    let root = runtime
+        .sessions()
+        .active_root(session_id)
+        .unwrap_or_else(|_| runtime.root());
     match runtime
         .image_engine()
-        .estimate_preview_rgba_bytes(runtime.root(), path, *request)
+        .estimate_preview_rgba_bytes(root, path, *request)
     {
         Ok(rgba_bytes) => {
             let estimated_json = estimate_preview_response_bytes(rgba_bytes, path, session_id);

@@ -23,7 +23,9 @@ use crate::fs::metadata::kind_from_cap_metadata;
 use crate::fs::operations::is_cross_device_move_forced;
 use crate::fs::operations::{ConfinedEntryTarget, ConfinedMoveError, ensure_target_slot_available};
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments};
-use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
+use crate::fs::{
+    INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, STREAM_COPY_BUFFER_BYTES, VolumeId,
+};
 use crate::trash::types::{
     ConflictOperation, ConflictPrompt, RestoreOutcome, TrashItemId, TrashItemMetadata, TrashReason,
 };
@@ -514,6 +516,7 @@ impl StorageRoot {
 
         let metadata = TrashItemMetadata {
             id: id.clone(),
+            volume_id: VolumeId::primary(),
             original_relative_path: fresh.relative_path().to_owned(),
             original_name,
             kind,
@@ -572,6 +575,7 @@ impl StorageRoot {
         let meta_file_name = TrashDirectories::meta_file_name(&id);
         let metadata = TrashItemMetadata {
             id: id.clone(),
+            volume_id: VolumeId::primary(),
             original_relative_path: source.from_relative.to_owned(),
             original_name: source.from_leaf.to_owned(),
             kind: kind_from_cap_metadata(source.source_meta),
@@ -655,6 +659,7 @@ impl StorageRoot {
         let meta_file_name = TrashDirectories::meta_file_name(&id);
         let metadata = TrashItemMetadata {
             id: id.clone(),
+            volume_id: VolumeId::primary(),
             original_relative_path: source.from_relative.to_owned(),
             original_name: source.from_leaf.to_owned(),
             kind: kind_from_cap_metadata(source.source_meta),
@@ -878,6 +883,7 @@ impl StorageRoot {
         let from_owned = owned_segments(&from_segments);
         let metadata = TrashItemMetadata {
             id: id.clone(),
+            volume_id: VolumeId::primary(),
             original_relative_path: fresh.relative_path().to_owned(),
             original_name: from_leaf.clone(),
             kind: kind_from_cap_metadata(&source_meta),

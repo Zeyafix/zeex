@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::fs::StorageEntryMetadata;
+use crate::fs::{StorageEntryMetadata, StorageVolumeInfo, VolumeId};
 use crate::image::{
     ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
 };
@@ -345,6 +345,10 @@ pub enum SessionAction {
         #[serde(rename = "tabId")]
         tab_id: TabId,
     },
+    SwitchVolume {
+        #[serde(rename = "volumeId")]
+        volume_id: VolumeId,
+    },
     SwitchNextTab,
     SwitchPreviousTab,
     ReopenLastClosedTab,
@@ -375,6 +379,11 @@ pub enum SessionAction {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
     GetContractVersion,
+
+    #[serde(rename_all = "camelCase")]
+    ListVolumes {
+        session_id: SessionId,
+    },
 
     #[serde(rename_all = "camelCase")]
     OpenTab {
@@ -672,6 +681,7 @@ impl CoreCommand {
         match self {
             Self::GetContractVersion => None,
             Self::Session { session_id, .. }
+            | Self::ListVolumes { session_id }
             | Self::DrainSessionEvents { session_id }
             | Self::OpenTab { session_id, .. }
             | Self::CloseTab { session_id, .. }
@@ -755,6 +765,13 @@ pub enum CoreEvent {
     #[serde(rename_all = "camelCase")]
     ContractVersionReported {
         version: ContractVersion,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    VolumesListed {
+        session_id: SessionId,
+        volumes: Vec<StorageVolumeInfo>,
+        active_volume_id: VolumeId,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -1060,6 +1077,7 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
             })
         }
         CoreCommand::Session { .. }
+        | CoreCommand::ListVolumes { .. }
         | CoreCommand::DrainSessionEvents { .. }
         | CoreCommand::ListDirectoryRange { .. }
         | CoreCommand::CreateFile { .. }

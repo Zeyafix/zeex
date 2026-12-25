@@ -20,9 +20,11 @@ pub use fs::listing::{
     MAX_DIRECTORY_INDEX_BYTES,
 };
 pub use fs::{
-    CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport, PathProtection,
-    STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot,
-    TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath, is_protected_internal_path, validate_entry_name,
+    CopyReport, DEFAULT_PRIMARY_VOLUME_LABEL, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME,
+    MountedVolumeSpec, MoveReport, PRIMARY_VOLUME_ID, PathProtection, STAGING_COORD_LOCK_FILE_NAME,
+    STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, StorageVolumeInfo,
+    TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath, VolumeCapacity, VolumeId, VolumeRegistry,
+    VolumeSyncDiff, default_primary_volume_label, is_protected_internal_path, validate_entry_name,
 };
 pub use image::{
     DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation, ImageChangeEvent, ImageEngine,

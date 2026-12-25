@@ -21,7 +21,8 @@ pub use pairing::{
 pub use schema::render_protocol_schemas;
 use serde::{Deserialize, Serialize};
 use zeex_core::{
-    ContractVersion, FsChangeKind, PcAccessTransportSettings, PcSessionInfo, SessionId, TabId,
+    ContractVersion, FsChangeKind, PcAccessTransportSettings, PcSessionInfo, SessionId,
+    StorageVolumeInfo, TabId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -350,6 +351,9 @@ pub enum SessionUpdate {
         tab_id: TabId,
         previous_path: String,
         current_path: String,
+    },
+    VolumesChanged {
+        volumes: Vec<StorageVolumeInfo>,
     },
     ResyncRequired,
 }

@@ -1698,6 +1698,7 @@ fn download_tokens_are_single_use_path_bound_short_lived_and_invalidated_on_sess
         root_zip_auth,
         DownloadAuthorization {
             session_id: session_tls.summary.session_id.clone(),
+            volume_id: None,
             relative_path: String::new(),
             is_directory: true,
         }
@@ -1732,6 +1733,7 @@ fn download_tokens_are_single_use_path_bound_short_lived_and_invalidated_on_sess
         auth,
         DownloadAuthorization {
             session_id: session_tls.summary.session_id.clone(),
+            volume_id: None,
             relative_path: String::from("docs/report.txt"),
             is_directory: false,
         }

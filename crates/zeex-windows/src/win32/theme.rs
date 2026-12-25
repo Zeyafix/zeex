@@ -1,9 +1,9 @@
 use std::cell::{Cell, RefCell};
 
-use super::drawing::{ButtonVisual, Drawing};
+use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
 use super::{
     BACK, DISCOVERED_DEVICE, EXIT, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
-    bounds, editors, invalidate, navigation, operations, read,
+    bounds, editors, invalidate, navigation, operations, read, volumes,
 };
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
@@ -20,7 +20,7 @@ use windows::Win32::{
     },
 };
 use windows::core::Result;
-use zeex_ui::{ActionIcon, DEFAULT_FONT_SCALE_PCT, Palette, ROW_STYLE};
+use zeex_ui::{ActionIcon, DEFAULT_FONT_SCALE_PCT, Palette, ROW_STYLE, StorageVolumeView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ChromeState {
@@ -127,6 +127,17 @@ thread_local! {
     static CHROME: Cell<ChromeState> = const { Cell::new(ChromeState::INITIAL) };
     static BRUSHES: RefCell<ThemeBrushes> = const { RefCell::new(ThemeBrushes::new()) };
     static RENDERER: RefCell<Option<Drawing>> = const { RefCell::new(None) };
+    static VOLUMES_CHROME: RefCell<(Vec<StorageVolumeView>, bool)> = const { RefCell::new((Vec::new(), false)) };
+}
+
+pub(super) fn sync_volumes_chrome(items: &[StorageVolumeView], open: bool) {
+    VOLUMES_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            guard.0.clear();
+            guard.0.extend_from_slice(items);
+            guard.1 = open;
+        }
+    });
 }
 
 pub(super) fn sync_chrome(next: ChromeState) -> ChromeDelta {
@@ -155,6 +166,12 @@ pub(super) fn init_renderer() -> Result<()> {
 pub(super) fn clear_thread_resources() {
     RENDERER.with(RefCell::take);
     BRUSHES.with(|brushes| brushes.borrow_mut().clear());
+    VOLUMES_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            guard.0.clear();
+            guard.1 = false;
+        }
+    });
     CHROME.with(|cell| cell.set(ChromeState::INITIAL));
 }
 
@@ -219,7 +236,8 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_BACK
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
-        | operations::TRASH_BACK => (Some(ActionIcon::ArrowLeft), true),
+        | operations::TRASH_BACK
+        | volumes::VOLUMES_BACK => (Some(ActionIcon::ArrowLeft), true),
         editors::TEXT_UNDO => (Some(ActionIcon::Undo), true),
         editors::TEXT_REDO => (Some(ActionIcon::Redo), true),
         editors::TEXT_SAVE => (Some(ActionIcon::Save), true),
@@ -300,7 +318,8 @@ fn button_colors(
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
         || id == operations::TRASH_BACK
-        || id == operations::TRASH_OPEN;
+        || id == operations::TRASH_OPEN
+        || id == volumes::VOLUMES_BACK;
 
     if item_state & ODS_SELECTED.0 != 0 {
         (theme.folder, theme.surface, None)
@@ -331,8 +350,59 @@ fn button_colors(
     }
 }
 
+fn draw_volume_button(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -> bool {
+    let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+    if id == volumes::VOLUMES_OPEN {
+        let snapshot = VOLUMES_CHROME.with(|slot| {
+            let guard = slot.borrow();
+            let active = guard
+                .0
+                .iter()
+                .find(|vol| vol.active)
+                .or_else(|| guard.0.first())
+                .cloned();
+            active.map(|vol| (vol, guard.1))
+        });
+        if let Some((volume, open)) = snapshot {
+            let visual = VolumeVisualState {
+                dpi: chrome.dpi,
+                font_scale_pct: chrome.font_scale_pct,
+                palette: chrome.palette,
+                highlighted: open || pressed,
+                focused,
+            };
+            with_renderer(|drawing| {
+                drawing.render_volume_trigger(item.hDC, &item.rcItem, visual, &volume)
+            });
+            return true;
+        }
+    }
+    if (volumes::VOLUME_SLOT..volumes::VOLUME_SLOT + volumes::MAX_VOLUME_SLOTS).contains(&id) {
+        let index = id - volumes::VOLUME_SLOT;
+        let volume = VOLUMES_CHROME.with(|slot| slot.borrow().0.get(index).cloned());
+        if let Some(volume) = volume {
+            let visual = VolumeVisualState {
+                dpi: chrome.dpi,
+                font_scale_pct: chrome.font_scale_pct,
+                palette: chrome.palette,
+                highlighted: pressed,
+                focused,
+            };
+            with_renderer(|drawing| {
+                drawing.render_volume_card(item.hDC, &item.rcItem, visual, &volume)
+            });
+            return true;
+        }
+    }
+    false
+}
+
 fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     let id = item.CtlID as usize;
+    if draw_volume_button(id, item, chrome) {
+        return;
+    }
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
     let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
     let device_row = (DISCOVERED_DEVICE..DISCOVERED_DEVICE + MAX_DISCOVERED_SLOTS).contains(&id);

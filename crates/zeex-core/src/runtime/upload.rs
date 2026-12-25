@@ -30,13 +30,13 @@ impl CoreRuntime {
         on_conflict: Option<ConflictPolicy>,
     ) -> Result<UploadOutcome, ZeexError> {
         self.sessions.client_kind(session)?;
-        let root = self.root();
-        if &upload.root != root {
+        let Some(volume_id) = self.sessions.volumes().find_by_root(&upload.root).cloned() else {
             return Err(ZeexError::InvalidPath {
                 path: upload.path,
                 reason: "upload belongs to another storage root".into(),
             });
-        }
+        };
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
         let segments = parse_non_root_segments(&upload.path)?;
         root.ensure_writable_target(&segments, &upload.path, "upload")?;
         let mut replaced = None;
@@ -81,10 +81,10 @@ impl CoreRuntime {
             FsChangeKind::Created
         };
         let paths = vec![path.clone()];
-        self.invalidate_image_cache_for_paths(&paths);
+        self.invalidate_image_cache_for_paths_in_volume(&volume_id, &paths);
         let parents = collect_parent_directories(&paths);
         self.sessions
-            .publish_fs_change(session, kind, paths, parents);
+            .publish_fs_change_in_volume(session, &volume_id, kind, paths, parents);
         Ok(UploadOutcome::Stored {
             path,
             overwritten_trash_item_id: replaced.map(|item| item.id),

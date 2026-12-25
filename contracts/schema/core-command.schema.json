@@ -17,6 +17,22 @@
     {
       "type": "object",
       "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "list_volumes"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "path": {
           "type": "string"
         },
@@ -1069,6 +1085,22 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "switch_volume"
+            },
+            "volumeId": {
+              "$ref": "#/$defs/VolumeId"
+            }
+          },
+          "required": [
+            "type",
+            "volumeId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "switch_next_tab"
             }
           },
@@ -1280,6 +1312,9 @@
       ]
     },
     "TrashItemId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }
