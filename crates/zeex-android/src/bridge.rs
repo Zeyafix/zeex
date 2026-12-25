@@ -148,6 +148,8 @@ enum Request {
         max_width: u32,
         #[serde(rename = "maxHeight")]
         max_height: u32,
+        #[serde(default, rename = "reducedMotion")]
+        reduced_motion: bool,
     },
     RotateImage {
         path: String,
@@ -326,8 +328,11 @@ impl Process {
                 path,
                 max_width,
                 max_height,
+                reduced_motion,
             } => {
-                let (header, bytes) = phone.image_preview(path, max_width, max_height).await?;
+                let (header, bytes) = phone
+                    .image_preview(path, max_width, max_height, reduced_motion)
+                    .await?;
                 Ok(BridgePayload::Binary { header, bytes })
             }
             Request::RotateImage {

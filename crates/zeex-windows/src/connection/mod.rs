@@ -10,8 +10,8 @@ use std::sync::{Arc, mpsc};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use zeex_core::{
-    ConflictResolution, ReadOnlyTextDocument, RotationDirection, SessionAction,
-    TextDocumentSaveMode, TextEditorSnapshot, TextWindow, TrashItemId,
+    ConflictResolution, ImageAnimationFrame, ReadOnlyTextDocument, RotationDirection,
+    SessionAction, TextDocumentSaveMode, TextEditorSnapshot, TextWindow, TrashItemId,
 };
 use zeex_ui::{
     ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView, Navigation,
@@ -58,7 +58,11 @@ pub(super) struct ImageViewUpdate {
     pub meta: ImageViewerMetaView,
     pub width: u32,
     pub height: u32,
-    pub rgba_bytes: Vec<u8>,
+    pub frames: Vec<ImageAnimationFrame>,
+    pub total_frame_count: u32,
+    pub loop_count: Option<u32>,
+    pub truncated: bool,
+    pub static_fallback: bool,
     pub notice: Option<String>,
 }
 
@@ -109,6 +113,7 @@ pub(super) enum Input {
         path: String,
         max_width: u32,
         max_height: u32,
+        reduced_motion: bool,
     },
     RotateImage {
         path: String,

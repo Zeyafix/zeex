@@ -101,6 +101,9 @@
     <string name="rotated_right_saved">Saved · rotated 90° right</string>
     <string name="image_load_failed">Could not load this image preview.</string>
     <string name="image_rotate_failed">Could not rotate this image.</string>
+    <string name="image_animation_reduced_motion">Reduced motion — showing first frame</string>
+    <string name="image_animation_static_fallback">Animated image — showing static preview within memory limit</string>
+    <string name="image_animation_truncated">Playing first %1$d of %2$d frames</string>
     <string name="image_canvas_description">Image preview of %1$s, zoom %2$d%%</string>
     <string name="viewer_subtitle_zoom">%1$s · %2$d%%</string>
     <string name="settings_title">Settings</string>

@@ -434,6 +434,7 @@ impl App {
         self.flush_pending_text_sync(false);
         self.pairing.update_countdown(self.status);
         self.animate_tabs();
+        self.tick_image_animation();
         self.refresh();
     }
 }

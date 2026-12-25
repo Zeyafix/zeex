@@ -62,8 +62,12 @@ cargo_direct:
   zeex-core:
   - dev/jpeg-encoder
   - normal/cap-std
+  - normal/gif
+  - normal/heifer
+  - normal/image-webp
   - normal/jpeg-decoder
   - normal/png
+  - normal/resvg
   - normal/rustix
   - normal/schemars
   - normal/serde

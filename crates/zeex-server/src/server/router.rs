@@ -467,17 +467,34 @@ fn reserve_command_response_budget(
     command: &CoreCommand,
     session_id: &SessionId,
 ) -> Result<Option<ResponseBudgetPermit>, Box<Response>> {
-    let CoreCommand::LoadImagePreview { path, request, .. } = command else {
-        return Ok(None);
-    };
     let root = runtime
         .sessions()
         .active_root(session_id)
         .unwrap_or_else(|_| runtime.root());
-    match runtime
-        .image_engine()
-        .estimate_preview_rgba_bytes(root, path, *request)
-    {
+    let (path, estimate) = match command {
+        CoreCommand::LoadImagePreview { path, request, .. } => (
+            path.as_str(),
+            runtime
+                .image_engine()
+                .estimate_preview_rgba_bytes(root, path, *request),
+        ),
+        CoreCommand::LoadImageAnimation {
+            path,
+            request,
+            reduced_motion,
+            ..
+        } => (
+            path.as_str(),
+            runtime.image_engine().estimate_animation_rgba_bytes(
+                root,
+                path,
+                *request,
+                *reduced_motion,
+            ),
+        ),
+        _ => return Ok(None),
+    };
+    match estimate {
         Ok(rgba_bytes) => {
             let estimated_json = estimate_preview_response_bytes(rgba_bytes, path, session_id);
             let Some(permit) = state.response_budget.try_acquire_bytes(estimated_json) else {

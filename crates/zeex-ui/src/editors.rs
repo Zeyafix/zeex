@@ -26,10 +26,7 @@ pub fn file_viewer_kind(name: &str) -> Option<FileViewerKind> {
     if stem.is_empty() {
         return None;
     }
-    if extension.eq_ignore_ascii_case("png")
-        || extension.eq_ignore_ascii_case("jpeg")
-        || extension.eq_ignore_ascii_case("jpg")
-    {
+    if ImageFormat::from_extension(extension).is_some() {
         return Some(FileViewerKind::Image);
     }
     None
@@ -48,6 +45,11 @@ pub const fn image_format_label(format: ImageFormat) -> &'static str {
     match format {
         ImageFormat::Png => "PNG",
         ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Webp => "WebP",
+        ImageFormat::Avif => "AVIF",
+        ImageFormat::Heif => "HEIF",
+        ImageFormat::Gif => "GIF",
+        ImageFormat::Svg => "SVG",
     }
 }
 
@@ -208,8 +210,15 @@ pub fn image_error_message(error: &ZeexError) -> Option<String> {
         ZeexError::InvalidImageData { reason, .. } => Some(format!(
             "This image file is damaged or unreadable ({reason})."
         )),
-        ZeexError::UnsupportedImageFormat { .. } => {
-            Some("Only .png and .jpeg images are supported.".to_owned())
+        ZeexError::UnsupportedImageFormat { reason, .. } => {
+            if reason.contains("rotation") {
+                Some("Lossless rotation is only supported for PNG and JPEG images.".to_owned())
+            } else {
+                Some(
+                    "Only .png, .jpeg/.jpg, .webp, .avif, .heif/.heic, .gif, and .svg images are supported."
+                        .to_owned(),
+                )
+            }
         }
         ZeexError::NotFound { .. } => {
             Some("This image is no longer available. Return to the folder to refresh.".to_owned())
@@ -225,6 +234,11 @@ pub fn image_error_message(error: &ZeexError) -> Option<String> {
     }
 }
 
+const fn default_meta_frame_count() -> u32 {
+    1
+}
+
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageViewerMetaView {
@@ -238,6 +252,16 @@ pub struct ImageViewerMetaView {
     pub readonly: bool,
     #[serde(default)]
     pub read_only_banner: Option<String>,
+    #[serde(default)]
+    pub supports_lossless_rotation: bool,
+    #[serde(default)]
+    pub can_rotate: bool,
+    #[serde(default)]
+    pub is_animated: bool,
+    #[serde(default)]
+    pub is_vector: bool,
+    #[serde(default = "default_meta_frame_count")]
+    pub frame_count: u32,
 }
 
 impl ImageViewerMetaView {
@@ -246,11 +270,20 @@ impl ImageViewerMetaView {
         let format = image_format_label(metadata.format);
         let dimensions = format!("{} × {}", metadata.display_width, metadata.display_height);
         let size = format_byte_size(metadata.file_size_bytes);
-        let subtitle = if metadata.readonly {
-            format!("Read-only · {format} · {dimensions} · {size}")
-        } else {
-            format!("{format} · {dimensions} · {size}")
-        };
+        let can_rotate = metadata.supports_lossless_rotation && !metadata.readonly;
+        let mut parts = Vec::new();
+        if metadata.readonly {
+            parts.push(String::from("Read-only"));
+        }
+        parts.push(format.to_owned());
+        if metadata.is_vector {
+            parts.push(String::from("Vector"));
+        } else if metadata.is_animated {
+            parts.push(format!("Animated ({} frames)", metadata.frame_count));
+        }
+        parts.push(dimensions.clone());
+        parts.push(size.clone());
+        let subtitle = parts.join(" · ");
         let read_only_banner = metadata.readonly.then(|| {
             match metadata.protection {
                 PathProtection::InternalReadOnly => {
@@ -258,7 +291,11 @@ impl ImageViewerMetaView {
                         .to_owned()
                 }
                 PathProtection::SystemReadOnly | PathProtection::None => {
-                    "Read-only — rotation is disabled for this file.".to_owned()
+                    if metadata.supports_lossless_rotation {
+                        "Read-only — rotation is disabled for this file.".to_owned()
+                    } else {
+                        "Read-only — view and zoom only.".to_owned()
+                    }
                 }
             }
         });
@@ -271,6 +308,11 @@ impl ImageViewerMetaView {
             subtitle,
             readonly: metadata.readonly,
             read_only_banner,
+            supports_lossless_rotation: metadata.supports_lossless_rotation,
+            can_rotate,
+            is_animated: metadata.is_animated,
+            is_vector: metadata.is_vector,
+            frame_count: metadata.frame_count.max(1),
         }
     }
 }
@@ -377,6 +419,21 @@ pub fn load_image_preview_command(
 }
 
 #[must_use]
+pub fn load_image_animation_command(
+    session_id: &SessionId,
+    path: &str,
+    request: PreviewRequest,
+    reduced_motion: bool,
+) -> CoreCommand {
+    CoreCommand::LoadImageAnimation {
+        session_id: session_id.clone(),
+        path: path.to_owned(),
+        request,
+        reduced_motion,
+    }
+}
+
+#[must_use]
 pub fn rotate_image_command(
     session_id: &SessionId,
     path: &str,
@@ -402,8 +459,15 @@ mod tests {
         assert_eq!(file_viewer_kind("photo.png"), Some(FileViewerKind::Image));
         assert_eq!(file_viewer_kind("IMG_01.JPEG"), Some(FileViewerKind::Image));
         assert_eq!(file_viewer_kind("pic.jpg"), Some(FileViewerKind::Image));
+        assert_eq!(file_viewer_kind("clip.webp"), Some(FileViewerKind::Image));
+        assert_eq!(file_viewer_kind("hero.AVIF"), Some(FileViewerKind::Image));
+        assert_eq!(file_viewer_kind("shot.heic"), Some(FileViewerKind::Image));
+        assert_eq!(file_viewer_kind("shot.HEIF"), Some(FileViewerKind::Image));
+        assert_eq!(file_viewer_kind("anim.gif"), Some(FileViewerKind::Image));
+        assert_eq!(file_viewer_kind("icon.SVG"), Some(FileViewerKind::Image));
         assert_eq!(file_viewer_kind(".txt"), None);
         assert_eq!(file_viewer_kind(".png"), None);
+        assert_eq!(file_viewer_kind(".webp"), None);
         assert_eq!(file_viewer_kind("archive.zip"), None);
     }
 
@@ -507,11 +571,63 @@ mod tests {
             revision: 7,
             readonly: false,
             protection: PathProtection::None,
+            supports_lossless_rotation: true,
+            is_animated: false,
+            is_vector: false,
+            frame_count: 1,
         };
         let view = ImageViewerMetaView::from_metadata(&meta);
         assert_eq!(view.file_name, "IMG_001.JPG");
         assert_eq!(view.dimensions_label, "3000 × 4000");
         assert_eq!(view.subtitle, "JPEG · 3000 × 4000 · 4.0 MB");
+        assert!(view.can_rotate);
+
+        let svg_meta = ImageMetadata {
+            relative_path: "Icons/logo.svg".to_owned(),
+            format: ImageFormat::Svg,
+            stored_width: 64,
+            stored_height: 64,
+            display_width: 64,
+            display_height: 64,
+            orientation: ExifOrientation::Normal,
+            file_size_bytes: 1024,
+            revision: 2,
+            readonly: false,
+            protection: PathProtection::None,
+            supports_lossless_rotation: false,
+            is_animated: false,
+            is_vector: true,
+            frame_count: 1,
+        };
+        let svg_view = ImageViewerMetaView::from_metadata(&svg_meta);
+        assert!(!svg_view.can_rotate);
+        assert!(svg_view.is_vector);
+        assert_eq!(svg_view.subtitle, "SVG · Vector · 64 × 64 · 1.0 KB");
+
+        let gif_meta = ImageMetadata {
+            relative_path: "Memes/dance.gif".to_owned(),
+            format: ImageFormat::Gif,
+            stored_width: 320,
+            stored_height: 240,
+            display_width: 320,
+            display_height: 240,
+            orientation: ExifOrientation::Normal,
+            file_size_bytes: 2048,
+            revision: 3,
+            readonly: false,
+            protection: PathProtection::None,
+            supports_lossless_rotation: false,
+            is_animated: true,
+            is_vector: false,
+            frame_count: 8,
+        };
+        let gif_view = ImageViewerMetaView::from_metadata(&gif_meta);
+        assert!(!gif_view.can_rotate);
+        assert!(gif_view.is_animated);
+        assert_eq!(
+            gif_view.subtitle,
+            "GIF · Animated (8 frames) · 320 × 240 · 2.0 KB"
+        );
     }
 
     #[test]
@@ -533,10 +649,19 @@ mod tests {
         );
         assert!(
             image_error_message(&ZeexError::UnsupportedImageFormat {
-                path: "sample.webp".to_owned(),
+                path: "sample.bmp".to_owned(),
                 reason: "unsupported".to_owned(),
             })
-            .is_some_and(|msg| msg.contains(".png") && msg.contains(".jpeg"))
+            .is_some_and(|msg| msg.contains(".png")
+                && msg.contains(".webp")
+                && msg.contains(".svg"))
+        );
+        assert!(
+            image_error_message(&ZeexError::UnsupportedImageFormat {
+                path: "sample.webp".to_owned(),
+                reason: "lossless rotation is only supported for PNG and JPEG images".to_owned(),
+            })
+            .is_some_and(|msg| msg.contains("rotation"))
         );
     }
 }
