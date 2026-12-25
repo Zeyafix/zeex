@@ -606,3 +606,169 @@ fn volume_unmount_heals_tabs_clears_stale_state_and_reloads_cleanly() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn cross_volume_directory_move_and_per_volume_trash_restore_conflicts() -> TestResult {
+    let temp = TempDir::create("xvol-dir-move-trash")?;
+    let (primary, sd, specs) = make_two_volume_specs(&temp)?;
+
+    fs::create_dir_all(primary.join("project/src"))?;
+    fs::write(primary.join("project/src/lib.rs"), b"new-lib")?;
+    fs::write(primary.join("primary-trash.txt"), b"primary-trash-data")?;
+    fs::create_dir_all(sd.join("project/old"))?;
+    fs::write(sd.join("project/old/legacy.txt"), b"legacy-sd")?;
+
+    let mut runtime = CoreRuntime::open_volumes(specs)?;
+    let sid = SessionId::new("xvol-dir-trash")?;
+
+    let _ = runtime.execute(CoreCommand::MoveToTrash {
+        session_id: sid.clone(),
+        paths: vec!["primary-trash.txt".into()],
+    })?;
+
+    let _ = runtime.execute(CoreCommand::SetClipboard {
+        session_id: sid.clone(),
+        mode: ClipboardMode::Cut,
+        paths: vec!["project".into()],
+    })?;
+    switch_volume(&mut runtime, &sid, "sd-card")?;
+    let CoreEvent::TransferCompleted { entries, .. } =
+        runtime.execute(CoreCommand::PasteClipboard {
+            session_id: sid.clone(),
+            destination_dir: String::new(),
+            conflict_resolution: Some(ConflictResolution {
+                policy: ConflictPolicy::Overwrite,
+                apply_to_all: false,
+            }),
+        })?
+    else {
+        return Err("expected TransferCompleted for cross-volume directory move".into());
+    };
+    assert!(!primary.join("project").exists());
+    assert_eq!(fs::read(sd.join("project/src/lib.rs"))?, b"new-lib");
+    assert!(!sd.join("project/old/legacy.txt").exists());
+
+    let overwritten_sd_id = match entries.first() {
+        Some(zeex_core::TransferEntryOutcome::Moved {
+            overwritten_trash_item_id: Some(id),
+            ..
+        }) => id.clone(),
+        _ => return Err("expected overwritten directory trash id on sd-card".into()),
+    };
+
+    let CoreEvent::TrashListed { items, .. } = runtime.execute(CoreCommand::ListTrash {
+        session_id: sid.clone(),
+    })?
+    else {
+        return Err("expected TrashListed across both volumes".into());
+    };
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|i| i.volume_id == VolumeId::primary()));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.id == overwritten_sd_id && i.volume_id.as_str() == "sd-card")
+    );
+
+    let _ = runtime.execute(CoreCommand::RestoreFromTrash {
+        session_id: sid.clone(),
+        item_ids: vec![overwritten_sd_id],
+        conflict_resolution: Some(ConflictResolution {
+            policy: ConflictPolicy::Rename,
+            apply_to_all: false,
+        }),
+    })?;
+    assert_eq!(
+        fs::read(sd.join("project (1)/old/legacy.txt"))?,
+        b"legacy-sd"
+    );
+    assert_eq!(fs::read(sd.join("project/src/lib.rs"))?, b"new-lib");
+
+    let CoreEvent::TrashListed { items, .. } =
+        runtime.execute(CoreCommand::ListTrash { session_id: sid })?
+    else {
+        return Err("expected primary trash item to remain intact".into());
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items.first().map(|i| &i.volume_id),
+        Some(&VolumeId::primary())
+    );
+    Ok(())
+}
+
+#[test]
+fn protected_read_only_sources_cannot_be_deleted_even_after_selection_and_trash_rejects_writes()
+-> TestResult {
+    let temp = TempDir::create("xvol-ro-delete-and-trash")?;
+    let (primary, sd, specs) = make_two_volume_specs(&temp)?;
+
+    fs::write(primary.join("incoming.txt"), b"incoming")?;
+    fs::create_dir_all(sd.join(".zeex-trash"))?;
+    let late_ro = sd.join("selected-then-ro.txt");
+    fs::write(&late_ro, b"protected-after-select")?;
+    let orig_perms = fs::metadata(&late_ro)?.permissions();
+
+    let mut runtime = CoreRuntime::open_volumes(specs)?;
+    let sid = SessionId::new("xvol-ro-del")?;
+
+    let _ = runtime.execute(CoreCommand::SetClipboard {
+        session_id: sid.clone(),
+        mode: ClipboardMode::Copy,
+        paths: vec!["incoming.txt".into()],
+    })?;
+    switch_volume(&mut runtime, &sid, "sd-card")?;
+    let write_to_trash = runtime.execute(CoreCommand::PasteClipboard {
+        session_id: sid.clone(),
+        destination_dir: ".zeex-trash".into(),
+        conflict_resolution: None,
+    });
+    assert!(matches!(
+        write_to_trash,
+        Err(ZeexError::ReadOnlyPath { .. })
+    ));
+
+    let _ = runtime.execute(CoreCommand::Session {
+        session_id: sid.clone(),
+        action: SessionAction::SelectOnly {
+            path: "selected-then-ro.txt".into(),
+        },
+    })?;
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&late_ro, ro_perms)?;
+
+    let delete_ro = runtime.execute(CoreCommand::MoveToTrash {
+        session_id: sid.clone(),
+        paths: vec!["selected-then-ro.txt".into()],
+    });
+    assert!(matches!(delete_ro, Err(ZeexError::ReadOnlyPath { .. })));
+    assert_eq!(fs::read(&late_ro)?, b"protected-after-select");
+
+    let cut_ro = runtime.execute(CoreCommand::SetClipboard {
+        session_id: sid.clone(),
+        mode: ClipboardMode::Cut,
+        paths: vec!["selected-then-ro.txt".into()],
+    });
+    assert!(matches!(cut_ro, Err(ZeexError::ReadOnlyPath { .. })));
+
+    let _ = runtime.execute(CoreCommand::SetClipboard {
+        session_id: sid.clone(),
+        mode: ClipboardMode::Copy,
+        paths: vec!["selected-then-ro.txt".into()],
+    })?;
+    switch_volume(&mut runtime, &sid, "primary")?;
+    let _ = runtime.execute(CoreCommand::PasteClipboard {
+        session_id: sid,
+        destination_dir: String::new(),
+        conflict_resolution: None,
+    })?;
+    assert_eq!(
+        fs::read(primary.join("selected-then-ro.txt"))?,
+        b"protected-after-select"
+    );
+    assert!(late_ro.is_file());
+
+    let _ = fs::set_permissions(&late_ro, orig_perms);
+    Ok(())
+}
