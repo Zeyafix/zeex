@@ -1290,20 +1290,20 @@ async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access(
     let client = connect_manual_and_approve(&server, &pair.url).await?;
     let _ = folder(&client)?;
 
-    for (name, expected_dims, expected_frames, reduced) in [
-        ("valid.webp", (32_u32, 16_u32), 1_usize, false),
-        ("oriented.webp", (16, 32), 1, false),
-        ("valid.avif", (32, 16), 1, false),
-        ("oriented.avif", (16, 32), 1, false),
-        ("valid.heic", (32, 16), 1, false),
-        ("valid.heif", (32, 16), 1, false),
-        ("oriented.heic", (16, 32), 1, false),
-        ("valid.gif", (32, 16), 1, false),
-        ("valid.svg", (800, 400), 1, false),
-        ("animated.gif", (24, 16), 3, false),
-        ("animated.gif", (24, 16), 1, true),
-        ("animated.webp", (24, 16), 3, false),
-        ("animated.webp", (24, 16), 1, true),
+    for (name, expected_dims, expected_frames, expected_total, reduced) in [
+        ("valid.webp", (32_u32, 16_u32), 1_usize, 1_u32, false),
+        ("oriented.webp", (16, 32), 1, 1, false),
+        ("valid.avif", (32, 16), 1, 1, false),
+        ("oriented.avif", (16, 32), 1, 1, false),
+        ("valid.heic", (32, 16), 1, 1, false),
+        ("valid.heif", (32, 16), 1, 1, false),
+        ("oriented.heic", (16, 32), 1, 1, false),
+        ("valid.gif", (32, 16), 1, 1, false),
+        ("valid.svg", (800, 400), 1, 1, false),
+        ("animated.gif", (24, 16), 3, 3, false),
+        ("animated.gif", (24, 16), 1, 3, true),
+        ("animated.webp", (24, 16), 3, 3, false),
+        ("animated.webp", (24, 16), 1, 3, true),
     ] {
         client.input.try_send(Input::OpenImage {
             path: name.into(),
@@ -1319,6 +1319,13 @@ async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access(
                     assert!(!view.meta.supports_lossless_rotation);
                     assert_eq!((view.width, view.height), expected_dims);
                     assert_eq!(view.frames.len(), expected_frames);
+                    assert_eq!(view.total_frame_count, expected_total);
+                    assert_eq!(view.truncated, reduced);
+                    if expected_total == 1 {
+                        assert_eq!(view.loop_count, Some(1));
+                    } else {
+                        assert_ne!(view.loop_count, Some(0));
+                    }
                     if reduced {
                         assert!(view.static_fallback);
                     }
