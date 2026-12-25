@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -29,10 +30,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Check Markdown policy, source comments and Impact
+      - name: Check Markdown policy, source comments, file size and Impact
         run: |
           set -euo pipefail
-          cargo run --locked -p zeex-lint -- check
+          if git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+            BASE="HEAD~1"
+          else
+            BASE="HEAD"
+          fi
+          cargo run --locked -p zeex-lint -- check --base "${BASE}"
           cargo xtask impact
       - name: Accept Android SDK licenses and ensure API 36 and NDK
         run: |
