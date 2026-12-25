@@ -3,7 +3,7 @@ use windows::Win32::{
     Graphics::Gdi::ClientToScreen,
     UI::{
         Controls::EM_SETLIMITTEXT,
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
             BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOHSCROLL, WINDOW_STYLE,
             WS_BORDER, WS_TABSTOP,
@@ -24,7 +24,7 @@ use super::shell::{
     MenuEntry, confirm_destructive, pick_download_destination, pick_upload_files,
     pick_upload_folder, show_context_menu,
 };
-use super::{App, Input, bounds, control, invalidate, read, send, text};
+use super::{App, Input, bounds, control, read, send, set_enabled, text};
 
 pub(super) const TRASH_OPEN: usize = 200;
 pub(super) const TRASH_BACK: usize = 201;
@@ -438,9 +438,7 @@ impl OpsPanel {
             h,
             visible,
         );
-        unsafe {
-            let _ = EnableWindow(self.trash_empty, !self.trash_items.is_empty());
-        }
+        set_enabled(self.trash_empty, !self.trash_items.is_empty());
         let pager_y = y + h + pad / 2;
         let has_prev = visible && self.trash_page > 0;
         let has_next = visible && (self.trash_page + 1) * TRASH_PAGE < self.trash_items.len();
@@ -504,36 +502,8 @@ impl OpsPanel {
         }
     }
 
-    pub(super) fn invalidate_all(&self) {
-        for hwnd in [
-            self.trash_btn,
-            self.trash_back,
-            self.trash_title,
-            self.trash_empty,
-            self.trash_prev,
-            self.trash_next,
-            self.banner_text,
-            self.banner_primary,
-            self.banner_secondary,
-            self.prompt_title,
-            self.prompt_input,
-            self.prompt_ok,
-            self.prompt_cancel,
-            self.conflict_title,
-            self.conflict_body,
-            self.conflict_apply_all,
-            self.conflict_overwrite,
-            self.conflict_skip,
-            self.conflict_rename,
-            self.conflict_cancel,
-        ] {
-            invalidate(hwnd);
-        }
-        for &(l, r, d) in &self.trash_rows {
-            invalidate(l);
-            invalidate(r);
-            invalidate(d);
-        }
+    pub(super) fn needs_theme_erase(&self, hwnd: HWND) -> bool {
+        hwnd == self.prompt_input || hwnd == self.conflict_apply_all
     }
 }
 
@@ -576,7 +546,6 @@ impl App {
         self.tabs.open = false;
         self.list_focused = false;
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.ops.prompt_input));
         }
@@ -606,14 +575,12 @@ impl App {
             }
         }
         self.layout();
-        self.background();
         self.restore_list_focus();
     }
 
     pub(super) fn cancel_prompt(&mut self) {
         if self.ops.prompt.take().is_some() {
             self.layout();
-            self.background();
             self.restore_list_focus();
         }
     }
@@ -625,7 +592,6 @@ impl App {
         self.ops.conflict = Some(view);
         self.list_focused = false;
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.ops.conflict_overwrite));
         }
@@ -641,7 +607,6 @@ impl App {
             apply_to_all,
         }));
         self.layout();
-        self.background();
         self.restore_list_focus();
     }
 
@@ -649,7 +614,6 @@ impl App {
         if self.ops.conflict.take().is_some() {
             self.send_input(Input::CancelConflict);
             self.layout();
-            self.background();
             self.restore_list_focus();
         }
     }
@@ -666,7 +630,6 @@ impl App {
             self.send_input(Input::ListTrash);
         }
         self.layout();
-        self.background();
         if open {
             unsafe {
                 let _ = SetFocus(Some(self.ops.trash_back));
@@ -683,7 +646,6 @@ impl App {
             .trash_page
             .min(self.ops.trash_items.len().saturating_sub(1) / TRASH_PAGE);
         self.layout();
-        self.background();
     }
 
     pub(super) fn show_transfer_progress(&mut self, label: &str, done: u64, total: u64) {
@@ -700,7 +662,6 @@ impl App {
         self.ops.transfer_text = Some(detail);
         if needs_layout {
             self.layout();
-            self.background();
         } else if let Some(msg) = &self.ops.transfer_text {
             text(self.ops.banner_text, msg);
         }
@@ -710,7 +671,6 @@ impl App {
         self.ops.transfer_text = None;
         text(self.status, message);
         self.layout();
-        self.background();
     }
 
     pub(super) fn start_upload_files(&mut self) {
@@ -943,7 +903,6 @@ impl App {
         if let Some(undo) = self.ops.undo.take() {
             self.send_input(Input::RestoreTrash(undo.item_ids));
             self.layout();
-            self.background();
         }
     }
 
@@ -966,13 +925,11 @@ impl App {
             TRASH_PREV => {
                 self.ops.trash_page = self.ops.trash_page.saturating_sub(1);
                 self.layout();
-                self.background();
             }
             TRASH_NEXT => {
                 if (self.ops.trash_page + 1) * TRASH_PAGE < self.ops.trash_items.len() {
                     self.ops.trash_page += 1;
                     self.layout();
-                    self.background();
                 }
             }
             UNDO_BTN => {
@@ -990,7 +947,6 @@ impl App {
                 if self.ops.undo.is_some() {
                     self.ops.undo = None;
                     self.layout();
-                    self.background();
                 } else {
                     self.send_input(Input::ClearClipboard);
                 }

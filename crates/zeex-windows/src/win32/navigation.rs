@@ -115,19 +115,29 @@ impl TabBar {
         switched
     }
 
-    pub(super) fn is_current(&self, id: usize) -> bool {
-        let Some(nav) = &self.data else {
-            return false;
-        };
-        match id {
-            CRUMB..TILE => self.first + (id - CRUMB) + 1 == nav.breadcrumbs.len(),
-            TILE.. => {
-                let slot = if id >= CLOSE { id - CLOSE } else { id - TILE };
-                nav.tabs
-                    .get(self.page * PAGE + slot)
-                    .is_some_and(|tab| tab.id == nav.active)
-            }
-            _ => false,
+    pub(super) fn current_crumb_id(&self) -> Option<usize> {
+        let nav = self.data.as_ref()?;
+        let last = nav.breadcrumbs.len().checked_sub(1)?;
+        let offset = last.checked_sub(self.first)?;
+        (offset < TRAIL).then_some(CRUMB + offset)
+    }
+
+    pub(super) fn current_tile_slot(&self) -> Option<usize> {
+        let nav = self.data.as_ref()?;
+        (0..PAGE).find(|&slot| {
+            nav.tabs
+                .get(self.page * PAGE + slot)
+                .is_some_and(|tab| tab.id == nav.active)
+        })
+    }
+
+    pub(super) fn invalidate_highlights(&self) {
+        for &hwnd in &self.crumbs {
+            invalidate(hwnd);
+        }
+        for &(tile, close) in &self.tiles {
+            invalidate(tile);
+            invalidate(close);
         }
     }
 
@@ -232,7 +242,6 @@ impl App {
         self.tabs.page = index / PAGE;
         self.tabs.transition = (open && !self.reduced_motion).then(Instant::now);
         self.layout();
-        self.background();
         let focus = if open {
             self.tabs
                 .tiles
@@ -256,7 +265,6 @@ impl App {
                 self.tabs.transition = None;
             }
             self.layout();
-            invalidate(self.root);
         }
     }
 
@@ -312,7 +320,6 @@ impl App {
             _ => return,
         }
         self.layout();
-        self.background();
     }
 
     pub(super) fn shortcut(&mut self, msg: &MSG) -> bool {
@@ -405,7 +412,6 @@ impl App {
             if self.editors.text_confirm.is_some() {
                 self.editors.text_confirm = None;
                 self.layout();
-                self.background();
             } else {
                 self.request_close_text_editor(CloseTarget::BackToFiles);
             }

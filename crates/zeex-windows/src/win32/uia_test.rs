@@ -5,7 +5,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+        FillRect, GetDC, GetPixel, HBRUSH, ReleaseDC, SelectObject,
+    },
     System::{
         Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -27,15 +31,21 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             VK_DELETE, VK_DOWN, VK_END, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE,
         },
-        WindowsAndMessaging::{GetDlgItem, IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN},
+        WindowsAndMessaging::{
+            GCLP_HBRBACKGROUND, GetClassLongPtrW, GetClientRect, GetDlgItem, IsIconic,
+            IsWindowVisible, PostMessageW, SW_MINIMIZE, SW_RESTORE, SendMessageW, ShowWindow,
+            WM_CLOSE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
+            WM_KEYDOWN, WM_PRINTCLIENT,
+        },
     },
 };
 use windows::core::{BOOL, Interface};
 use zeex_core::{CoreCommand, SessionAction, SessionId};
 use zeex_server::server::PcAccessServer;
+use zeex_ui::Palette;
 
 use super::editors::{
-    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW,
+    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW, SETTINGS_BACK,
     SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY,
     SETTINGS_THEME_TOGGLE, TEXT_BACK, TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_PRIMARY, TEXT_DIRTY,
     TEXT_ERROR_BACK, TEXT_ERROR_LABEL, TEXT_INPUT, TEXT_NEXT_WINDOW, TEXT_REDO, TEXT_SAVE,
@@ -45,6 +55,7 @@ use super::operations::{
     CONFLICT_CANCEL, CONFLICT_OVERWRITE, PROMPT_INPUT, PROMPT_OK, TRASH_BACK, TRASH_OPEN,
     TRASH_RESTORE, UNDO_BTN,
 };
+use super::theme::bgr;
 use super::uia::UiaBridge;
 use super::{
     ADDRESS_INPUT, CODE_INPUT, EXIT, FINGERPRINT_INPUT, PAIR, PAIR_QR, QR_VIEW, TRANSPORT_LABEL,
@@ -856,6 +867,214 @@ async fn windows_uia_text_editor_image_viewer_and_settings_parity() -> TestResul
             let list = uia.ElementFromHandle(list_hwnd)?;
             verify_uia_text_editor(&uia, root_hwnd, &list, &storage)?;
             verify_uia_image_and_settings(&uia, root_hwnd, &list)?;
+            CoUninitialize();
+            Ok(())
+        }
+    }
+    .await;
+
+    unsafe {
+        let _ = PostMessageW(Some(root_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = gui_thread.join();
+    server.disable().await;
+    result
+}
+
+fn verify_root_surface_and_brushes(root: HWND, expected_surface: u32) {
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(root, &raw mut client);
+        let width = (client.right - client.left).max(16);
+        let height = (client.bottom - client.top).max(16);
+        let screen = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, width, height);
+        let prev_bmp = SelectObject(mem_dc, bmp.into());
+        let sentinel = CreateSolidBrush(bgr(0x00ff_00ff));
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let expected = bgr(expected_surface);
+
+        for msg in [WM_ERASEBKGND, WM_PRINTCLIENT] {
+            let _ = FillRect(mem_dc, &raw const full, sentinel);
+            let handled = SendMessageW(root, msg, Some(WPARAM(mem_dc.0 as usize)), Some(LPARAM(0)));
+            assert_eq!(handled.0, 1);
+            assert_eq!(GetPixel(mem_dc, 8, 8), expected);
+            assert_eq!(GetPixel(mem_dc, width - 8, height - 8), expected);
+        }
+
+        for msg in [WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN] {
+            let _ = FillRect(mem_dc, &raw const full, sentinel);
+            let raw = SendMessageW(root, msg, Some(WPARAM(mem_dc.0 as usize)), Some(LPARAM(0)));
+            let hbr = HBRUSH(raw.0 as *mut _);
+            assert!(!hbr.is_invalid());
+            let _ = FillRect(mem_dc, &raw const full, hbr);
+            assert_eq!(GetPixel(mem_dc, 8, 8), expected);
+        }
+
+        let _ = DeleteObject(sentinel.into());
+        let _ = SelectObject(mem_dc, prev_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen);
+    }
+}
+
+fn verify_minimize_restore_preserves_surface(
+    root: HWND,
+    probe_control: HWND,
+    expected_surface: u32,
+) -> TestResult {
+    unsafe {
+        let mut before = RECT::default();
+        let _ = GetClientRect(probe_control, &raw mut before);
+        assert!(before.right - before.left > 1 && before.bottom - before.top > 1);
+
+        let _ = ShowWindow(root, SW_MINIMIZE);
+        wait_until("window_minimized", Duration::from_secs(5), || {
+            IsIconic(root).as_bool().then_some(())
+        })?;
+
+        let mut minimized = RECT::default();
+        let _ = GetClientRect(probe_control, &raw mut minimized);
+        assert_eq!(minimized, before);
+
+        let _ = ShowWindow(root, SW_RESTORE);
+        wait_until("window_restored", Duration::from_secs(5), || {
+            (!IsIconic(root).as_bool()).then_some(())
+        })?;
+
+        let mut after = RECT::default();
+        let _ = GetClientRect(probe_control, &raw mut after);
+        assert_eq!(after, before);
+    }
+    verify_root_surface_and_brushes(root, expected_surface);
+    Ok(())
+}
+
+fn verify_connected_dark_screens_minimize_restore(
+    uia: &IUIAutomation,
+    root_hwnd: HWND,
+    list_hwnd: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    verify_minimize_restore_preserves_surface(root_hwnd, list_hwnd, Palette::DARK.surface)?;
+
+    invoke_dialog_button(uia, root_hwnd, TRASH_OPEN)?;
+    let trash_back = unsafe { GetDlgItem(Some(root_hwnd), i32::try_from(TRASH_BACK)?)? };
+    wait_until("dark_trash_visible", Duration::from_secs(5), || unsafe {
+        IsWindowVisible(trash_back).as_bool().then_some(())
+    })?;
+    verify_minimize_restore_preserves_surface(root_hwnd, trash_back, Palette::DARK.surface)?;
+    invoke_dialog_button(uia, root_hwnd, TRASH_BACK)?;
+
+    let text_row = wait_until("dark_text_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:000-dark.txt")
+    })?;
+    unsafe {
+        let invoke_text: IUIAutomationInvokePattern =
+            text_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_text.Invoke()?;
+        let text_input = GetDlgItem(Some(root_hwnd), i32::try_from(TEXT_INPUT)?)?;
+        wait_until("dark_text_open", Duration::from_secs(5), || {
+            IsWindowVisible(text_input).as_bool().then_some(())
+        })?;
+        verify_minimize_restore_preserves_surface(root_hwnd, text_input, Palette::DARK.surface)?;
+    }
+    invoke_dialog_button(uia, root_hwnd, TEXT_BACK)?;
+
+    let image_row = wait_until("dark_image_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:001-dark.png")
+    })?;
+    unsafe {
+        let invoke_image: IUIAutomationInvokePattern =
+            image_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_image.Invoke()?;
+        let image_view = GetDlgItem(Some(root_hwnd), i32::try_from(IMAGE_VIEW)?)?;
+        wait_until("dark_image_open", Duration::from_secs(5), || {
+            IsWindowVisible(image_view).as_bool().then_some(())
+        })?;
+        verify_minimize_restore_preserves_surface(root_hwnd, image_view, Palette::DARK.surface)?;
+    }
+    invoke_dialog_button(uia, root_hwnd, IMAGE_BACK)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks() -> TestResult {
+    let _guard = UIA_TEST_LOCK.lock().await;
+    let (root_dir, server, pair) = fixture("uia-dark-theme").await?;
+    let storage = root_dir.0.join("storage");
+    fs::write(storage.join("000-dark.txt"), b"dark\r\nmode")?;
+    fs::write(storage.join("001-dark.png"), make_test_png(6, 4))?;
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let gui_thread = thread::spawn(move || {
+        let _ = run_for_test(None, ready_tx);
+    });
+    let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let root_hwnd = HWND(handle.root as *mut _);
+    let list_hwnd = HWND(handle.list as *mut _);
+
+    let result: TestResult = async {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            assert_eq!(GetClassLongPtrW(root_hwnd, GCLP_HBRBACKGROUND), 0);
+
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_OPEN)?;
+            let theme_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(SETTINGS_THEME_TOGGLE)?)?;
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+            wait_until("dark_theme_active", Duration::from_secs(5), || {
+                let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
+                name.to_string().contains("Light theme").then_some(())
+            })?;
+            verify_minimize_restore_preserves_surface(
+                root_hwnd,
+                theme_hwnd,
+                Palette::DARK.surface,
+            )?;
+
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_BACK)?;
+            let address_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(ADDRESS_INPUT)?)?;
+            let fp_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(FINGERPRINT_INPUT)?)?;
+            let code_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(CODE_INPUT)?)?;
+            wait_until("pairing_visible_in_dark", Duration::from_secs(5), || {
+                IsWindowVisible(address_hwnd).as_bool().then_some(())
+            })?;
+            verify_minimize_restore_preserves_surface(
+                root_hwnd,
+                address_hwnd,
+                Palette::DARK.surface,
+            )?;
+
+            let fresh_code = issue_code(&server).await?;
+            text(address_hwnd, &pair.url);
+            text(fp_hwnd, &pair.fingerprint);
+            text(code_hwnd, &fresh_code);
+            invoke_dialog_button(&uia, root_hwnd, PAIR)?;
+            let list = uia.ElementFromHandle(list_hwnd)?;
+            let _ = wait_until("dark_folder_connected", Duration::from_secs(10), || {
+                find_by_automation_id(&uia, &list, "row:000-dark.txt")
+            })?;
+            verify_connected_dark_screens_minimize_restore(&uia, root_hwnd, list_hwnd, &list)?;
+
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_OPEN)?;
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+            wait_until("light_theme_active", Duration::from_secs(5), || {
+                let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
+                name.to_string().contains("Dark theme").then_some(())
+            })?;
+            verify_minimize_restore_preserves_surface(
+                root_hwnd,
+                theme_hwnd,
+                Palette::LIGHT.surface,
+            )?;
+
             CoUninitialize();
             Ok(())
         }

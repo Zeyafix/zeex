@@ -1,32 +1,210 @@
+use std::cell::{Cell, RefCell};
+
 use super::drawing::{ButtonVisual, Drawing};
-use super::{App, BACK, EXIT, PAIR, PAIR_QR, bounds, editors, navigation, operations, read};
+use super::{BACK, EXIT, PAIR, PAIR_QR, bounds, editors, invalidate, navigation, operations, read};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
-        DC_BRUSH, FillRect, GetStockObject, HBRUSH, HDC, SetBkColor, SetDCBrushColor, SetTextColor,
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HBRUSH, HDC, PAINTSTRUCT,
+        SetBkColor, SetTextColor,
     },
     UI::{
         Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
         WindowsAndMessaging::{
             MINMAXINFO, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM,
-            WM_ERASEBKGND, WM_GETMINMAXINFO,
+            WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_PRINTCLIENT,
         },
     },
 };
+use windows::core::Result;
 use zeex_ui::{ActionIcon, DEFAULT_FONT_SCALE_PCT, Palette, ROW_STYLE};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChromeState {
+    pub(super) palette: Palette,
+    pub(super) dpi: u16,
+    pub(super) font_scale_pct: u16,
+    pub(super) connected: bool,
+    pub(super) current_crumb: Option<usize>,
+    pub(super) current_tile: Option<usize>,
+}
+
+impl ChromeState {
+    pub(super) const INITIAL: Self = Self {
+        palette: Palette::LIGHT,
+        dpi: 96,
+        font_scale_pct: DEFAULT_FONT_SCALE_PCT,
+        connected: false,
+        current_crumb: None,
+        current_tile: None,
+    };
+
+    pub(super) fn scale(self, value: i32) -> i32 {
+        value * i32::from(self.dpi.max(1)) / 96
+    }
+
+    pub(super) const fn static_text_color(self) -> u32 {
+        if self.connected {
+            self.palette.folder
+        } else {
+            self.palette.ink
+        }
+    }
+
+    pub(super) fn is_current_crumb(self, id: usize) -> bool {
+        self.current_crumb == Some(id)
+    }
+
+    pub(super) fn is_current_tile(self, id: usize) -> bool {
+        let slot = if id >= navigation::CLOSE {
+            id - navigation::CLOSE
+        } else if id >= navigation::TILE {
+            id - navigation::TILE
+        } else {
+            return false;
+        };
+        self.current_tile == Some(slot)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChromeDelta {
+    pub(super) connected_changed: bool,
+    pub(super) tab_highlight_changed: bool,
+}
+
+struct ThemeBrushes {
+    surface_rgb: Option<u32>,
+    surface: HBRUSH,
+}
+
+impl ThemeBrushes {
+    const fn new() -> Self {
+        Self {
+            surface_rgb: None,
+            surface: HBRUSH(std::ptr::null_mut()),
+        }
+    }
+
+    fn surface_brush(&mut self, rgb: u32) -> HBRUSH {
+        if self.surface_rgb == Some(rgb) && !self.surface.is_invalid() {
+            return self.surface;
+        }
+        unsafe {
+            let next = CreateSolidBrush(bgr(rgb));
+            if !next.is_invalid() {
+                let previous = std::mem::replace(&mut self.surface, next);
+                if !previous.is_invalid() {
+                    let _ = DeleteObject(previous.into());
+                }
+                self.surface_rgb = Some(rgb);
+            }
+            self.surface
+        }
+    }
+
+    fn clear(&mut self) {
+        let previous = std::mem::replace(&mut self.surface, HBRUSH(std::ptr::null_mut()));
+        self.surface_rgb = None;
+        if !previous.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(previous.into());
+            }
+        }
+    }
+}
+
+impl Drop for ThemeBrushes {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+thread_local! {
+    static CHROME: Cell<ChromeState> = const { Cell::new(ChromeState::INITIAL) };
+    static BRUSHES: RefCell<ThemeBrushes> = const { RefCell::new(ThemeBrushes::new()) };
+    static RENDERER: RefCell<Option<Drawing>> = const { RefCell::new(None) };
+}
+
+pub(super) fn sync_chrome(next: ChromeState) -> ChromeDelta {
+    CHROME.with(|cell| {
+        let previous = cell.replace(next);
+        ChromeDelta {
+            connected_changed: previous.connected != next.connected,
+            tab_highlight_changed: previous.current_crumb != next.current_crumb
+                || previous.current_tile != next.current_tile,
+        }
+    })
+}
+
+pub(super) fn current_chrome() -> ChromeState {
+    CHROME.with(Cell::get)
+}
+
+pub(super) fn init_renderer() -> Result<()> {
+    let drawing = Drawing::new()?;
+    RENDERER.with(|slot| {
+        slot.replace(Some(drawing));
+    });
+    Ok(())
+}
+
+pub(super) fn clear_thread_resources() {
+    RENDERER.with(RefCell::take);
+    BRUSHES.with(|brushes| brushes.borrow_mut().clear());
+    CHROME.with(|cell| cell.set(ChromeState::INITIAL));
+}
+
+pub(super) fn with_renderer(mut render: impl FnMut(&mut Drawing) -> Result<()>) {
+    RENDERER.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return;
+        };
+        if guard.is_none()
+            && let Ok(created) = Drawing::new()
+        {
+            *guard = Some(created);
+        }
+        let Some(drawing) = guard.as_mut() else {
+            return;
+        };
+        if render(drawing).is_err()
+            && let Ok(rebuilt) = Drawing::new()
+        {
+            *drawing = rebuilt;
+            let _ = render(drawing);
+        }
+    });
+}
+
+pub(super) fn surface_brush(rgb: u32) -> HBRUSH {
+    BRUSHES.with(|brushes| brushes.borrow_mut().surface_brush(rgb))
+}
+
+pub(super) fn paint_surface_fallback(hwnd: HWND) {
+    let surface = current_chrome().palette.surface;
+    let fill = surface_brush(surface);
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &raw mut ps);
+        let _ = FillRect(hdc, &raw const ps.rcPaint, fill);
+        let _ = EndPaint(hwnd, &raw const ps);
+    }
+    invalidate(hwnd);
+}
 
 pub(super) fn bgr(rgb: u32) -> COLORREF {
     let [_, r, g, b] = rgb.to_be_bytes();
     COLORREF(u32::from_le_bytes([r, g, b, 0]))
 }
 
-fn brush(dc: HDC, background: u32, foreground: u32) -> HBRUSH {
+fn configure_control_brush(dc: HDC, background: u32, foreground: u32) -> HBRUSH {
+    let fill = surface_brush(background);
     unsafe {
         SetBkColor(dc, bgr(background));
-        SetDCBrushColor(dc, bgr(background));
         SetTextColor(dc, bgr(foreground));
-        HBRUSH(GetStockObject(DC_BRUSH).0)
     }
+    fill
 }
 
 fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon>, bool) {
@@ -88,11 +266,11 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
 fn button_colors(
     id: usize,
     item_state: u32,
-    theme: Palette,
-    tabs: &navigation::TabBar,
+    chrome: ChromeState,
     crumb: bool,
     tile: bool,
 ) -> (u32, u32, Option<u32>) {
+    let theme = chrome.palette;
     let disabled = item_state & ODS_DISABLED.0 != 0;
     let trash_del = (operations::TRASH_DELETE..operations::TRASH_DELETE + 10).contains(&id);
     let danger_btn = id == operations::TRASH_EMPTY
@@ -122,9 +300,9 @@ fn button_colors(
         (theme.folder, theme.surface, None)
     } else if danger_btn {
         (theme.surface, theme.danger, None)
-    } else if crumb && tabs.is_current(id) {
+    } else if crumb && chrome.is_current_crumb(id) {
         (theme.surface, theme.folder, None)
-    } else if tile && tabs.is_current(id) {
+    } else if tile && chrome.is_current_tile(id) {
         (theme.selected, theme.ink, Some(theme.divider))
     } else if tile {
         (theme.surface, theme.ink, Some(theme.divider))
@@ -135,84 +313,229 @@ fn button_colors(
     }
 }
 
-impl App {
-    fn draw_button(&mut self, item: &DRAWITEMSTRUCT) {
-        let id = item.CtlID as usize;
-        let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
-        let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
-        let trash_res = (operations::TRASH_RESTORE..operations::TRASH_DELETE).contains(&id);
-        let raw_text = read(item.hwndItem);
-        let dark = self.palette == Palette::DARK;
-        let (icon, icon_only) = button_icon_spec(id, &raw_text, dark);
-        let (background, foreground, border) =
-            button_colors(id, item.itemState.0, self.palette, &self.tabs, crumb, tile);
-        let caption = if icon_only {
-            None
-        } else if crumb && id != navigation::CRUMB {
-            Some(format!("›   {raw_text}"))
-        } else if trash_res {
-            Some("Restore".to_owned())
-        } else {
-            Some(raw_text)
-        };
-        let font_size = u16::try_from(
-            u32::from(ROW_STYLE.text) * u32::from(self.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT))
-                / 100,
-        )
-        .unwrap_or(16)
-        .clamp(12, 24);
-        let visual = ButtonVisual {
-            background,
-            foreground,
-            border,
-            focus_color: (item.itemState.0 & ODS_FOCUS.0 != 0).then_some(self.palette.folder),
-            icon,
-            label: caption.as_deref(),
-            align_left: crumb,
-            font_size,
-        };
-        if self
-            .drawing
-            .render_button(item.hDC, &item.rcItem, self.dpi, self.palette, &visual)
-            .is_err()
-            && let Ok(rebuilt) = Drawing::new()
-        {
-            self.drawing = rebuilt;
-            let _ =
-                self.drawing
-                    .render_button(item.hDC, &item.rcItem, self.dpi, self.palette, &visual);
+fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
+    let id = item.CtlID as usize;
+    let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
+    let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
+    let trash_res = (operations::TRASH_RESTORE..operations::TRASH_DELETE).contains(&id);
+    let raw_text = read(item.hwndItem);
+    let dark = chrome.palette == Palette::DARK;
+    let (icon, icon_only) = button_icon_spec(id, &raw_text, dark);
+    let (background, foreground, border) = button_colors(id, item.itemState.0, chrome, crumb, tile);
+    let caption = if icon_only {
+        None
+    } else if crumb && id != navigation::CRUMB {
+        Some(format!("›   {raw_text}"))
+    } else if trash_res {
+        Some("Restore".to_owned())
+    } else {
+        Some(raw_text)
+    };
+    let font_size = u16::try_from(
+        u32::from(ROW_STYLE.text) * u32::from(chrome.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT))
+            / 100,
+    )
+    .unwrap_or(16)
+    .clamp(12, 24);
+    let visual = ButtonVisual {
+        background,
+        foreground,
+        border,
+        focus_color: (item.itemState.0 & ODS_FOCUS.0 != 0).then_some(chrome.palette.folder),
+        icon,
+        label: caption.as_deref(),
+        align_left: crumb,
+        font_size,
+    };
+    with_renderer(|drawing| {
+        drawing.render_button(item.hDC, &item.rcItem, chrome.dpi, chrome.palette, &visual)
+    });
+}
+
+pub(super) fn handle_chrome_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    let chrome = current_chrome();
+    let palette = chrome.palette;
+    match msg {
+        WM_GETMINMAXINFO if l.0 != 0 => {
+            unsafe {
+                let limits = &mut *(l.0 as *mut MINMAXINFO);
+                limits.ptMinTrackSize.x = chrome.scale(456);
+                limits.ptMinTrackSize.y = chrome.scale(512);
+            }
+            Some(LRESULT(0))
+        }
+        WM_ERASEBKGND | WM_PRINTCLIENT => {
+            let dc = HDC(w.0 as *mut _);
+            let fill = surface_brush(palette.surface);
+            unsafe {
+                let _ = FillRect(dc, &bounds(hwnd), fill);
+            }
+            Some(LRESULT(1))
+        }
+        WM_PAINT => {
+            let fill = surface_brush(palette.surface);
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &raw mut ps);
+                let _ = FillRect(hdc, &raw const ps.rcPaint, fill);
+                let _ = EndPaint(hwnd, &raw const ps);
+            }
+            Some(LRESULT(0))
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = HDC(w.0 as *mut _);
+            let brush = configure_control_brush(dc, palette.surface, chrome.static_text_color());
+            Some(LRESULT(brush.0 as isize))
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+            let dc = HDC(w.0 as *mut _);
+            let brush = configure_control_brush(dc, palette.surface, palette.ink);
+            Some(LRESULT(brush.0 as isize))
+        }
+        WM_DRAWITEM if l.0 != 0 => {
+            let item = unsafe { *(l.0 as *const DRAWITEMSTRUCT) };
+            draw_button(&item, chrome);
+            Some(LRESULT(1))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win32::{APP, procedure};
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetBkColor, GetDC, GetPixel,
+            GetTextColor, ReleaseDC, SelectObject,
+        },
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        UI::{
+            Controls::{ODA_DRAWENTIRE, ODT_BUTTON},
+            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+        },
+    };
+    use windows::core::w;
+
+    fn assert_reentrant_dark_chrome(hwnd: HWND, mem_dc: HDC, rect: RECT, white_brush: HBRUSH) {
+        unsafe {
+            let _ = FillRect(mem_dc, &raw const rect, white_brush);
+            let erase = procedure(hwnd, WM_ERASEBKGND, WPARAM(mem_dc.0 as usize), LPARAM(0));
+            assert_eq!(erase, LRESULT(1));
+            assert_eq!(GetPixel(mem_dc, 4, 4), bgr(Palette::DARK.surface));
+
+            let _ = FillRect(mem_dc, &raw const rect, white_brush);
+            let print = procedure(hwnd, WM_PRINTCLIENT, WPARAM(mem_dc.0 as usize), LPARAM(0));
+            assert_eq!(print, LRESULT(1));
+            assert_eq!(GetPixel(mem_dc, 4, 4), bgr(Palette::DARK.surface));
+
+            for msg in [WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN] {
+                let _ = FillRect(mem_dc, &raw const rect, white_brush);
+                let raw = procedure(hwnd, msg, WPARAM(mem_dc.0 as usize), LPARAM(0));
+                let hbr = HBRUSH(raw.0 as *mut _);
+                assert!(!hbr.is_invalid());
+                let _ = FillRect(mem_dc, &raw const rect, hbr);
+                assert_eq!(GetPixel(mem_dc, 4, 4), bgr(Palette::DARK.surface));
+                assert_eq!(GetBkColor(mem_dc), bgr(Palette::DARK.surface));
+                assert_eq!(GetTextColor(mem_dc), bgr(Palette::DARK.ink));
+            }
+
+            let _ = sync_chrome(ChromeState {
+                palette: Palette::DARK,
+                dpi: 96,
+                font_scale_pct: 100,
+                connected: true,
+                current_crumb: Some(navigation::CRUMB),
+                current_tile: Some(0),
+            });
+            let _ = procedure(
+                hwnd,
+                WM_CTLCOLORSTATIC,
+                WPARAM(mem_dc.0 as usize),
+                LPARAM(0),
+            );
+            assert_eq!(GetTextColor(mem_dc), bgr(Palette::DARK.folder));
+
+            let _ = FillRect(mem_dc, &raw const rect, white_brush);
+            let item = DRAWITEMSTRUCT {
+                CtlType: ODT_BUTTON,
+                CtlID: u32::try_from(editors::SETTINGS_OPEN).unwrap_or(0),
+                itemID: 0,
+                itemAction: ODA_DRAWENTIRE,
+                itemState: windows::Win32::UI::Controls::ODS_DEFAULT,
+                hwndItem: hwnd,
+                hDC: mem_dc,
+                rcItem: rect,
+                itemData: 0,
+            };
+            let draw = procedure(
+                hwnd,
+                WM_DRAWITEM,
+                WPARAM(0),
+                LPARAM((&raw const item) as isize),
+            );
+            assert_eq!(draw, LRESULT(1));
+            assert_eq!(GetPixel(mem_dc, 0, 0), bgr(Palette::DARK.surface));
         }
     }
 
-    pub(super) fn chrome(&mut self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
-        let dc = HDC(w.0 as *mut _);
-        let palette = self.palette;
-        match msg {
-            WM_GETMINMAXINFO if l.0 != 0 => unsafe {
-                let limits = &mut *(l.0 as *mut MINMAXINFO);
-                limits.ptMinTrackSize.x = self.scale(456);
-                limits.ptMinTrackSize.y = self.scale(512);
-            },
-            WM_ERASEBKGND => unsafe {
-                FillRect(dc, &bounds(hwnd), brush(dc, palette.surface, palette.ink));
-            },
-            WM_CTLCOLORSTATIC => {
-                let color = if self.folder.is_some() {
-                    palette.folder
-                } else {
-                    palette.ink
-                };
-                return Some(LRESULT(brush(dc, palette.surface, color).0 as isize));
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
-                return Some(LRESULT(brush(dc, palette.surface, palette.ink).0 as isize));
-            }
-            WM_DRAWITEM if l.0 != 0 => {
-                let item = unsafe { *(l.0 as *const DRAWITEMSTRUCT) };
-                self.draw_button(&item);
-            }
-            _ => return None,
+    #[test]
+    fn reentrant_paint_and_ctlcolor_messages_preserve_dark_theme_while_app_is_borrowed()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            init_renderer()?;
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Settings"),
+                WS_POPUP,
+                0,
+                0,
+                40,
+                36,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let screen = GetDC(None);
+            let mem_dc = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, 40, 36);
+            let prev_bmp = SelectObject(mem_dc, bmp.into());
+            let white_brush = CreateSolidBrush(bgr(0x00ff_ffff));
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 36,
+            };
+
+            let _ = sync_chrome(ChromeState {
+                palette: Palette::DARK,
+                dpi: 96,
+                font_scale_pct: 100,
+                connected: false,
+                current_crumb: None,
+                current_tile: None,
+            });
+
+            APP.with(|state| {
+                let _held_mut_borrow = state.borrow_mut();
+                assert_reentrant_dark_chrome(hwnd, mem_dc, rect, white_brush);
+            });
+
+            let _ = DeleteObject(white_brush.into());
+            let _ = SelectObject(mem_dc, prev_bmp);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen);
+            let _ = DestroyWindow(hwnd);
+            clear_thread_resources();
+            CoUninitialize();
         }
-        Some(LRESULT(1))
+        Ok(())
     }
 }

@@ -8,9 +8,9 @@ use windows::Win32::{
         Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId},
         Controls::SetScrollInfo,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL,
-            VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_N, VK_NEXT,
-            VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X, VK_Z,
+            GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE,
+            VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_PRIOR,
+            VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X, VK_Z,
         },
         WindowsAndMessaging::{
             CS_DBLCLKS, DLGC_WANTALLKEYS, DLGC_WANTARROWS, DefWindowProcW, GetScrollInfo,
@@ -30,8 +30,9 @@ use zeex_ui::{
     reconcile_focus,
 };
 
+use super::theme;
 use super::uia::{WM_APP_UIA_FOCUS, WM_APP_UIA_OPEN_FILE};
-use super::{APP, App, Drawing, FolderUpdate, Input, bounds, invalidate, text};
+use super::{APP, App, FolderUpdate, Input, bounds, invalidate, set_enabled, text};
 
 pub(super) const LIST_CLASS: &str = "ZeExFolderList";
 
@@ -109,6 +110,18 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         return LRESULT(0);
     }
+    if msg == WM_PAINT {
+        let painted = APP.with(|state| {
+            let state = state.try_borrow().ok()?;
+            let app = state.as_ref()?;
+            app.paint_list(hwnd);
+            Some(())
+        });
+        if painted.is_none() {
+            theme::paint_surface_fallback(hwnd);
+        }
+        return LRESULT(0);
+    }
     let handled = APP.with(|state| {
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
@@ -120,9 +133,6 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     return Some(unsafe { UiaReturnRawElementProvider(hwnd, w, l, &provider) });
                 }
                 return None;
-            }
-            WM_PAINT => {
-                app.paint_list(hwnd);
             }
             WM_SIZE => {
                 app.sync_scrollbar();
@@ -281,27 +291,6 @@ impl App {
         }
     }
 
-    pub(super) fn background(&self) {
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.root), None, true);
-        }
-        for control in [
-            self.list,
-            self.qr_view,
-            self.transport,
-            self.pair,
-            self.pair_qr,
-            self.settings_btn,
-            self.disconnect,
-            self.back,
-            self.status,
-        ] {
-            invalidate(control);
-        }
-        self.ops.invalidate_all();
-        self.editors.invalidate_all();
-    }
-
     fn ensure_index_visible(&mut self, index: u32) {
         let visible = self.layout_config().metrics().visible_rows.max(1);
         let end = self.first_visible.saturating_add(visible);
@@ -412,6 +401,7 @@ impl App {
             }
         }
 
+        let _ = self.sync_chrome();
         let status = if folder.total == 0 {
             "Empty folder".to_owned()
         } else if folder.selected > 0 {
@@ -430,12 +420,9 @@ impl App {
                 "Up"
             },
         );
-        unsafe {
-            let _ = EnableWindow(self.back, folder.selected > 0 || !folder.path.is_empty());
-        }
+        set_enabled(self.back, folder.selected > 0 || !folder.path.is_empty());
         if changed {
             self.layout();
-            self.background();
         }
         if initial {
             unsafe {
@@ -472,7 +459,7 @@ impl App {
         self.request_viewport_if_needed();
     }
 
-    fn paint_list(&mut self, hwnd: HWND) {
+    fn paint_list(&self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
@@ -512,17 +499,9 @@ impl App {
             }
         }
 
-        if self
-            .drawing
-            .render_frame(hdc, &rect, self.dpi, self.palette, &commands)
-            .is_err()
-            && let Ok(rebuilt) = Drawing::new()
-        {
-            self.drawing = rebuilt;
-            let _ = self
-                .drawing
-                .render_frame(hdc, &rect, self.dpi, self.palette, &commands);
-        }
+        let dpi = self.dpi;
+        let palette = self.palette;
+        theme::with_renderer(|drawing| drawing.render_frame(hdc, &rect, dpi, palette, &commands));
         unsafe {
             let _ = EndPaint(hwnd, &raw const ps);
         }

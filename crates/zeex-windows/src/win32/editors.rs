@@ -13,7 +13,7 @@ use windows::Win32::{
                 SCF_DEFAULT,
             },
         },
-        Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture, SetFocus},
+        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus},
         WindowsAndMessaging::{
             BS_OWNERDRAW, CS_DBLCLKS, DefWindowProcW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
             GetWindowTextLengthW, GetWindowTextW, RegisterClassW, WINDOW_STYLE, WM_ERASEBKGND,
@@ -28,8 +28,8 @@ use zeex_ui::{
     DEFAULT_FONT_SCALE_PCT, FileViewerKind, Palette, ROW_STYLE, entry_name, file_viewer_kind,
 };
 
-use super::theme::bgr;
-use super::{APP, App, Drawing, Input, bounds, control, invalidate, read, send, text};
+use super::theme::{self, bgr};
+use super::{APP, App, Input, bounds, control, invalidate, read, send, set_enabled, text};
 use crate::connection::{
     ConnectedPolicy, ImageViewUpdate, TextOpenUpdate, TextWindowUpdate, TransportMode,
 };
@@ -122,11 +122,22 @@ extern "system" fn image_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
+    if msg == WM_PAINT {
+        let painted = APP.with(|state| {
+            let state = state.try_borrow().ok()?;
+            let app = state.as_ref()?;
+            app.paint_image(hwnd);
+            Some(())
+        });
+        if painted.is_none() {
+            theme::paint_surface_fallback(hwnd);
+        }
+        return LRESULT(0);
+    }
     let handled = APP.with(|state| {
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
         match msg {
-            WM_PAINT => app.paint_image(hwnd),
             WM_SETFOCUS => {
                 app.editors.image_focused = true;
                 invalidate(hwnd);
@@ -459,50 +470,6 @@ impl EditorsPanel {
 
     pub(super) fn apply_theme(&self, palette: Palette, font_scale_pct: u16) {
         apply_richedit_style(self.text_input, palette, font_scale_pct);
-        self.invalidate_all();
-    }
-
-    pub(super) fn invalidate_all(&self) {
-        for hwnd in [
-            self.text_back,
-            self.text_title,
-            self.text_dirty,
-            self.text_undo,
-            self.text_redo,
-            self.text_save,
-            self.text_banner,
-            self.text_confirm_primary,
-            self.text_confirm_secondary,
-            self.text_confirm_cancel,
-            self.text_input,
-            self.text_error_label,
-            self.text_error_back,
-            self.text_prev_window,
-            self.text_window_label,
-            self.text_next_window,
-            self.image_back,
-            self.image_title,
-            self.image_rotate_left,
-            self.image_rotate_right,
-            self.image_zoom_out,
-            self.image_zoom_reset,
-            self.image_zoom_in,
-            self.image_view,
-            self.image_status,
-            self.image_error_label,
-            self.image_error_back,
-            self.settings_back,
-            self.settings_heading,
-            self.settings_theme_label,
-            self.settings_theme_toggle,
-            self.settings_display_info,
-            self.settings_policy_heading,
-            self.settings_policy_summary,
-            self.settings_policy_note,
-            self.settings_disconnect,
-        ] {
-            invalidate(hwnd);
-        }
     }
 
     pub(super) fn place(
@@ -932,7 +899,6 @@ impl App {
         self.editors.text_mode = Some(TextMode::Loading);
         self.send_input(Input::OpenText(path.to_owned()));
         self.layout();
-        self.background();
     }
 
     pub(super) fn open_image_viewer(&mut self, path: &str) {
@@ -956,7 +922,6 @@ impl App {
             max_height: max_h,
         });
         self.layout();
-        self.background();
     }
 
     pub(super) fn toggle_settings(&mut self, open: bool) {
@@ -971,7 +936,6 @@ impl App {
             self.refresh_settings_copy();
         }
         self.layout();
-        self.background();
         if open {
             unsafe {
                 let _ = SetFocus(Some(self.editors.settings_theme_toggle));
@@ -1022,12 +986,11 @@ impl App {
         } else {
             Palette::LIGHT
         };
+        let _ = self.sync_chrome();
         self.editors.apply_theme(self.palette, self.font_scale_pct);
         self.refresh_settings_copy();
         self.layout();
-        self.background();
-        invalidate(self.qr_view);
-        invalidate(self.editors.image_view);
+        self.repaint_all_visible();
     }
 
     fn image_preview_dimensions(&self) -> (u32, u32) {
@@ -1068,14 +1031,9 @@ impl App {
             let eff_dirty = *dirty || pending;
             let eff_undo = *can_undo || pending;
             let eff_redo = *can_redo && !pending;
-            unsafe {
-                let _ = EnableWindow(self.editors.text_save, eff_dirty);
-                let _ = EnableWindow(self.editors.text_undo, eff_undo);
-                let _ = EnableWindow(self.editors.text_redo, eff_redo);
-            }
-            invalidate(self.editors.text_save);
-            invalidate(self.editors.text_undo);
-            invalidate(self.editors.text_redo);
+            set_enabled(self.editors.text_save, eff_dirty);
+            set_enabled(self.editors.text_undo, eff_undo);
+            set_enabled(self.editors.text_redo, eff_redo);
         }
     }
 
@@ -1089,7 +1047,6 @@ impl App {
             self.sync_text_buttons();
             if !was_dirty {
                 self.layout();
-                self.background();
             }
         }
     }
@@ -1137,7 +1094,6 @@ impl App {
                 self.set_richedit_text(&content, false);
                 self.sync_text_buttons();
                 self.layout();
-                self.background();
                 unsafe {
                     let _ = SetFocus(Some(self.editors.text_input));
                 }
@@ -1167,12 +1123,9 @@ impl App {
                     has_more,
                 });
                 self.set_richedit_text(&content, true);
-                unsafe {
-                    let _ = EnableWindow(self.editors.text_prev_window, false);
-                    let _ = EnableWindow(self.editors.text_next_window, has_more);
-                }
+                set_enabled(self.editors.text_prev_window, false);
+                set_enabled(self.editors.text_next_window, has_more);
                 self.layout();
-                self.background();
                 unsafe {
                     let _ = SetFocus(Some(self.editors.text_input));
                 }
@@ -1198,12 +1151,9 @@ impl App {
             let can_next = *has_more;
             text(self.editors.text_window_label, &update.window_label);
             self.set_richedit_text(&update.window.content, true);
-            unsafe {
-                let _ = EnableWindow(self.editors.text_prev_window, can_prev);
-                let _ = EnableWindow(self.editors.text_next_window, can_next);
-            }
+            set_enabled(self.editors.text_prev_window, can_prev);
+            set_enabled(self.editors.text_next_window, can_next);
             self.layout();
-            self.background();
         }
     }
 
@@ -1236,7 +1186,6 @@ impl App {
             }
             self.sync_text_buttons();
             self.layout();
-            self.background();
         }
     }
 
@@ -1281,7 +1230,6 @@ impl App {
             close_after,
         });
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.editors.text_confirm_primary));
         }
@@ -1297,7 +1245,6 @@ impl App {
         self.editors.pending_text_sync = None;
         self.editors.text_mode = Some(TextMode::Error);
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.editors.text_error_back));
         }
@@ -1317,7 +1264,6 @@ impl App {
             text(self.editors.text_confirm_secondary, "Discard");
             self.editors.text_confirm = Some(TextConfirm::UnsavedExit { target });
             self.layout();
-            self.background();
             unsafe {
                 let _ = SetFocus(Some(self.editors.text_confirm_primary));
             }
@@ -1334,7 +1280,6 @@ impl App {
         match target {
             CloseTarget::BackToFiles => {
                 self.layout();
-                self.background();
                 self.restore_list_focus();
             }
             CloseTarget::Disconnect => {
@@ -1391,7 +1336,6 @@ impl App {
                 .unwrap_or("Ready · Use arrows or buttons to rotate and zoom"),
         );
         self.layout();
-        self.background();
         invalidate(self.editors.image_view);
         unsafe {
             let _ = SetFocus(Some(self.editors.image_view));
@@ -1406,7 +1350,6 @@ impl App {
         text(self.editors.image_error_label, message);
         self.editors.image_mode = Some(ImageMode::Error);
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.editors.image_error_back));
         }
@@ -1475,11 +1418,10 @@ impl App {
         self.editors.image_pan = (0.0, 0.0);
         self.editors.image_drag_last = None;
         self.layout();
-        self.background();
         self.restore_list_focus();
     }
 
-    pub(super) fn paint_image(&mut self, hwnd: HWND) {
+    pub(super) fn paint_image(&self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
@@ -1489,36 +1431,17 @@ impl App {
             rgba_bytes,
             ..
         }) = &self.editors.image_mode
-            && self
-                .drawing
-                .render_image(
-                    hdc,
-                    &rect,
-                    self.dpi,
-                    self.palette,
-                    *width,
-                    *height,
-                    rgba_bytes,
-                    self.editors.image_zoom,
-                    self.editors.image_pan,
-                    self.editors.image_focused,
-                )
-                .is_err()
-            && let Ok(rebuilt) = Drawing::new()
         {
-            self.drawing = rebuilt;
-            let _ = self.drawing.render_image(
-                hdc,
-                &rect,
-                self.dpi,
-                self.palette,
-                *width,
-                *height,
-                rgba_bytes,
-                self.editors.image_zoom,
-                self.editors.image_pan,
-                self.editors.image_focused,
-            );
+            let dpi = self.dpi;
+            let palette = self.palette;
+            let zoom = self.editors.image_zoom;
+            let pan = self.editors.image_pan;
+            let focused = self.editors.image_focused;
+            theme::with_renderer(|drawing| {
+                drawing.render_image(
+                    hdc, &rect, dpi, palette, *width, *height, rgba_bytes, zoom, pan, focused,
+                )
+            });
         }
         unsafe {
             let _ = EndPaint(hwnd, &raw const ps);
@@ -1547,7 +1470,6 @@ impl App {
             TEXT_CONFIRM_CANCEL => {
                 self.editors.text_confirm = None;
                 self.layout();
-                self.background();
                 unsafe {
                     let _ = SetFocus(Some(self.editors.text_input));
                 }
