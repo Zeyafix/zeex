@@ -55,6 +55,7 @@
     "session-snapshot.schema.json",
     "storage-entry-kind.schema.json",
     "storage-entry-metadata.schema.json",
+    "storage-volume-info.schema.json",
     "tab-id.schema.json",
     "tab-snapshot.schema.json",
     "text-document-save-mode.schema.json",
@@ -67,6 +68,7 @@
     "trash-item-id.schema.json",
     "trash-item-metadata.schema.json",
     "trash-reason.schema.json",
+    "volume-id.schema.json",
     "zeex-error.schema.json"
   ]
 }

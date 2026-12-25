@@ -35,6 +35,22 @@
       "properties": {
         "type": {
           "type": "string",
+          "const": "switch_volume"
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId"
+        }
+      },
+      "required": [
+        "type",
+        "volumeId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
           "const": "switch_next_tab"
         }
       },
@@ -226,6 +242,9 @@
   ],
   "$defs": {
     "TabId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }

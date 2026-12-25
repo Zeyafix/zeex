@@ -1204,6 +1204,7 @@ fn write_orphan_trash_metadata(
     let id = TrashItemId::new(id_str)?;
     let metadata = TrashItemMetadata {
         id: id.clone(),
+        volume_id: zeex_core::VolumeId::primary(),
         original_relative_path: original_relative_path.to_owned(),
         original_name: original_name.to_owned(),
         kind,

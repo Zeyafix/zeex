@@ -23,8 +23,8 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, PcAccessTransportSettings, SessionId,
-    TransportSecurityMode, ZeexError,
+    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MountedVolumeSpec, PcAccessTransportSettings,
+    SessionId, TransportSecurityMode, VolumeSyncDiff, ZeexError,
 };
 use zeex_protocol::discovery::{DiscoveryAdvertisement, sanitize_discovery_name};
 use zeex_protocol::{PairingChallengeCreated, PairingChallengeKind, PairingChallengeRevealed};
@@ -637,6 +637,14 @@ impl PcAccessServer {
         let result = f(&mut runtime);
         self.ws_hub.runtime_changed();
         result
+    }
+
+    pub async fn sync_volumes(
+        &self,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<VolumeSyncDiff, ZeexError> {
+        self.with_runtime_mut(|runtime| runtime.sync_volumes(specs))
+            .await
     }
 
     pub async fn sweep_expired_sessions(&self) -> Vec<SessionId> {

@@ -1,18 +1,23 @@
 use serde::{Deserialize, Serialize};
-use zeex_core::{CoreCommand, SessionAction, SessionId, SessionSnapshot, TabId};
+use zeex_core::{CoreCommand, SessionAction, SessionId, SessionSnapshot, TabId, VolumeId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Navigation {
     pub active: TabId,
+    pub volume_id: VolumeId,
+    pub volume_label: String,
     pub breadcrumbs: Vec<String>,
     pub tabs: Vec<TabTile>,
     pub can_restore: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TabTile {
     pub id: TabId,
+    pub volume_id: VolumeId,
+    pub volume_label: String,
     pub title: String,
     pub selected: usize,
 }
@@ -21,14 +26,17 @@ impl Navigation {
     #[must_use]
     pub fn from_session(session: &SessionSnapshot) -> Option<Self> {
         let active = session.active_tab()?;
+        let active_label = active.volume_label.clone();
         Some(Self {
             active: active.tab_id.clone(),
+            volume_id: active.volume_id.clone(),
+            volume_label: active_label.clone(),
             breadcrumbs: active
                 .breadcrumbs
                 .iter()
                 .map(|part| {
                     if part.is_root() {
-                        "Internal storage".into()
+                        active_label.clone()
                     } else {
                         part.name.clone()
                     }
@@ -37,14 +45,21 @@ impl Navigation {
             tabs: session
                 .tabs
                 .iter()
-                .map(|tab| TabTile {
-                    id: tab.tab_id.clone(),
-                    title: if tab.current_path.is_empty() {
-                        "Internal storage".into()
-                    } else {
+                .map(|tab| {
+                    let title = if tab.current_path.is_empty() {
+                        tab.volume_label.clone()
+                    } else if tab.volume_id.is_primary_id() {
                         tab.current_path.clone()
-                    },
-                    selected: tab.selection.len(),
+                    } else {
+                        format!("{} · {}", tab.volume_label, tab.current_path)
+                    };
+                    TabTile {
+                        id: tab.tab_id.clone(),
+                        volume_id: tab.volume_id.clone(),
+                        volume_label: tab.volume_label.clone(),
+                        title,
+                        selected: tab.selection.len(),
+                    }
                 })
                 .collect(),
             can_restore: !session.closed_tabs.is_empty(),
@@ -58,6 +73,7 @@ pub enum NavigationAction {
     New,
     Close { id: TabId },
     Switch { id: TabId },
+    SwitchVolume { id: VolumeId },
     Restore,
     Previous,
     Next,
@@ -82,6 +98,7 @@ impl NavigationAction {
                 };
             }
             Self::Switch { id } => SessionAction::SwitchTab { tab_id: id },
+            Self::SwitchVolume { id } => SessionAction::SwitchVolume { volume_id: id },
             Self::Restore => SessionAction::ReopenLastClosedTab,
             Self::Previous => SessionAction::SwitchPreviousTab,
             Self::Next => SessionAction::SwitchNextTab,

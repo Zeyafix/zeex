@@ -10,9 +10,14 @@ impl CoreRuntime {
         path: &str,
     ) -> Result<CoreEvent, ZeexError> {
         let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
         let metadata = self
             .image_engine
-            .inspect_image(self.sessions.root(), path)?;
+            .inspect_image_in_volume(&volume_id, &root, path)?;
         Ok(CoreEvent::ImageInspected {
             session_id,
             metadata,
@@ -26,13 +31,21 @@ impl CoreRuntime {
         request: PreviewRequest,
     ) -> Result<CoreEvent, ZeexError> {
         let _ = SessionId::new(session_id.as_str())?;
-        let validated = self.sessions.root().resolve_non_root(path)?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let validated = root.resolve_non_root(path)?;
         let relative_path = validated.relative_path().to_owned();
-        let (preview, cache_hit) = self.image_engine.decode_preview_with_cache_status(
-            self.sessions.root(),
-            &relative_path,
-            request,
-        )?;
+        let (preview, cache_hit) = self
+            .image_engine
+            .decode_preview_with_cache_status_for_volume(
+                &volume_id,
+                &root,
+                &relative_path,
+                request,
+            )?;
         Ok(CoreEvent::ImagePreviewLoaded {
             session_id,
             relative_path,
@@ -48,13 +61,19 @@ impl CoreRuntime {
         direction: RotationDirection,
     ) -> Result<CoreEvent, ZeexError> {
         let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
         let report = self
             .image_engine
-            .rotate_image(self.sessions.root(), path, direction)?;
+            .rotate_image_for_volume(&volume_id, &root, path, direction)?;
         let affected_paths = vec![report.relative_path.clone()];
         let parent_dirs = collect_parent_directories(&affected_paths);
-        self.sessions.publish_fs_change(
+        self.sessions.publish_fs_change_in_volume(
             &session_id,
+            &volume_id,
             FsChangeKind::Modified,
             affected_paths,
             parent_dirs,

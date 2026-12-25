@@ -16,19 +16,19 @@ use zeex_core::{
     ConflictActualState, ConflictResolution, CoreCommand, CoreEvent, DirectoryRange,
     MAX_DIRECTORY_ROWS, OpenedTextDocument, ReadOnlyTextDocument, RotationDirection, SessionAction,
     SessionSnapshot, StorageRoot, TextDocumentSaveMode, TextEditorSnapshot, TextWindow,
-    TransferEntryOutcome, TrashItemId,
+    TransferEntryOutcome, TrashItemId, VolumeId,
 };
 use zeex_ui::{
     AcceptOutcome, ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView,
-    Navigation, NavigationAction, PendingRequest, RecoveryAction, TextEditorMetaView,
-    TrashEntryView, VirtualFolder, cancel_conflict_command, clear_clipboard_command,
-    close_text_command, create_directory_command, create_file_command, delete_trash_item_command,
-    empty_trash_command, entry_name, format_byte_size, image_error_message, inspect_image_command,
-    list_trash_command, load_image_preview_command, move_to_trash_command, open_text_command,
-    operation_error_message, paste_command, read_text_window_command, redo_text_command,
-    rename_command, resolve_conflict_command, restore_from_trash_command, rotate_image_command,
-    save_text_command, text_error_message, undo_text_command, update_text_command,
-    viewer_preview_request,
+    Navigation, NavigationAction, PendingRequest, RecoveryAction, StorageVolumeView,
+    TextEditorMetaView, TrashEntryView, VirtualFolder, cancel_conflict_command,
+    clear_clipboard_command, close_text_command, create_directory_command, create_file_command,
+    delete_trash_item_command, empty_trash_command, entry_name, format_byte_size,
+    image_error_message, inspect_image_command, list_trash_command, list_volumes_command,
+    load_image_preview_command, move_to_trash_command, open_text_command, operation_error_message,
+    paste_command, read_text_window_command, redo_text_command, rename_command,
+    resolve_conflict_command, restore_from_trash_command, rotate_image_command, save_text_command,
+    text_error_message, undo_text_command, update_text_command, viewer_preview_request,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +291,7 @@ pub(super) struct FolderUpdate {
     pub window: FolderWindow,
     pub navigation: Navigation,
     pub toolbar: FolderToolbar,
+    pub volumes: Vec<StorageVolumeView>,
     pub first: u32,
     pub scroll_to: Option<u32>,
     pub revision_changed: bool,
@@ -301,6 +302,7 @@ pub(super) enum Update {
     ManualPending(ManualPendingDisplay),
     Connected(ConnectedPolicy),
     Folder(Box<FolderUpdate>),
+    Volumes(Vec<StorageVolumeView>),
     Trash(Vec<TrashEntryView>),
     Conflict(ConflictDialogView),
     UndoAvailable {
@@ -589,6 +591,20 @@ async fn session(client: &Client, action: SessionAction) -> Result<SessionSnapsh
     }
 }
 
+async fn fetch_volumes(client: &Client) -> Vec<StorageVolumeView> {
+    match client
+        .execute(&list_volumes_command(client.session_id()))
+        .await
+    {
+        Ok(CoreEvent::VolumesListed {
+            volumes,
+            active_volume_id,
+            ..
+        }) => StorageVolumeView::from_list(&volumes, &active_volume_id),
+        _ => Vec::new(),
+    }
+}
+
 async fn drive_request(
     client: &Client,
     snapshot: &SessionSnapshot,
@@ -629,9 +645,11 @@ async fn drive_request(
     }
     let window = folder.window().cloned().ok_or("Missing folder window.")?;
     let toolbar = FolderToolbar::from_session(snapshot, window.total).ok_or("Missing toolbar.")?;
+    let volumes = fetch_volumes(client).await;
     Ok(FolderUpdate {
         navigation: Navigation::from_session(snapshot).ok_or("Missing navigation.")?,
         toolbar,
+        volumes,
         first: folder.first_visible(),
         window,
         scroll_to: final_scroll,
@@ -682,13 +700,23 @@ impl BrowseState<'_> {
     }
 
     async fn refresh_trash(&self) -> Result<(), String> {
+        let volumes = fetch_volumes(self.client).await;
         let event = self
             .client
             .execute(&list_trash_command(self.client.session_id()))
             .await
             .map_err(|error| error.to_string())?;
         if let CoreEvent::TrashListed { items, .. } = event {
-            let views = items.iter().map(TrashEntryView::from_metadata).collect();
+            let views = items
+                .iter()
+                .map(|item| {
+                    let label = volumes
+                        .iter()
+                        .find(|vol| vol.id == item.volume_id)
+                        .map(|vol| vol.label.as_str());
+                    TrashEntryView::from_metadata_with_volume_label(item, label)
+                })
+                .collect();
             let _ = self.output.send(Update::Trash(views));
         }
         Ok(())
@@ -1720,8 +1748,20 @@ async fn browse(
         tokio::select! {
             update = updates.recv() => {
                 let event = update.map_err(|_| "Session ended on the phone. Pair again to reconnect.")?;
-                if !matches!(event, SessionUpdate::FsChanged { own_change: true, .. }) {
-                    state.refresh_folder(true).await?;
+                match event {
+                    SessionUpdate::FsChanged { own_change: true, .. } => {}
+                    SessionUpdate::VolumesChanged { volumes } => {
+                        let active_vol = state
+                            .snapshot
+                            .active_tab()
+                            .map_or_else(VolumeId::primary, |tab| tab.volume_id.clone());
+                        let views = StorageVolumeView::from_list(&volumes, &active_vol);
+                        let _ = output.send(Update::Volumes(views));
+                        state.refresh_folder(true).await?;
+                    }
+                    _ => {
+                        state.refresh_folder(true).await?;
+                    }
                 }
             }
             value = input.recv() => match value {

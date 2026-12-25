@@ -271,6 +271,9 @@ class MainActivity : Activity() {
     private val service by lazy { Intent(this, PcAccessService::class.java) }
     private val header by lazy { findViewById<View>(R.id.header) }
     private val settingsSlot by lazy { findViewById<FrameLayout>(R.id.settings_slot) }
+    private val mediaReceiver by lazy {
+        StorageMediaReceiver { browser.volumesPanel.sync(browser.activeVolume, browser::load) }
+    }
     private var styleApplied = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -326,13 +329,16 @@ class MainActivity : Activity() {
         pairingPrompter.onResume()
         phone.observer = ::renderAccess
         if (Environment.isExternalStorageManager()) {
+            mediaReceiver.register(this)
             phone.refreshStatus()
             if (!overlays.isOpen) {
                 browser.load()
+                browser.volumesPanel.sync(browser.activeVolume, browser::load)
             } else {
                 overlays.onResume()
             }
         } else {
+            mediaReceiver.unregister(this)
             overlays.release(closeNativeDocument = true)
             stopService(service)
             phone.submit(request("close"))
@@ -343,6 +349,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        mediaReceiver.unregister(this)
         phone.observer = null
         pairingPrompter.onPause()
         overlays.onPause()

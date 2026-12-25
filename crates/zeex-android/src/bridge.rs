@@ -8,7 +8,9 @@ use jni::sys::{jbyteArray, jint};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
-use zeex_core::{CoreCommand, RotationDirection, ZeexError};
+use zeex_core::{
+    CoreCommand, MountedVolumeSpec, RotationDirection, VolumeCapacity, VolumeId, ZeexError,
+};
 use zeex_ui::{
     FocusKey, RowFocusPart, image_error_message, operation_error_message, text_error_message,
 };
@@ -67,12 +69,59 @@ impl Drop for Process {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeVolumeSpec {
+    volume_id: String,
+    label: String,
+    path: PathBuf,
+    #[serde(default)]
+    is_primary: bool,
+    #[serde(default)]
+    removable: bool,
+    #[serde(default)]
+    total_bytes: Option<u64>,
+    #[serde(default)]
+    free_bytes: Option<u64>,
+}
+
+impl BridgeVolumeSpec {
+    fn into_mounted(self) -> Result<MountedVolumeSpec, ZeexError> {
+        let volume_id = VolumeId::new(self.volume_id)?;
+        let capacity = match (self.total_bytes, self.free_bytes) {
+            (Some(total), Some(free)) => Some(VolumeCapacity::new(total, free)),
+            _ => None,
+        };
+        Ok(MountedVolumeSpec {
+            volume_id,
+            label: self.label,
+            root_path: self.path,
+            is_primary: self.is_primary,
+            removable: self.removable,
+            capacity,
+        })
+    }
+}
+
+fn parse_bridge_volumes(items: Vec<BridgeVolumeSpec>) -> Result<Vec<MountedVolumeSpec>, ZeexError> {
+    items
+        .into_iter()
+        .map(BridgeVolumeSpec::into_mounted)
+        .collect()
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Open {
         state: PathBuf,
         storage: PathBuf,
+        #[serde(default)]
+        volumes: Option<Vec<BridgeVolumeSpec>>,
     },
+    SyncVolumes {
+        volumes: Vec<BridgeVolumeSpec>,
+    },
+    Volumes,
     Close,
     Command {
         command: Box<CoreCommand>,
@@ -161,17 +210,24 @@ enum BinaryRequest {
 impl Process {
     fn dispatch(slot: &mut Option<Self>, request: Request) -> Result<BridgePayload, ZeexError> {
         match request {
-            Request::Open { state, storage } => {
+            Request::Open {
+                state,
+                storage,
+                volumes,
+            } => {
                 if slot.is_none() {
                     let runtime = Builder::new_multi_thread()
                         .worker_threads(2)
                         .enable_all()
                         .build()
                         .map_err(|e| internal(&e.to_string()))?;
-                    *slot = Some(Self {
-                        phone: Phone::open(&state, &storage)?,
-                        runtime,
-                    });
+                    let phone = match volumes {
+                        Some(raw) if !raw.is_empty() => {
+                            Phone::open_volumes(&state, parse_bridge_volumes(raw)?)?
+                        }
+                        _ => Phone::open(&state, &storage)?,
+                    };
+                    *slot = Some(Self { phone, runtime });
                 }
                 Ok(BridgePayload::Json(json!({"version": VERSION})))
             }
@@ -251,6 +307,11 @@ impl Process {
             Request::Navigate { action, first } => {
                 phone.navigate(action, first).await.map(BridgePayload::Json)
             }
+            Request::SyncVolumes { volumes } => phone
+                .sync_volumes(parse_bridge_volumes(volumes)?)
+                .await
+                .map(BridgePayload::Json),
+            Request::Volumes => phone.volumes().await.map(BridgePayload::Json),
             Request::Trash => phone.trash().await.map(BridgePayload::Json),
             Request::OpenText { path } => phone.open_text(path).await.map(BridgePayload::Json),
             Request::TextWindow {
@@ -1134,6 +1195,130 @@ mod tests {
         if let Err(err) = create_err {
             assert!(error_payload(&err).get("message").is_some());
         }
+
+        dispatch(VERSION, br#"{"op":"close"}"#)?;
+        Ok(())
+    }
+
+    fn volume_entry_json(
+        id: &str,
+        label: &str,
+        path: &std::path::Path,
+        is_primary: bool,
+        removable: bool,
+        total_bytes: u64,
+        free_bytes: u64,
+    ) -> Value {
+        json!({
+            "volumeId": id,
+            "label": label,
+            "path": path,
+            "isPrimary": is_primary,
+            "removable": removable,
+            "totalBytes": total_bytes,
+            "freeBytes": free_bytes
+        })
+    }
+
+    fn assert_folder_volume_entry(page: &Value, volume_id: &str, name: &str) {
+        assert_eq!(page.get("activeVolumeId"), Some(&json!(volume_id)));
+        assert!(
+            page.get("rows")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows
+                    .iter()
+                    .any(|r| r.pointer("/entry/name") == Some(&json!(name))))
+        );
+    }
+
+    #[test]
+    fn bridge_lists_switches_and_heals_storage_volumes() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::tests::Fixture::new("volumes-bridge")?;
+        let primary = fixture.0.join("primary");
+        let sd = fixture.0.join("sd");
+        std::fs::create_dir_all(&primary)?;
+        std::fs::create_dir_all(&sd)?;
+        std::fs::write(primary.join("internal.txt"), b"internal")?;
+        std::fs::write(sd.join("card.txt"), b"sd-card")?;
+
+        let p_json = volume_entry_json(
+            "primary",
+            "Internal storage",
+            &primary,
+            true,
+            false,
+            128_000_000_000,
+            48_000_000_000,
+        );
+        let sd_json = volume_entry_json(
+            "sd-card",
+            "SD Card",
+            &sd,
+            false,
+            true,
+            64_000_000_000,
+            4_000_000_000,
+        );
+        let open = serde_json::to_vec(&json!({
+            "op": "open",
+            "state": fixture.0.join("state"),
+            "storage": primary,
+            "volumes": [p_json.clone(), sd_json]
+        }))?;
+        assert_eq!(dispatch(VERSION, &open)?, json!({"version": VERSION}));
+
+        let style = dispatch(VERSION, br#"{"op":"style"}"#)?;
+        assert!(style.pointer("/actionIcons/hard_drive").is_some());
+        assert!(style.pointer("/actionIcons/sd_card").is_some());
+
+        let page1 = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#,
+        )?;
+        assert_folder_volume_entry(&page1, "primary", "internal.txt");
+        let vols = page1
+            .get("volumes")
+            .and_then(Value::as_array)
+            .ok_or("missing volumes")?;
+        assert_eq!(vols.len(), 2);
+        assert_eq!(
+            vols.first().and_then(|v| v.get("active")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            vols.get(1).and_then(|v| v.get("highUsage")),
+            Some(&json!(true))
+        );
+
+        let _ = dispatch(
+            VERSION,
+            br#"{"op":"navigate","action":{"type":"switch_volume","id":"sd-card"},"first":0}"#,
+        )?;
+        let page2 = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":16,"forceReload":false}"#,
+        )?;
+        assert_folder_volume_entry(&page2, "sd-card", "card.txt");
+
+        let sync = serde_json::to_vec(&json!({"op": "sync_volumes", "volumes": [p_json]}))?;
+        let sync_res = dispatch(VERSION, &sync)?;
+        assert_eq!(sync_res.get("activeVolumeId"), Some(&json!("primary")));
+        assert_eq!(
+            sync_res
+                .get("volumes")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let healed = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":16,"forceReload":false}"#,
+        )?;
+        assert_folder_volume_entry(&healed, "primary", "internal.txt");
 
         dispatch(VERSION, br#"{"op":"close"}"#)?;
         Ok(())

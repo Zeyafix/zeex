@@ -3,14 +3,16 @@
 use zeex_core::{
     BreadcrumbSegment, ClientKind, ClipboardMode, ConflictOperation, ConflictPrompt,
     FolderContextAction, MAX_DIRECTORY_ROWS, SelectionContextAction, SelectionState, SessionAction,
-    SessionClipboard, SessionContextActions, SessionId, SessionSnapshot, StorageEntryKind, TabId,
-    TabSnapshot, TrashItemId, TrashItemMetadata, TrashReason,
+    SessionClipboard, SessionContextActions, SessionId, SessionSnapshot, StorageEntryKind,
+    StorageVolumeInfo, TabId, TabSnapshot, TrashItemId, TrashItemMetadata, TrashReason, VolumeId,
+    default_primary_volume_label,
 };
 use zeex_ui::{
     ActionIcon, ColorRole, ConflictDialogView, DrawCommand, FOLDER_LIST_CONTAINER_ID, FocusTarget,
-    FolderSemantics, FolderToolbar, FolderWindow, IconKind, LayoutConfig, Palette, ROW_STYLE, Row,
-    RowFocusPart, SelectionTransition, SemanticRole, ThemeMode, ToolbarActionId, TrashEntryView,
-    Viewport, join_child_path, runtime_id_parts, stable_node_id, virtual_node_id,
+    FolderSemantics, FolderToolbar, FolderWindow, IconKind, LayoutConfig, Navigation, Palette,
+    ROW_STYLE, Row, RowFocusPart, SelectionTransition, SemanticRole, StorageVolumeView, ThemeMode,
+    ToolbarActionId, TrashEntryView, Viewport, join_child_path, runtime_id_parts, stable_node_id,
+    virtual_node_id,
 };
 
 fn luminance(rgb: u32) -> f64 {
@@ -312,7 +314,7 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
 
 #[test]
 fn action_icons_fit_within_the_shared_viewbox() {
-    assert_eq!(ActionIcon::ALL.len(), 36);
+    assert_eq!(ActionIcon::ALL.len(), 38);
     for &icon in ActionIcon::ALL {
         let strokes = icon.strokes();
         assert_ne!(strokes.len(), 0);
@@ -354,6 +356,8 @@ fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std
             active_tab_id: tab_id.clone(),
             tabs: vec![TabSnapshot {
                 tab_id,
+                volume_id: VolumeId::primary(),
+                volume_label: default_primary_volume_label(),
                 current_path: "Docs".into(),
                 breadcrumbs: vec![BreadcrumbSegment {
                     name: "Docs".into(),
@@ -379,6 +383,7 @@ fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std
         Vec::new(),
         Some(SessionClipboard {
             mode: ClipboardMode::Copy,
+            volume_id: None,
             entries: vec!["a.txt".into()],
         }),
         vec![
@@ -461,6 +466,7 @@ fn conflict_and_trash_views_format_reversible_metadata() -> Result<(), Box<dyn s
 
     let trash_view = TrashEntryView::from_metadata(&TrashItemMetadata {
         id: TrashItemId::new("trash-1")?,
+        volume_id: VolumeId::primary(),
         original_relative_path: "Docs/report.txt".into(),
         original_name: "report.txt".into(),
         kind: StorageEntryKind::File,
@@ -472,5 +478,99 @@ fn conflict_and_trash_views_format_reversible_metadata() -> Result<(), Box<dyn s
     assert_eq!(trash_view.size_label, "2.0 KB");
     assert_eq!(join_child_path("Docs", "new.txt"), "Docs/new.txt");
     assert_eq!(join_child_path("", "new.txt"), "new.txt");
+    Ok(())
+}
+
+#[test]
+fn storage_volume_view_formats_usage_and_navigation_labels_non_primary_volumes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sd_id = VolumeId::new("sd-card")?;
+    let volumes = vec![
+        StorageVolumeInfo {
+            volume_id: VolumeId::primary(),
+            label: "Internal storage".into(),
+            is_primary: true,
+            removable: false,
+            readonly: false,
+            total_bytes: 64 * 1024 * 1024 * 1024,
+            used_bytes: 42 * 1024 * 1024 * 1024,
+            free_bytes: 22 * 1024 * 1024 * 1024,
+        },
+        StorageVolumeInfo {
+            volume_id: sd_id.clone(),
+            label: "SD card".into(),
+            is_primary: false,
+            removable: true,
+            readonly: false,
+            total_bytes: 1000,
+            used_bytes: 950,
+            free_bytes: 50,
+        },
+    ];
+    let views = StorageVolumeView::from_list(&volumes, &sd_id);
+    assert_eq!(views.len(), 2);
+    let primary_view = views.first().ok_or("missing primary")?;
+    assert_eq!(primary_view.icon, ActionIcon::HardDrive);
+    assert!(!primary_view.active);
+    assert!(!primary_view.high_usage);
+    assert_eq!(
+        primary_view.usage_summary,
+        "42.0 GB used · 22.0 GB free of 64.0 GB"
+    );
+    let sd_view = views.get(1).ok_or("missing sd")?;
+    assert_eq!(sd_view.icon, ActionIcon::SdCard);
+    assert!(sd_view.active);
+    assert!(sd_view.high_usage);
+    assert_eq!(sd_view.usage_permille, 950);
+    assert_eq!(sd_view.usage_percent, 95);
+    assert_eq!(sd_view.used_label, "950 B");
+    assert_eq!(sd_view.free_label, "50 B");
+    assert!(sd_view.accessible_label.contains("SD card"));
+    assert!(sd_view.accessible_label.contains("active"));
+    assert!(sd_view.accessible_label.contains("removable"));
+
+    let tab_id = TabId::new("tab-2")?;
+    let snapshot = SessionSnapshot {
+        session_id: SessionId::new("android-main")?,
+        client_kind: ClientKind::Android,
+        active_tab_id: tab_id.clone(),
+        tabs: vec![TabSnapshot {
+            tab_id,
+            volume_id: sd_id,
+            volume_label: "SD card".into(),
+            current_path: "DCIM/Camera".into(),
+            breadcrumbs: vec![
+                BreadcrumbSegment {
+                    name: "/".into(),
+                    relative_path: String::new(),
+                },
+                BreadcrumbSegment {
+                    name: "DCIM".into(),
+                    relative_path: "DCIM".into(),
+                },
+                BreadcrumbSegment {
+                    name: "Camera".into(),
+                    relative_path: "DCIM/Camera".into(),
+                },
+            ],
+            selection: SelectionState::default(),
+            readonly: false,
+            protection: zeex_core::PathProtection::None,
+        }],
+        closed_tabs: Vec::new(),
+        clipboard: None,
+        context_actions: SessionContextActions {
+            folder_actions: Vec::new(),
+            selection_actions: Vec::new(),
+        },
+        pending_events_count: 0,
+    };
+    let nav = Navigation::from_session(&snapshot).ok_or("missing nav")?;
+    assert_eq!(nav.volume_label, "SD card");
+    assert_eq!(nav.breadcrumbs, vec!["SD card", "DCIM", "Camera"]);
+    assert_eq!(
+        nav.tabs.first().map(|t| t.title.as_str()),
+        Some("SD card · DCIM/Camera")
+    );
     Ok(())
 }

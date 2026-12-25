@@ -2,7 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{SessionId, TabId};
-use crate::fs::PathProtection;
+use crate::fs::{PathProtection, StorageVolumeInfo, VolumeId, default_primary_volume_label};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +90,8 @@ pub enum ClipboardMode {
 #[serde(rename_all = "camelCase")]
 pub struct SessionClipboard {
     pub mode: ClipboardMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<VolumeId>,
     pub entries: Vec<String>,
 }
 
@@ -103,12 +105,19 @@ impl SessionClipboard {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
+    #[must_use]
+    pub fn effective_volume_id(&self, primary_id: &VolumeId) -> VolumeId {
+        self.volume_id.clone().unwrap_or_else(|| primary_id.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosedTabRecord {
     pub previous_tab_id: TabId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<VolumeId>,
     pub relative_path: String,
 }
 
@@ -116,6 +125,10 @@ pub struct ClosedTabRecord {
 #[serde(rename_all = "camelCase")]
 pub struct TabSnapshot {
     pub tab_id: TabId,
+    #[serde(default)]
+    pub volume_id: VolumeId,
+    #[serde(default = "default_primary_volume_label")]
+    pub volume_label: String,
     pub current_path: String,
     pub breadcrumbs: Vec<BreadcrumbSegment>,
     pub selection: SelectionState,
@@ -185,6 +198,8 @@ pub enum FsChangeKind {
 pub struct FsChangeEvent {
     pub sequence: u64,
     pub origin_session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<VolumeId>,
     pub kind: FsChangeKind,
     pub affected_paths: Vec<String>,
     pub parent_directories: Vec<String>,
@@ -199,5 +214,13 @@ pub enum SessionEvent {
         tab_id: TabId,
         previous_path: String,
         current_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_volume_id: Option<VolumeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_volume_id: Option<VolumeId>,
+    },
+    #[serde(rename_all = "camelCase")]
+    VolumesChanged {
+        volumes: Vec<StorageVolumeInfo>,
     },
 }

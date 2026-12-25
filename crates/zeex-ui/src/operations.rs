@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use zeex_core::{
     ClipboardMode, ConflictOperation, ConflictPrompt, ConflictResolution, CoreCommand,
     FolderContextAction, SelectionContextAction, SessionAction, SessionId, SessionSnapshot,
-    StorageEntryKind, TrashItemId, TrashItemMetadata, TrashReason,
+    StorageEntryKind, TrashItemId, TrashItemMetadata, TrashReason, VolumeId,
 };
 
 use crate::ActionIcon;
@@ -269,6 +269,8 @@ impl ConflictDialogView {
 #[serde(rename_all = "camelCase")]
 pub struct TrashEntryView {
     pub id: TrashItemId,
+    #[serde(default = "VolumeId::primary")]
+    pub volume_id: VolumeId,
     pub name: String,
     pub original_path: String,
     pub folder: bool,
@@ -280,6 +282,14 @@ pub struct TrashEntryView {
 impl TrashEntryView {
     #[must_use]
     pub fn from_metadata(item: &TrashItemMetadata) -> Self {
+        Self::from_metadata_with_volume_label(item, None)
+    }
+
+    #[must_use]
+    pub fn from_metadata_with_volume_label(
+        item: &TrashItemMetadata,
+        volume_label: Option<&str>,
+    ) -> Self {
         let reason_label = match item.reason {
             TrashReason::Deleted => "Deleted",
             TrashReason::OverwrittenByCopy
@@ -293,14 +303,24 @@ impl TrashEntryView {
             format_byte_size(item.size_bytes)
         };
         let parent = parent_dir(&item.original_relative_path);
+        let volume_name = volume_label.unwrap_or_else(|| {
+            if item.volume_id.is_primary_id() {
+                "Internal storage"
+            } else {
+                item.volume_id.as_str()
+            }
+        });
         let location = if parent.is_empty() {
-            "Internal storage"
+            volume_name.to_owned()
+        } else if item.volume_id.is_primary_id() {
+            parent.to_owned()
         } else {
-            parent
+            format!("{volume_name} · {parent}")
         };
         let subtitle = format!("{reason_label} · {size_label} · {location}");
         Self {
             id: item.id.clone(),
+            volume_id: item.volume_id.clone(),
             name: item.original_name.clone(),
             original_path: item.original_relative_path.clone(),
             folder,

@@ -41,6 +41,8 @@ pub enum ActionIcon {
     ChevronLeft,
     ChevronRight,
     Lock,
+    HardDrive,
+    SdCard,
 }
 
 impl ActionIcon {
@@ -81,6 +83,8 @@ impl ActionIcon {
         Self::ChevronLeft,
         Self::ChevronRight,
         Self::Lock,
+        Self::HardDrive,
+        Self::SdCard,
     ];
 
     #[must_use]
@@ -122,6 +126,8 @@ impl ActionIcon {
             Self::ChevronLeft => CHEVRON_LEFT,
             Self::ChevronRight => CHEVRON_RIGHT,
             Self::Lock => LOCK,
+            Self::HardDrive => HARD_DRIVE,
+            Self::SdCard => SD_CARD,
         }
     }
 }
@@ -165,6 +171,8 @@ pub struct ActionIcons {
     pub chevron_left: MultiStroke,
     pub chevron_right: MultiStroke,
     pub lock: MultiStroke,
+    pub hard_drive: MultiStroke,
+    pub sd_card: MultiStroke,
 }
 
 const FILE_PLUS: MultiStroke = &[
@@ -576,6 +584,40 @@ const LOCK: MultiStroke = &[
     &[(8, 11), (8, 7), (10, 4), (14, 4), (16, 7), (16, 11)],
 ];
 
+const HARD_DRIVE: MultiStroke = &[
+    &[
+        (4, 13),
+        (20, 13),
+        (22, 15),
+        (22, 19),
+        (20, 21),
+        (4, 21),
+        (2, 19),
+        (2, 15),
+        (4, 13),
+    ],
+    &[(2, 15), (5, 6), (7, 4), (17, 4), (19, 6), (22, 15)],
+    &[(6, 17), (7, 17)],
+    &[(10, 17), (11, 17)],
+];
+
+const SD_CARD: MultiStroke = &[
+    &[
+        (6, 2),
+        (14, 2),
+        (19, 7),
+        (19, 20),
+        (17, 22),
+        (7, 22),
+        (5, 20),
+        (5, 4),
+        (6, 2),
+    ],
+    &[(9, 6), (9, 9)],
+    &[(12, 6), (12, 9)],
+    &[(15, 8), (15, 11)],
+];
+
 pub const ACTION_ICONS: ActionIcons = ActionIcons {
     file_plus: FILE_PLUS,
     folder_plus: FOLDER_PLUS,
@@ -613,4 +655,6 @@ pub const ACTION_ICONS: ActionIcons = ActionIcons {
     chevron_left: CHEVRON_LEFT,
     chevron_right: CHEVRON_RIGHT,
     lock: LOCK,
+    hard_drive: HARD_DRIVE,
+    sd_card: SD_CARD,
 };

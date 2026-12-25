@@ -3466,3 +3466,74 @@ async fn session_reports_version_mismatch_and_heartbeat_loss_without_credentials
     }
     Ok(())
 }
+
+#[test]
+fn cli_lists_and_switches_volumes_in_single_and_multi_volume_modes() -> TestResult {
+    let temp = TempTestDir::create("cli-volumes")?;
+    let primary = temp.path().join("primary");
+    let sd = temp.path().join("sd");
+    fs::create_dir_all(&primary)?;
+    fs::create_dir_all(&sd)?;
+    fs::write(primary.join("internal.txt"), b"internal")?;
+    fs::write(sd.join("card.txt"), b"from-sd")?;
+    let primary_arg = primary.to_string_lossy().into_owned();
+    let volume_arg = format!("sd-card:SD Card={}", sd.display());
+
+    let single = run_cli_json_ok(&["--json", "list-volumes", "--root", &primary_arg])?;
+    assert_eq!(data_str(&single, "type"), Some("volumes_listed"));
+    assert_eq!(data_str(&single, "activeVolumeId"), Some("primary"));
+    let single_vols = single
+        .pointer("/data/volumes")
+        .and_then(Value::as_array)
+        .ok_or("missing single volume list")?;
+    assert_eq!(single_vols.len(), 1);
+
+    let multi = run_cli_json_ok(&[
+        "--json",
+        "list-volumes",
+        "--root",
+        &primary_arg,
+        "--volume",
+        &volume_arg,
+    ])?;
+    assert_eq!(data_str(&multi, "activeVolumeId"), Some("primary"));
+    let multi_vols = multi
+        .pointer("/data/volumes")
+        .and_then(Value::as_array)
+        .ok_or("missing multi volume list")?;
+    assert_eq!(multi_vols.len(), 2);
+    assert_eq!(
+        multi_vols
+            .get(1)
+            .and_then(|v| v.get("label"))
+            .and_then(Value::as_str),
+        Some("SD Card")
+    );
+
+    let switched = run_cli_json_ok(&[
+        "--json",
+        "switch-volume",
+        "--root",
+        &primary_arg,
+        "--volume",
+        &volume_arg,
+        "--volume-id",
+        "sd-card",
+    ])?;
+    assert_eq!(data_str(&switched, "type"), Some("session_state"));
+    let active_vol = switched
+        .pointer("/data/snapshot/tabs/0/volumeId")
+        .and_then(Value::as_str);
+    assert_eq!(active_vol, Some("sd-card"));
+
+    let listed_sd = run_cli_json_ok(&[
+        "--json",
+        "list-volumes",
+        "--root",
+        &primary_arg,
+        "--volume",
+        &volume_arg,
+    ])?;
+    assert_eq!(data_str(&listed_sd, "activeVolumeId"), Some("sd-card"));
+    Ok(())
+}

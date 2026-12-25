@@ -8,6 +8,7 @@ mod theme;
 mod uia;
 #[cfg(test)]
 mod uia_test;
+mod volumes;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -393,6 +394,7 @@ struct App {
     tabs: navigation::TabBar,
     ops: operations::OpsPanel,
     editors: editors::EditorsPanel,
+    volumes: volumes::VolumesPanel,
     placements: BTreeMap<isize, ControlPlacement>,
     palette: Palette,
     dpi: u16,
@@ -520,6 +522,7 @@ impl App {
             tabs: navigation::TabBar::new(root)?,
             ops: operations::OpsPanel::new(root)?,
             editors: editors::EditorsPanel::new(root)?,
+            volumes: volumes::VolumesPanel::new(root)?,
             placements: BTreeMap::new(),
             palette: Palette::LIGHT,
             dpi: 96,
@@ -552,6 +555,7 @@ impl App {
     }
 
     pub(super) fn sync_chrome(&self) -> theme::ChromeDelta {
+        theme::sync_volumes_chrome(&self.volumes.items, self.volumes.open);
         theme::sync_chrome(theme::ChromeState {
             palette: self.palette,
             dpi: self.dpi,
@@ -960,6 +964,7 @@ impl App {
         self.tabs.place(area, |item, _, _, _, _, _| {
             place(item, 0, 0, 1, 1, false);
         });
+        self.volumes.hide_all(place);
         self.ops.place(
             false,
             false,
@@ -1015,7 +1020,7 @@ impl App {
             self.layout_pairing(rect, pad, width, h, place);
         }
 
-        let overlay = self.ops.overlay_active();
+        let overlay = self.ops.overlay_active() || self.volumes.open;
         let top = h + 2 * pad;
         self.tabs.place([pad, width, h, button], place);
         place(
@@ -1026,9 +1031,17 @@ impl App {
             h,
             connected && !self.tabs.open && !overlay,
         );
+        self.volumes.place(
+            connected,
+            self.ops.prompt.is_some() || self.ops.conflict.is_some(),
+            [pad, width, h, button],
+            icon_btn,
+            self.scale(74),
+            place,
+        );
         self.ops.place(
             connected,
-            self.tabs.open,
+            self.tabs.open || self.volumes.open,
             self.toolbar.as_ref(),
             [pad, width, h, button, top],
             place,
@@ -1424,6 +1437,7 @@ impl App {
         self.connected_policy = None;
         self.tabs.reset();
         self.ops.reset();
+        self.volumes.reset();
         self.editors.reset_connected_views();
         self.refresh_settings_copy();
         self.folder = None;
@@ -1468,7 +1482,7 @@ impl App {
             }
             BACK => self.submit(FolderWindow::back()),
             _ => {
-                if !self.editors_click(id) && !self.ops_click(id) {
+                if !self.editors_click(id) && !self.volumes_click(id) && !self.ops_click(id) {
                     self.tab_click(id);
                 }
             }
@@ -1543,6 +1557,11 @@ impl App {
                     self.manual_pending = None;
                     self.active_qr_target = None;
                     self.display(*folder);
+                }
+                Update::Volumes(items) => {
+                    if self.volumes.update(items) {
+                        self.layout();
+                    }
                 }
                 Update::Trash(items) => self.show_trash(items),
                 Update::Conflict(view) => self.show_conflict(view),
@@ -1645,6 +1664,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             WM_DROPFILES
                 if app.folder.is_some()
                     && !app.tabs.open
+                    && !app.volumes.open
                     && !app.ops.overlay_active()
                     && !app.editors.overlay_active() =>
             {

@@ -21,9 +21,20 @@ use windows::Win32::Graphics::{
 };
 use windows::core::{Result, w};
 use windows_numerics::Vector2;
-use zeex_ui::{ActionIcon, DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, Stroke};
+use zeex_ui::{
+    ActionIcon, DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, StorageVolumeView, Stroke,
+};
 
 use crate::qr::QrCode;
+
+#[derive(Clone, Copy)]
+pub(super) struct VolumeVisualState {
+    pub(super) dpi: u16,
+    pub(super) font_scale_pct: u16,
+    pub(super) palette: Palette,
+    pub(super) highlighted: bool,
+    pub(super) focused: bool,
+}
 
 pub(super) struct ButtonVisual<'a> {
     pub(super) background: u32,
@@ -652,6 +663,311 @@ impl Drawing {
         }
     }
 
+    fn draw_usage_bar_d2d(&self, rect: D2D_RECT_F, palette: Palette, volume: &StorageVolumeView) {
+        let radius = ((rect.bottom - rect.top) * 0.5).max(1.0);
+        let track = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&color(palette.divider));
+            self.dc.FillRoundedRectangle(&raw const track, &self.brush);
+            if volume.usage_known && volume.usage_permille > 0 {
+                let ratio = f32::from(volume.usage_permille.min(1000)) / 1000.0;
+                let width = (rect.right - rect.left).max(0.0);
+                let fill_w = (width * ratio).max(rect.bottom - rect.top).min(width);
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.left + fill_w,
+                        bottom: rect.bottom,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                let bar_color = if volume.high_usage {
+                    palette.danger
+                } else {
+                    palette.folder
+                };
+                self.brush.SetColor(&color(bar_color));
+                self.dc.FillRoundedRectangle(&raw const fill, &self.brush);
+            }
+        }
+    }
+
+    fn create_left_format(
+        &self,
+        family: windows::core::PCWSTR,
+        bold: bool,
+        size: f32,
+    ) -> Result<IDWriteTextFormat> {
+        unsafe {
+            let weight = if bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let format = self.write.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size.max(8.0),
+                w!("en-US"),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let ellipsis = self.write.CreateEllipsisTrimmingSign(&format)?;
+            format.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
+            Ok(format)
+        }
+    }
+
+    fn begin_volume_surface(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        visual: VolumeVisualState,
+        filled: bool,
+        radius_cap: f32,
+    ) -> Result<(f32, f32, f32)> {
+        let dpi_f = f32::from(visual.dpi.max(1));
+        let view_w =
+            f32::from(u16::try_from((bounds.right - bounds.left).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let view_h =
+            f32::from(u16::try_from((bounds.bottom - bounds.top).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let radius = radius_cap.min(view_h * 0.25);
+        unsafe {
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(visual.palette.surface)));
+            let frame = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.75,
+                    top: 0.75,
+                    right: (view_w - 0.75).max(1.0),
+                    bottom: (view_h - 0.75).max(1.0),
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            if filled {
+                self.brush.SetColor(&color(visual.palette.selected));
+                self.dc.FillRoundedRectangle(&raw const frame, &self.brush);
+            }
+            self.brush.SetColor(&color(visual.palette.divider));
+            self.dc
+                .DrawRoundedRectangle(&raw const frame, &self.brush, 1.0, None);
+        }
+        Ok((view_w, view_h, radius))
+    }
+
+    fn finish_volume_surface(
+        &self,
+        visual: VolumeVisualState,
+        view_w: f32,
+        view_h: f32,
+        radius: f32,
+    ) -> Result<()> {
+        unsafe {
+            if visual.focused {
+                let focus_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 1.5,
+                        top: 1.5,
+                        right: (view_w - 1.5).max(1.5),
+                        bottom: (view_h - 1.5).max(1.5),
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.brush.SetColor(&color(visual.palette.folder));
+                self.dc
+                    .DrawRoundedRectangle(&raw const focus_rect, &self.brush, 2.0, None);
+            }
+            self.dc.EndDraw(None, None)
+        }
+    }
+
+    pub(super) fn render_volume_trigger(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        visual: VolumeVisualState,
+        volume: &StorageVolumeView,
+    ) -> Result<()> {
+        let scale = f32::from(visual.font_scale_pct.max(100)) / 100.0;
+        let label_fmt =
+            self.create_left_format(w!("Segoe UI"), false, (12.5 * scale).clamp(11.0, 20.0))?;
+        let caption = if volume.compact_summary.is_empty() {
+            volume.label.clone()
+        } else {
+            format!("{} · {}", volume.label, volume.compact_summary)
+        };
+        let caption_wide: Vec<u16> = caption.encode_utf16().collect();
+        let (view_w, view_h, radius) =
+            self.begin_volume_surface(hdc, bounds, visual, visual.highlighted, 6.0)?;
+        let pad_x = 8.0_f32;
+        let icon_size = 16.0_f32;
+        let text_left = pad_x + icon_size + 6.0;
+        let text_right = (view_w - pad_x).max(text_left + 1.0);
+        let bar_h = 3.0_f32;
+        let bar_top = (view_h - 7.0).max(view_h * 0.65);
+        let accent = if volume.high_usage {
+            visual.palette.danger
+        } else {
+            visual.palette.folder
+        };
+        unsafe {
+            self.stroke_action_icon(
+                volume.icon,
+                Vector2 {
+                    X: pad_x + icon_size * 0.5,
+                    Y: view_h * 0.5,
+                },
+                icon_size,
+                accent,
+            );
+            let text_rect = D2D_RECT_F {
+                left: text_left,
+                top: 2.0,
+                right: text_right,
+                bottom: (bar_top - 2.0).max(4.0),
+            };
+            self.brush.SetColor(&color(visual.palette.ink));
+            self.dc.DrawText(
+                &caption_wide,
+                &label_fmt,
+                &raw const text_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_usage_bar_d2d(
+                D2D_RECT_F {
+                    left: text_left,
+                    top: bar_top,
+                    right: text_right,
+                    bottom: (bar_top + bar_h).min(view_h - 2.0),
+                },
+                visual.palette,
+                volume,
+            );
+        }
+        self.finish_volume_surface(visual, view_w, view_h, radius)
+    }
+
+    pub(super) fn render_volume_card(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        visual: VolumeVisualState,
+        volume: &StorageVolumeView,
+    ) -> Result<()> {
+        let scale = f32::from(visual.font_scale_pct.max(100)) / 100.0;
+        let title_fmt = self.create_left_format(
+            w!("Segoe UI"),
+            volume.active,
+            (15.0 * scale).clamp(13.0, 24.0),
+        )?;
+        let meta_fmt =
+            self.create_left_format(w!("Consolas"), false, (12.0 * scale).clamp(11.0, 20.0))?;
+        let title_wide: Vec<u16> = volume_card_title(volume).encode_utf16().collect();
+        let meta_wide: Vec<u16> = volume.usage_summary.encode_utf16().collect();
+        let (view_w, view_h, radius) = self.begin_volume_surface(
+            hdc,
+            bounds,
+            visual,
+            volume.active || visual.highlighted,
+            8.0,
+        )?;
+        let pad_x = 14.0_f32;
+        let icon_size = 20.0_f32;
+        let content_left = pad_x + icon_size + 12.0;
+        let content_right = (view_w - pad_x).max(content_left + 1.0);
+        let bar_h = 6.0_f32;
+        let bar_top = (view_h * 0.50).max(26.0);
+        let icon_color = if volume.high_usage {
+            visual.palette.danger
+        } else if volume.active {
+            visual.palette.folder
+        } else {
+            visual.palette.muted
+        };
+        unsafe {
+            self.stroke_action_icon(
+                volume.icon,
+                Vector2 {
+                    X: pad_x + icon_size * 0.5,
+                    Y: view_h * 0.5,
+                },
+                icon_size,
+                icon_color,
+            );
+            let title_rect = D2D_RECT_F {
+                left: content_left,
+                top: 6.0,
+                right: content_right,
+                bottom: (bar_top - 4.0).max(10.0),
+            };
+            self.brush.SetColor(&color(visual.palette.ink));
+            self.dc.DrawText(
+                &title_wide,
+                &title_fmt,
+                &raw const title_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_usage_bar_d2d(
+                D2D_RECT_F {
+                    left: content_left,
+                    top: bar_top,
+                    right: content_right,
+                    bottom: bar_top + bar_h,
+                },
+                visual.palette,
+                volume,
+            );
+            let meta_rect = D2D_RECT_F {
+                left: content_left,
+                top: bar_top + bar_h + 4.0,
+                right: content_right,
+                bottom: (view_h - 6.0).max(bar_top + bar_h + 6.0),
+            };
+            let meta_color = if volume.high_usage {
+                visual.palette.danger
+            } else {
+                visual.palette.muted
+            };
+            self.brush.SetColor(&color(meta_color));
+            self.dc.DrawText(
+                &meta_wide,
+                &meta_fmt,
+                &raw const meta_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        self.finish_volume_surface(visual, view_w, view_h, radius)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_image(
         &self,
@@ -750,6 +1066,23 @@ impl Drawing {
             }
             self.dc.EndDraw(None, None)
         }
+    }
+}
+
+fn volume_card_title(volume: &StorageVolumeView) -> String {
+    let tag = if volume.active {
+        "Active"
+    } else if volume.readonly {
+        "Read-only"
+    } else if volume.removable {
+        "Removable"
+    } else {
+        ""
+    };
+    if tag.is_empty() {
+        volume.label.clone()
+    } else {
+        format!("{}  ·  {tag}", volume.label)
     }
 }
 

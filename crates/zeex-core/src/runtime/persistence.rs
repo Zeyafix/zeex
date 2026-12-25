@@ -10,7 +10,10 @@ use crate::fs::confined::{
     is_symlink_or_reparse_point, open_regular_file_read, open_regular_subdir, sync_dir_handle,
 };
 use crate::fs::error::map_io_error;
-use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES, StorageRoot};
+use crate::fs::{
+    INTERNAL_TEMP_DIR_NAME, MountedVolumeSpec, STREAM_COPY_BUFFER_BYTES, StorageRoot, VolumeId,
+    VolumeRegistry,
+};
 use crate::runtime::CoreRuntime;
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
@@ -54,7 +57,8 @@ fn validate_optional_trash_id(item_id: Option<&TrashItemId>) -> Result<(), ZeexE
 }
 
 fn validate_transfer_outcome(
-    root: &StorageRoot,
+    source_root: &StorageRoot,
+    dest_root: &StorageRoot,
     outcome: &TransferEntryOutcome,
 ) -> Result<(), ZeexError> {
     match outcome {
@@ -63,8 +67,8 @@ fn validate_transfer_outcome(
             overwritten_trash_item_id,
             ..
         } => {
-            let _ = root.resolve_non_root(&report.source_relative_path)?;
-            let _ = root.resolve_non_root(&report.destination_relative_path)?;
+            let _ = source_root.resolve_non_root(&report.source_relative_path)?;
+            let _ = dest_root.resolve_non_root(&report.destination_relative_path)?;
             validate_optional_trash_id(overwritten_trash_item_id.as_ref())?;
         }
         TransferEntryOutcome::Moved {
@@ -72,23 +76,23 @@ fn validate_transfer_outcome(
             overwritten_trash_item_id,
             ..
         } => {
-            let _ = root.resolve_non_root(&report.source_relative_path)?;
-            let _ = root.resolve_non_root(&report.destination_relative_path)?;
+            let _ = source_root.resolve_non_root(&report.source_relative_path)?;
+            let _ = dest_root.resolve_non_root(&report.destination_relative_path)?;
             validate_optional_trash_id(overwritten_trash_item_id.as_ref())?;
         }
         TransferEntryOutcome::Skipped {
             source_relative_path,
             destination_relative_path,
         } => {
-            let _ = root.resolve_non_root(source_relative_path)?;
-            let _ = root.resolve_non_root(destination_relative_path)?;
+            let _ = source_root.resolve_non_root(source_relative_path)?;
+            let _ = dest_root.resolve_non_root(destination_relative_path)?;
         }
     }
     Ok(())
 }
 
 fn validate_restore_outcome(
-    root: &StorageRoot,
+    volumes: &VolumeRegistry,
     outcome: &RestoreEntryOutcome,
 ) -> Result<(), ZeexError> {
     match outcome {
@@ -99,6 +103,10 @@ fn validate_restore_outcome(
             ..
         } => {
             let _ = TrashItemId::new(item.id.as_str())?;
+            VolumeId::validate_str(item.volume_id.as_str())?;
+            let root = volumes
+                .require_root(&item.volume_id)
+                .unwrap_or_else(|_| volumes.primary_root());
             let _ = root.resolve_non_root(&item.original_relative_path)?;
             let _ = root.resolve_non_root(restored_relative_path)?;
             validate_optional_trash_id(overwritten_trash_item_id.as_ref())?;
@@ -108,6 +116,10 @@ fn validate_restore_outcome(
             existing_relative_path,
         } => {
             let _ = TrashItemId::new(item.id.as_str())?;
+            VolumeId::validate_str(item.volume_id.as_str())?;
+            let root = volumes
+                .require_root(&item.volume_id)
+                .unwrap_or_else(|_| volumes.primary_root());
             let _ = root.resolve_non_root(&item.original_relative_path)?;
             let _ = root.resolve_non_root(existing_relative_path)?;
         }
@@ -116,10 +128,10 @@ fn validate_restore_outcome(
 }
 
 fn validate_pending_transfer_batch(
-    root: &StorageRoot,
+    volumes: &VolumeRegistry,
     conflict_id: &str,
     batch: PendingTransferBatch,
-) -> Result<PendingTransferBatch, ZeexError> {
+) -> Result<Option<PendingTransferBatch>, ZeexError> {
     if batch.operation == ConflictOperation::Restore {
         return Err(ZeexError::Internal {
             detail: format!("persisted transfer conflict {conflict_id} has restore operation"),
@@ -130,28 +142,44 @@ fn validate_pending_transfer_batch(
             detail: format!("persisted transfer conflict {conflict_id} has no remaining items"),
         });
     }
+    if let Some(vid) = &batch.source_volume_id {
+        VolumeId::validate_str(vid.as_str())?;
+    }
+    if let Some(vid) = &batch.destination_volume_id {
+        VolumeId::validate_str(vid.as_str())?;
+    }
+    let source_volume_id = volumes.resolve_volume_id(batch.source_volume_id.as_ref());
+    let dest_volume_id = volumes.resolve_volume_id(batch.destination_volume_id.as_ref());
+    let (Ok(source_root), Ok(dest_root)) = (
+        volumes.require_root(&source_volume_id),
+        volumes.require_root(&dest_volume_id),
+    ) else {
+        return Ok(None);
+    };
     for outcome in &batch.completed {
-        validate_transfer_outcome(root, outcome)?;
+        validate_transfer_outcome(source_root, dest_root, outcome)?;
     }
     let mut normalized_remaining = Vec::with_capacity(batch.remaining.len());
     for item in batch.remaining {
-        let source = root.resolve_non_root(&item.source_relative_path)?;
-        let destination = root.resolve_non_root(&item.destination_relative_path)?;
+        let source = source_root.resolve_non_root(&item.source_relative_path)?;
+        let destination = dest_root.resolve_non_root(&item.destination_relative_path)?;
         normalized_remaining.push(TransferItem::new(
             source.relative_path().to_owned(),
             destination.relative_path().to_owned(),
         ));
     }
-    Ok(PendingTransferBatch {
+    Ok(Some(PendingTransferBatch {
         operation: batch.operation,
         clear_clipboard_on_complete: batch.clear_clipboard_on_complete,
+        source_volume_id: volumes.persisted_volume_id(&source_volume_id),
+        destination_volume_id: volumes.persisted_volume_id(&dest_volume_id),
         completed: batch.completed,
         remaining: normalized_remaining,
-    })
+    }))
 }
 
 fn validate_pending_restore_batch(
-    root: &StorageRoot,
+    volumes: &VolumeRegistry,
     conflict_id: &str,
     batch: PendingRestoreBatch,
 ) -> Result<PendingRestoreBatch, ZeexError> {
@@ -161,7 +189,7 @@ fn validate_pending_restore_batch(
         });
     }
     for outcome in &batch.completed {
-        validate_restore_outcome(root, outcome)?;
+        validate_restore_outcome(volumes, outcome)?;
     }
     let mut seen = BTreeSet::new();
     for item_id in &batch.remaining_item_ids {
@@ -179,7 +207,7 @@ fn validate_pending_restore_batch(
 }
 
 fn validate_pending_conflicts(
-    root: &StorageRoot,
+    volumes: &VolumeRegistry,
     validated_sessions: &ValidatedSessionManagerState,
     raw_conflicts: BTreeMap<String, PendingConflict>,
     initial_sequence: u64,
@@ -207,11 +235,16 @@ fn validate_pending_conflicts(
         }
 
         let validated_kind = match pending.kind {
-            PendingConflictKind::Transfer(batch) => PendingConflictKind::Transfer(
-                validate_pending_transfer_batch(root, &conflict_id, batch)?,
-            ),
+            PendingConflictKind::Transfer(batch) => {
+                let Some(valid_batch) =
+                    validate_pending_transfer_batch(volumes, &conflict_id, batch)?
+                else {
+                    continue;
+                };
+                PendingConflictKind::Transfer(valid_batch)
+            }
             PendingConflictKind::Restore(batch) => PendingConflictKind::Restore(
-                validate_pending_restore_batch(root, &conflict_id, batch)?,
+                validate_pending_restore_batch(volumes, &conflict_id, batch)?,
             ),
         };
         validated.insert(
@@ -331,8 +364,30 @@ impl CoreRuntime {
         Ok(Some(runtime))
     }
 
+    pub fn try_open_volumes_exclusive(
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<Option<Self>, ZeexError> {
+        let mut runtime = Self::open_volumes(specs)?;
+        let dir = runtime.root().ensure_internal_temp_dir_handle()?;
+        let path = ".zeex-temp/local-runtime.lock";
+        let Some(lock) =
+            crate::fs::lock::FileLock::try_acquire(&dir, "local-runtime.lock", path, true)?
+        else {
+            return Ok(None);
+        };
+        runtime.state_lock = Some(lock);
+        runtime.load_persisted_state()?;
+        Ok(Some(runtime))
+    }
+
     pub fn open_persisted(storage_root: impl AsRef<Path>) -> Result<Self, ZeexError> {
         let mut runtime = Self::open(storage_root)?;
+        let _ = runtime.load_persisted_state()?;
+        Ok(runtime)
+    }
+
+    pub fn open_volumes_persisted(specs: Vec<MountedVolumeSpec>) -> Result<Self, ZeexError> {
+        let mut runtime = Self::open_volumes(specs)?;
         let _ = runtime.load_persisted_state()?;
         Ok(runtime)
     }
@@ -356,13 +411,13 @@ impl CoreRuntime {
         parsed.transport_settings.validate()?;
         let validated_sessions = self.sessions.validate_persisted_state(parsed.sessions)?;
         let (validated_conflicts, next_conflict_sequence) = validate_pending_conflicts(
-            self.root(),
+            self.sessions.volumes(),
             &validated_sessions,
             parsed.pending_conflicts,
             parsed.next_conflict_sequence,
         )?;
         let (validated_text_documents, next_text_document_sequence) = validate_open_text_documents(
-            self.root(),
+            self.sessions.volumes(),
             &validated_sessions,
             parsed.open_text_documents,
             parsed.next_text_document_sequence,
@@ -384,7 +439,10 @@ impl CoreRuntime {
             transport_settings: self.transport_settings.clone(),
             pending_conflicts: self.pending_conflicts.clone(),
             next_conflict_sequence: self.next_conflict_sequence,
-            open_text_documents: export_open_text_documents(&self.open_text_documents),
+            open_text_documents: export_open_text_documents(
+                self.sessions.volumes(),
+                &self.open_text_documents,
+            ),
             next_text_document_sequence: self.next_text_document_sequence,
         };
         let encoded = serde_json::to_vec_pretty(&state).map_err(|error| ZeexError::Internal {

@@ -29,6 +29,11 @@
             android:textSize="20sp"
             android:textStyle="bold" />
         <FrameLayout
+            android:id="@+id/storage_trigger_slot"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
+        <FrameLayout
             android:id="@+id/settings_slot"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content" />
@@ -310,6 +315,46 @@
                 android:numColumns="auto_fit"
                 android:horizontalSpacing="@dimen/gap"
                 android:verticalSpacing="@dimen/gap" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/volumes_panel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/surface"
+            android:orientation="vertical"
+            android:visibility="gone">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="@dimen/gap"
+                android:paddingVertical="4dp">
+                <FrameLayout
+                    android:id="@+id/volumes_back_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <TextView
+                    android:id="@+id/volumes_title"
+                    style="@style/Label"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingStart="@dimen/gap"
+                    android:text="@string/storage_title"
+                    android:textStyle="bold" />
+            </LinearLayout>
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/divider" />
+            <ListView
+                android:id="@+id/volumes_list"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:divider="@color/divider"
+                android:dividerHeight="1dp" />
         </LinearLayout>
     </com.zeex.app.TabSurface>
     </LinearLayout>

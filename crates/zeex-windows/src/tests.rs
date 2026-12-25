@@ -124,6 +124,7 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
         match next(client)? {
             Update::Folder(data) => return Ok(*data),
             Update::Connected(_)
+            | Update::Volumes(_)
             | Update::Notice(_)
             | Update::TransferProgress { .. }
             | Update::TransferFinished(_)
@@ -1179,6 +1180,78 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
             break;
         }
     }
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volumes_update_switch_and_heal_on_unmount() -> Result {
+    let (root, server, pair) = fixture("volumes-win").await?;
+    let primary = root.0.join("storage");
+    let sd = root.0.join("sd-card");
+    fs::create_dir(&sd)?;
+    fs::write(sd.join("card-only.txt"), b"sd-content")?;
+
+    let primary_spec = || zeex_core::MountedVolumeSpec {
+        volume_id: zeex_core::VolumeId::primary(),
+        label: "Internal storage".into(),
+        root_path: primary.clone(),
+        is_primary: true,
+        removable: false,
+        capacity: Some(zeex_core::VolumeCapacity::new(128_000_000, 64_000_000)),
+    };
+    let sd_spec = zeex_core::MountedVolumeSpec {
+        volume_id: zeex_core::VolumeId::new("sd-card")?,
+        label: "SD Card".into(),
+        root_path: sd.clone(),
+        is_primary: false,
+        removable: true,
+        capacity: Some(zeex_core::VolumeCapacity::new(32_000_000, 1_000_000)),
+    };
+    let _ = server.sync_volumes(vec![primary_spec(), sd_spec]).await?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let initial = folder_update(&client)?;
+    assert_eq!(initial.volumes.len(), 2);
+    assert!(initial.volumes.first().is_some_and(|v| v.active));
+    assert!(initial.volumes.get(1).is_some_and(|v| v.high_usage));
+
+    client.input.try_send(Input::Navigate(
+        zeex_ui::NavigationAction::SwitchVolume {
+            id: zeex_core::VolumeId::new("sd-card")?,
+        },
+        0,
+    ))?;
+    let mut switched_sd = false;
+    for _ in 0..8 {
+        if let Update::Folder(data) = next(&client)?
+            && data.window.rows.iter().any(|r| r.name == "card-only.txt")
+        {
+            switched_sd = true;
+            break;
+        }
+    }
+    assert!(switched_sd);
+
+    let _ = server.sync_volumes(vec![primary_spec()]).await?;
+    let mut healed_vols = false;
+    let mut healed_folder = false;
+    for _ in 0..12 {
+        match next(&client)? {
+            Update::Volumes(next_vols) if next_vols.len() == 1 => healed_vols = true,
+            Update::Folder(data) if data.window.rows.iter().any(|r| r.name == "Documents") => {
+                healed_folder = true;
+            }
+            _ => {}
+        }
+        if healed_vols && healed_folder {
+            break;
+        }
+    }
+    assert!(healed_vols);
+    assert!(healed_folder);
 
     client.close();
     server.disable().await;

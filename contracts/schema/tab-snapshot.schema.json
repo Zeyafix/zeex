@@ -25,6 +25,14 @@
     },
     "tabId": {
       "$ref": "#/$defs/TabId"
+    },
+    "volumeId": {
+      "$ref": "#/$defs/VolumeId",
+      "default": "primary"
+    },
+    "volumeLabel": {
+      "type": "string",
+      "default": "Internal storage"
     }
   },
   "required": [
@@ -72,6 +80,9 @@
       ]
     },
     "TabId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }

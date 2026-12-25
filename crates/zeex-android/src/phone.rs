@@ -3,9 +3,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, OpenedTextDocument,
-    PcAccessTransportSettings, RotationDirection, SessionId, SessionSnapshot,
-    TransportSecurityMode, ZeexError,
+    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, MountedVolumeSpec,
+    OpenedTextDocument, PcAccessTransportSettings, RotationDirection, SessionId, SessionSnapshot,
+    TransportSecurityMode, VolumeId, ZeexError,
 };
 use zeex_server::auth::{AuthError, PairingChallengeStatus, QrPairingPayload};
 use zeex_server::server::{
@@ -14,10 +14,10 @@ use zeex_server::server::{
 use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, ImageViewerMetaView,
-    LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, TextEditorMetaView, TrashEntryView,
-    VirtualFolder, file_viewer_kind, format_byte_size, inspect_image_command,
-    load_image_preview_command, open_text_command, read_text_window_command, rotate_image_command,
-    stable_node_id, viewer_preview_request, virtual_node_id,
+    LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, StorageVolumeView,
+    TextEditorMetaView, TrashEntryView, VirtualFolder, file_viewer_kind, format_byte_size,
+    inspect_image_command, load_image_preview_command, open_text_command, read_text_window_command,
+    rotate_image_command, stable_node_id, viewer_preview_request, virtual_node_id,
 };
 
 use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
@@ -65,7 +65,14 @@ pub(crate) fn internal(error: &str) -> ZeexError {
 
 impl Phone {
     pub(crate) fn open(state: &Path, storage: &Path) -> Result<Self, ZeexError> {
-        let mut runtime = CoreRuntime::open(storage)?;
+        Self::open_volumes(state, vec![MountedVolumeSpec::primary(storage)])
+    }
+
+    pub(crate) fn open_volumes(
+        state: &Path,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<Self, ZeexError> {
+        let mut runtime = CoreRuntime::open_volumes(specs)?;
         let session = SessionId::new("android-main")?;
         runtime
             .sessions_mut()
@@ -79,6 +86,48 @@ impl Phone {
             folder: VirtualFolder::new(),
             pending_qr: None,
         })
+    }
+
+    pub(crate) async fn sync_volumes(
+        &self,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<Value, ZeexError> {
+        let diff = self.server.sync_volumes(specs).await?;
+        let (volumes, active_volume_id) = self.volume_views().await?;
+        Ok(json!({
+            "volumes": volumes,
+            "activeVolumeId": active_volume_id,
+            "removedIds": diff.removed_ids,
+            "changed": diff.changed,
+        }))
+    }
+
+    pub(crate) async fn volumes(&self) -> Result<Value, ZeexError> {
+        let (volumes, active_volume_id) = self.volume_views().await?;
+        Ok(json!({
+            "volumes": volumes,
+            "activeVolumeId": active_volume_id,
+        }))
+    }
+
+    async fn volume_views(&self) -> Result<(Vec<StorageVolumeView>, VolumeId), ZeexError> {
+        let event = self
+            .execute(CoreCommand::ListVolumes {
+                session_id: self.session.clone(),
+            })
+            .await?;
+        let CoreEvent::VolumesListed {
+            volumes,
+            active_volume_id,
+            ..
+        } = event
+        else {
+            return Err(internal("unexpected volumes listing response"));
+        };
+        Ok((
+            StorageVolumeView::from_list(&volumes, &active_volume_id),
+            active_volume_id,
+        ))
     }
 
     pub(crate) async fn execute(&self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
@@ -171,6 +220,7 @@ impl Phone {
         &self,
         snapshot: &SessionSnapshot,
         navigation: &zeex_ui::Navigation,
+        volumes: &[StorageVolumeView],
         metrics: zeex_ui::RowMetrics,
         geometry: zeex_ui::RowGeometry,
         scroll_to: Option<u32>,
@@ -210,6 +260,8 @@ impl Phone {
             .collect::<Vec<_>>();
         Ok(json!({
             "navigation": navigation,
+            "volumes": volumes,
+            "activeVolumeId": navigation.volume_id,
             "toolbar": toolbar,
             "first": self.folder.first_visible(),
             "path": window.path,
@@ -236,7 +288,18 @@ impl Phone {
         let CoreEvent::TrashListed { items, .. } = event else {
             return Err(internal("unexpected trash listing response"));
         };
-        let views: Vec<TrashEntryView> = items.iter().map(TrashEntryView::from_metadata).collect();
+        let views: Vec<TrashEntryView> = self
+            .server
+            .with_runtime(|core| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let label = core.volumes().label_for(&item.volume_id);
+                        TrashEntryView::from_metadata_with_volume_label(item, Some(&label))
+                    })
+                    .collect()
+            })
+            .await;
         Ok(json!({ "items": views }))
     }
 
@@ -374,9 +437,14 @@ impl Phone {
     }
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
-        let snapshot = self
+        let (snapshot, volumes, active_volume_id) = self
             .server
-            .with_runtime(|core| core.sessions().session_snapshot(&self.session))
+            .with_runtime(|core| {
+                let snap = core.sessions().session_snapshot(&self.session)?;
+                let active_vol = core.sessions().active_volume_id(&self.session)?;
+                let vols = StorageVolumeView::from_list(&core.volumes().list_infos(), &active_vol);
+                Ok::<_, ZeexError>((snap, vols, active_vol))
+            })
             .await?;
         let navigation = zeex_ui::Navigation::from_session(&snapshot)
             .ok_or_else(|| internal("missing active tab"))?;
@@ -404,6 +472,8 @@ impl Phone {
                     return Ok(json!({
                         "error": error,
                         "navigation": navigation,
+                        "volumes": volumes,
+                        "activeVolumeId": active_volume_id,
                         "toolbar": FolderToolbar::from_session(&snapshot, 0),
                         "path": tab.current_path,
                         "selected": tab.selection.len(),
@@ -413,7 +483,14 @@ impl Phone {
         } else {
             None
         };
-        self.serialize_folder_response(&snapshot, &navigation, metrics, geometry, scroll_to)
+        self.serialize_folder_response(
+            &snapshot,
+            &navigation,
+            &volumes,
+            metrics,
+            geometry,
+            scroll_to,
+        )
     }
 
     fn plan_folder_request(
@@ -424,9 +501,10 @@ impl Phone {
     ) -> Option<PendingRequest> {
         let same_location = self.folder.active_tab() == Some(&snapshot.active_tab_id)
             && self.folder.window().is_some_and(|window| {
-                snapshot
-                    .active_tab()
-                    .is_some_and(|tab| tab.current_path == window.path)
+                snapshot.active_tab().is_some_and(|tab| {
+                    tab.current_path == window.path
+                        && self.folder.active_volume() == Some(&tab.volume_id)
+                })
             });
         let revision_matches = query
             .revision

@@ -17,6 +17,7 @@ commands:
 - list_pc_sessions
 - list_pending_pc_pairings
 - list_trash
+- list_volumes
 - load_image_preview
 - move_entries
 - move_to_trash
@@ -77,6 +78,7 @@ events:
 - trash_items_moved
 - trash_listed
 - trash_restored
+- volumes_listed
 protocol:
 - api-envelope.schema.json
 - api-error.schema.json
@@ -100,8 +102,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: 597d0b24b659e7d7e2b1e1f4ebffd94815b55f6f34047f7cbc1f3f31d5b8520a
-schemas: 86
+schema_sha256: 57fed18f731d61f16302ff308c4a1bd75287fb266226e95a02e32776e807a9fe
+schemas: 88
 version:
   major: 0
   minor: 4

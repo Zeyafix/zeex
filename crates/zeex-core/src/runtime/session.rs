@@ -14,6 +14,9 @@ impl CoreRuntime {
             SessionAction::SwitchTab { tab_id } => {
                 sessions.switch_tab(id, &tab_id)?;
             }
+            SessionAction::SwitchVolume { volume_id } => {
+                sessions.switch_volume(id, &volume_id)?;
+            }
             SessionAction::SwitchNextTab => {
                 sessions.switch_next_tab(id)?;
             }

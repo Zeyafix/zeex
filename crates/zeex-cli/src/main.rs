@@ -15,8 +15,9 @@ use zeex_client::RemoteFailure;
 use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
-    CoreRuntime, PcAccessTransportSettings, PreviewRequest, RotationDirection, SessionId,
-    TextDocumentSaveMode, TrashItemId, ZeexError, execute_seed_command,
+    CoreRuntime, MountedVolumeSpec, PcAccessTransportSettings, PreviewRequest, RotationDirection,
+    SessionAction, SessionId, TextDocumentSaveMode, TrashItemId, VolumeId, ZeexError,
+    execute_seed_command,
 };
 use zeex_protocol::{ApiEnvelope, ApiErrorResponse, health_snapshot};
 
@@ -82,6 +83,13 @@ impl From<CliRotationDirection> for RotationDirection {
 struct CommandTargetArgs {
     #[arg(long, alias = "local")]
     root: Option<PathBuf>,
+    #[arg(
+        long = "volume",
+        requires = "root",
+        value_name = "ID[:LABEL]=PATH",
+        help = "Additional local mounted storage volume."
+    )]
+    volumes: Vec<String>,
     #[command(flatten)]
     remote: RemoteArgs,
 }
@@ -111,7 +119,7 @@ struct RemoteArgs {
 }
 
 enum ExecutionTarget {
-    Local(PathBuf),
+    Local { root: PathBuf, volumes: Vec<String> },
     Remote(RemoteConfig),
 }
 
@@ -141,7 +149,10 @@ impl RemoteArgs {
 impl CommandTargetArgs {
     fn into_target(self, json: bool) -> Result<ExecutionTarget, String> {
         if let Some(root) = self.root {
-            return Ok(ExecutionTarget::Local(root));
+            return Ok(ExecutionTarget::Local {
+                root,
+                volumes: self.volumes,
+            });
         }
         self.remote
             .config(json)?
@@ -199,6 +210,13 @@ enum CliCommand {
         )]
         root: Option<PathBuf>,
         #[arg(
+            long = "volume",
+            requires = "root",
+            value_name = "ID[:LABEL]=PATH",
+            help = "Additional local mounted storage volume."
+        )]
+        volumes: Vec<String>,
+        #[arg(
             long,
             requires = "root",
             help = "Local session identity (default cli-session)."
@@ -238,10 +256,31 @@ enum CliCommand {
     Dispatch {
         #[arg(long, alias = "local", conflicts_with = "server_url")]
         root: Option<PathBuf>,
+        #[arg(
+            long = "volume",
+            requires = "root",
+            value_name = "ID[:LABEL]=PATH",
+            help = "Additional local mounted storage volume."
+        )]
+        volumes: Vec<String>,
         #[command(flatten)]
         remote: RemoteArgs,
         #[arg(long)]
         command_json: String,
+    },
+    ListVolumes {
+        #[command(flatten)]
+        target: CommandTargetArgs,
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    SwitchVolume {
+        #[command(flatten)]
+        target: CommandTargetArgs,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        volume_id: String,
     },
     Copy {
         #[arg(long, alias = "local")]
@@ -487,14 +526,65 @@ fn emit_core_result(result: Result<CoreEvent, ZeexError>, json_mode: bool) -> Re
     }
 }
 
+fn parse_local_volumes(
+    root: &Path,
+    extra: &[String],
+    json: bool,
+) -> Result<Vec<MountedVolumeSpec>, String> {
+    let mut specs = Vec::with_capacity(1 + extra.len());
+    specs.push(MountedVolumeSpec::primary(root));
+    for raw in extra {
+        let Some((head, path)) = raw.split_once('=') else {
+            return Err(format_cli_error(
+                "invalid_arguments",
+                "expected --volume in ID=PATH or ID:LABEL=PATH format",
+                json,
+            ));
+        };
+        let (raw_id, label) = match head.split_once(':') {
+            Some((id, lbl)) => (id, lbl.to_owned()),
+            None => (head, head.to_owned()),
+        };
+        let volume_id = VolumeId::new(raw_id).map_err(|e| format_zeex_error(&e, json))?;
+        specs.push(MountedVolumeSpec {
+            volume_id,
+            label,
+            root_path: PathBuf::from(path),
+            is_primary: false,
+            removable: true,
+            capacity: None,
+        });
+    }
+    Ok(specs)
+}
+
 fn execute_local_command(root: &Path, command: CoreCommand, json_mode: bool) -> Result<(), String> {
-    let mut runtime = open_local(root, json_mode)?;
+    execute_local_command_with_volumes(root, &[], command, json_mode)
+}
+
+fn execute_local_command_with_volumes(
+    root: &Path,
+    extra_volumes: &[String],
+    command: CoreCommand,
+    json_mode: bool,
+) -> Result<(), String> {
+    let mut runtime = open_local_with_volumes(root, extra_volumes, json_mode)?;
     let result = execute_persisted(&mut runtime, command);
     emit_core_result(result, json_mode)
 }
 
-fn open_local(root: &Path, json: bool) -> Result<CoreRuntime, String> {
-    CoreRuntime::try_open_exclusive(root)
+fn open_local_with_volumes(
+    root: &Path,
+    extra_volumes: &[String],
+    json: bool,
+) -> Result<CoreRuntime, String> {
+    let opened = if extra_volumes.is_empty() {
+        CoreRuntime::try_open_exclusive(root)
+    } else {
+        let specs = parse_local_volumes(root, extra_volumes, json)?;
+        CoreRuntime::try_open_volumes_exclusive(specs)
+    };
+    opened
         .map_err(|e| format_zeex_error(&e, json))?
         .ok_or_else(|| {
             format_cli_error(
@@ -516,9 +606,14 @@ fn execute_persisted(
     Ok(event)
 }
 
-fn run_local_session(root: &Path, id: Option<&str>, json: bool) -> Result<(), String> {
+fn run_local_session(
+    root: &Path,
+    extra_volumes: &[String],
+    id: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
     let session = parse_session_id(id.unwrap_or("cli-session"), json)?;
-    let mut runtime = open_local(root, json)?;
+    let mut runtime = open_local_with_volumes(root, extra_volumes, json)?;
     let mut input = std::io::stdin().lock();
     let format = |e| format_remote_failure(&e, json);
     while let Some(line) =
@@ -565,12 +660,12 @@ fn execute_target_session_command(
         .map(|raw| parse_session_id(raw, json_mode))
         .transpose()?;
     match target {
-        ExecutionTarget::Local(root) => {
+        ExecutionTarget::Local { root, volumes } => {
             let session = match parsed_session {
                 Some(session) => session,
                 None => parse_session_id("cli-session", json_mode)?,
             };
-            execute_local_command(root, build_command(session), json_mode)
+            execute_local_command_with_volumes(root, volumes, build_command(session), json_mode)
         }
         ExecutionTarget::Remote(config) => {
             match execute_command_with_session(config, parsed_session, build_command) {
@@ -693,9 +788,10 @@ fn run(cli: Cli) -> Result<(), String> {
         CliCommand::Discover { timeout_ms } => run_discover(timeout_ms, json_mode),
         CliCommand::Session {
             root: Some(root),
+            volumes,
             session_id,
             ..
-        } => run_local_session(&root, session_id.as_deref(), json_mode),
+        } => run_local_session(&root, &volumes, session_id.as_deref(), json_mode),
         CliCommand::Session {
             server_url,
             discover,
@@ -731,6 +827,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         CliCommand::Dispatch {
             root,
+            volumes,
             remote,
             command_json,
         } => {
@@ -742,7 +839,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             })?;
             if let Some(storage_root) = root {
-                execute_local_command(&storage_root, command, json_mode)
+                execute_local_command_with_volumes(&storage_root, &volumes, command, json_mode)
             } else if let Some(remote_config) = remote.config(json_mode)? {
                 let event = execute_command_with_session(&remote_config, None, |_| command)
                     .map_err(|e| format_remote_failure(&e, json_mode))?;
@@ -757,6 +854,37 @@ fn run(cli: Cli) -> Result<(), String> {
 
 fn run_local_storage_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
     match command {
+        CliCommand::ListVolumes { target, session_id } => {
+            let execution_target = target.into_target(json_mode)?;
+            execute_target_session_command(
+                &execution_target,
+                session_id.as_deref(),
+                |session| CoreCommand::ListVolumes {
+                    session_id: session,
+                },
+                json_mode,
+            )
+        }
+        CliCommand::SwitchVolume {
+            target,
+            session_id,
+            volume_id,
+        } => {
+            let parsed_volume =
+                VolumeId::new(volume_id).map_err(|e| format_zeex_error(&e, json_mode))?;
+            let execution_target = target.into_target(json_mode)?;
+            execute_target_session_command(
+                &execution_target,
+                session_id.as_deref(),
+                |session| CoreCommand::Session {
+                    session_id: session,
+                    action: SessionAction::SwitchVolume {
+                        volume_id: parsed_volume,
+                    },
+                },
+                json_mode,
+            )
+        }
         CliCommand::Copy {
             root,
             session_id,
@@ -1155,6 +1283,8 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::Discover { .. }
         | CliCommand::Session { .. }
         | CliCommand::Dispatch { .. }
+        | CliCommand::ListVolumes { .. }
+        | CliCommand::SwitchVolume { .. }
         | CliCommand::Copy { .. }
         | CliCommand::Move { .. }
         | CliCommand::Trash { .. }

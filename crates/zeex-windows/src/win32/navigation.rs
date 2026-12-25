@@ -234,6 +234,10 @@ impl App {
         let Some(nav) = self.tabs.data.as_ref() else {
             return;
         };
+        if open {
+            self.volumes.open = false;
+            self.ops.trash_open = false;
+        }
         self.tabs.open = open;
         let index = nav
             .tabs
@@ -379,11 +383,18 @@ impl App {
             }
             return false;
         }
+        if msg.message == WM_KEYDOWN && self.volumes.open && key == VK_ESCAPE {
+            self.show_volumes(false);
+            return true;
+        }
         if msg.message == WM_KEYDOWN && self.ops.trash_open && key == VK_ESCAPE {
             self.toggle_trash(false);
             return true;
         }
         if msg.message == WM_SYSKEYDOWN && key == VK_LEFT && down(VK_MENU) {
+            if self.volumes.open {
+                self.show_volumes(false);
+            }
             if self.ops.trash_open {
                 self.toggle_trash(false);
             }

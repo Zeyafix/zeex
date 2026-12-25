@@ -25,6 +25,16 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "volumeId": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VolumeId"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -48,6 +58,9 @@
       ]
     },
     "SessionId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }

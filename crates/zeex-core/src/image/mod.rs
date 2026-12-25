@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
 use crate::fs::path::{classify_path_protection, parse_non_root_segments};
-use crate::fs::{PathProtection, StorageRoot};
+use crate::fs::{PathProtection, StorageRoot, VolumeId};
 use crate::image::jpeg_codec::{
     JPEG_SOI_SIGNATURE, decode_jpeg_preview, inspect_jpeg_header, rotate_jpeg_bytes,
 };
@@ -282,7 +282,7 @@ impl Default for ImageEngineConfig {
 #[derive(Debug)]
 struct EngineState {
     cache: ImagePreviewCache,
-    generations: HashMap<String, u64>,
+    generations: HashMap<(VolumeId, String), u64>,
 }
 
 #[derive(Debug)]
@@ -333,30 +333,55 @@ impl ImageEngine {
     }
 
     pub fn invalidate_path(&self, relative_path: &str) -> Result<usize, ZeexError> {
+        self.invalidate_path_in_volume(&VolumeId::primary(), relative_path)
+    }
+
+    pub fn invalidate_path_in_volume(
+        &self,
+        volume_id: &VolumeId,
+        relative_path: &str,
+    ) -> Result<usize, ZeexError> {
         let mut guard = self.lock_state()?;
-        let removed = guard.cache.invalidate_path(relative_path);
+        let removed = guard
+            .cache
+            .invalidate_path_in_volume(volume_id, relative_path);
         let counter = guard
             .generations
-            .entry(relative_path.to_owned())
+            .entry((volume_id.clone(), relative_path.to_owned()))
             .or_insert(0);
         *counter = counter.saturating_add(1);
         Ok(removed)
     }
 
     pub fn invalidate_path_or_prefix(&self, relative_path: &str) -> Result<usize, ZeexError> {
+        self.invalidate_path_or_prefix_in_volume(&VolumeId::primary(), relative_path)
+    }
+
+    pub fn invalidate_path_or_prefix_in_volume(
+        &self,
+        volume_id: &VolumeId,
+        relative_path: &str,
+    ) -> Result<usize, ZeexError> {
         let mut guard = self.lock_state()?;
-        let removed = guard.cache.invalidate_path_or_prefix(relative_path);
+        let removed = guard
+            .cache
+            .invalidate_path_or_prefix_in_volume(volume_id, relative_path);
         if relative_path.is_empty() {
-            for counter in guard.generations.values_mut() {
-                *counter = counter.saturating_add(1);
+            for ((key_volume, _), counter) in &mut guard.generations {
+                if key_volume == volume_id {
+                    *counter = counter.saturating_add(1);
+                }
             }
             return Ok(removed);
         }
         let prefix = format!("{relative_path}/");
-        let matching_keys: Vec<String> = guard
+        let matching_keys: Vec<(VolumeId, String)> = guard
             .generations
             .keys()
-            .filter(|key| key.as_str() == relative_path || key.starts_with(&prefix))
+            .filter(|(key_volume, path)| {
+                key_volume == volume_id
+                    && (path.as_str() == relative_path || path.starts_with(&prefix))
+            })
             .cloned()
             .collect();
         for key in matching_keys {
@@ -366,11 +391,20 @@ impl ImageEngine {
         }
         let entry = guard
             .generations
-            .entry(relative_path.to_owned())
+            .entry((volume_id.clone(), relative_path.to_owned()))
             .or_insert(0);
         if *entry == 0 {
             *entry = 1;
         }
+        Ok(removed)
+    }
+
+    pub fn invalidate_volume(&self, volume_id: &VolumeId) -> Result<usize, ZeexError> {
+        let mut guard = self.lock_state()?;
+        let removed = guard.cache.invalidate_volume(volume_id);
+        guard
+            .generations
+            .retain(|(key_volume, _), _| key_volume != volume_id);
         Ok(removed)
     }
 
@@ -385,11 +419,20 @@ impl ImageEngine {
         root: &StorageRoot,
         relative_path: &str,
     ) -> Result<ImageMetadata, ZeexError> {
+        self.inspect_image_in_volume(&VolumeId::primary(), root, relative_path)
+    }
+
+    pub fn inspect_image_in_volume(
+        &self,
+        volume_id: &VolumeId,
+        root: &StorageRoot,
+        relative_path: &str,
+    ) -> Result<ImageMetadata, ZeexError> {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
         let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
         let format = detect_supported_format(&mut file, canonical_relative)?;
-        let generation = self.path_generation(canonical_relative)?;
+        let generation = self.path_generation(volume_id, canonical_relative)?;
         let revision = compute_file_revision(&file_meta, generation);
         let _ = file
             .seek(SeekFrom::Start(0))
@@ -484,15 +527,31 @@ impl ImageEngine {
         relative_path: &str,
         request: PreviewRequest,
     ) -> Result<(ImagePreview, bool), ZeexError> {
+        self.decode_preview_with_cache_status_for_volume(
+            &VolumeId::primary(),
+            root,
+            relative_path,
+            request,
+        )
+    }
+
+    pub fn decode_preview_with_cache_status_for_volume(
+        &self,
+        volume_id: &VolumeId,
+        root: &StorageRoot,
+        relative_path: &str,
+        request: PreviewRequest,
+    ) -> Result<(ImagePreview, bool), ZeexError> {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
         let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
         let format = detect_supported_format(&mut file, canonical_relative)?;
         let clamped_request = request.clamped();
-        let generation = self.path_generation(canonical_relative)?;
+        let generation = self.path_generation(volume_id, canonical_relative)?;
         let revision = compute_file_revision(&file_meta, generation);
 
-        let cache_key = PreviewCacheKey::new(
+        let cache_key = PreviewCacheKey::for_volume(
+            volume_id.clone(),
             canonical_relative,
             clamped_request.max_width,
             clamped_request.max_height,
@@ -568,7 +627,7 @@ impl ImageEngine {
             let mut guard = self.lock_state()?;
             let current_generation = guard
                 .generations
-                .get(canonical_relative)
+                .get(&(volume_id.clone(), canonical_relative.to_owned()))
                 .copied()
                 .unwrap_or(0);
             if current_generation == generation {
@@ -581,6 +640,16 @@ impl ImageEngine {
 
     pub fn rotate_image(
         &self,
+        root: &StorageRoot,
+        relative_path: &str,
+        direction: RotationDirection,
+    ) -> Result<ImageRotationReport, ZeexError> {
+        self.rotate_image_for_volume(&VolumeId::primary(), root, relative_path, direction)
+    }
+
+    pub fn rotate_image_for_volume(
+        &self,
+        volume_id: &VolumeId,
         root: &StorageRoot,
         relative_path: &str,
         direction: RotationDirection,
@@ -638,10 +707,12 @@ impl ImageEngine {
 
         let (invalidated_cache_entries, new_generation) = {
             let mut guard = self.lock_state()?;
-            let invalidated = guard.cache.invalidate_path(canonical_relative);
+            let invalidated = guard
+                .cache
+                .invalidate_path_in_volume(volume_id, canonical_relative);
             let counter = guard
                 .generations
-                .entry(canonical_relative.to_owned())
+                .entry((volume_id.clone(), canonical_relative.to_owned()))
                 .or_insert(0);
             *counter = counter.saturating_add(1);
             (invalidated, *counter)
@@ -669,9 +740,13 @@ impl ImageEngine {
         })
     }
 
-    fn path_generation(&self, relative_path: &str) -> Result<u64, ZeexError> {
+    fn path_generation(&self, volume_id: &VolumeId, relative_path: &str) -> Result<u64, ZeexError> {
         let guard = self.lock_state()?;
-        Ok(guard.generations.get(relative_path).copied().unwrap_or(0))
+        Ok(guard
+            .generations
+            .get(&(volume_id.clone(), relative_path.to_owned()))
+            .copied()
+            .unwrap_or(0))
     }
 }
 

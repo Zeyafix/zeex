@@ -1,6 +1,7 @@
 package com.zeex.app
 
 import android.app.Application
+import android.content.Context
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -62,9 +63,17 @@ internal object NativeBridge {
         return JSONObject(response.decodeToString())
     }
 
-    fun open(state: String) {
+    fun open(
+        context: Context,
+        state: String,
+    ) {
         val storage = Environment.getExternalStorageDirectory().absolutePath
-        val response = call(request("open").put("state", state).put("storage", storage))
+        val volumes = enumerateMountedStorageVolumes(context)
+        val payload = request("open").put("state", state).put("storage", storage)
+        if (volumes.length() > 0) {
+            payload.put("volumes", volumes)
+        }
+        val response = call(payload)
         check(response.optInt("version") == VERSION)
     }
 }
@@ -257,6 +266,15 @@ class PhoneApplication : Application() {
         }
     }
 
+    internal fun syncVolumes(complete: (JSONObject?) -> Unit = {}) {
+        val volumes = enumerateMountedStorageVolumes(this)
+        if (volumes.length() == 0) {
+            complete(null)
+            return
+        }
+        submit(request("sync_volumes").put("volumes", volumes), complete)
+    }
+
     internal fun submit(
         input: JSONObject,
         complete: (JSONObject?) -> Unit = {},
@@ -300,7 +318,7 @@ class PhoneApplication : Application() {
                         null
                     } else {
                         if (!opened) {
-                            NativeBridge.open(noBackupFilesDir.absolutePath)
+                            NativeBridge.open(this, noBackupFilesDir.absolutePath)
                             opened = true
                         }
                         NativeBridge.callWithBinary(header, payload, payloadLength)
@@ -317,7 +335,7 @@ class PhoneApplication : Application() {
             return null
         }
         if (!opened) {
-            NativeBridge.open(noBackupFilesDir.absolutePath)
+            NativeBridge.open(this, noBackupFilesDir.absolutePath)
             opened = true
         }
         return NativeBridge.callBinary(input)
@@ -338,7 +356,7 @@ class PhoneApplication : Application() {
             }
             else -> {
                 if (!opened && operation != "disable") {
-                    NativeBridge.open(noBackupFilesDir.absolutePath)
+                    NativeBridge.open(this, noBackupFilesDir.absolutePath)
                     opened = true
                 }
                 if (opened) {
