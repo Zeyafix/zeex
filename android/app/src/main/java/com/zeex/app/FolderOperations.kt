@@ -524,7 +524,14 @@ private fun showCommandError(
                 when (response.optJSONObject("error")?.optString("code", "")) {
                     "already_exists" -> activity.getString(R.string.already_exists)
                     "invalid_path" -> activity.getString(R.string.invalid_name)
-                    else -> activity.getString(R.string.action_failed)
+                    "read_only_path" ->
+                        response
+                            .optString("message", "")
+                            .ifEmpty { activity.getString(R.string.read_only_action_blocked) }
+                    else ->
+                        response
+                            .optString("message", "")
+                            .ifEmpty { activity.getString(R.string.action_failed) }
                 }
         }
     if (message != null) {
@@ -899,7 +906,7 @@ internal class FolderOperations(
             "delete" -> moveToTrash(selectedPaths)
             "select_all" -> onNavigate(JSONObject().put("type", "select_all"))
             "clear_selection" -> onNavigate(JSONObject().put("type", "clear_selection"))
-            "edit_text" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "text") }
+            "edit_text", "view_text" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "text") }
             "edit_image" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "image") }
             else -> null
         } != null

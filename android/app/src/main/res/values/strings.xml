@@ -66,6 +66,8 @@
     <string name="trash_emptied">Trash emptied</string>
     <string name="already_exists">An item with that name already exists.</string>
     <string name="invalid_name">Enter a valid name without slashes.</string>
+    <string name="readonly_folder_banner">Read-only folder — view and copy only.</string>
+    <string name="read_only_action_blocked">Read-only location — changes are not allowed here.</string>
     <string name="back_to_folder">Back to folder</string>
     <string name="undo_text_action">Undo</string>
     <string name="redo_text_action">Redo</string>

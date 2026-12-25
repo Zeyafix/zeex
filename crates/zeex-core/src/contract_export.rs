@@ -12,7 +12,7 @@ use crate::contracts::{
     TabId, TransportSecurityMode, ZeexError,
 };
 use crate::contracts::{DirectoryPage, DirectoryRange, SessionAction};
-use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
+use crate::fs::{CopyReport, MoveReport, PathProtection, StorageEntryMetadata};
 use crate::image::{
     ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
     ImageRotationReport, JpegRotationMode, PreviewRequest, RotationDirection,
@@ -90,6 +90,7 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<TabId>("tab-id.schema.json", &mut files)?;
     export_json_schema::<TrashItemId>("trash-item-id.schema.json", &mut files)?;
     export_json_schema::<StorageEntryKind>("storage-entry-kind.schema.json", &mut files)?;
+    export_json_schema::<PathProtection>("path-protection.schema.json", &mut files)?;
     export_json_schema::<StorageEntryMetadata>("storage-entry-metadata.schema.json", &mut files)?;
     export_json_schema::<DirectoryRange>("directory-range.schema.json", &mut files)?;
     export_json_schema::<DirectoryPage>("directory-page.schema.json", &mut files)?;

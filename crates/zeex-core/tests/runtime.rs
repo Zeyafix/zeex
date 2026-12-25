@@ -766,10 +766,15 @@ fn persisted_runtime_state_resumes_conflicts_clipboard_tabs_and_transport_across
     else {
         return Err("expected DirectoryListed".into());
     };
-    assert!(
-        entries
-            .iter()
-            .all(|entry| entry.name != INTERNAL_TEMP_DIR_NAME)
+    let temp_entry = entries
+        .iter()
+        .find(|entry| entry.name == INTERNAL_TEMP_DIR_NAME)
+        .ok_or("expected .zeex-temp to be visible in root listing")?;
+    assert!(temp_entry.hidden);
+    assert!(temp_entry.readonly);
+    assert_eq!(
+        temp_entry.protection,
+        zeex_core::PathProtection::InternalReadOnly
     );
 
     let denied = reopened.execute(CoreCommand::ResolveConflict {
@@ -2112,24 +2117,26 @@ fn ranges_reject_invalid_limits_foreign_tabs_and_obsolete_navigation() -> TestRe
 fn remote_rename_trash_and_restore_expire_pages_without_retargeting_selection() -> TestResult {
     let temp = TempTestDir::create("stale")?;
     let mut runtime = CoreRuntime::open(temp.path())?;
-    runtime.root().create_file("before")?;
+    runtime.root().create_directory("work")?;
+    runtime.root().create_file("work/before")?;
     let reader = SessionId::new("reader")?;
     let tab = runtime.register_pc_session(reader.clone())?.active_tab_id;
+    runtime.sessions_mut().navigate_to(&reader, "work")?;
     let actor = SessionId::new("actor")?;
     runtime.register_pc_session(actor.clone())?;
-    runtime.sessions_mut().select_only(&reader, "before")?;
-    let first = || range_command(&reader, &tab, "", 0, 1, None);
+    runtime.sessions_mut().select_only(&reader, "work/before")?;
+    let first = || range_command(&reader, &tab, "work", 0, 1, None);
     let stale = |runtime: &mut CoreRuntime, rev: &str| {
         assert!(matches!(
-            runtime.execute(range_command(&reader, &tab, "", 0, 1, Some(rev))),
+            runtime.execute(range_command(&reader, &tab, "work", 0, 1, Some(rev))),
             Err(ZeexError::StaleDirectory { .. })
         ));
     };
     let page = read_page(&mut runtime, first())?;
     runtime.execute(CoreCommand::RenameEntry {
         session_id: actor.clone(),
-        from_path: "before".into(),
-        to_path: "after".into(),
+        from_path: "work/before".into(),
+        to_path: "work/after".into(),
     })?;
     stale(&mut runtime, &page.revision);
     assert_eq!(
@@ -2141,12 +2148,12 @@ fn remote_rename_trash_and_restore_expire_pages_without_retargeting_selection() 
             .ok_or("tab")?
             .selection
             .selected_paths,
-        ["after"]
+        ["work/after"]
     );
     let page = read_page(&mut runtime, first())?;
     let CoreEvent::TrashItemsMoved { items, .. } = runtime.execute(CoreCommand::MoveToTrash {
         session_id: actor.clone(),
-        paths: vec!["after".into()],
+        paths: vec!["work/after".into()],
     })?
     else {
         return Err("trash".into());

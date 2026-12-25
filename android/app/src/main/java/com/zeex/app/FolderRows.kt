@@ -177,6 +177,9 @@ internal data class BoundRow(
     val name: String,
     val folder: Boolean,
     val selected: Boolean,
+    val readonly: Boolean,
+    val protectedEntry: Boolean,
+    val hidden: Boolean,
     val viewerKind: String?,
     val label: String,
     val toggleLabel: String,
@@ -208,6 +211,9 @@ internal data class BoundRow(
                 name = entry.getString("name"),
                 folder = entry.getBoolean("folder"),
                 selected = entry.getBoolean("selected"),
+                readonly = entry.optBoolean("readonly", false),
+                protectedEntry = entry.optBoolean("protected", false),
+                hidden = entry.optBoolean("hidden", false),
                 viewerKind = viewerKind,
                 label = actions.getString("label"),
                 toggleLabel = actions.getString("toggleLabel"),
@@ -220,6 +226,37 @@ internal data class BoundRow(
             )
         }
     }
+}
+
+private const val LOCK_ICON_DP = 14f
+private const val LOCK_CENTER_INSET_DP = 9f
+private const val LOCK_STROKE_WIDTH = 2.2f
+private const val LOCK_HALF_DIVISOR = 2f
+
+private fun drawLockBadge(
+    canvas: Canvas,
+    style: RowStyle,
+    paint: Paint,
+    layout: RowGeometry,
+    density: Float,
+) {
+    val strokes = style.actionIcons["lock"].orEmpty()
+    if (strokes.isEmpty()) return
+    val scale = (LOCK_ICON_DP / style.icon) * density
+    val half = style.icon / LOCK_HALF_DIVISOR
+    val cx = (layout.labelRect.x + layout.labelRect.width - LOCK_CENTER_INSET_DP) * density
+    val cy = layout.labelRect.centerY(density)
+    canvas.save()
+    canvas.translate(cx, cy)
+    canvas.scale(scale, scale)
+    canvas.translate(-half, -half)
+    paint.style = Paint.Style.STROKE
+    paint.strokeWidth = LOCK_STROKE_WIDTH
+    paint.color = style.muted
+    for (stroke in strokes) {
+        canvas.drawPath(stroke, paint)
+    }
+    canvas.restore()
 }
 
 private class EntryView(
@@ -371,14 +408,24 @@ private class EntryView(
             canvas.restore()
         }
         if (layout.labelRect.width > 0) {
+            val showLock = item.readonly && layout.labelRect.width > LOCK_MIN_LABEL_DP
+            val textWidthDp =
+                if (showLock) {
+                    layout.labelRect.width - LOCK_BADGE_SPACE_DP
+                } else {
+                    layout.labelRect.width.toFloat()
+                }
             val textSizePx = layout.textSize * density
             textPaint.textSize = textSizePx
             textPaint.color = style.ink
-            val availableWidth = layout.labelRect.width * density
+            val availableWidth = textWidthDp * density
             val clipped = ellipsized(item.name, availableWidth, textSizePx)
             val metrics = textPaint.fontMetrics
             val baseline = layout.labelRect.centerY(density) - (metrics.ascent + metrics.descent) / HALF_DIVISOR
             canvas.drawText(clipped, 0, clipped.length, layout.labelRect.x * density, baseline, textPaint)
+            if (showLock) {
+                drawLockBadge(canvas, style, paint, layout, density)
+            }
         }
     }
 
@@ -455,6 +502,8 @@ private class EntryView(
     private companion object {
         const val STROKE_WIDTH = 2f
         const val HALF_DIVISOR = 2f
+        const val LOCK_MIN_LABEL_DP = 24
+        const val LOCK_BADGE_SPACE_DP = 22f
     }
 }
 

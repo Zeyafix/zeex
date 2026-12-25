@@ -485,6 +485,7 @@ impl StorageRoot {
     ) -> Result<PreparedTrashMove<'_>, ZeexError> {
         let fresh = self.ensure_owned_non_root(validated)?;
         let from_segments = parse_non_root_segments(fresh.relative_path())?;
+        self.ensure_writable_existing_entry(&from_segments, fresh.relative_path(), "delete")?;
         let (from_parent, from_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, fresh.relative_path())?;
         let source_meta = from_parent
@@ -852,6 +853,7 @@ impl StorageRoot {
     ) -> Result<TrashItemMetadata, ZeexError> {
         let fresh = self.ensure_owned_non_root(validated)?;
         let from_segments = parse_non_root_segments(fresh.relative_path())?;
+        self.ensure_writable_existing_entry(&from_segments, fresh.relative_path(), "delete")?;
         let (from_parent, from_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, fresh.relative_path())?;
         let source_meta = from_parent
@@ -1130,6 +1132,7 @@ impl StorageRoot {
         for raw_path in relative_paths {
             let validated = self.resolve_non_root(raw_path)?;
             let segments = parse_non_root_segments(validated.relative_path())?;
+            self.ensure_writable_existing_entry(&segments, validated.relative_path(), "delete")?;
             let (parent_dir, leaf) =
                 open_parent_for_segments(self.root_dir(), &segments, validated.relative_path())?;
             let meta = parent_dir
@@ -1480,6 +1483,7 @@ impl StorageRoot {
 
         let target = self.resolve_non_root(&item.original_relative_path)?;
         let target_segments = parse_non_root_segments(target.relative_path())?;
+        self.ensure_writable_target(&target_segments, target.relative_path(), "restore")?;
         let (target_leaf, parent_segments) =
             target_segments
                 .split_last()

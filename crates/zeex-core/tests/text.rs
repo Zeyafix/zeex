@@ -65,7 +65,8 @@ fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
 fn expect_editable(outcome: TextOpenOutcome) -> Result<TextDocument, Box<dyn Error>> {
     match outcome {
         TextOpenOutcome::Editable(document) => Ok(document),
-        TextOpenOutcome::ReadOnlyTooLarge(summary) => Err(format!(
+        TextOpenOutcome::ReadOnlyTooLarge(summary)
+        | TextOpenOutcome::ReadOnlyProtected(summary) => Err(format!(
             "expected editable document, got read-only summary for {}",
             summary.relative_path
         )
@@ -879,7 +880,6 @@ fn rejects_non_txt_paths_and_traversal_outside_storage_root() -> TestResult {
         "/etc/passwd.txt",
         "C:/Windows/system.txt",
         "sub\\nested.txt",
-        ".zeex-temp/injected.txt",
     ] {
         assert!(
             matches!(
@@ -1183,5 +1183,77 @@ fn concurrent_strict_saves_across_storage_roots_yield_single_winner_and_conflict
         count_non_lock_entries_in_dir(&temp.path().join(INTERNAL_TEMP_DIR_NAME))?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn opens_protected_and_read_only_txt_strictly_read_only_and_rejects_save() -> TestResult {
+    let temp = TempTestDir::create("readonly-protected")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    fs::create_dir_all(root.internal_temp_dir())?;
+    fs::write(
+        root.internal_temp_dir().join("audit.txt"),
+        b"line one\nline two\n",
+    )?;
+    match open_text_document(&root, ".zeex-temp/audit.txt")? {
+        TextOpenOutcome::ReadOnlyProtected(doc) => {
+            assert!(doc.readonly);
+            assert_eq!(doc.protection, zeex_core::PathProtection::InternalReadOnly);
+        }
+        other => return Err(format!("expected ReadOnlyProtected, got {other:?}").into()),
+    }
+    let window = read_text_window(&root, ".zeex-temp/audit.txt", 0, 1024)?;
+    assert_eq!(window.content, "line one\nline two\n");
+    assert!(matches!(
+        save_text_document(
+            &root,
+            &TextSaveRequest {
+                relative_path: String::from(".zeex-temp/audit.txt"),
+                content: String::from("tampered"),
+                line_ending: LineEndingStyle::Lf,
+                has_utf8_bom: false,
+                mode: TextSaveMode::ForceOverwrite,
+            }
+        ),
+        Err(TextError::Storage {
+            source: ZeexError::ReadOnlyPath { .. }
+        })
+    ));
+
+    let os_ro = temp.path().join("locked.txt");
+    fs::write(&os_ro, b"immutable text")?;
+    let orig_perms = fs::metadata(&os_ro)?.permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&os_ro, ro_perms)?;
+
+    let outcome = open_text_document(&root, "locked.txt")?;
+    let save_result = save_text_document(
+        &root,
+        &TextSaveRequest {
+            relative_path: String::from("locked.txt"),
+            content: String::from("changed"),
+            line_ending: LineEndingStyle::Lf,
+            has_utf8_bom: false,
+            mode: TextSaveMode::ForceOverwrite,
+        },
+    );
+
+    fs::set_permissions(&os_ro, orig_perms)?;
+
+    match outcome {
+        TextOpenOutcome::ReadOnlyProtected(doc) => {
+            assert!(doc.readonly);
+            assert_eq!(doc.protection, zeex_core::PathProtection::SystemReadOnly);
+        }
+        other => return Err(format!("expected ReadOnlyProtected, got {other:?}").into()),
+    }
+    assert!(matches!(
+        save_result,
+        Err(TextError::Storage {
+            source: ZeexError::ReadOnlyPath { .. }
+        })
+    ));
     Ok(())
 }

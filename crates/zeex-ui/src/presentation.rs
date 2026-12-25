@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zeex_core::{SessionAction, SessionContextActions, StorageEntryKind};
+use zeex_core::{PathProtection, SessionAction, SessionContextActions, StorageEntryKind};
 
 use crate::{FolderPage, FolderView};
 
@@ -219,12 +219,19 @@ pub struct RowSemantics {
     pub toggle: SessionAction,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Row {
     pub path: String,
     pub name: String,
     pub folder: bool,
     pub selected: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub protected: bool,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl Row {
@@ -256,7 +263,11 @@ impl Row {
     #[must_use]
     pub fn label(&self) -> String {
         let kind = if self.folder { "Folder" } else { "File" };
-        format!("{kind}, {}", self.name)
+        if self.readonly {
+            format!("{kind}, {}, read-only", self.name)
+        } else {
+            format!("{kind}, {}", self.name)
+        }
     }
 
     #[must_use]
@@ -279,6 +290,7 @@ impl Row {
 pub struct FolderWindow {
     pub path: String,
     pub selected: usize,
+    pub readonly: bool,
     pub actions: SessionContextActions,
     pub revision: String,
     pub offset: u32,
@@ -341,6 +353,7 @@ impl FolderPage<'_> {
         FolderWindow {
             path: self.view.current_path().to_owned(),
             selected: self.view.selection().len(),
+            readonly: self.view.active_tab().readonly,
             actions: self.view.available_actions().clone(),
             revision: self.data.revision.clone(),
             offset: self.data.offset,
@@ -352,6 +365,9 @@ impl FolderPage<'_> {
                     name: row.entry.name.clone(),
                     folder: row.entry.kind == StorageEntryKind::Directory,
                     selected: row.selected(),
+                    readonly: row.entry.readonly,
+                    protected: row.entry.protection != PathProtection::None,
+                    hidden: row.entry.hidden,
                 })
                 .collect(),
         }

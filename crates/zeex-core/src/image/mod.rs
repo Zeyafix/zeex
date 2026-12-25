@@ -17,7 +17,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
-use crate::fs::StorageRoot;
+use crate::fs::path::{classify_path_protection, parse_non_root_segments};
+use crate::fs::{PathProtection, StorageRoot};
 use crate::image::jpeg_codec::{
     JPEG_SOI_SIGNATURE, decode_jpeg_preview, inspect_jpeg_header, rotate_jpeg_bytes,
 };
@@ -161,6 +162,10 @@ pub struct ImageMetadata {
     pub orientation: ExifOrientation,
     pub file_size_bytes: u64,
     pub revision: u64,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub protection: PathProtection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -390,6 +395,14 @@ impl ImageEngine {
             .seek(SeekFrom::Start(0))
             .map_err(|error| map_fs_error(canonical_relative, &error))?;
 
+        let path_protection = root.path_protection(canonical_relative);
+        let protection = if path_protection == PathProtection::None {
+            classify_path_protection(canonical_relative, &file_meta)
+        } else {
+            path_protection
+        };
+        let readonly = protection != PathProtection::None;
+
         match format {
             ImageFormat::Png => {
                 let header = inspect_png_header(&mut file, canonical_relative)?;
@@ -406,6 +419,8 @@ impl ImageEngine {
                     orientation: header.orientation,
                     file_size_bytes: file_meta.len(),
                     revision,
+                    readonly,
+                    protection,
                 })
             }
             ImageFormat::Jpeg => {
@@ -423,6 +438,8 @@ impl ImageEngine {
                     orientation: header.orientation,
                     file_size_bytes: file_meta.len(),
                     revision,
+                    readonly,
+                    protection,
                 })
             }
         }
@@ -570,6 +587,8 @@ impl ImageEngine {
     ) -> Result<ImageRotationReport, ZeexError> {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
+        let segments = parse_non_root_segments(canonical_relative)?;
+        root.ensure_writable_existing_entry(&segments, canonical_relative, "rotate image")?;
         let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
         let format = detect_supported_format(&mut file, canonical_relative)?;
         let _ = file

@@ -225,8 +225,9 @@ private class TextEditorChrome(
         input.isCursorVisible = false
         input.inputType = READ_ONLY_INPUT_TYPE
         input.setTextIsSelectable(true)
-        pagerDivider.show(true)
-        pager.show(true)
+        val showPager = display.hasPrev || display.hasNext
+        pagerDivider.show(showPager)
+        pager.show(showPager)
         windowLabel.text = display.rangeLabel
         prevWindow.isEnabled = display.hasPrev
         prevWindow.alpha = if (display.hasPrev) 1f else DISABLED_ALPHA
@@ -770,7 +771,7 @@ internal class TextEditorPanel(
                     snapshot = response.getJSONObject("snapshot"),
                 )
             }
-            "read_only_too_large" -> {
+            "read_only_too_large", "read_only_protected" -> {
                 val meta = response.getJSONObject("meta")
                 pager.bind(
                     filePath = path,

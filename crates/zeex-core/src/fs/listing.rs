@@ -10,8 +10,6 @@ use super::error::map_io_error;
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 use super::metadata::visible_name;
 use super::metadata::{build_entry_metadata_from_cap, child_path};
-#[cfg(any(target_os = "android", target_os = "linux"))]
-use super::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 use crate::{
     DirectoryPage, DirectoryRange, SessionId, StorageEntryKind, StorageRoot, TabId, ZeexError,
 };
@@ -369,13 +367,6 @@ fn invalid(range: &DirectoryRange) -> ZeexError {
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-fn is_hidden_entry(path: &str, name: &str) -> bool {
-    path.is_empty()
-        && (name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
-            || name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME))
-}
-
-#[cfg(any(target_os = "android", target_os = "linux"))]
 fn scan_entries(
     dir: &Dir,
     path: &str,
@@ -417,9 +408,6 @@ fn scan_entries(
                     path: path.to_owned(),
                     reason: String::from("directory contains an entry with a non-UTF-8 name"),
                 })?;
-                if is_hidden_entry(path, name) {
-                    continue;
-                }
                 let directory = match entry.file_type() {
                     FileType::Directory => true,
                     FileType::Unknown => match dir.symlink_metadata(name) {

@@ -41,6 +41,26 @@
         "document",
         "initialWindow"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "document": {
+          "$ref": "#/$defs/ReadOnlyTextDocument"
+        },
+        "initialWindow": {
+          "$ref": "#/$defs/TextWindow"
+        },
+        "mode": {
+          "type": "string",
+          "const": "read_only_protected"
+        }
+      },
+      "required": [
+        "mode",
+        "document",
+        "initialWindow"
+      ]
     }
   ],
   "$defs": {
@@ -50,6 +70,14 @@
         "lf",
         "crlf",
         "none"
+      ]
+    },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
       ]
     },
     "ReadOnlyTextDocument": {
@@ -81,6 +109,10 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
         },
         "readonly": {
           "type": "boolean"

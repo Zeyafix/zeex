@@ -284,13 +284,36 @@ impl RowGeometry {
             });
         }
         if self.label_rect.width > 0 {
+            let badge_space = if row.readonly && self.label_rect.width > 24 {
+                22
+            } else {
+                0
+            };
+            let text_rect = Rect::new(
+                self.label_rect.x,
+                self.label_rect.y,
+                self.label_rect.width.saturating_sub(badge_space),
+                self.label_rect.height,
+            );
             commands.push(DrawCommand::DrawText {
-                rect: self.label_rect,
+                rect: text_rect,
                 text: row.name.clone(),
                 size: self.text_size,
                 color: ColorRole::Ink,
                 ellipsis_middle: true,
             });
+            if badge_space > 0 {
+                let badge_x = self.label_rect.right().saturating_sub(9);
+                commands.push(DrawCommand::StrokeActionIcon {
+                    icon: ActionIcon::Lock,
+                    center: Point {
+                        x: badge_x,
+                        y: self.label_rect.center().y,
+                    },
+                    size: 14,
+                    color: ColorRole::Muted,
+                });
+            }
         }
         let clamped = progress_permille.min(SelectionTransition::MAX_PROGRESS_PERMILLE);
         let toggle_center = self.toggle_rect.center();

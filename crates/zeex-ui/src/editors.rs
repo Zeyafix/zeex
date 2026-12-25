@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use zeex_core::{
     CoreCommand, ImageFormat, ImageMetadata, LineEndingStyle, MAX_PREVIEW_DIMENSION,
-    PreviewRequest, ReadOnlyTextDocument, RotationDirection, SessionId, TextDocumentSaveMode,
-    TextEditorSnapshot, TextWindow, ZeexError, is_txt_file_name,
+    PathProtection, PreviewRequest, ReadOnlyTextDocument, RotationDirection, SessionId,
+    TextDocumentSaveMode, TextEditorSnapshot, TextWindow, ZeexError, is_txt_file_name,
 };
 
 use crate::{entry_name, format_byte_size};
@@ -115,6 +115,54 @@ impl TextEditorMetaView {
             window_label: Some(format!("Showing {start}–{end} of {total}")),
         }
     }
+
+    #[must_use]
+    pub fn from_read_only_protected(document: &ReadOnlyTextDocument, window: &TextWindow) -> Self {
+        let encoding = if document.has_utf8_bom {
+            "UTF-8 BOM"
+        } else {
+            "UTF-8"
+        };
+        let eol = line_ending_label(document.line_ending);
+        let total = format_byte_size(document.size_bytes);
+        let start = format_byte_size(window.byte_offset);
+        let end = format_byte_size(window.next_byte_offset);
+        let banner = match document.protection {
+            PathProtection::InternalReadOnly => {
+                "Read-only — this file is in a protected ZeEx system folder and cannot be edited here."
+                    .to_owned()
+            }
+            PathProtection::SystemReadOnly | PathProtection::None => {
+                "Read-only — this file cannot be edited here. Copy it to another folder to edit."
+                    .to_owned()
+            }
+        };
+        let window_label = (window.has_more || window.byte_offset > 0)
+            .then(|| format!("Showing {start}–{end} of {total}"));
+        Self {
+            file_name: entry_name(&document.relative_path).to_owned(),
+            relative_path: document.relative_path.clone(),
+            encoding_label: encoding.to_owned(),
+            line_ending_label: eol.to_owned(),
+            subtitle: format!("Read-only · {total} · {encoding} · {eol}"),
+            read_only_banner: Some(banner),
+            window_label,
+        }
+    }
+}
+
+#[must_use]
+pub fn operation_error_message(error: &ZeexError) -> Option<String> {
+    match error {
+        ZeexError::ReadOnlyPath { reason, .. } => Some(format!("Read-only location — {reason}.")),
+        ZeexError::AlreadyExists { .. } => {
+            Some("An item with that name already exists.".to_owned())
+        }
+        ZeexError::PermissionDenied { .. } => {
+            Some("Cannot complete this action — permission denied.".to_owned())
+        }
+        _ => None,
+    }
 }
 
 #[must_use]
@@ -135,6 +183,9 @@ pub fn text_error_message(error: &ZeexError) -> Option<String> {
         ZeexError::NotFound { .. } => {
             Some("This file is no longer available. Return to the folder to refresh.".to_owned())
         }
+        ZeexError::ReadOnlyPath { .. } => Some(
+            "Cannot save — this file is read-only. Copy it to another folder to edit.".to_owned(),
+        ),
         ZeexError::PermissionDenied { .. } => {
             Some("Cannot access this file — permission denied.".to_owned())
         }
@@ -163,6 +214,10 @@ pub fn image_error_message(error: &ZeexError) -> Option<String> {
         ZeexError::NotFound { .. } => {
             Some("This image is no longer available. Return to the folder to refresh.".to_owned())
         }
+        ZeexError::ReadOnlyPath { .. } => Some(
+            "Cannot rotate — this image is read-only. Copy it to another folder to edit."
+                .to_owned(),
+        ),
         ZeexError::PermissionDenied { .. } => {
             Some("Cannot access this image — permission denied.".to_owned())
         }
@@ -179,6 +234,10 @@ pub struct ImageViewerMetaView {
     pub dimensions_label: String,
     pub size_label: String,
     pub subtitle: String,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub read_only_banner: Option<String>,
 }
 
 impl ImageViewerMetaView {
@@ -187,13 +246,31 @@ impl ImageViewerMetaView {
         let format = image_format_label(metadata.format);
         let dimensions = format!("{} × {}", metadata.display_width, metadata.display_height);
         let size = format_byte_size(metadata.file_size_bytes);
+        let subtitle = if metadata.readonly {
+            format!("Read-only · {format} · {dimensions} · {size}")
+        } else {
+            format!("{format} · {dimensions} · {size}")
+        };
+        let read_only_banner = metadata.readonly.then(|| {
+            match metadata.protection {
+                PathProtection::InternalReadOnly => {
+                    "Read-only — this image is in a protected ZeEx system folder and cannot be modified here."
+                        .to_owned()
+                }
+                PathProtection::SystemReadOnly | PathProtection::None => {
+                    "Read-only — rotation is disabled for this file.".to_owned()
+                }
+            }
+        });
         Self {
             file_name: entry_name(&metadata.relative_path).to_owned(),
             relative_path: metadata.relative_path.clone(),
             format_label: format.to_owned(),
-            dimensions_label: dimensions.clone(),
-            size_label: size.clone(),
-            subtitle: format!("{format} · {dimensions} · {size}"),
+            dimensions_label: dimensions,
+            size_label: size,
+            subtitle,
+            readonly: metadata.readonly,
+            read_only_banner,
         }
     }
 }
@@ -377,6 +454,7 @@ mod tests {
             line_ending: LineEndingStyle::Lf,
             has_utf8_bom: false,
             readonly: false,
+            protection: PathProtection::None,
             modified_unix_secs: None,
             modified_subsec_nanos: None,
         };
@@ -427,6 +505,8 @@ mod tests {
             orientation: ExifOrientation::Rotate90Cw,
             file_size_bytes: 4 * 1024 * 1024,
             revision: 7,
+            readonly: false,
+            protection: PathProtection::None,
         };
         let view = ImageViewerMetaView::from_metadata(&meta);
         assert_eq!(view.file_name, "IMG_001.JPG");

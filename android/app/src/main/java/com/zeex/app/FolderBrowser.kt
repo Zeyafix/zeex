@@ -400,6 +400,9 @@ internal class FolderBrowser(
         }
         folder = current
         activeTab = tab
+        val isReadOnly = window.optBoolean("readonly", false)
+        activity.findViewById<View>(R.id.readonly_banner).show(isReadOnly)
+        activity.findViewById<View>(R.id.readonly_banner_divider).show(isReadOnly)
         activity.findViewById<View>(R.id.message).show(window.getInt("total") == 0)
         activity.findViewById<TextView>(R.id.info).setText(R.string.empty)
         activity.findViewById<View>(R.id.resolve).show(false)
@@ -437,6 +440,8 @@ internal class FolderBrowser(
         restore = null
         entries = null
         files.adapter = null
+        activity.findViewById<View>(R.id.readonly_banner).show(false)
+        activity.findViewById<View>(R.id.readonly_banner_divider).show(false)
         activity.findViewById<View>(R.id.message).show(true)
         activity.findViewById<TextView>(R.id.info).setText(label)
         activity.findViewById<Button>(R.id.resolve).apply {

@@ -22,6 +22,7 @@ pub enum ToolbarActionId {
     ClearSelection,
     OpenTrash,
     EditText,
+    ViewText,
     EditImage,
 }
 
@@ -49,6 +50,8 @@ impl ToolbarControl {
 #[serde(rename_all = "camelCase")]
 pub struct FolderToolbar {
     pub selection_mode: bool,
+    #[serde(default)]
+    pub readonly: bool,
     pub selected_paths: Vec<String>,
     pub clipboard_count: usize,
     pub clipboard_mode: Option<ClipboardMode>,
@@ -95,6 +98,12 @@ fn selection_controls(
             SelectionContextAction::EditText => primary.push(ToolbarControl::new(
                 ToolbarActionId::EditText,
                 "Edit text",
+                ActionIcon::FileText,
+                false,
+            )),
+            SelectionContextAction::ViewText => primary.push(ToolbarControl::new(
+                ToolbarActionId::ViewText,
+                "View text",
                 ActionIcon::FileText,
                 false,
             )),
@@ -192,6 +201,7 @@ impl FolderToolbar {
 
         Some(Self {
             selection_mode,
+            readonly: tab.readonly,
             selected_paths,
             clipboard_count,
             clipboard_mode,

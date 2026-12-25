@@ -489,12 +489,16 @@ fn assert_root_listing_hides_internal_temp(root_arg: &str, session_id: &str) -> 
         .and_then(|value| value.get("entries"))
         .and_then(Value::as_array)
         .ok_or("expected entries array in DirectoryListed")?;
-    assert!(root_entries.iter().all(|entry| {
-        entry
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|name| name != INTERNAL_TEMP_DIR_NAME)
-    }));
+    let temp_entry = root_entries
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(INTERNAL_TEMP_DIR_NAME))
+        .ok_or("expected .zeex-temp to be visible in root listing")?;
+    assert_eq!(temp_entry.get("hidden"), Some(&Value::Bool(true)));
+    assert_eq!(temp_entry.get("readonly"), Some(&Value::Bool(true)));
+    assert_eq!(
+        temp_entry.get("protection").and_then(Value::as_str),
+        Some("internal_read_only")
+    );
     Ok(())
 }
 

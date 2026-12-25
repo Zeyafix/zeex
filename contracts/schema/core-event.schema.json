@@ -1327,6 +1327,14 @@
         "orientation": {
           "$ref": "#/$defs/ExifOrientation"
         },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
+        },
+        "readonly": {
+          "type": "boolean",
+          "default": false
+        },
         "relativePath": {
           "type": "string"
         },
@@ -1591,7 +1599,35 @@
             "document",
             "initialWindow"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "document": {
+              "$ref": "#/$defs/ReadOnlyTextDocument"
+            },
+            "initialWindow": {
+              "$ref": "#/$defs/TextWindow"
+            },
+            "mode": {
+              "type": "string",
+              "const": "read_only_protected"
+            }
+          },
+          "required": [
+            "mode",
+            "document",
+            "initialWindow"
+          ]
         }
+      ]
+    },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
       ]
     },
     "PcAccessTransportSettings": {
@@ -1730,6 +1766,10 @@
           "format": "uint64",
           "minimum": 0
         },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
+        },
         "readonly": {
           "type": "boolean"
         },
@@ -1831,6 +1871,7 @@
         "rename",
         "delete",
         "edit_text",
+        "view_text",
         "edit_image"
       ]
     },
@@ -1995,6 +2036,10 @@
     "StorageEntryMetadata": {
       "type": "object",
       "properties": {
+        "hidden": {
+          "type": "boolean",
+          "default": false
+        },
         "kind": {
           "$ref": "#/$defs/StorageEntryKind"
         },
@@ -2008,6 +2053,10 @@
         },
         "name": {
           "type": "string"
+        },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
         },
         "readonly": {
           "type": "boolean"
@@ -2043,6 +2092,14 @@
         },
         "currentPath": {
           "type": "string"
+        },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
+        },
+        "readonly": {
+          "type": "boolean",
+          "default": false
         },
         "selection": {
           "$ref": "#/$defs/SelectionState"
@@ -2464,6 +2521,26 @@
           "required": [
             "code",
             "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "read_only_path"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "reason"
           ]
         },
         {

@@ -40,6 +40,7 @@ pub enum ActionIcon {
     LogOut,
     ChevronLeft,
     ChevronRight,
+    Lock,
 }
 
 impl ActionIcon {
@@ -79,6 +80,7 @@ impl ActionIcon {
         Self::LogOut,
         Self::ChevronLeft,
         Self::ChevronRight,
+        Self::Lock,
     ];
 
     #[must_use]
@@ -119,6 +121,7 @@ impl ActionIcon {
             Self::LogOut => LOG_OUT,
             Self::ChevronLeft => CHEVRON_LEFT,
             Self::ChevronRight => CHEVRON_RIGHT,
+            Self::Lock => LOCK,
         }
     }
 }
@@ -161,6 +164,7 @@ pub struct ActionIcons {
     pub log_out: MultiStroke,
     pub chevron_left: MultiStroke,
     pub chevron_right: MultiStroke,
+    pub lock: MultiStroke,
 }
 
 const FILE_PLUS: MultiStroke = &[
@@ -557,6 +561,21 @@ const CHEVRON_LEFT: MultiStroke = &[&[(15, 6), (9, 12), (15, 18)]];
 
 const CHEVRON_RIGHT: MultiStroke = &[&[(9, 6), (15, 12), (9, 18)]];
 
+const LOCK: MultiStroke = &[
+    &[
+        (5, 11),
+        (19, 11),
+        (20, 12),
+        (20, 20),
+        (19, 21),
+        (5, 21),
+        (4, 20),
+        (4, 12),
+        (5, 11),
+    ],
+    &[(8, 11), (8, 7), (10, 4), (14, 4), (16, 7), (16, 11)],
+];
+
 pub const ACTION_ICONS: ActionIcons = ActionIcons {
     file_plus: FILE_PLUS,
     folder_plus: FOLDER_PLUS,
@@ -593,4 +612,5 @@ pub const ACTION_ICONS: ActionIcons = ActionIcons {
     log_out: LOG_OUT,
     chevron_left: CHEVRON_LEFT,
     chevron_right: CHEVRON_RIGHT,
+    lock: LOCK,
 };

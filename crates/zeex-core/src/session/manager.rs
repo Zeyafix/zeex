@@ -3,6 +3,7 @@ use std::mem;
 
 use crate::contracts::{ConflictResolution, ContextAction, SessionId, TabId, ZeexError};
 use crate::fs::listing::DirectoryCache;
+use crate::fs::path::parse_non_root_segments;
 use crate::fs::{StorageEntryMetadata, StorageRoot, validate_entry_name};
 use crate::session::actions::compute_context_actions;
 use crate::session::state::{
@@ -429,7 +430,7 @@ impl SessionManager {
         let validated_dir = validate_existing_directory(&self.root, relative_dir)?;
         let tab_id = self.allocate_tab_id()?;
         let tab = TabState::new(tab_id.clone(), validated_dir);
-        let snapshot = tab.snapshot();
+        let snapshot = tab.snapshot(&self.root);
         let session = self.session_mut(session_id)?;
         session.tabs.push(tab);
         session.active_tab_id = tab_id;
@@ -442,6 +443,7 @@ impl SessionManager {
         tab_id: &TabId,
     ) -> Result<TabSnapshot, ZeexError> {
         validate_tab_id(tab_id)?;
+        let root = self.root.clone();
         let session = self.session_mut(session_id)?;
         let target = session
             .tabs
@@ -450,12 +452,13 @@ impl SessionManager {
             .ok_or_else(|| ZeexError::NotFound {
                 path: tab_id.as_str().to_owned(),
             })?;
-        let snapshot = target.snapshot();
+        let snapshot = target.snapshot(&root);
         session.active_tab_id = tab_id.clone();
         Ok(snapshot)
     }
 
     pub fn switch_next_tab(&mut self, session_id: &SessionId) -> Result<TabSnapshot, ZeexError> {
+        let root = self.root.clone();
         let session = self.session_mut(session_id)?;
         let current_index = session.active_tab_index()?;
         let count = session.tabs.len();
@@ -467,7 +470,7 @@ impl SessionManager {
                 detail: String::from("failed to resolve next tab"),
             })?;
         let next_id = next_tab.tab_id.clone();
-        let snapshot = next_tab.snapshot();
+        let snapshot = next_tab.snapshot(&root);
         session.active_tab_id = next_id;
         Ok(snapshot)
     }
@@ -476,6 +479,7 @@ impl SessionManager {
         &mut self,
         session_id: &SessionId,
     ) -> Result<TabSnapshot, ZeexError> {
+        let root = self.root.clone();
         let session = self.session_mut(session_id)?;
         let current_index = session.active_tab_index()?;
         let count = session.tabs.len();
@@ -491,7 +495,7 @@ impl SessionManager {
                 detail: String::from("failed to resolve previous tab"),
             })?;
         let previous_id = previous_tab.tab_id.clone();
-        let snapshot = previous_tab.snapshot();
+        let snapshot = previous_tab.snapshot(&root);
         session.active_tab_id = previous_id;
         Ok(snapshot)
     }
@@ -505,11 +509,12 @@ impl SessionManager {
         let validated_dir = validate_existing_directory(&self.root, relative_dir)?;
         let tab_id = self.session(session_id)?.active_tab_id.clone();
         self.listings.forget(session_id, Some(&tab_id));
+        let root = self.root.clone();
         let session = self.session_mut(session_id)?;
         let active_tab = session.active_tab_mut()?;
         active_tab.current_path = validated_dir;
         active_tab.selected_paths.clear();
-        Ok(active_tab.snapshot())
+        Ok(active_tab.snapshot(&root))
     }
 
     pub fn navigate_up(&mut self, session_id: &SessionId) -> Result<NavigateUpOutcome, ZeexError> {
@@ -618,7 +623,7 @@ impl SessionManager {
         let validated_dir = validate_existing_directory(&self.root, &healed_dir)?;
         let new_tab_id = self.allocate_tab_id()?;
         let new_tab = TabState::new(new_tab_id.clone(), validated_dir.clone());
-        let snapshot = new_tab.snapshot();
+        let snapshot = new_tab.snapshot(&self.root);
 
         let session = self.session_mut(session_id)?;
         session.tabs.push(new_tab);
@@ -772,6 +777,14 @@ impl SessionManager {
         for raw_path in paths {
             let validated = self.root.resolve_non_root(raw_path)?;
             let _ = self.root.entry_metadata(validated.relative_path())?;
+            if mode == ClipboardMode::Cut {
+                let segments = parse_non_root_segments(validated.relative_path())?;
+                self.root.ensure_writable_existing_entry(
+                    &segments,
+                    validated.relative_path(),
+                    "cut",
+                )?;
+            }
             let normalized = validated.relative_path().to_owned();
             if seen.insert(normalized.clone()) {
                 validated_entries.push(normalized);
@@ -1220,6 +1233,11 @@ impl SessionManager {
         let mut validated_entries = Vec::with_capacity(selected.len());
         for entry in &selected {
             let validated = validate_existing_child_entry(&self.root, &current_dir, entry)?;
+            if mode == ClipboardMode::Cut {
+                let segments = parse_non_root_segments(&validated)?;
+                self.root
+                    .ensure_writable_existing_entry(&segments, &validated, "cut")?;
+            }
             validated_entries.push(validated);
         }
 
@@ -1264,7 +1282,11 @@ impl SessionManager {
             session_id: session.session_id.clone(),
             client_kind: session.client_kind,
             active_tab_id: session.active_tab_id.clone(),
-            tabs: session.tabs.iter().map(TabState::snapshot).collect(),
+            tabs: session
+                .tabs
+                .iter()
+                .map(|tab| tab.snapshot(&self.root))
+                .collect(),
             closed_tabs: session.closed_tabs.iter().cloned().collect(),
             clipboard: session.clipboard.clone(),
             context_actions,

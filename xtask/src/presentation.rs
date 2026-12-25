@@ -125,6 +125,7 @@ fn verify_layout_fixture() -> Result {
     let window = FolderWindow {
         path: String::new(),
         selected,
+        readonly: false,
         actions: SessionContextActions {
             folder_actions: Vec::new(),
             selection_actions: Vec::new(),
