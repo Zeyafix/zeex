@@ -10,14 +10,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout};
 use zeex_client::{
     BatchUploadOutcome, Client, Endpoint, MAX_PENDING_UPDATES, RemoteFailure, SessionUpdate,
-    SessionUpdates,
+    SessionUpdates, discover_lan_phones_at,
 };
 use zeex_core::{
     ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, FsChangeKind, SessionAction,
     SessionId, SessionSnapshot, UploadOutcome, ZeexError,
 };
-use zeex_server::auth::{AuthConfig, QrPairingPayload};
-use zeex_server::server::PcAccessServer;
+use zeex_server::auth::{AuthConfig, PairingChallengeKind, QrPairingPayload};
+use zeex_server::server::{DiscoveryConfig, PcAccessServer};
 use zeex_server::transport::NetworkIdentity;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -76,18 +76,33 @@ impl Fixture {
     }
 
     async fn pair(&self) -> Result<Client> {
-        Ok(self
-            .endpoint
-            .pair_with_code(self.code().await?, None)
-            .await?)
-    }
-
-    async fn code(&self) -> Result<String> {
-        Ok(self
+        let pending = Endpoint::start_manual_pairing(&self.endpoint.url(), None, None).await?;
+        let expected_code = pending.verification_code().map(ToOwned::to_owned);
+        let phone = SessionId::new("phone")?;
+        let CoreEvent::PendingPcPairingsListed { requests, .. } = self
             .server
-            .with_auth_mut(|auth| auth.generate_pairing_code(PcAccessServer::now_unix_secs()))
+            .execute_phone_command(CoreCommand::ListPendingPcPairings {
+                session_id: phone.clone(),
+            })
             .await?
-            .code)
+        else {
+            return Err("expected pending pairing list".into());
+        };
+        let matched = requests
+            .iter()
+            .find(|item| item.challenge_id == pending.challenge_id())
+            .ok_or("missing pending manual pairing on phone")?;
+        assert_eq!(matched.verification_code, expected_code);
+        self.server
+            .execute_phone_command(CoreCommand::ApprovePcPairing {
+                session_id: phone,
+                challenge_id: pending.challenge_id().to_owned(),
+                verification_nonce: None,
+                observed_cert_sha256: None,
+                client_label: None,
+            })
+            .await?;
+        Ok(pending.claim().await?.ok_or("expected approved client")?)
     }
 }
 
@@ -1192,10 +1207,41 @@ async fn action(client: &Client, action: SessionAction) -> Result<SessionSnapsho
 }
 
 #[tokio::test]
-async fn one_code_keeps_tabs_selection_and_clipboard_alive_until_disconnect() -> Result {
+async fn manual_sas_keeps_tabs_selection_and_clipboard_alive_until_disconnect() -> Result {
     let fixture = Fixture::start("commands").await?;
-    let code = fixture.code().await?;
-    let client = fixture.endpoint.pair_with_code(code.clone(), None).await?;
+    let pending = Endpoint::start_manual_pairing(&fixture.endpoint.url(), None, None).await?;
+    let sas = pending
+        .verification_code()
+        .ok_or("missing HTTPS SAS verification code")?;
+    assert_eq!(sas.len(), 7);
+    let phone = SessionId::new("phone")?;
+    let CoreEvent::PendingPcPairingsListed { requests, .. } = fixture
+        .server
+        .execute_phone_command(CoreCommand::ListPendingPcPairings {
+            session_id: phone.clone(),
+        })
+        .await?
+    else {
+        return Err("expected pending pairings".into());
+    };
+    assert_eq!(
+        requests
+            .iter()
+            .find(|r| r.challenge_id == pending.challenge_id())
+            .and_then(|r| r.verification_code.as_deref()),
+        Some(sas)
+    );
+    fixture
+        .server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
+            session_id: phone,
+            challenge_id: pending.challenge_id().to_owned(),
+            verification_nonce: None,
+            observed_cert_sha256: None,
+            client_label: None,
+        })
+        .await?;
+    let client = pending.claim().await?.ok_or("expected approved client")?;
     let session_id = client.session_id().clone();
     let root = action(&client, SessionAction::GetSnapshot).await?;
     let event = client
@@ -1255,50 +1301,72 @@ async fn one_code_keeps_tabs_selection_and_clipboard_alive_until_disconnect() ->
     })
     .await?;
     assert!(matches!(
-        fixture.endpoint.pair_with_code(code, None).await,
-        Err(RemoteFailure::Api { error, .. }) if error.code == "invalid_pairing_code"
+        pending.claim().await,
+        Err(RemoteFailure::Api { error, .. }) if error.code == "challenge_not_found"
     ));
     fixture.server.disable().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn qr_requires_phone_approval_and_revocation_ends_only_the_bound_session() -> Result {
+async fn qr_requires_phone_approval_verifies_cert_and_revocation_ends_only_the_bound_session()
+-> Result {
     let fixture = Fixture::start("qr").await?;
-    let endpoint = &fixture.endpoint;
-    let rejected = endpoint.create_challenge(None).await?;
-    assert!(endpoint.claim_challenge(&rejected).await?.is_none());
+    let url = fixture.endpoint.url();
+    let phone = SessionId::new("phone")?;
+    let rejected = Endpoint::start_qr_pairing(&url, None, None).await?;
+    assert!(rejected.claim().await?.is_none());
     fixture
         .server
-        .with_auth_mut(|auth| auth.reject_qr_challenge(&rejected.challenge_id))
-        .await?;
-    assert!(matches!(
-        endpoint.claim_challenge(&rejected).await,
-        Err(RemoteFailure::Transport(err)) if err.code == "pairing_rejected"
-    ));
-    let challenge = endpoint
-        .create_challenge(Some("ZeEx Windows".into()))
-        .await?;
-    assert!(!format!("{challenge:?}").contains(&challenge.claim_secret));
-    let qr = QrPairingPayload::parse(&challenge.qr_payload)?;
-    fixture
-        .server
-        .with_auth_mut(|auth| {
-            auth.approve_qr_challenge(
-                &qr.challenge_id,
-                &qr.verification_nonce,
-                PcAccessServer::now_unix_secs(),
-            )
+        .execute_phone_command(CoreCommand::RejectPcPairing {
+            session_id: phone.clone(),
+            challenge_id: rejected.challenge_id().to_owned(),
         })
         .await?;
-    let first = endpoint
-        .claim_challenge(&challenge)
-        .await?
-        .ok_or("expected approved client")?;
-    let second = endpoint.pair_with_code(fixture.code().await?, None).await?;
+    assert!(matches!(
+        rejected.claim().await,
+        Err(RemoteFailure::Transport(err)) if err.code == "pairing_rejected"
+    ));
+
+    let mitm_challenge = Endpoint::start_qr_pairing(&url, None, Some("MITM Test".into())).await?;
+    let mitm_qr = QrPairingPayload::parse(mitm_challenge.qr_payload())?;
+    assert!(
+        fixture
+            .server
+            .execute_phone_command(CoreCommand::ApprovePcPairing {
+                session_id: phone.clone(),
+                challenge_id: mitm_qr.challenge_id,
+                verification_nonce: Some(mitm_qr.verification_nonce),
+                observed_cert_sha256: Some("00".repeat(32)),
+                client_label: None,
+            })
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        mitm_challenge.claim().await,
+        Err(RemoteFailure::Transport(err)) if err.code == "pairing_rejected"
+    ));
+
+    let challenge = Endpoint::start_qr_pairing(&url, None, Some("ZeEx Windows".into())).await?;
+    assert!(!format!("{challenge:?}").contains("zx_clm_"));
+    let qr = QrPairingPayload::parse(challenge.qr_payload())?;
+    assert!(qr.cert_sha256.is_some());
+    fixture
+        .server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
+            session_id: phone,
+            challenge_id: qr.challenge_id,
+            verification_nonce: Some(qr.verification_nonce),
+            observed_cert_sha256: qr.cert_sha256,
+            client_label: None,
+        })
+        .await?;
+    let first = challenge.claim().await?.ok_or("expected approved client")?;
+    let second = fixture.pair().await?;
     assert_ne!(first.session_id(), second.session_id());
     for command in [
-        CoreCommand::IssuePcPairingCode {
+        CoreCommand::ListPendingPcPairings {
             session_id: first.session_id().clone(),
         },
         CoreCommand::Session {
@@ -1352,8 +1420,24 @@ async fn trusted_http_follows_the_phone_network_reset_setting() -> Result {
                 auto_reset_http_to_tls_on_network_change: reset,
             })
             .await?;
-        let endpoint = Endpoint::new(&format!("http://127.0.0.1:{port}"), None)?;
-        let client = endpoint.pair_with_code(fixture.code().await?, None).await?;
+        let pending = Endpoint::start_manual_pairing(
+            &format!("http://127.0.0.1:{port}"),
+            None,
+            Some("HTTP Client".into()),
+        )
+        .await?;
+        assert!(pending.verification_code().is_none());
+        let phone = SessionId::new("phone")?;
+        server
+            .execute_phone_command(CoreCommand::ApprovePcPairing {
+                session_id: phone,
+                challenge_id: pending.challenge_id().to_owned(),
+                verification_nonce: None,
+                observed_cert_sha256: None,
+                client_label: None,
+            })
+            .await?;
+        let client = pending.claim().await?.ok_or("expected http client")?;
         let transition = server.on_network_changed(network(2)?).await?;
         assert_eq!(transition.revoked_http_sessions, reset);
         if reset {
@@ -1406,12 +1490,12 @@ async fn answer_health(
 #[tokio::test]
 async fn incompatible_server_is_rejected_before_sending_pairing_credentials() -> Result {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = Endpoint::new(&format!("http://{}", listener.local_addr()?), None)?;
+    let url = format!("http://{}", listener.local_addr()?);
     let mut version = zeex_core::ContractVersion::current();
     version.minor += 1;
     let (reply, pair) = tokio::join!(
         answer_health(&listener, version),
-        endpoint.pair_with_code("12345678".into(), None)
+        Endpoint::start_manual_pairing(&url, None, None)
     );
     reply?;
     assert!(matches!(
@@ -1880,24 +1964,141 @@ fn queued_phone_listing_allows_remote_changes_and_rejects_the_superseded_page() 
 }
 
 #[tokio::test]
-async fn expired_challenges_and_wrong_pins_never_open_a_session() -> Result {
+async fn expired_challenges_cancelled_requests_and_wrong_pins_never_open_a_session() -> Result {
     let fixture = Fixture::start("pairing-errors").await?;
     let server = &fixture.server;
+    let leaf = server.leaf_sha256_bytes().await.ok_or("missing leaf")?;
     let expired = server
         .with_auth_mut(|auth| {
-            auth.create_qr_challenge("expired", zeex_core::TransportSecurityMode::Tls, 1)
+            auth.create_pairing_challenge(
+                "127.0.0.1",
+                PairingChallengeKind::Qr,
+                "expired",
+                zeex_core::TransportSecurityMode::Tls,
+                None,
+                Some(leaf),
+                1,
+            )
         })
         .await?;
-    assert!(matches!(fixture.endpoint.claim_challenge(&expired).await,
-        Err(RemoteFailure::Transport(error)) if error.code == "pairing_expired"));
-    let port = server.local_addr().await.ok_or("no listener")?.port();
-    let wrong = Endpoint::new(&format!("https://127.0.0.1:{port}"), Some(&"00".repeat(32)))?;
-    let code = fixture.code().await?;
-    assert!(matches!(wrong.pair_with_code(code.clone(), None).await,
-        Err(RemoteFailure::Transport(error)) if error.code == "tls_verification_failed"));
+    assert!(matches!(
+        server
+            .with_auth_mut(|auth| auth.claim_pairing_challenge(
+                "127.0.0.1",
+                &expired.challenge_id,
+                &expired.claim_secret,
+                PcAccessServer::now_unix_secs(),
+            ))
+            .await?,
+        zeex_server::auth::PairingClaimOutcome::Expired
+    ));
+
+    let url = fixture.endpoint.url();
+    let wrong_pin = "00".repeat(32);
+    assert!(matches!(
+        Endpoint::start_manual_pairing(&url, Some(&wrong_pin), None).await,
+        Err(RemoteFailure::Transport(error)) if error.code == "tls_verification_failed"
+    ));
     assert!(server.with_auth(|auth| auth.session_ids().is_empty()).await);
-    let client = fixture.endpoint.pair_with_code(code, None).await?;
+
+    let cancelled = Endpoint::start_manual_pairing(&url, None, Some("Cancel PC".into())).await?;
+    let phone = SessionId::new("phone")?;
+    let CoreEvent::PendingPcPairingsListed { requests, .. } = server
+        .execute_phone_command(CoreCommand::ListPendingPcPairings {
+            session_id: phone.clone(),
+        })
+        .await?
+    else {
+        return Err("expected pending list".into());
+    };
+    assert_eq!(requests.len(), 1);
+    assert!(cancelled.cancel().await?);
+    let CoreEvent::PendingPcPairingsListed {
+        requests: after_cancel,
+        ..
+    } = server
+        .execute_phone_command(CoreCommand::ListPendingPcPairings { session_id: phone })
+        .await?
+    else {
+        return Err("expected pending list after cancel".into());
+    };
+    assert_eq!(after_cancel, Vec::new());
+
+    let client = fixture.pair().await?;
     client.disconnect().await;
     server.disable().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lan_discovery_finds_multiple_phones_and_stops_on_disable() -> Result {
+    let first = Fixture::start("disc-one").await?;
+    let second = Fixture::start("disc-two").await?;
+    first.server.set_device_name("Galaxy A32").await;
+    second.server.set_device_name("Pixel 8").await;
+    first
+        .server
+        .set_discovery_config(DiscoveryConfig::Custom("127.0.0.1:0".parse()?))
+        .await;
+    second
+        .server
+        .set_discovery_config(DiscoveryConfig::Custom("127.0.0.1:0".parse()?))
+        .await;
+    let addr_a = first
+        .server
+        .discovery_addr()
+        .await
+        .ok_or("missing discovery addr a")?;
+    let addr_b = second
+        .server
+        .discovery_addr()
+        .await
+        .ok_or("missing discovery addr b")?;
+
+    let discovered = discover_lan_phones_at(&[addr_a, addr_b], Duration::from_millis(250)).await?;
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(
+        discovered.first().map(|item| item.device_name.as_str()),
+        Some("Galaxy A32")
+    );
+    assert_eq!(
+        discovered.get(1).map(|item| item.device_name.as_str()),
+        Some("Pixel 8")
+    );
+
+    let first_url = discovered
+        .first()
+        .map(|item| item.url.clone())
+        .ok_or("missing first url")?;
+    let qr_pairing =
+        Endpoint::start_qr_pairing(&first_url, None, Some("Discovered PC".into())).await?;
+    let parsed_qr = QrPairingPayload::parse(qr_pairing.qr_payload())?;
+    first
+        .server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
+            session_id: SessionId::new("phone")?,
+            challenge_id: parsed_qr.challenge_id,
+            verification_nonce: Some(parsed_qr.verification_nonce),
+            observed_cert_sha256: parsed_qr.cert_sha256,
+            client_label: None,
+        })
+        .await?;
+    let client = qr_pairing
+        .claim()
+        .await?
+        .ok_or("expected discovered QR client")?;
+    assert!(client.pinned_fingerprint().is_some());
+    client.disconnect().await;
+
+    first.server.disable().await;
+    assert!(first.server.discovery_addr().await.is_none());
+    let remaining = discover_lan_phones_at(&[addr_a, addr_b], Duration::from_millis(200)).await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining.first().map(|item| item.device_name.as_str()),
+        Some("Pixel 8")
+    );
+
+    second.server.disable().await;
     Ok(())
 }

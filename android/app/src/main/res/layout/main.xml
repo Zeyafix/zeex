@@ -704,6 +704,14 @@
                         android:textColor="@color/ink"
                         android:textIsSelectable="true"
                         android:textSize="14sp" />
+                    <TextView
+                        android:id="@+id/settings_pc_discoverable"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:paddingBottom="@dimen/gap"
+                        android:text="@string/pc_access_discoverable"
+                        android:textColor="@color/muted"
+                        android:textSize="12sp" />
                     <LinearLayout
                         android:id="@+id/settings_fingerprint_group"
                         android:layout_width="match_parent"
@@ -727,24 +735,38 @@
                             android:textIsSelectable="true"
                             android:textSize="12sp" />
                     </LinearLayout>
-                    <LinearLayout
+                    <Button
+                        android:id="@+id/settings_scan_qr"
+                        style="@style/Action"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal">
-                        <Button
-                            android:id="@+id/settings_issue_code"
-                            style="@style/Action"
-                            android:layout_width="0dp"
+                        android:text="@string/scan_qr_code" />
+                    <LinearLayout
+                        android:id="@+id/settings_pending_section"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingTop="@dimen/gap"
+                        android:visibility="gone">
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginBottom="@dimen/gap"
+                            android:background="@color/divider" />
+                        <TextView
+                            android:id="@+id/settings_pending_header"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="@string/issue_one_time_code" />
-                        <Button
-                            android:id="@+id/settings_scan_qr"
-                            style="@style/Action"
-                            android:layout_width="0dp"
+                            android:paddingBottom="4dp"
+                            android:text="@string/settings_pending_pairings"
+                            android:textColor="@color/folder"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                        <LinearLayout
+                            android:id="@+id/settings_pending_list"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="@string/scan_qr_code" />
+                            android:orientation="vertical" />
                     </LinearLayout>
                 </LinearLayout>
                 <View
@@ -932,11 +954,11 @@
                         android:layout_height="wrap_content"
                         android:text="@string/qr_allow_camera" />
                     <Button
-                        android:id="@+id/qr_fallback_code"
+                        android:id="@+id/qr_fallback_back"
                         style="@style/Action"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="@string/issue_one_time_code" />
+                        android:text="@string/qr_scanner_back" />
                 </LinearLayout>
             </LinearLayout>
         </FrameLayout>
@@ -955,9 +977,8 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="@dimen/gutter"
-                android:paddingEnd="@dimen/gap"
-                android:paddingVertical="4dp">
+                android:paddingHorizontal="@dimen/gutter"
+                android:paddingVertical="@dimen/gap">
                 <TextView
                     android:id="@+id/qr_status_text"
                     style="@style/Label"
@@ -967,12 +988,6 @@
                     android:text="@string/qr_status_point"
                     android:textColor="@color/muted"
                     android:textSize="13sp" />
-                <Button
-                    android:id="@+id/qr_use_code"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/issue_one_time_code" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

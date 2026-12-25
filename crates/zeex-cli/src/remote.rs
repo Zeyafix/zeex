@@ -1,11 +1,32 @@
 use std::io;
+use std::path::Path;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
-use zeex_client::{Client, DownloadProgress, Endpoint, RemoteFailure, SessionUpdate};
+use zeex_client::{
+    Client, DiscoveredPhoneEndpoint, DownloadProgress, Endpoint, RemoteFailure, SessionUpdate,
+    discover_lan_phones,
+};
 use zeex_core::{CoreCommand, CoreEvent, SessionId, StorageRoot};
 use zeex_protocol::MAX_COMMANDS_BODY_BYTES;
 
 use crate::session::{Command, Download, Transfer, failure, parse_command, read_line, write_line};
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionTarget<'a> {
+    Url(&'a str),
+    Discover(Duration),
+}
+
+pub(crate) struct SessionConnectConfig<'a> {
+    pub(crate) target: SessionTarget<'a>,
+    pub(crate) fingerprint: Option<&'a str>,
+    pub(crate) qr: bool,
+    pub(crate) json_mode: bool,
+    pub(crate) events: bool,
+    pub(crate) download_root: Option<&'a Path>,
+    pub(crate) upload_root: Option<&'a Path>,
+}
 
 pub(crate) struct RemoteConfig {
     pub(crate) server_url: String,
@@ -349,21 +370,53 @@ async fn run_commands(
     }
 }
 
-pub(crate) fn run_session(
-    url: &str,
-    fingerprint: Option<&str>,
-    qr: bool,
-    json_mode: bool,
-    events: bool,
-    download_root: Option<&std::path::Path>,
-    upload_root: Option<&std::path::Path>,
-) -> Result<(), RemoteFailure> {
-    let endpoint = Endpoint::new(url, fingerprint)?;
-    let upload = upload_root
+pub(crate) fn discover_phones(
+    timeout: Duration,
+) -> Result<Vec<DiscoveredPhoneEndpoint>, RemoteFailure> {
+    Ok(runtime()?.block_on(discover_lan_phones(timeout))?)
+}
+
+async fn resolve_session_url(target: SessionTarget<'_>) -> Result<String, RemoteFailure> {
+    match target {
+        SessionTarget::Url(url) => {
+            let _ = Endpoint::validate_url(url)?;
+            Ok(url.to_owned())
+        }
+        SessionTarget::Discover(timeout) => {
+            let phones = discover_lan_phones(timeout).await?;
+            match phones.as_slice() {
+                [] => Err(failure(
+                    "no_discovered_phones",
+                    "no ZeEx phones found on the local network; turn on PC access or pass --server-url",
+                )),
+                [only] => Ok(only.url.clone()),
+                many => {
+                    let choices = many
+                        .iter()
+                        .map(|phone| format!("{} ({})", phone.device_name, phone.url))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Err(failure(
+                        "multiple_discovered_phones",
+                        &format!(
+                            "discovered {} phones ({choices}); select one with --server-url",
+                            many.len()
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_session(config: &SessionConnectConfig<'_>) -> Result<(), RemoteFailure> {
+    let upload = config
+        .upload_root
         .map(StorageRoot::new)
         .transpose()
         .map_err(RemoteFailure::Core)?;
-    let root = download_root
+    let root = config
+        .download_root
         .map(StorageRoot::new)
         .transpose()
         .map_err(RemoteFailure::Core)?;
@@ -373,11 +426,21 @@ pub(crate) fn run_session(
         .build()
         .map_err(|_| failure("runtime_init_failed", "failed to initialize async runtime"))?;
     runtime.block_on(async {
-        let client = crate::pairing::pair(&endpoint, qr).await?;
-        let result = run_commands(&client, json_mode, events, root.as_ref(), upload.as_ref()).await;
+        let target_url = resolve_session_url(config.target).await?;
+        let client =
+            crate::pairing::pair(&target_url, config.fingerprint, config.qr, config.json_mode)
+                .await?;
+        let result = run_commands(
+            &client,
+            config.json_mode,
+            config.events,
+            root.as_ref(),
+            upload.as_ref(),
+        )
+        .await;
         client.disconnect().await;
         if let Some(notification) = result? {
-            write_line(&notification, json_mode)?;
+            write_line(&notification, config.json_mode)?;
         }
         Ok(())
     })

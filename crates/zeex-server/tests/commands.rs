@@ -26,7 +26,9 @@ use zeex_core::{
     TransferEntryOutcome, TransportSecurityMode, UTF8_BOM, ZeexError,
 };
 use zeex_server::api::ApiEnvelope;
-use zeex_server::auth::{IssuedPcSession, PcAuthManager, QrClaimOutcome, QrPairingPayload};
+use zeex_server::auth::{
+    IssuedPcSession, PairingChallengeKind, PairingClaimOutcome, PcAuthManager,
+};
 use zeex_server::server::{
     ApiErrorResponse, MAX_COMMANDS_BODY_BYTES, MAX_INFLIGHT_RESPONSE_BYTES, PcAccessServer,
     WS_BINDING_HEADER_NAME, WsServerMessage,
@@ -93,19 +95,36 @@ fn pair_via_qr(
     mode: TransportSecurityMode,
     now_unix_secs: u64,
 ) -> Result<IssuedPcSession, Box<dyn Error>> {
-    let challenge = auth.create_qr_challenge(label, mode, now_unix_secs)?;
-    let parsed = QrPairingPayload::parse(&challenge.qr_payload)?;
-    auth.approve_qr_challenge(
-        &parsed.challenge_id,
-        &parsed.verification_nonce,
+    let cert = (mode == TransportSecurityMode::Tls).then_some([0x5a_u8; 32]);
+    let cert_hex = cert.as_ref().map(zeex_protocol::format_cert_sha256_hex);
+    let challenge = auth.create_pairing_challenge(
+        "127.0.0.1",
+        PairingChallengeKind::Qr,
+        label,
+        mode,
+        None,
+        cert,
         now_unix_secs,
     )?;
-    match auth.claim_qr_challenge(
+    let nonce = challenge
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing QR verification nonce")?;
+    auth.approve_pairing_challenge(
+        &challenge.challenge_id,
+        Some(nonce),
+        cert_hex.as_deref(),
+        None,
+        cert,
+        now_unix_secs,
+    )?;
+    match auth.claim_pairing_challenge(
+        "127.0.0.1",
         &challenge.challenge_id,
         &challenge.claim_secret,
         now_unix_secs,
     )? {
-        QrClaimOutcome::Approved(issued) => Ok(issued),
+        PairingClaimOutcome::Approved(issued) => Ok(issued),
         other => Err(format!("expected approved QR claim, got {other:?}").into()),
     }
 }

@@ -731,7 +731,7 @@
         },
         "type": {
           "type": "string",
-          "const": "issue_pc_pairing_code"
+          "const": "list_pending_pc_pairings"
         }
       },
       "required": [
@@ -749,24 +749,35 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "default": null
+        },
+        "observedCertSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
         "type": {
           "type": "string",
-          "const": "approve_pc_qr_pairing"
+          "const": "approve_pc_pairing"
         },
         "verificationNonce": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "required": [
         "type",
         "sessionId",
-        "challengeId",
-        "verificationNonce"
+        "challengeId"
       ]
     },
     {
@@ -780,7 +791,7 @@
         },
         "type": {
           "type": "string",
-          "const": "reject_pc_qr_pairing"
+          "const": "reject_pc_pairing"
         }
       },
       "required": [

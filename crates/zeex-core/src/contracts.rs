@@ -52,7 +52,7 @@ pub struct DirectoryPage {
 
 pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 0,
-    minor: 3,
+    minor: 4,
     patch: 0,
 };
 
@@ -567,20 +567,24 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
-    IssuePcPairingCode {
+    ListPendingPcPairings {
         session_id: SessionId,
     },
 
     #[serde(rename_all = "camelCase")]
-    ApprovePcQrPairing {
+    ApprovePcPairing {
         session_id: SessionId,
         challenge_id: String,
-        verification_nonce: String,
+        #[serde(default)]
+        verification_nonce: Option<String>,
+        #[serde(default)]
+        observed_cert_sha256: Option<String>,
+        #[serde(default)]
         client_label: Option<String>,
     },
 
     #[serde(rename_all = "camelCase")]
-    RejectPcQrPairing {
+    RejectPcPairing {
         session_id: SessionId,
         challenge_id: String,
     },
@@ -696,9 +700,9 @@ impl CoreCommand {
             | Self::CloseTextDocument { session_id, .. }
             | Self::UpdatePcAccessTransport { session_id, .. }
             | Self::ResetPcAccessTransport { session_id }
-            | Self::IssuePcPairingCode { session_id }
-            | Self::ApprovePcQrPairing { session_id, .. }
-            | Self::RejectPcQrPairing { session_id, .. }
+            | Self::ListPendingPcPairings { session_id }
+            | Self::ApprovePcPairing { session_id, .. }
+            | Self::RejectPcPairing { session_id, .. }
             | Self::ListPcSessions { session_id }
             | Self::RevokePcSession { session_id, .. }
             | Self::RevokeAllPcSessions { session_id } => Some(session_id),
@@ -709,9 +713,9 @@ impl CoreCommand {
     pub const fn is_phone_pc_management(&self) -> bool {
         matches!(
             self,
-            Self::IssuePcPairingCode { .. }
-                | Self::ApprovePcQrPairing { .. }
-                | Self::RejectPcQrPairing { .. }
+            Self::ListPendingPcPairings { .. }
+                | Self::ApprovePcPairing { .. }
+                | Self::RejectPcPairing { .. }
                 | Self::ListPcSessions { .. }
                 | Self::RevokePcSession { .. }
                 | Self::RevokeAllPcSessions { .. }
@@ -719,23 +723,15 @@ impl CoreCommand {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct PcPairingCodeSnapshot {
-    pub code: String,
+pub struct PendingPcPairingInfo {
+    pub challenge_id: String,
+    pub client_label: String,
+    pub transport_mode: TransportSecurityMode,
+    pub verification_code: Option<String>,
     pub created_at_unix_secs: u64,
     pub expires_at_unix_secs: u64,
-}
-
-impl fmt::Debug for PcPairingCodeSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PcPairingCodeSnapshot")
-            .field("code", &"[REDACTED]")
-            .field("created_at_unix_secs", &self.created_at_unix_secs)
-            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -929,13 +925,13 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
-    PcPairingCodeIssued {
+    PendingPcPairingsListed {
         session_id: SessionId,
-        pairing_code: PcPairingCodeSnapshot,
+        requests: Vec<PendingPcPairingInfo>,
     },
 
     #[serde(rename_all = "camelCase")]
-    PcQrPairingApproved {
+    PcPairingApproved {
         session_id: SessionId,
         challenge_id: String,
         client_label: String,
@@ -943,7 +939,7 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
-    PcQrPairingRejected {
+    PcPairingRejected {
         session_id: SessionId,
         challenge_id: String,
     },
@@ -1089,9 +1085,9 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::CloseTextDocument { .. } => Err(ZeexError::Internal {
             detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
         }),
-        CoreCommand::IssuePcPairingCode { .. }
-        | CoreCommand::ApprovePcQrPairing { .. }
-        | CoreCommand::RejectPcQrPairing { .. }
+        CoreCommand::ListPendingPcPairings { .. }
+        | CoreCommand::ApprovePcPairing { .. }
+        | CoreCommand::RejectPcPairing { .. }
         | CoreCommand::ListPcSessions { .. }
         | CoreCommand::RevokePcSession { .. }
         | CoreCommand::RevokeAllPcSessions { .. } => Err(ZeexError::Internal {

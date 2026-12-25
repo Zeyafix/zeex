@@ -1,7 +1,10 @@
 use std::cell::{Cell, RefCell};
 
 use super::drawing::{ButtonVisual, Drawing};
-use super::{BACK, EXIT, PAIR, PAIR_QR, bounds, editors, invalidate, navigation, operations, read};
+use super::{
+    BACK, DISCOVERED_DEVICE, EXIT, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
+    bounds, editors, invalidate, navigation, operations, read,
+};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
@@ -231,11 +234,16 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
             let icon = if raw_text == "Cancel" {
                 ActionIcon::Clear
             } else {
-                ActionIcon::KeyRound
+                ActionIcon::Shield
             };
             (Some(icon), false)
         }
         PAIR_QR => (Some(ActionIcon::QrCode), false),
+        PAIR_DISCOVER => (Some(ActionIcon::PcAccess), false),
+        PAIR_MANUAL => (Some(ActionIcon::Pencil), false),
+        _ if (DISCOVERED_DEVICE..DISCOVERED_DEVICE + MAX_DISCOVERED_SLOTS).contains(&id) => {
+            (Some(ActionIcon::PcAccess), false)
+        }
         editors::SETTINGS_THEME_TOGGLE => {
             let icon = if dark {
                 ActionIcon::Sun
@@ -265,6 +273,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
 
 fn button_colors(
     id: usize,
+    raw_text: &str,
     item_state: u32,
     chrome: ChromeState,
     crumb: bool,
@@ -273,16 +282,19 @@ fn button_colors(
     let theme = chrome.palette;
     let disabled = item_state & ODS_DISABLED.0 != 0;
     let trash_del = (operations::TRASH_DELETE..operations::TRASH_DELETE + 10).contains(&id);
+    let device_row = (DISCOVERED_DEVICE..DISCOVERED_DEVICE + MAX_DISCOVERED_SLOTS).contains(&id);
+    let cancel_pair = id == PAIR && raw_text == "Cancel";
     let danger_btn = id == operations::TRASH_EMPTY
         || id == operations::CONFLICT_OVERWRITE
         || id == editors::SETTINGS_DISCONNECT
         || id == EXIT
         || trash_del;
-    let primary_btn = id == PAIR
+    let primary_btn = (id == PAIR && !cancel_pair)
         || id == operations::PROMPT_OK
         || id == editors::TEXT_SAVE
         || id == editors::TEXT_CONFIRM_PRIMARY;
     let secondary_accent = id == PAIR_QR || id == editors::SETTINGS_THEME_TOGGLE;
+    let outlined = id == PAIR_DISCOVER || id == PAIR_MANUAL;
     let neutral_icon = id == editors::SETTINGS_OPEN
         || id == editors::TEXT_BACK
         || id == editors::IMAGE_BACK
@@ -298,8 +310,14 @@ fn button_colors(
         (theme.action, theme.surface, None)
     } else if secondary_accent {
         (theme.folder, theme.surface, None)
+    } else if cancel_pair {
+        (theme.surface, theme.danger, Some(theme.divider))
     } else if danger_btn {
         (theme.surface, theme.danger, None)
+    } else if device_row {
+        (theme.surface, theme.ink, Some(theme.divider))
+    } else if outlined {
+        (theme.surface, theme.action, Some(theme.divider))
     } else if crumb && chrome.is_current_crumb(id) {
         (theme.surface, theme.folder, None)
     } else if tile && chrome.is_current_tile(id) {
@@ -317,11 +335,13 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     let id = item.CtlID as usize;
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
     let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
+    let device_row = (DISCOVERED_DEVICE..DISCOVERED_DEVICE + MAX_DISCOVERED_SLOTS).contains(&id);
     let trash_res = (operations::TRASH_RESTORE..operations::TRASH_DELETE).contains(&id);
     let raw_text = read(item.hwndItem);
     let dark = chrome.palette == Palette::DARK;
     let (icon, icon_only) = button_icon_spec(id, &raw_text, dark);
-    let (background, foreground, border) = button_colors(id, item.itemState.0, chrome, crumb, tile);
+    let (background, foreground, border) =
+        button_colors(id, &raw_text, item.itemState.0, chrome, crumb, tile);
     let caption = if icon_only {
         None
     } else if crumb && id != navigation::CRUMB {
@@ -344,7 +364,7 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
         focus_color: (item.itemState.0 & ODS_FOCUS.0 != 0).then_some(chrome.palette.folder),
         icon,
         label: caption.as_deref(),
-        align_left: crumb,
+        align_left: crumb || device_row,
         font_size,
     };
     with_renderer(|drawing| {

@@ -7,7 +7,7 @@
       "$ref": "#/$defs/ContractVersion"
     },
     "data": {
-      "$ref": "#/$defs/IssuedPcSession"
+      "$ref": "#/$defs/PairingClaimOutcome"
     }
   },
   "required": [
@@ -53,6 +53,59 @@
       "required": [
         "summary",
         "bearerToken"
+      ]
+    },
+    "PairingClaimOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "pending"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "rejected"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "expired"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "approved"
+            }
+          },
+          "$ref": "#/$defs/IssuedPcSession",
+          "required": [
+            "status"
+          ]
+        }
       ]
     },
     "PcSessionInfo": {

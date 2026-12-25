@@ -11,12 +11,14 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
 use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
 use zeex_core::{DirectoryRange, DirectoryReadResult, TabId};
 use zeex_protocol::{
-    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
-    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+    CancelPairingChallengeRequest, ClaimPairingChallengeRequest, CreatePairingChallengeRequest,
+    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES, PAIRING_CANCEL_PATH,
+    PAIRING_CHALLENGE_PATH, PAIRING_CLAIM_PATH, PAIRING_REVEAL_PATH, PairingCancelOutcome,
+    RevealPairingChallengeRequest,
 };
 
 use crate::api::{HealthSnapshot, dispatch_runtime_command};
-use crate::auth::{AuthError, AuthPolicy, PcSessionSummary, QrClaimOutcome};
+use crate::auth::{AuthError, AuthPolicy, PairingClaimOutcome, PcSessionSummary};
 use crate::server::PcAccessCoordinator;
 use crate::server::budget::{ResponseBudgetPermit, ResponseMemoryBudget};
 use crate::server::guard::{
@@ -87,9 +89,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
             zeex_protocol::FOLDER_DOWNLOAD_PATH,
             get(super::download::entry),
         )
-        .route("/api/auth/qr/challenge", post(handle_qr_challenge))
-        .route("/api/auth/qr/claim", post(handle_qr_claim))
-        .route("/api/auth/code/exchange", post(handle_code_exchange))
+        .route(PAIRING_CHALLENGE_PATH, post(handle_pairing_challenge))
+        .route(PAIRING_REVEAL_PATH, post(handle_pairing_reveal))
+        .route(PAIRING_CLAIM_PATH, post(handle_pairing_claim))
+        .route(PAIRING_CANCEL_PATH, post(handle_pairing_cancel))
         .route(
             "/api/auth/download-token",
             post(handle_issue_download_token),
@@ -141,40 +144,77 @@ fn unauthorized_response(message: String) -> Response {
     json_error_response(StatusCode::UNAUTHORIZED, "unauthorized_session", message)
 }
 
-async fn handle_qr_challenge(
+async fn handle_pairing_challenge(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
     body: Bytes,
 ) -> Response {
-    let request: CreateQrChallengeRequest = if body.is_empty() {
-        CreateQrChallengeRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return json_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_payload",
-                    error.to_string(),
-                );
-            }
+    let request: CreatePairingChallengeRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_payload",
+                error.to_string(),
+            );
         }
     };
     let label = request
         .client_label
         .as_deref()
         .unwrap_or(DEFAULT_PC_CLIENT_LABEL);
+    let client_key = context.peer_addr.ip().to_string();
     let now = current_unix_secs();
 
     let created = {
         let mut coordinator = state.coordinator.write().await;
-        coordinator
-            .auth_mut()
-            .create_qr_challenge(label, context.transport_mode, now)
+        coordinator.create_pairing_challenge(
+            &client_key,
+            request.kind,
+            label,
+            context.transport_mode,
+            request.client_commit.as_deref(),
+            now,
+        )
     };
 
     match created {
         Ok(challenge) => json_envelope_response(StatusCode::OK, challenge),
+        Err(error) => auth_error_response(&error),
+    }
+}
+
+async fn handle_pairing_reveal(
+    State(state): State<AppState>,
+    Extension(context): Extension<ConnectionContext>,
+    body: Bytes,
+) -> Response {
+    let request: RevealPairingChallengeRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_payload",
+                error.to_string(),
+            );
+        }
+    };
+    let client_key = context.peer_addr.ip().to_string();
+    let now = current_unix_secs();
+
+    let revealed = {
+        let mut coordinator = state.coordinator.write().await;
+        coordinator.reveal_manual_pairing(
+            &client_key,
+            &request.challenge_id,
+            &request.claim_secret,
+            &request.client_nonce,
+            now,
+        )
+    };
+
+    match revealed {
+        Ok(outcome) => json_envelope_response(StatusCode::OK, outcome),
         Err(error) => auth_error_response(&error),
     }
 }
@@ -210,12 +250,12 @@ async fn register_pc_runtime_session(
     Ok(())
 }
 
-async fn handle_qr_claim(
+async fn handle_pairing_claim(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
     body: Bytes,
 ) -> Response {
-    let request: ClaimQrChallengeRequest = match serde_json::from_slice(&body) {
+    let request: ClaimPairingChallengeRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
         Err(error) => {
             return json_error_response(
@@ -225,18 +265,22 @@ async fn handle_qr_claim(
             );
         }
     };
+    let client_key = context.peer_addr.ip().to_string();
     let now = current_unix_secs();
     let _ = sweep_and_cleanup_expired(&state, now).await;
 
     let claim_result = {
         let mut coordinator = state.coordinator.write().await;
-        coordinator
-            .auth_mut()
-            .claim_qr_challenge(&request.challenge_id, &request.claim_secret, now)
+        coordinator.auth_mut().claim_pairing_challenge(
+            &client_key,
+            &request.challenge_id,
+            &request.claim_secret,
+            now,
+        )
     };
 
     match claim_result {
-        Ok(QrClaimOutcome::Approved(issued)) => {
+        Ok(PairingClaimOutcome::Approved(issued)) => {
             if issued.summary.transport_mode != context.transport_mode {
                 let mut coordinator = state.coordinator.write().await;
                 let _ = coordinator
@@ -245,7 +289,9 @@ async fn handle_qr_claim(
                 return json_error_response(
                     StatusCode::FORBIDDEN,
                     "transport_mode_mismatch",
-                    String::from("QR challenge transport mode does not match current transport"),
+                    String::from(
+                        "pairing challenge transport mode does not match current transport",
+                    ),
                 );
             }
             if let Err(response) =
@@ -253,19 +299,19 @@ async fn handle_qr_claim(
             {
                 return *response;
             }
-            json_envelope_response(StatusCode::OK, QrClaimOutcome::Approved(issued))
+            json_envelope_response(StatusCode::OK, PairingClaimOutcome::Approved(issued))
         }
         Ok(other) => json_envelope_response(StatusCode::OK, other),
         Err(error) => auth_error_response(&error),
     }
 }
 
-async fn handle_code_exchange(
+async fn handle_pairing_cancel(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
     body: Bytes,
 ) -> Response {
-    let request: ExchangePairingCodeRequest = match serde_json::from_slice(&body) {
+    let request: CancelPairingChallengeRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
         Err(error) => {
             return json_error_response(
@@ -275,34 +321,21 @@ async fn handle_code_exchange(
             );
         }
     };
-    let label = request
-        .client_label
-        .as_deref()
-        .unwrap_or(DEFAULT_PC_CLIENT_LABEL);
     let client_key = context.peer_addr.ip().to_string();
     let now = current_unix_secs();
-    let _ = sweep_and_cleanup_expired(&state, now).await;
 
-    let exchange_result = {
+    let cancelled = {
         let mut coordinator = state.coordinator.write().await;
-        coordinator.auth_mut().exchange_pairing_code(
+        coordinator.auth_mut().cancel_pairing_challenge(
             &client_key,
-            &request.code,
-            label,
-            context.transport_mode,
+            &request.challenge_id,
+            &request.claim_secret,
             now,
         )
     };
 
-    match exchange_result {
-        Ok(issued) => {
-            if let Err(response) =
-                register_pc_runtime_session(&state, &issued.summary.session_id).await
-            {
-                return *response;
-            }
-            json_envelope_response(StatusCode::OK, issued)
-        }
+    match cancelled {
+        Ok(cancelled) => json_envelope_response(StatusCode::OK, PairingCancelOutcome { cancelled }),
         Err(error) => auth_error_response(&error),
     }
 }
@@ -629,7 +662,10 @@ pub(super) fn auth_error_response(error: &AuthError) -> Response {
             (StatusCode::CONFLICT, "challenge_already_finalized")
         }
         AuthError::InvalidClaimSecret => (StatusCode::FORBIDDEN, "invalid_claim_secret"),
-        AuthError::InvalidPairingCode => (StatusCode::UNAUTHORIZED, "invalid_pairing_code"),
+        AuthError::CertificateMismatch => (StatusCode::FORBIDDEN, "certificate_mismatch"),
+        AuthError::CertificateCommitmentMismatch => {
+            (StatusCode::FORBIDDEN, "certificate_commitment_mismatch")
+        }
         AuthError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         AuthError::UnauthorizedSession => (StatusCode::UNAUTHORIZED, "unauthorized_session"),
         AuthError::SessionAlreadyBound => (StatusCode::CONFLICT, "session_already_bound"),

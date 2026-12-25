@@ -654,21 +654,24 @@
     {
       "type": "object",
       "properties": {
-        "pairingCode": {
-          "$ref": "#/$defs/PcPairingCodeSnapshot"
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingPcPairingInfo"
+          }
         },
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
         "type": {
           "type": "string",
-          "const": "pc_pairing_code_issued"
+          "const": "pending_pc_pairings_listed"
         }
       },
       "required": [
         "type",
         "sessionId",
-        "pairingCode"
+        "requests"
       ]
     },
     {
@@ -688,7 +691,7 @@
         },
         "type": {
           "type": "string",
-          "const": "pc_qr_pairing_approved"
+          "const": "pc_pairing_approved"
         }
       },
       "required": [
@@ -710,7 +713,7 @@
         },
         "type": {
           "type": "string",
-          "const": "pc_qr_pairing_rejected"
+          "const": "pc_pairing_rejected"
         }
       },
       "required": [
@@ -1625,29 +1628,6 @@
         "autoResetHttpToTlsOnNetworkChange"
       ]
     },
-    "PcPairingCodeSnapshot": {
-      "type": "object",
-      "properties": {
-        "code": {
-          "type": "string"
-        },
-        "createdAtUnixSecs": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "expiresAtUnixSecs": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "code",
-        "createdAtUnixSecs",
-        "expiresAtUnixSecs"
-      ]
-    },
     "PcSessionInfo": {
       "type": "object",
       "properties": {
@@ -1681,6 +1661,43 @@
         "createdAtUnixSecs",
         "lastHeartbeatUnixSecs",
         "wsConnected"
+      ]
+    },
+    "PendingPcPairingInfo": {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "clientLabel": {
+          "type": "string"
+        },
+        "createdAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "expiresAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "transportMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        },
+        "verificationCode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "challengeId",
+        "clientLabel",
+        "transportMode",
+        "createdAtUnixSecs",
+        "expiresAtUnixSecs"
       ]
     },
     "ReadOnlyTextDocument": {

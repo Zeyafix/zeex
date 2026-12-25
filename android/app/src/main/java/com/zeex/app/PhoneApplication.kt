@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
@@ -125,11 +126,45 @@ internal data class TransportSettings(
     }
 }
 
+internal data class PendingPairing(
+    val challengeId: String,
+    val clientLabel: String,
+    val isHttp: Boolean,
+    val verificationCode: String?,
+    val createdAtUnixSecs: Long,
+    val expiresAtUnixSecs: Long,
+) {
+    val transportLabel: String
+        get() = if (isHttp) "Trusted HTTP" else "TLS"
+
+    companion object {
+        fun from(value: JSONObject): PendingPairing =
+            PendingPairing(
+                challengeId = value.getString("challengeId"),
+                clientLabel = value.optString("clientLabel", ""),
+                isHttp = value.optString("transportMode", TransportSettings.MODE_TLS) == TransportSettings.MODE_HTTP,
+                verificationCode = value.opt("verificationCode") as? String,
+                createdAtUnixSecs = value.optLong("createdAtUnixSecs", 0L),
+                expiresAtUnixSecs = value.optLong("expiresAtUnixSecs", 0L),
+            )
+
+        fun listFrom(array: JSONArray?): List<PendingPairing> {
+            if (array == null) return emptyList()
+            val items = ArrayList<PendingPairing>(array.length())
+            for (i in 0 until array.length()) {
+                items.add(from(array.getJSONObject(i)))
+            }
+            return items
+        }
+    }
+}
+
 internal data class Access(
     val url: String,
     val sessions: Int,
     val fingerprint: String?,
-    val pairingCodeActive: Boolean = false,
+    val pendingPairings: List<PendingPairing> = emptyList(),
+    val discoveryInstanceId: String? = null,
     val settings: TransportSettings = TransportSettings(),
 ) {
     val isHttp: Boolean
@@ -139,7 +174,16 @@ internal data class Access(
         get() = if (isHttp) "Trusted HTTP" else "TLS"
 
     val summary: String
-        get() = "$label · $sessions connected\n$url"
+        get() {
+            val pending = pendingPairings.firstOrNull()
+            return if (pending != null) {
+                val client = pending.clientLabel.ifBlank { "PC" }
+                val codeSuffix = pending.verificationCode?.let { " · Code $it" }.orEmpty()
+                "Pairing request from $client$codeSuffix\n$label · $sessions connected"
+            } else {
+                "$label · $sessions connected\n$url"
+            }
+        }
 
     companion object {
         fun from(value: JSONObject?): Access? =
@@ -148,7 +192,8 @@ internal data class Access(
                     url = it.getString("url"),
                     sessions = it.getInt("sessions"),
                     fingerprint = it.opt("fingerprint") as? String,
-                    pairingCodeActive = it.optBoolean("pairingCodeActive", false),
+                    pendingPairings = PendingPairing.listFrom(it.optJSONArray("pendingPairings")),
+                    discoveryInstanceId = it.opt("discoveryInstanceId") as? String,
                     settings = TransportSettings.from(it.optJSONObject("settings")) ?: TransportSettings(),
                 )
             }

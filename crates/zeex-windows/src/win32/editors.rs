@@ -1455,7 +1455,7 @@ impl App {
             SETTINGS_THEME_TOGGLE => self.toggle_palette(),
             SETTINGS_DISCONNECT => {
                 self.editors.settings_open = false;
-                self.end("Disconnected. Pair again with a new code or QR challenge.");
+                self.end("Disconnected. Pair again to reconnect.");
             }
             TEXT_BACK | TEXT_ERROR_BACK => {
                 self.request_close_text_editor(CloseTarget::BackToFiles);
@@ -1557,7 +1557,7 @@ impl App {
 
 fn format_policy_summary(policy: Option<&ConnectedPolicy>) -> String {
     let Some(policy) = policy else {
-        return "Status: Not connected\r\nPair with your phone over HTTPS (pinned SHA-256) or Trusted HTTP to view live session details.".to_owned();
+        return "Status: Not connected\r\nPair with your phone via LAN QR discovery or manual address confirmation to view live session details.".to_owned();
     };
     let transport = match policy.transport {
         TransportMode::Https => "HTTPS (pinned SHA-256 certificate)",

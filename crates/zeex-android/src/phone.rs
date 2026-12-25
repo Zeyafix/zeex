@@ -7,8 +7,10 @@ use zeex_core::{
     PcAccessTransportSettings, RotationDirection, SessionId, SessionSnapshot,
     TransportSecurityMode, ZeexError,
 };
-use zeex_server::auth::{AuthError, QrChallengeStatus, QrPairingPayload};
-use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
+use zeex_server::auth::{AuthError, PairingChallengeStatus, QrPairingPayload};
+use zeex_server::server::{
+    DiscoveryConfig, PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error,
+};
 use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, ImageViewerMetaView,
@@ -85,10 +87,8 @@ impl Phone {
                 path: "session".into(),
             });
         }
-        if matches!(
-            command,
-            CoreCommand::IssuePcPairingCode { .. } | CoreCommand::ApprovePcQrPairing { .. }
-        ) && !self.server.is_enabled().await
+        if matches!(command, CoreCommand::ApprovePcPairing { .. })
+            && !self.server.is_enabled().await
         {
             return Err(ZeexError::PermissionDenied {
                 path: "pc_access".into(),
@@ -506,13 +506,13 @@ impl Phone {
             .local_addr()
             .await
             .map(|addr| format!("{scheme}://{addr}"));
-        let (count, pairing_code_active) = self
+        let (count, pending_pairings) = self
             .server
             .with_auth(|auth| {
                 let now = PcAccessServer::now_unix_secs();
                 (
                     auth.list_active_sessions(now).len(),
-                    auth.has_active_pairing_code(now),
+                    auth.list_pending_manual_pairings(now),
                 )
             })
             .await;
@@ -520,7 +520,8 @@ impl Phone {
             "enabled": self.server.is_enabled().await,
             "url": url,
             "sessions": count,
-            "pairingCodeActive": pairing_code_active,
+            "pendingPairings": pending_pairings,
+            "discoveryInstanceId": self.server.discovery_instance_id(),
             "settings": settings,
             "fingerprint": if tls { self.server.leaf_sha256_fingerprint().await } else { None },
         })
@@ -549,15 +550,22 @@ impl Phone {
             return json!({ "status": "invalid_qr" });
         };
         let now = PcAccessServer::now_unix_secs();
+        let active_leaf = self.server.leaf_sha256_bytes().await;
         let inspected = self
             .server
             .with_auth(|auth| {
-                auth.inspect_qr_challenge(&payload.challenge_id, &payload.verification_nonce, now)
+                auth.inspect_qr_challenge(
+                    &payload.challenge_id,
+                    &payload.verification_nonce,
+                    payload.cert_sha256.as_deref(),
+                    active_leaf,
+                    now,
+                )
             })
             .await;
         match inspected {
             Ok(details) => {
-                if details.status != QrChallengeStatus::Pending {
+                if details.status != PairingChallengeStatus::PendingApproval {
                     return json!({ "status": "challenge_already_finalized" });
                 }
                 self.pending_qr = Some(payload);
@@ -568,6 +576,10 @@ impl Phone {
                     "transportMode": details.transport_mode,
                     "expiresAtUnixSecs": details.expires_at_unix_secs,
                 })
+            }
+            Err(AuthError::CertificateMismatch) => {
+                self.pending_qr = None;
+                json!({ "status": "certificate_mismatch" })
             }
             Err(AuthError::ChallengeExpired) => json!({ "status": "challenge_expired" }),
             Err(AuthError::ChallengeNotFound) => json!({ "status": "challenge_not_found" }),
@@ -588,14 +600,15 @@ impl Phone {
             let Some(payload) = pending.filter(|item| item.challenge_id == challenge_id) else {
                 return Err(ZeexError::NotFound { path: challenge_id });
             };
-            CoreCommand::ApprovePcQrPairing {
+            CoreCommand::ApprovePcPairing {
                 session_id: self.session.clone(),
                 challenge_id: payload.challenge_id,
-                verification_nonce: payload.verification_nonce,
+                verification_nonce: Some(payload.verification_nonce),
+                observed_cert_sha256: payload.cert_sha256,
                 client_label: None,
             }
         } else {
-            CoreCommand::RejectPcQrPairing {
+            CoreCommand::RejectPcPairing {
                 session_id: self.session.clone(),
                 challenge_id,
             }
@@ -614,7 +627,11 @@ impl Phone {
         &mut self,
         key: String,
         mut ips: Vec<IpAddr>,
+        device_name: Option<String>,
     ) -> Result<(), ZeexError> {
+        if let Some(name) = device_name {
+            self.server.set_device_name(name).await;
+        }
         ips.sort_unstable();
         ips.dedup();
         let result = self.apply_network(key, ips).await;
@@ -650,6 +667,11 @@ impl Phone {
                 .map_err(server_error_to_zeex_error)?;
         }
         if self.network.is_none() {
+            if cfg!(target_os = "android") {
+                self.server
+                    .set_discovery_config(DiscoveryConfig::LanDefault)
+                    .await;
+            }
             self.server
                 .enable(network.clone())
                 .await

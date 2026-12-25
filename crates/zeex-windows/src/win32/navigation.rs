@@ -4,9 +4,10 @@ use windows::Win32::{
     Foundation::HWND,
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_LEFT,
-            VK_MENU, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
-            VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_Y, VK_Z,
+            GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_ESCAPE,
+            VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS,
+            VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
+            VK_Y, VK_Z,
         },
         WindowsAndMessaging::{
             BS_OWNERDRAW, MSG, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_TABSTOP,
@@ -343,6 +344,19 @@ impl App {
         }
         if self.editors.image_mode.is_some() {
             return self.image_viewer_shortcut(msg, key, down);
+        }
+        if self.folder.is_none() {
+            if msg.message == WM_KEYDOWN
+                && key == VK_RETURN
+                && unsafe { GetFocus() } == self.address.input
+            {
+                return self.handle_pairing_enter();
+            }
+            if msg.message == WM_KEYDOWN && key == VK_ESCAPE && self.connection.is_some() {
+                self.cancel_pairing();
+                return true;
+            }
+            return false;
         }
         let Some(nav) = self.tabs.data.as_ref() else {
             return false;

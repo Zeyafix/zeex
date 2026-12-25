@@ -7,7 +7,6 @@
     <string name="no_network">Connect to a local Wi-Fi or Ethernet network to use PC access.</string>
     <string name="access_failed">PC access stopped. Check permissions and the local network.</string>
     <string name="pair">Pair PC</string>
-    <string name="pairing_code">One-time code</string>
     <string name="allow">Allow file access</string>
     <string name="storage_info">Allow ZeEx to manage files to browse internal storage.</string>
     <string name="notifications_info">Enable notifications to see connected PCs and stop access from the notification.</string>
@@ -21,7 +20,6 @@
     <string name="light_theme">Light theme</string>
     <string name="dark_theme">Dark theme</string>
     <string name="action_failed">Could not complete this action. The folder has been refreshed.</string>
-    <string name="code_failed">Cannot issue a code. Try again later.</string>
     <string name="tab_count">Tabs (%1$d)</string>
     <string name="new_tab">New tab</string>
     <string name="restore_tab">Reopen tab</string>
@@ -108,8 +106,15 @@
     <string name="pc_access_on_status">Active · %1$s · %2$d connected</string>
     <string name="pc_access_storage_required">Allow file access to turn on PC access.</string>
     <string name="pc_access_address_label">Address</string>
+    <string name="pc_access_discoverable">Discoverable on local network for zero-input QR pairing</string>
     <string name="pc_access_fingerprint_label">TLS SHA-256 fingerprint</string>
-    <string name="issue_one_time_code">One-time code</string>
+    <string name="settings_pending_pairings">Pending pairing requests</string>
+    <string name="settings_pending_pairings_count">Pending pairing requests (%1$d)</string>
+    <string name="pairing_code_match_hint">Check that this 6-digit code matches your PC before approving.</string>
+    <string name="pairing_http_warning_hint">Unencrypted local network — files and tokens are sent without encryption. Approve only if you started this request.</string>
+    <string name="pairing_confirm_body_tls">Client: %1$s\nTransport: %2$s\n\nVerification code: %3$s\n\nCheck that this 6-digit code matches the one shown on your PC before approving.</string>
+    <string name="pairing_confirm_body_http">Client: %1$s\nTransport: %2$s (unencrypted local network)\n\nWarning: Trusted HTTP sends files and access tokens without encryption. Approve only if you started this request.</string>
+    <string name="pairing_notification_pending">Pairing request from %1$s — tap to review</string>
     <string name="scan_qr_code">Scan QR code</string>
     <string name="qr_scanner_title">Scan QR code</string>
     <string name="qr_scanner_back">Back to settings</string>
@@ -118,16 +123,17 @@
     <string name="qr_status_invalid">Not a ZeEx pairing QR code.</string>
     <string name="qr_status_expired">This QR code has expired. Generate a new one on your PC.</string>
     <string name="qr_status_unmatched">Pairing request not found on this phone. Refresh the QR code on your PC.</string>
+    <string name="qr_status_cert_mismatch">Security warning: certificate mismatch. This QR code does not match this phone\'s TLS certificate. Pairing blocked.</string>
     <string name="qr_camera_rationale_title">Camera access for QR pairing</string>
     <string name="qr_camera_rationale_body">ZeEx uses the camera locally on your phone only to read a PC pairing QR code. No images leave your device.</string>
     <string name="qr_camera_permission_title">Camera access required</string>
-    <string name="qr_camera_permission_body">Allow camera access to scan the QR code shown on your PC, or pair with a one-time code instead.</string>
+    <string name="qr_camera_permission_body">Allow camera access to scan the QR code shown on your PC, or enter this phone\'s address on your PC and approve the 6-digit code here.</string>
     <string name="qr_camera_denied_title">Camera permission denied</string>
-    <string name="qr_camera_denied_body">Open app settings to allow camera access, or use a one-time code to pair your PC.</string>
+    <string name="qr_camera_denied_body">Open app settings to allow camera access, or enter this phone\'s address on your PC and approve the 6-digit code here.</string>
     <string name="qr_no_camera_title">No camera available</string>
-    <string name="qr_no_camera_body">This device does not expose a camera for QR scanning. Use a one-time code to pair your PC.</string>
+    <string name="qr_no_camera_body">This device does not expose a camera for QR scanning. Enter this phone\'s address on your PC and approve the 6-digit code here.</string>
     <string name="qr_camera_unavailable_title">Camera unavailable</string>
-    <string name="qr_camera_unavailable_body">Could not open the camera right now. Try again or use a one-time code.</string>
+    <string name="qr_camera_unavailable_body">Could not open the camera right now. Try again, or enter this phone\'s address on your PC and approve the 6-digit code here.</string>
     <string name="qr_allow_camera">Allow camera</string>
     <string name="qr_confirm_title">Approve PC pairing?</string>
     <string name="qr_confirm_body_tls">Client: %1$s\nTransport: %2$s\n\nApprove this PC to access files on this phone?</string>
@@ -160,5 +166,4 @@
     <string name="no_active_sessions">No PC sessions connected</string>
     <string name="session_meta_live">%1$s · Live · %2$s</string>
     <string name="session_meta_idle">%1$s · Idle · %2$s</string>
-    <string name="pairing_code_expiry">Expires in %1$d s</string>
 </resources>
