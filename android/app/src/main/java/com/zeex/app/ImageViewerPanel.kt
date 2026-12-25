@@ -291,6 +291,7 @@ private class ImageViewerChrome(
     private var rotateLeftBtn: ActionIconButton? = null
     private var resetZoomBtn: ActionIconButton? = null
     private var rotateRightBtn: ActionIconButton? = null
+    private var actionGapPx = 0
 
     init {
         activity.findViewById<Button>(R.id.viewer_error_back).setOnClickListener { onBack() }
@@ -310,6 +311,7 @@ private class ImageViewerChrome(
         )
         actions.removeAllViews()
         val gap = (ACTION_GAP_DP * style.density).roundToInt()
+        actionGapPx = gap
         val left =
             ActionIconButton(
                 context = activity,
@@ -354,10 +356,22 @@ private class ImageViewerChrome(
     fun setControlsEnabled(
         canRotate: Boolean,
         canResetZoom: Boolean,
+        showRotate: Boolean = true,
     ) {
-        rotateLeftBtn?.setActionEnabled(canRotate)
-        rotateRightBtn?.setActionEnabled(canRotate)
-        resetZoomBtn?.setActionEnabled(canResetZoom)
+        rotateLeftBtn?.show(showRotate)
+        rotateRightBtn?.show(showRotate)
+        rotateLeftBtn?.setActionEnabled(canRotate && showRotate)
+        rotateRightBtn?.setActionEnabled(canRotate && showRotate)
+        resetZoomBtn?.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+                val desiredMargin = if (showRotate) actionGapPx else 0
+                if (params.marginEnd != desiredMargin) {
+                    params.marginEnd = desiredMargin
+                    layoutParams = params
+                }
+            }
+            setActionEnabled(canResetZoom)
+        }
     }
 
     private companion object {
@@ -380,6 +394,7 @@ internal class ImageViewerPanel(
 
     private var currentPath: String? = null
     private var baseSubtitle: String = ""
+    private var readOnly = false
     private var busy = false
     private var rotatedOnDisk = false
     private var generation = 0
@@ -393,8 +408,9 @@ internal class ImageViewerPanel(
             zoomPercent = percent
             updateSubtitleAndDescription()
             chrome.setControlsEnabled(
-                canRotate = !busy && baseSubtitle.isNotEmpty(),
+                canRotate = !busy && !readOnly && baseSubtitle.isNotEmpty(),
                 canResetZoom = percent > DEFAULT_ZOOM_PERCENT,
+                showRotate = !readOnly,
             )
         }
     }
@@ -405,6 +421,7 @@ internal class ImageViewerPanel(
         val current = ++generation
         currentPath = path
         baseSubtitle = ""
+        readOnly = false
         rotatedOnDisk = false
         zoomPercent = DEFAULT_ZOOM_PERCENT
         busy = true
@@ -417,7 +434,7 @@ internal class ImageViewerPanel(
         chrome.canvas.setBitmap(null)
         chrome.canvas.show(true)
         chrome.progress.show(true)
-        chrome.setControlsEnabled(canRotate = false, canResetZoom = false)
+        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = true)
         val (maxW, maxH) = previewBoundsPx()
         val payload =
             request("image_preview")
@@ -441,6 +458,7 @@ internal class ImageViewerPanel(
         busy = false
         currentPath = null
         baseSubtitle = ""
+        readOnly = false
         rotatedOnDisk = false
         chrome.canvas.setBitmap(null)
         chrome.panel.show(false)
@@ -457,7 +475,7 @@ internal class ImageViewerPanel(
 
     private fun rotate(direction: String) {
         val path = currentPath ?: return
-        if (busy) return
+        if (busy || readOnly) return
         val current = ++generation
         busy = true
         chrome.progress.show(true)
@@ -523,17 +541,26 @@ internal class ImageViewerPanel(
         val meta = response.json.getJSONObject("meta")
         chrome.title.text = meta.getString("fileName")
         baseSubtitle = meta.getString("subtitle")
+        readOnly = meta.optBoolean("readonly", false)
         chrome.errorContainer.show(false)
         chrome.canvas.show(true)
         chrome.canvas.setBitmap(bitmap)
         if (statusRes != null) {
             chrome.status.setText(statusRes)
             chrome.status.show(true)
+        } else if (readOnly) {
+            val banner = meta.optString("readOnlyBanner", "")
+            chrome.status.text = banner
+            chrome.status.show(banner.isNotEmpty())
         } else {
             chrome.status.show(false)
         }
         updateSubtitleAndDescription()
-        chrome.setControlsEnabled(canRotate = true, canResetZoom = false)
+        chrome.setControlsEnabled(
+            canRotate = !readOnly,
+            canResetZoom = false,
+            showRotate = !readOnly,
+        )
     }
 
     private fun showError(

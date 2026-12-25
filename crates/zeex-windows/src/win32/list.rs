@@ -402,7 +402,7 @@ impl App {
         }
 
         let _ = self.sync_chrome();
-        let status = if folder.total == 0 {
+        let summary = if folder.total == 0 {
             "Empty folder".to_owned()
         } else if folder.selected > 0 {
             format!("{} selected", folder.selected)
@@ -410,6 +410,11 @@ impl App {
             "1 item".to_owned()
         } else {
             format!("{} items", folder.total)
+        };
+        let status = if folder.readonly {
+            format!("Read-only · {summary}")
+        } else {
+            summary
         };
         text(self.status, &status);
         text(
@@ -631,13 +636,32 @@ impl App {
                 self.submit(row.select());
                 if let Some(window) = self.folder.as_mut() {
                     window.selected = 1;
-                    window.actions.selection_actions = vec![
-                        zeex_core::SelectionContextAction::Open,
-                        zeex_core::SelectionContextAction::Copy,
-                        zeex_core::SelectionContextAction::Cut,
-                        zeex_core::SelectionContextAction::Rename,
-                        zeex_core::SelectionContextAction::Delete,
-                    ];
+                    let is_readonly = row.readonly || window.readonly;
+                    let mut actions = Vec::new();
+                    if row.folder {
+                        actions.push(zeex_core::SelectionContextAction::Open);
+                    } else {
+                        match zeex_ui::file_viewer_kind(&row.name) {
+                            Some(zeex_ui::FileViewerKind::Text) => {
+                                actions.push(if is_readonly {
+                                    zeex_core::SelectionContextAction::ViewText
+                                } else {
+                                    zeex_core::SelectionContextAction::EditText
+                                });
+                            }
+                            Some(zeex_ui::FileViewerKind::Image) => {
+                                actions.push(zeex_core::SelectionContextAction::EditImage);
+                            }
+                            None => {}
+                        }
+                    }
+                    actions.push(zeex_core::SelectionContextAction::Copy);
+                    if !is_readonly {
+                        actions.push(zeex_core::SelectionContextAction::Cut);
+                        actions.push(zeex_core::SelectionContextAction::Rename);
+                        actions.push(zeex_core::SelectionContextAction::Delete);
+                    }
+                    window.actions.selection_actions = actions;
                 }
                 if let Some(bar) = self.toolbar.as_mut() {
                     bar.selected_paths = vec![row.path];
@@ -751,41 +775,81 @@ impl App {
                     }
                 }
             }
-            VK_A if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.submit(FolderWindow::select_all());
-            }
-            VK_C if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.submit(zeex_core::SessionAction::CopySelected);
-            }
-            VK_X if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.submit(zeex_core::SessionAction::CutSelected);
-            }
-            VK_V if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.send_input(Input::Paste);
-            }
-            VK_Z if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.trigger_undo();
-            }
-            VK_N if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                let is_folder = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-                self.open_prompt(if is_folder {
-                    super::operations::PromptKind::CreateFolder
-                } else {
-                    super::operations::PromptKind::CreateFile
-                });
-            }
             VK_DELETE => {
-                self.send_input(Input::DeleteSelected);
+                let can_delete = self.folder.as_ref().is_some_and(|w| {
+                    w.actions
+                        .selection_actions
+                        .contains(&zeex_core::SelectionContextAction::Delete)
+                });
+                if can_delete {
+                    self.send_input(Input::DeleteSelected);
+                } else if self.folder.as_ref().is_some_and(|w| w.selected > 0) {
+                    text(self.status, "Cannot delete — selected item is read-only.");
+                }
             }
-            VK_F2 => {
-                if let Some(from_path) = self
-                    .toolbar
-                    .as_ref()
-                    .filter(|bar| bar.selected_paths.len() == 1)
-                    .and_then(|bar| bar.selected_paths.first())
-                    .cloned()
-                {
-                    self.open_prompt(super::operations::PromptKind::Rename { from_path });
+            VK_F2 => self.trigger_rename_shortcut(),
+            other if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                self.on_ctrl_key_down(other);
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_rename_shortcut(&mut self) {
+        let can_rename = self.folder.as_ref().is_some_and(|w| {
+            w.actions
+                .selection_actions
+                .contains(&zeex_core::SelectionContextAction::Rename)
+        });
+        if can_rename {
+            if let Some(from_path) = self
+                .toolbar
+                .as_ref()
+                .filter(|bar| bar.selected_paths.len() == 1)
+                .and_then(|bar| bar.selected_paths.first())
+                .cloned()
+            {
+                self.open_prompt(super::operations::PromptKind::Rename { from_path });
+            }
+        } else if self.folder.as_ref().is_some_and(|w| w.selected == 1) {
+            text(self.status, "Cannot rename — selected item is read-only.");
+        }
+    }
+
+    fn on_ctrl_key_down(&mut self, key: VIRTUAL_KEY) {
+        match key {
+            VK_A => self.submit(FolderWindow::select_all()),
+            VK_C => self.submit(zeex_core::SessionAction::CopySelected),
+            VK_X => {
+                let can_cut = self.folder.as_ref().is_some_and(|w| {
+                    w.actions
+                        .selection_actions
+                        .contains(&zeex_core::SelectionContextAction::Cut)
+                });
+                if can_cut {
+                    self.submit(zeex_core::SessionAction::CutSelected);
+                } else if self.folder.as_ref().is_some_and(|w| w.selected > 0) {
+                    text(self.status, "Cannot cut — selected item is read-only.");
+                }
+            }
+            VK_V => {
+                if self.folder.as_ref().is_some_and(|w| w.readonly) {
+                    text(self.status, "Read-only folder — cannot paste here.");
+                } else {
+                    self.send_input(Input::Paste);
+                }
+            }
+            VK_Z => self.trigger_undo(),
+            VK_N => {
+                if self.folder.as_ref().is_some_and(|w| w.readonly) {
+                    text(self.status, "Read-only folder — cannot create items here.");
+                } else {
+                    let is_folder = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+                    self.open_prompt(if is_folder {
+                        super::operations::PromptKind::CreateFolder
+                    } else {
+                        super::operations::PromptKind::CreateFile
+                    });
                 }
             }
             _ => {}

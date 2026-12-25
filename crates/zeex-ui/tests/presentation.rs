@@ -83,6 +83,9 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
         name: "Работа".into(),
         selected: false,
         folder: true,
+        readonly: false,
+        protected: false,
+        hidden: false,
     };
     let nodes = row.semantics();
     assert_eq!(nodes.label, "Folder, Работа");
@@ -176,6 +179,9 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
         name: "very_long_report_2026_final_quarterly_archive_with_unicode_документ.txt".into(),
         folder: false,
         selected: true,
+        readonly: false,
+        protected: false,
+        hidden: false,
     };
     let geom = LayoutConfig::new(360, 640, 200, true).row_geometry(64);
     let commands = geom.draw_commands(&row, Some(RowFocusPart::Toggle), 1000);
@@ -219,6 +225,7 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
     let window = FolderWindow {
         path: "Work".into(),
         selected: 1,
+        readonly: false,
         actions: zeex_core::SessionContextActions {
             folder_actions: Vec::new(),
             selection_actions: Vec::new(),
@@ -232,12 +239,18 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
                 name: "Subfolder".into(),
                 folder: true,
                 selected: false,
+                readonly: false,
+                protected: false,
+                hidden: false,
             },
             Row {
                 path: "Work/Заявка.txt".into(),
                 name: "Заявка.txt".into(),
                 folder: false,
                 selected: true,
+                readonly: false,
+                protected: false,
+                hidden: false,
             },
         ],
     };
@@ -299,7 +312,7 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
 
 #[test]
 fn action_icons_fit_within_the_shared_viewbox() {
-    assert_eq!(ActionIcon::ALL.len(), 35);
+    assert_eq!(ActionIcon::ALL.len(), 36);
     for &icon in ActionIcon::ALL {
         let strokes = icon.strokes();
         assert_ne!(strokes.len(), 0);
@@ -349,6 +362,8 @@ fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std
                 selection: SelectionState {
                     selected_paths: selected,
                 },
+                readonly: false,
+                protection: zeex_core::PathProtection::None,
             }],
             closed_tabs: Vec::new(),
             clipboard,

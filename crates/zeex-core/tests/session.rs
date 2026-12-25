@@ -1114,6 +1114,50 @@ fn closed_tab_stack_and_event_queue_enforce_fixed_memory_bounds() -> TestResult 
     Ok(())
 }
 
+fn assert_read_only_internal_browsing(
+    temp_root: &Path,
+    manager: &mut SessionManager,
+    session_id: &SessionId,
+) -> TestResult {
+    fs::create_dir_all(temp_root.join(INTERNAL_TEMP_DIR_NAME))?;
+    fs::write(
+        temp_root.join(INTERNAL_TEMP_DIR_NAME).join("log.txt"),
+        b"protected",
+    )?;
+    fs::create_dir_all(temp_root.join(INTERNAL_TRASH_DIR_NAME))?;
+    let temp_tab = manager.open_tab(session_id, INTERNAL_TEMP_DIR_NAME)?;
+    assert!(temp_tab.readonly);
+    assert_eq!(
+        temp_tab.protection,
+        zeex_core::PathProtection::InternalReadOnly
+    );
+    let temp_snapshot = manager.session_snapshot(session_id)?;
+    assert_eq!(
+        temp_snapshot.context_actions.folder_actions,
+        Vec::<FolderContextAction>::new()
+    );
+    let _ = manager.select_only(session_id, ".zeex-temp/log.txt")?;
+    let selected_snapshot = manager.session_snapshot(session_id)?;
+    assert_eq!(
+        selected_snapshot.context_actions.selection_actions,
+        vec![
+            SelectionContextAction::Open,
+            SelectionContextAction::ViewText,
+            SelectionContextAction::Copy,
+        ]
+    );
+    assert!(matches!(
+        manager.cut_selected(session_id),
+        Err(ZeexError::ReadOnlyPath { .. })
+    ));
+    let copied_log = manager.copy_selected(session_id)?;
+    assert_eq!(copied_log.entries, vec![String::from(".zeex-temp/log.txt")]);
+    manager.clear_clipboard(session_id)?;
+    manager.navigate_to(session_id, INTERNAL_TRASH_DIR_NAME)?;
+    let _ = manager.close_tab(session_id, &temp_tab.tab_id)?;
+    Ok(())
+}
+
 #[test]
 fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_roundtrip() -> TestResult
 {
@@ -1148,13 +1192,7 @@ fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_round
         Err(ZeexError::NotFound { .. })
     ));
 
-    for bad_dir in [
-        "../outside",
-        "/etc",
-        "inside/ok.txt",
-        INTERNAL_TEMP_DIR_NAME,
-        INTERNAL_TRASH_DIR_NAME,
-    ] {
+    for bad_dir in ["../outside", "/etc", "inside/ok.txt"] {
         assert!(matches!(
             manager.open_tab(&session_id, bad_dir),
             Err(ZeexError::InvalidPath { .. })
@@ -1164,6 +1202,8 @@ fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_round
             Err(ZeexError::InvalidPath { .. })
         ));
     }
+
+    assert_read_only_internal_browsing(temp.path(), &mut manager, &session_id)?;
 
     assert!(matches!(
         manager.toggle_selection(&session_id, "inside/ok.txt"),

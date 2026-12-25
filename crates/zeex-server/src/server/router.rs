@@ -703,9 +703,9 @@ pub(super) const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
         ZeexError::StaleDirectory { .. }
         | ZeexError::AlreadyExists { .. }
         | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
-        ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {
-            StatusCode::FORBIDDEN
-        }
+        ZeexError::PermissionDenied { .. }
+        | ZeexError::ReadOnlyPath { .. }
+        | ZeexError::TransportSecurityViolation { .. } => StatusCode::FORBIDDEN,
         ZeexError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

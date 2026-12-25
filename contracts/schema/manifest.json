@@ -36,6 +36,7 @@
     "move-report.schema.json",
     "navigate-up-outcome.schema.json",
     "opened-text-document.schema.json",
+    "path-protection.schema.json",
     "pc-access-transport-settings.schema.json",
     "pc-session-info.schema.json",
     "pending-pc-pairing-info.schema.json",

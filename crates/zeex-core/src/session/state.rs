@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{SessionId, TabId, ZeexError};
+use crate::fs::{PathProtection, StorageRoot};
 use crate::session::types::{
     BreadcrumbSegment, ClientKind, ClosedTabRecord, SelectionState, SessionClipboard, SessionEvent,
     TabSnapshot,
@@ -59,12 +60,15 @@ impl TabState {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> TabSnapshot {
+    pub(crate) fn snapshot(&self, root: &StorageRoot) -> TabSnapshot {
+        let protection = root.path_protection(&self.current_path);
         TabSnapshot {
             tab_id: self.tab_id.clone(),
             current_path: self.current_path.clone(),
             breadcrumbs: build_breadcrumbs(&self.current_path),
             selection: self.selection_state(),
+            readonly: protection != PathProtection::None,
+            protection,
         }
     }
 }

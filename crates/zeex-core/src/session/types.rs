@@ -2,6 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{SessionId, TabId};
+use crate::fs::PathProtection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +68,7 @@ pub enum SelectionContextAction {
     Rename,
     Delete,
     EditText,
+    ViewText,
     EditImage,
 }
 
@@ -117,6 +119,10 @@ pub struct TabSnapshot {
     pub current_path: String,
     pub breadcrumbs: Vec<BreadcrumbSegment>,
     pub selection: SelectionState,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub protection: PathProtection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

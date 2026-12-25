@@ -5,7 +5,7 @@ use crate::ZeexError;
 use super::confined::is_symlink_or_reparse_point;
 use super::error::map_io_error;
 use super::metadata::{child_path, visible_name};
-use super::{StorageRoot, validate_entry_name};
+use super::{StorageRoot, is_protected_internal_path, validate_entry_name};
 
 pub const MAX_FOLDER_PLAN_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_TRANSFER_PATH_BYTES: usize = 4096;
@@ -69,6 +69,9 @@ impl FolderPlan {
             let Some(name) = visible_name(item.file_name(), path)? else {
                 continue;
             };
+            if self.base.is_empty() && relative.is_empty() && is_protected_internal_path(&name) {
+                continue;
+            }
             validate_entry_name(&name)?;
             let child = child_path(relative, &name);
             let meta = dir

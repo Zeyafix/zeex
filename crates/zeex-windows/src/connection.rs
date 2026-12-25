@@ -25,9 +25,10 @@ use zeex_ui::{
     close_text_command, create_directory_command, create_file_command, delete_trash_item_command,
     empty_trash_command, entry_name, format_byte_size, image_error_message, inspect_image_command,
     list_trash_command, load_image_preview_command, move_to_trash_command, open_text_command,
-    paste_command, read_text_window_command, redo_text_command, rename_command,
-    resolve_conflict_command, restore_from_trash_command, rotate_image_command, save_text_command,
-    text_error_message, undo_text_command, update_text_command, viewer_preview_request,
+    operation_error_message, paste_command, read_text_window_command, redo_text_command,
+    rename_command, resolve_conflict_command, restore_from_trash_command, rotate_image_command,
+    save_text_command, text_error_message, undo_text_command, update_text_command,
+    viewer_preview_request,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -856,7 +857,10 @@ impl BrowseState<'_> {
         match outcome {
             Ok(batch) => Ok(Some(batch)),
             Err(_) if self.cancel.is_cancelled() => Err("Upload cancelled.".into()),
-            Err(error) => Err(format!("Upload failed: {error}")),
+            Err(error) => Err(format!(
+                "Upload failed: {}",
+                describe_operation_error(&error)
+            )),
         }
     }
 
@@ -1048,7 +1052,9 @@ impl BrowseState<'_> {
             Input::CreateFile(name) => {
                 let cmd = create_file_command(self.client.session_id(), &self.active_path(), &name);
                 if let Err(error) = self.client.execute(&cmd).await {
-                    let _ = self.output.send(Update::Notice(error.to_string()));
+                    let _ = self
+                        .output
+                        .send(Update::Notice(describe_operation_error(&error)));
                 }
                 self.refresh_folder(true).await
             }
@@ -1056,7 +1062,9 @@ impl BrowseState<'_> {
                 let cmd =
                     create_directory_command(self.client.session_id(), &self.active_path(), &name);
                 if let Err(error) = self.client.execute(&cmd).await {
-                    let _ = self.output.send(Update::Notice(error.to_string()));
+                    let _ = self
+                        .output
+                        .send(Update::Notice(describe_operation_error(&error)));
                 }
                 self.refresh_folder(true).await
             }
@@ -1066,7 +1074,9 @@ impl BrowseState<'_> {
             } => {
                 let cmd = rename_command(self.client.session_id(), &from_path, &new_name);
                 if let Err(error) = self.client.execute(&cmd).await {
-                    let _ = self.output.send(Update::Notice(error.to_string()));
+                    let _ = self
+                        .output
+                        .send(Update::Notice(describe_operation_error(&error)));
                 }
                 self.refresh_folder(true).await
             }
@@ -1076,7 +1086,9 @@ impl BrowseState<'_> {
                     .execute(&clear_clipboard_command(self.client.session_id()))
                     .await
                 {
-                    let _ = self.output.send(Update::Notice(error.to_string()));
+                    let _ = self
+                        .output
+                        .send(Update::Notice(describe_operation_error(&error)));
                 } else {
                     let _ = self
                         .output
@@ -1089,7 +1101,9 @@ impl BrowseState<'_> {
                 match self.client.execute(&cmd).await {
                     Ok(event) => self.handle_core_transfer_event(event, false).await,
                     Err(error) => {
-                        let _ = self.output.send(Update::Notice(error.to_string()));
+                        let _ = self
+                            .output
+                            .send(Update::Notice(describe_operation_error(&error)));
                         self.refresh_folder(true).await
                     }
                 }
@@ -1126,7 +1140,9 @@ impl BrowseState<'_> {
             }
             Ok(_) => {}
             Err(error) => {
-                let _ = self.output.send(Update::Notice(error.to_string()));
+                let _ = self
+                    .output
+                    .send(Update::Notice(describe_operation_error(&error)));
             }
         }
         self.refresh_folder(true).await
@@ -1380,6 +1396,20 @@ impl BrowseState<'_> {
                             meta,
                         }
                     }
+                    OpenedTextDocument::ReadOnlyProtected {
+                        document,
+                        initial_window,
+                    } => {
+                        let meta = TextEditorMetaView::from_read_only_protected(
+                            &document,
+                            &initial_window,
+                        );
+                        TextOpenUpdate::ReadOnly {
+                            document,
+                            window: initial_window,
+                            meta,
+                        }
+                    }
                 };
                 let _ = self.output.send(Update::TextOpened(Box::new(opened)));
             }
@@ -1627,10 +1657,21 @@ impl BrowseState<'_> {
     }
 }
 
+fn describe_operation_error(error: &RemoteFailure) -> String {
+    match error {
+        RemoteFailure::Core(core_err) => {
+            operation_error_message(core_err).unwrap_or_else(|| core_err.to_string())
+        }
+        RemoteFailure::Api { error, .. } => error.message.clone(),
+        RemoteFailure::Transport(err) => err.message.clone(),
+    }
+}
+
 fn describe_editor_error(error: &RemoteFailure) -> String {
     match error {
         RemoteFailure::Core(core_err) => text_error_message(core_err)
             .or_else(|| image_error_message(core_err))
+            .or_else(|| operation_error_message(core_err))
             .unwrap_or_else(|| core_err.to_string()),
         RemoteFailure::Api { error, .. } => error.message.clone(),
         RemoteFailure::Transport(err) => err.message.clone(),

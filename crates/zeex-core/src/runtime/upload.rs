@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{CoreRuntime, collect_parent_directories};
 use crate::fs::PreparedEntry;
+use crate::fs::path::parse_non_root_segments;
 use crate::{ConflictPolicy, FsChangeKind, SessionId, TrashItemId, TrashReason, ZeexError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -36,6 +37,8 @@ impl CoreRuntime {
                 reason: "upload belongs to another storage root".into(),
             });
         }
+        let segments = parse_non_root_segments(&upload.path)?;
+        root.ensure_writable_target(&segments, &upload.path, "upload")?;
         let mut replaced = None;
         match root.entry_metadata(&upload.path) {
             Err(ZeexError::NotFound { .. }) => {}

@@ -1118,3 +1118,31 @@ fn image_inspect_preview_and_rotate_reject_symlink_and_junction_escapes() -> Tes
     assert_internal_temp_is_empty(&root)?;
     Ok(())
 }
+
+#[test]
+fn inspects_and_previews_read_only_image_while_rejecting_rotation() -> TestResult {
+    let temp_dir = TempTestDir::create("readonly-image")?;
+    let root = StorageRoot::new(temp_dir.path())?;
+    let engine = ImageEngine::new();
+
+    let png_pixels = make_pattern_rgba(24, 12)?;
+    let png_bytes = encode_png_bytes(24, 12, PngColorType::Rgba, &png_pixels)?;
+    fs::create_dir_all(root.internal_temp_dir())?;
+    fs::write(root.internal_temp_dir().join("sample.png"), &png_bytes)?;
+
+    let meta = engine.inspect_image(&root, ".zeex-temp/sample.png")?;
+    assert!(meta.readonly);
+    assert_eq!(meta.protection, zeex_core::PathProtection::InternalReadOnly);
+    let preview =
+        engine.decode_preview(&root, ".zeex-temp/sample.png", PreviewRequest::new(24, 24))?;
+    assert_eq!((preview.width, preview.height), (24, 12));
+    assert!(matches!(
+        engine.rotate_image(&root, ".zeex-temp/sample.png", RotationDirection::Right90),
+        Err(ZeexError::ReadOnlyPath { .. })
+    ));
+    assert_eq!(
+        fs::read(root.internal_temp_dir().join("sample.png"))?,
+        png_bytes
+    );
+    Ok(())
+}

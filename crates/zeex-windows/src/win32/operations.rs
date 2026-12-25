@@ -271,6 +271,7 @@ impl OpsPanel {
         if let Some(progress) = &self.transfer_text {
             text(self.banner_text, progress);
             text(self.banner_primary, "Cancel transfer");
+            set_enabled(self.banner_primary, true);
             place(self.banner_text, pad, y, width - btn_w - pad, h, true);
             place(self.banner_primary, pad + width - btn_w, y, btn_w, h, true);
             place(self.banner_secondary, 0, 0, 1, 1, false);
@@ -278,6 +279,7 @@ impl OpsPanel {
             let dismiss_w = (h + 4).max(36);
             text(self.banner_text, &undo.message);
             text(self.banner_primary, "Undo");
+            set_enabled(self.banner_primary, true);
             text(self.banner_secondary, "Dismiss");
             place(
                 self.banner_text,
@@ -308,37 +310,56 @@ impl OpsPanel {
                 Some(ClipboardMode::Cut) => "ready to move",
                 Some(ClipboardMode::Copy) | None => "copied",
             };
-            text(
-                self.banner_text,
-                &format!("Clipboard: {} item(s) {verb}", bar.clipboard_count),
-            );
+            let label = if bar.readonly {
+                format!(
+                    "Clipboard: {} item(s) {verb} · folder is read-only",
+                    bar.clipboard_count
+                )
+            } else {
+                format!("Clipboard: {} item(s) {verb}", bar.clipboard_count)
+            };
+            text(self.banner_text, &label);
             text(self.banner_primary, "Paste");
+            set_enabled(self.banner_primary, !bar.readonly);
             text(self.banner_secondary, "Cancel clipboard");
             let wide_btn = (btn_w * 5 / 4).min(width / 3);
-            place(
-                self.banner_text,
-                pad,
-                y,
-                width - btn_w - wide_btn - 2 * pad,
-                h,
-                true,
-            );
-            place(
-                self.banner_primary,
-                pad + width - btn_w - wide_btn - pad,
-                y,
-                btn_w,
-                h,
-                true,
-            );
-            place(
-                self.banner_secondary,
-                pad + width - wide_btn,
-                y,
-                wide_btn,
-                h,
-                true,
-            );
+            if bar.readonly {
+                place(self.banner_text, pad, y, width - wide_btn - pad, h, true);
+                place(self.banner_primary, 0, 0, 1, 1, false);
+                place(
+                    self.banner_secondary,
+                    pad + width - wide_btn,
+                    y,
+                    wide_btn,
+                    h,
+                    true,
+                );
+            } else {
+                place(
+                    self.banner_text,
+                    pad,
+                    y,
+                    width - btn_w - wide_btn - 2 * pad,
+                    h,
+                    true,
+                );
+                place(
+                    self.banner_primary,
+                    pad + width - btn_w - wide_btn - pad,
+                    y,
+                    btn_w,
+                    h,
+                    true,
+                );
+                place(
+                    self.banner_secondary,
+                    pad + width - wide_btn,
+                    y,
+                    wide_btn,
+                    h,
+                    true,
+                );
+            }
         }
     }
 
@@ -674,6 +695,10 @@ impl App {
     }
 
     pub(super) fn start_upload_files(&mut self) {
+        if self.folder.as_ref().is_some_and(|w| w.readonly) {
+            text(self.status, "Read-only folder — cannot upload here.");
+            return;
+        }
         if let Some(paths) = pick_upload_files(self.root) {
             self.send_input(Input::UploadPaths(paths));
         }
@@ -681,6 +706,10 @@ impl App {
     }
 
     pub(super) fn start_upload_folder(&mut self) {
+        if self.folder.as_ref().is_some_and(|w| w.readonly) {
+            text(self.status, "Read-only folder — cannot upload here.");
+            return;
+        }
         if let Some(folder) = pick_upload_folder(self.root) {
             self.send_input(Input::UploadPaths(vec![folder]));
         }
@@ -710,95 +739,108 @@ impl App {
         self.restore_list_focus();
     }
 
+    fn build_selection_menu_entries(&self, folder: &zeex_ui::FolderWindow) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        let acts = &folder.actions.selection_actions;
+        if folder.selected == 1 && acts.contains(&SelectionContextAction::Open) {
+            entries.push(MenuEntry::Item {
+                id: MENU_OPEN,
+                label: "Open",
+            });
+        }
+        if folder.selected == 1
+            && let Some(path) = self
+                .toolbar
+                .as_ref()
+                .and_then(|bar| bar.selected_paths.first())
+        {
+            match file_viewer_kind(entry_name(path)) {
+                Some(FileViewerKind::Text) => entries.push(MenuEntry::Item {
+                    id: MENU_EDIT_TEXT,
+                    label: if acts.contains(&SelectionContextAction::ViewText) {
+                        "View text"
+                    } else {
+                        "Edit text"
+                    },
+                }),
+                Some(FileViewerKind::Image) => entries.push(MenuEntry::Item {
+                    id: MENU_VIEW_IMAGE,
+                    label: "View image",
+                }),
+                None => {}
+            }
+        }
+        if acts.contains(&SelectionContextAction::Copy) {
+            entries.push(MenuEntry::Item {
+                id: MENU_COPY,
+                label: "Copy",
+            });
+        }
+        if acts.contains(&SelectionContextAction::Cut) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CUT,
+                label: "Cut",
+            });
+        }
+        if folder.selected == 1 && acts.contains(&SelectionContextAction::Rename) {
+            entries.push(MenuEntry::Item {
+                id: MENU_RENAME,
+                label: "Rename",
+            });
+        }
+        if folder.selected == 1 {
+            entries.push(MenuEntry::Item {
+                id: MENU_DOWNLOAD,
+                label: "Download…",
+            });
+        }
+        if acts.contains(&SelectionContextAction::Delete) {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Item {
+                id: MENU_DELETE,
+                label: "Delete",
+            });
+        }
+        entries
+    }
+
     fn build_list_menu_entries(&self, on_item: bool) -> Vec<MenuEntry> {
         let Some(folder) = self.folder.as_ref() else {
             return Vec::new();
         };
-        let mut entries = Vec::new();
         if on_item && folder.selected > 0 {
-            let acts = &folder.actions.selection_actions;
-            if folder.selected == 1 && acts.contains(&SelectionContextAction::Open) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_OPEN,
-                    label: "Open",
-                });
-            }
-            if folder.selected == 1
-                && let Some(path) = self
-                    .toolbar
-                    .as_ref()
-                    .and_then(|bar| bar.selected_paths.first())
-            {
-                match file_viewer_kind(entry_name(path)) {
-                    Some(FileViewerKind::Text) => entries.push(MenuEntry::Item {
-                        id: MENU_EDIT_TEXT,
-                        label: "Edit text",
-                    }),
-                    Some(FileViewerKind::Image) => entries.push(MenuEntry::Item {
-                        id: MENU_VIEW_IMAGE,
-                        label: "View image",
-                    }),
-                    None => {}
-                }
-            }
-            if acts.contains(&SelectionContextAction::Copy) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_COPY,
-                    label: "Copy",
-                });
-            }
-            if acts.contains(&SelectionContextAction::Cut) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CUT,
-                    label: "Cut",
-                });
-            }
-            if folder.selected == 1 && acts.contains(&SelectionContextAction::Rename) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_RENAME,
-                    label: "Rename",
-                });
-            }
-            if folder.selected == 1 {
-                entries.push(MenuEntry::Item {
-                    id: MENU_DOWNLOAD,
-                    label: "Download…",
-                });
-            }
-            if acts.contains(&SelectionContextAction::Delete) {
+            return self.build_selection_menu_entries(folder);
+        }
+        let mut entries = Vec::new();
+        let acts = &folder.actions.folder_actions;
+        if acts.contains(&FolderContextAction::CreateFile) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CREATE_FILE,
+                label: "Create file…",
+            });
+        }
+        if acts.contains(&FolderContextAction::CreateDirectory) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CREATE_FOLDER,
+                label: "Create folder…",
+            });
+        }
+        if acts.contains(&FolderContextAction::Paste) {
+            entries.push(MenuEntry::Item {
+                id: MENU_PASTE,
+                label: "Paste",
+            });
+        }
+        if acts.contains(&FolderContextAction::CancelClipboard) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CANCEL_CLIPBOARD,
+                label: "Cancel clipboard",
+            });
+        }
+        if !folder.readonly {
+            if !entries.is_empty() {
                 entries.push(MenuEntry::Separator);
-                entries.push(MenuEntry::Item {
-                    id: MENU_DELETE,
-                    label: "Delete",
-                });
             }
-        } else {
-            let acts = &folder.actions.folder_actions;
-            if acts.contains(&FolderContextAction::CreateFile) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CREATE_FILE,
-                    label: "Create file…",
-                });
-            }
-            if acts.contains(&FolderContextAction::CreateDirectory) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CREATE_FOLDER,
-                    label: "Create folder…",
-                });
-            }
-            if acts.contains(&FolderContextAction::Paste) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_PASTE,
-                    label: "Paste",
-                });
-            }
-            if acts.contains(&FolderContextAction::CancelClipboard) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CANCEL_CLIPBOARD,
-                    label: "Cancel clipboard",
-                });
-            }
-            entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Item {
                 id: MENU_UPLOAD_FILES,
                 label: "Upload files…",

@@ -213,6 +213,7 @@ impl Phone {
             "toolbar": toolbar,
             "first": self.folder.first_visible(),
             "path": window.path,
+            "readonly": window.readonly,
             "revision": window.revision,
             "total": window.total,
             "offset": window.offset,
@@ -266,6 +267,18 @@ impl Phone {
                 let meta = TextEditorMetaView::from_read_only(&document, &initial_window);
                 Ok(json!({
                     "mode": "read_only_too_large",
+                    "document": document,
+                    "window": initial_window,
+                    "meta": meta,
+                }))
+            }
+            OpenedTextDocument::ReadOnlyProtected {
+                document,
+                initial_window,
+            } => {
+                let meta = TextEditorMetaView::from_read_only_protected(&document, &initial_window);
+                Ok(json!({
+                    "mode": "read_only_protected",
                     "document": document,
                     "window": initial_window,
                     "meta": meta,

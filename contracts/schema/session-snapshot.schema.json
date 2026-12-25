@@ -107,6 +107,14 @@
         "cancel_clipboard"
       ]
     },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
+      ]
+    },
     "SelectionContextAction": {
       "type": "string",
       "enum": [
@@ -116,6 +124,7 @@
         "rename",
         "delete",
         "edit_text",
+        "view_text",
         "edit_image"
       ]
     },
@@ -189,6 +198,14 @@
         },
         "currentPath": {
           "type": "string"
+        },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
+        },
+        "readonly": {
+          "type": "boolean",
+          "default": false
         },
         "selection": {
           "$ref": "#/$defs/SelectionState"

@@ -78,39 +78,62 @@
                 android:layout_height="0dp"
                 android:layout_weight="1"
                 android:orientation="horizontal">
-                <FrameLayout
+                <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1">
-                    <ListView
-                        android:id="@+id/files"
-                        android:layout_width="match_parent"
-                        android:layout_height="match_parent"
-                        android:divider="@null" />
-                    <LinearLayout
-                        android:id="@+id/message"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+                    <TextView
+                        android:id="@+id/readonly_banner"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_gravity="center"
-                        android:orientation="vertical"
-                        android:gravity="center"
-                        android:padding="@dimen/gutter">
-                        <TextView
-                            android:id="@+id/info"
-                            style="@style/Label"
-                            android:layout_width="wrap_content"
+                        android:background="@color/selected"
+                        android:paddingHorizontal="@dimen/gutter"
+                        android:paddingVertical="6dp"
+                        android:text="@string/readonly_folder_banner"
+                        android:textColor="@color/muted"
+                        android:textSize="13sp"
+                        android:visibility="gone" />
+                    <View
+                        android:id="@+id/readonly_banner_divider"
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/divider"
+                        android:visibility="gone" />
+                    <FrameLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="0dp"
+                        android:layout_weight="1">
+                        <ListView
+                            android:id="@+id/files"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:divider="@null" />
+                        <LinearLayout
+                            android:id="@+id/message"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:orientation="vertical"
                             android:gravity="center"
-                            android:textColor="@color/muted" />
-                        <Button
-                            android:id="@+id/resolve"
-                            style="@style/Action"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/allow"
-                            android:layout_marginTop="@dimen/gap" />
-                    </LinearLayout>
-                </FrameLayout>
+                            android:padding="@dimen/gutter">
+                            <TextView
+                                android:id="@+id/info"
+                                style="@style/Label"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:gravity="center"
+                                android:textColor="@color/muted" />
+                            <Button
+                                android:id="@+id/resolve"
+                                style="@style/Action"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/allow"
+                                android:layout_marginTop="@dimen/gap" />
+                        </LinearLayout>
+                    </FrameLayout>
+                </LinearLayout>
                 <View
                     android:id="@+id/toolbar_divider"
                     android:layout_width="1dp"

@@ -492,6 +492,12 @@ impl CoreRuntime {
         self.ensure_session(&session_id)?;
         let validated_dest_dir =
             validate_existing_directory(self.sessions.root(), destination_dir)?;
+        if self.sessions.root().is_path_read_only(&validated_dest_dir) {
+            return Err(ZeexError::ReadOnlyPath {
+                path: validated_dest_dir,
+                reason: String::from("cannot write into read-only folder"),
+            });
+        }
         let mut items = Vec::with_capacity(sources.len());
         for source in sources {
             let validated_source = self.sessions.root().resolve_non_root(source)?;

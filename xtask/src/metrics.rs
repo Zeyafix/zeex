@@ -392,6 +392,9 @@ fn presentation() -> Result<String> {
             name: name.into(),
             folder,
             selected,
+            readonly: false,
+            protected: false,
+            hidden: false,
         })
         .collect();
     let rows: Vec<Value> = entries
@@ -401,6 +404,7 @@ fn presentation() -> Result<String> {
     let sample_window = FolderWindow {
         path: String::new(),
         selected: 1,
+        readonly: false,
         actions: SessionContextActions {
             folder_actions: Vec::new(),
             selection_actions: Vec::new(),

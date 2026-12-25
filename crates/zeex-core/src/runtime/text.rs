@@ -379,6 +379,19 @@ impl CoreRuntime {
                     initial_window,
                 }
             }
+            TextOpenOutcome::ReadOnlyProtected(document) => {
+                let initial_window = read_text_window(
+                    self.sessions.root(),
+                    &document.relative_path,
+                    0,
+                    effective_window_bytes,
+                )
+                .map_err(map_text_error)?;
+                OpenedTextDocument::ReadOnlyProtected {
+                    document,
+                    initial_window,
+                }
+            }
         };
 
         Ok(CoreEvent::TextDocumentOpened {

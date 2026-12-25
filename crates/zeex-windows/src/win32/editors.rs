@@ -265,6 +265,7 @@ pub(super) enum TextMode {
         current_offset: u64,
         next_offset: u64,
         has_more: bool,
+        show_pager: bool,
     },
     Error,
 }
@@ -274,6 +275,7 @@ pub(super) enum ImageMode {
     Loaded {
         path: String,
         meta_subtitle: String,
+        readonly: bool,
         width: u32,
         height: u32,
         rgba_bytes: Vec<u8>,
@@ -601,7 +603,14 @@ impl EditorsPanel {
             place(self.text_confirm_cancel, 0, 0, 1, 1, false);
         }
 
-        let pager_h = if visible && is_readonly { h + pad } else { 0 };
+        let show_pager = matches!(
+            self.text_mode,
+            Some(TextMode::ReadOnly {
+                show_pager: true,
+                ..
+            })
+        );
+        let pager_h = if visible && show_pager { h + pad } else { 0 };
         let input_h = (rect.bottom - content_top - pad - pager_h).max(60);
         place(
             self.text_input,
@@ -632,21 +641,30 @@ impl EditorsPanel {
         );
 
         let pager_y = rect.bottom - pad - h;
-        place(
-            self.text_prev_window,
-            pad,
+        self.place_text_pager(
+            [pad, width, h, button],
             pager_y,
-            button,
-            h,
-            visible && is_readonly,
+            visible && show_pager,
+            place,
         );
+    }
+
+    fn place_text_pager(
+        &self,
+        area: [i32; 4],
+        pager_y: i32,
+        visible: bool,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, width, h, button] = area;
+        place(self.text_prev_window, pad, pager_y, button, h, visible);
         place(
             self.text_window_label,
             pad + button + pad,
             pager_y,
             (width - button * 2 - pad * 2).max(40),
             h,
-            visible && is_readonly,
+            visible,
         );
         place(
             self.text_next_window,
@@ -654,31 +672,28 @@ impl EditorsPanel {
             pager_y,
             button,
             h,
-            visible && is_readonly,
+            visible,
         );
     }
 
-    fn place_image_viewer(
+    fn place_image_header(
         &self,
-        rect: windows::Win32::Foundation::RECT,
-        pad: i32,
-        width: i32,
-        h: i32,
-        button: i32,
+        area: [i32; 3],
+        visible: bool,
+        show_controls: bool,
+        show_rotate: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let visible = self.image_mode.is_some() && !self.settings_open;
-        let is_loaded = matches!(self.image_mode, Some(ImageMode::Loaded { .. }));
-        let is_error = matches!(self.image_mode, Some(ImageMode::Error));
+        let [pad, width, h] = area;
         let icon_btn = (h + 4).max(36);
         let gap = pad / 2;
-        let show_controls = visible && is_loaded;
-        let actions_w = if show_controls {
+        let actions_w = if show_rotate {
             icon_btn * 5 + gap * 4 + pad
+        } else if show_controls {
+            icon_btn * 3 + gap * 2 + pad
         } else {
             0
         };
-
         place(self.image_back, pad, pad, icon_btn, h, visible);
         place(
             self.image_title,
@@ -688,7 +703,6 @@ impl EditorsPanel {
             h,
             visible,
         );
-
         let right_edge = pad + width;
         place(
             self.image_zoom_in,
@@ -720,7 +734,7 @@ impl EditorsPanel {
             pad,
             icon_btn,
             h,
-            show_controls,
+            show_rotate,
         );
         place(
             self.image_rotate_left,
@@ -728,7 +742,36 @@ impl EditorsPanel {
             pad,
             icon_btn,
             h,
+            show_rotate,
+        );
+    }
+
+    fn place_image_viewer(
+        &self,
+        rect: windows::Win32::Foundation::RECT,
+        pad: i32,
+        width: i32,
+        h: i32,
+        button: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let visible = self.image_mode.is_some() && !self.settings_open;
+        let is_loaded = matches!(self.image_mode, Some(ImageMode::Loaded { .. }));
+        let can_rotate = matches!(
+            self.image_mode,
+            Some(ImageMode::Loaded {
+                readonly: false,
+                ..
+            })
+        );
+        let is_error = matches!(self.image_mode, Some(ImageMode::Error));
+        let show_controls = visible && is_loaded;
+        self.place_image_header(
+            [pad, width, h],
+            visible,
             show_controls,
+            show_controls && can_rotate,
+            place,
         );
 
         let stage_top = pad + h + pad;
@@ -1113,6 +1156,7 @@ impl App {
                 text(self.editors.text_window_label, &window_label);
                 self.editors.text_confirm = None;
                 let has_more = window.has_more;
+                let show_pager = has_more || window.byte_offset > 0;
                 let content = window.content.clone();
                 self.editors.text_mode = Some(TextMode::ReadOnly {
                     path: document.relative_path,
@@ -1121,6 +1165,7 @@ impl App {
                     current_offset: window.byte_offset,
                     next_offset: window.next_byte_offset,
                     has_more,
+                    show_pager,
                 });
                 self.set_richedit_text(&content, true);
                 set_enabled(self.editors.text_prev_window, false);
@@ -1321,19 +1366,27 @@ impl App {
 
     pub(super) fn handle_image_loaded(&mut self, update: ImageViewUpdate) {
         let notice = update.notice;
+        let readonly = update.meta.readonly;
+        let read_only_banner = update.meta.read_only_banner;
         self.editors.image_mode = Some(ImageMode::Loaded {
             path: update.path,
             meta_subtitle: update.meta.subtitle,
+            readonly,
             width: update.width,
             height: update.height,
             rgba_bytes: update.rgba_bytes,
         });
         self.update_image_header();
+        let default_status = if readonly {
+            read_only_banner
+                .as_deref()
+                .unwrap_or("Read-only — view and zoom only")
+        } else {
+            "Ready · Use arrows or buttons to rotate and zoom"
+        };
         text(
             self.editors.image_status,
-            notice
-                .as_deref()
-                .unwrap_or("Ready · Use arrows or buttons to rotate and zoom"),
+            notice.as_deref().unwrap_or(default_status),
         );
         self.layout();
         invalidate(self.editors.image_view);
@@ -1398,10 +1451,17 @@ impl App {
     }
 
     pub(super) fn rotate_active_image(&mut self, direction: RotationDirection) {
-        let path = match &self.editors.image_mode {
-            Some(ImageMode::Loaded { path, .. }) => path.clone(),
+        let (path, readonly) = match &self.editors.image_mode {
+            Some(ImageMode::Loaded { path, readonly, .. }) => (path.clone(), *readonly),
             _ => return,
         };
+        if readonly {
+            text(
+                self.editors.image_status,
+                "Cannot rotate — this image is read-only.",
+            );
+            return;
+        }
         text(self.editors.image_status, "Rotating and saving…");
         let (max_w, max_h) = self.image_preview_dimensions();
         self.send_input(Input::RotateImage {

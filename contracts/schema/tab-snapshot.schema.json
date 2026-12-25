@@ -12,6 +12,14 @@
     "currentPath": {
       "type": "string"
     },
+    "protection": {
+      "$ref": "#/$defs/PathProtection",
+      "default": "none"
+    },
+    "readonly": {
+      "type": "boolean",
+      "default": false
+    },
     "selection": {
       "$ref": "#/$defs/SelectionState"
     },
@@ -39,6 +47,14 @@
       "required": [
         "name",
         "relativePath"
+      ]
+    },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
       ]
     },
     "SelectionState": {

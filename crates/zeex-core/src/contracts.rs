@@ -262,6 +262,10 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     PermissionDenied { path: String },
 
+    #[error("path is read-only ({reason}): {path}")]
+    #[serde(rename_all = "camelCase")]
+    ReadOnlyPath { path: String, reason: String },
+
     #[error("conflict at {path} with policy {policy:?}")]
     #[serde(rename_all = "camelCase")]
     Conflict {

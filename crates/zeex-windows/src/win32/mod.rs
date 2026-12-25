@@ -1649,7 +1649,9 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     && !app.editors.overlay_active() =>
             {
                 let paths = shell::read_dropped_paths(HDROP(w.0 as *mut _));
-                if !paths.is_empty() {
+                if app.folder.as_ref().is_some_and(|w| w.readonly) {
+                    text(app.status, "Read-only folder — cannot upload here.");
+                } else if !paths.is_empty() {
                     app.send_input(Input::UploadPaths(paths));
                 }
             }

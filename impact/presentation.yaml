@@ -578,8 +578,11 @@ rows:
     toggleLabel: Select Documents
   entry:
     folder: true
+    hidden: false
     name: Documents
     path: Documents
+    protected: false
+    readonly: false
     selected: false
 - actions:
     activate:
@@ -592,8 +595,11 @@ rows:
     toggleLabel: Select Заявка.txt
   entry:
     folder: false
+    hidden: false
     name: Заявка.txt
     path: Заявка.txt
+    protected: false
+    readonly: false
     selected: true
 style:
   check:

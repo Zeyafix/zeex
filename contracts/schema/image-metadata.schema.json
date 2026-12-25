@@ -24,6 +24,14 @@
     "orientation": {
       "$ref": "#/$defs/ExifOrientation"
     },
+    "protection": {
+      "$ref": "#/$defs/PathProtection",
+      "default": "none"
+    },
+    "readonly": {
+      "type": "boolean",
+      "default": false
+    },
     "relativePath": {
       "type": "string"
     },
@@ -73,6 +81,14 @@
       "enum": [
         "png",
         "jpeg"
+      ]
+    },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
       ]
     }
   }

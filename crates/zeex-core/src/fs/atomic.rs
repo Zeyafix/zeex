@@ -329,6 +329,10 @@ impl StageDirGuard {
         &self.dir_name
     }
 
+    pub(crate) fn lock_file_name(&self) -> &str {
+        &self.lock_file_name
+    }
+
     pub(crate) fn open_dir(&self) -> Result<Dir, ZeexError> {
         open_regular_subdir(
             &self.temp_dir,
@@ -750,6 +754,7 @@ impl StageDirGuard {
 impl StorageRoot {
     pub fn stage_new_file(&self, path: &str) -> Result<StagedFile, ZeexError> {
         let segments = parse_non_root_segments(path)?;
+        self.ensure_writable_target(&segments, path, "create file")?;
         let (parent, leaf) = open_parent_for_segments(self.root_dir(), &segments, path)?;
         validate_publish_target_entry(&parent, &leaf, path, PublishMode::RequireAtomicCreate)?;
         self.stage_file(path)
@@ -758,6 +763,7 @@ impl StorageRoot {
     pub fn stage_upload(&self, path: &str) -> Result<StagedFile, ZeexError> {
         self.resolve_non_root(path)?;
         let segments = parse_non_root_segments(path)?;
+        self.ensure_writable_target(&segments, path, "upload file")?;
         open_parent_for_segments(self.root_dir(), &segments, path)?;
         self.stage_file(path)
     }
@@ -786,6 +792,7 @@ impl StorageRoot {
         let fresh_target = self.ensure_owned_non_root(target)?;
         let relative = fresh_target.relative_path();
         let segments = parse_non_root_segments(relative)?;
+        self.ensure_writable_target(&segments, relative, "write file")?;
 
         {
             let (precheck_parent, leaf) =
@@ -826,6 +833,7 @@ impl StorageRoot {
         let fresh_target = self.ensure_owned_non_root(target)?;
         let relative = fresh_target.relative_path();
         let segments = parse_non_root_segments(relative)?;
+        self.ensure_writable_target(&segments, relative, "write file")?;
 
         {
             let (precheck_parent, leaf) =

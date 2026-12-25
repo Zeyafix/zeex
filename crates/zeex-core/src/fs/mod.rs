@@ -17,7 +17,10 @@ pub const TEXT_SAVE_LOCK_FILE_NAME: &str = "text-save.lock";
 
 pub use atomic::{PreparedEntry, StagedFile};
 pub use folder_upload::StagedFolder;
-pub use metadata::StorageEntryMetadata;
+pub use metadata::{PathProtection, StorageEntryMetadata};
 pub use operations::{CopyReport, MoveReport};
-pub use path::{StorageRoot, ValidatedPath, validate_entry_name, validate_non_root_path};
+pub use path::{
+    StorageRoot, ValidatedPath, is_protected_internal_path, validate_entry_name,
+    validate_non_root_path,
+};
 pub use transfer::{FolderEntry, FolderPlan, MAX_FOLDER_PLAN_BYTES};

@@ -9,7 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use zeex_core::{CoreCommand, RotationDirection, ZeexError};
-use zeex_ui::{FocusKey, RowFocusPart, image_error_message, text_error_message};
+use zeex_ui::{
+    FocusKey, RowFocusPart, image_error_message, operation_error_message, text_error_message,
+};
 
 use crate::phone::{FolderQuery, Phone, internal};
 
@@ -23,7 +25,10 @@ enum BridgePayload {
 }
 
 fn error_payload(error: &ZeexError) -> Value {
-    match text_error_message(error).or_else(|| image_error_message(error)) {
+    match operation_error_message(error)
+        .or_else(|| text_error_message(error))
+        .or_else(|| image_error_message(error))
+    {
         Some(message) => json!({ "error": error, "message": message }),
         None => json!({ "error": error }),
     }
@@ -1043,6 +1048,92 @@ mod tests {
             .ok_or("expected approved client")?;
         rt.block_on(client.execute(&CoreCommand::GetContractVersion))?;
         rt.block_on(client.disconnect());
+
+        dispatch(VERSION, br#"{"op":"close"}"#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_exposes_hidden_and_read_only_protection_for_critical_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::tests::Fixture::new("readonly-bridge")?;
+        let storage = fixture.0.join("storage");
+        std::fs::write(storage.join(".nomedia"), b"")?;
+        std::fs::create_dir_all(storage.join(".zeex-temp"))?;
+        std::fs::write(storage.join(".zeex-temp/audit.txt"), b"protected text")?;
+        std::fs::write(storage.join(".zeex-temp/pic.png"), make_rgb_png(8, 4))?;
+
+        let open = serde_json::to_vec(
+            &json!({"op":"open","state":fixture.0.join("state"),"storage":storage}),
+        )?;
+        assert_eq!(dispatch(VERSION, &open)?, json!({"version":VERSION}));
+
+        let style = dispatch(VERSION, br#"{"op":"style"}"#)?;
+        assert!(style.pointer("/actionIcons/lock").is_some());
+
+        let root_page = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#,
+        )?;
+        assert_eq!(root_page.get("readonly"), Some(&json!(false)));
+        let rows = root_page
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or("missing rows")?;
+        assert!(rows.iter().any(|row| {
+            row.pointer("/entry/name") == Some(&json!(".nomedia"))
+                && row.pointer("/entry/hidden") == Some(&json!(true))
+                && row.pointer("/entry/readonly") == Some(&json!(false))
+        }));
+        assert!(rows.iter().any(|row| {
+            row.pointer("/entry/name") == Some(&json!(".zeex-temp"))
+                && row.pointer("/entry/hidden") == Some(&json!(true))
+                && row.pointer("/entry/readonly") == Some(&json!(true))
+                && row.pointer("/entry/protected") == Some(&json!(true))
+        }));
+
+        let nav_temp = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"navigate_to","path":".zeex-temp"}}});
+        dispatch(VERSION, &serde_json::to_vec(&nav_temp)?)?;
+        let temp_page = dispatch(
+            VERSION,
+            br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#,
+        )?;
+        assert_eq!(temp_page.get("readonly"), Some(&json!(true)));
+        assert_eq!(temp_page.pointer("/toolbar/readonly"), Some(&json!(true)));
+
+        let opened_text = dispatch(
+            VERSION,
+            br#"{"op":"open_text","path":".zeex-temp/audit.txt"}"#,
+        )?;
+        assert_eq!(opened_text.get("mode"), Some(&json!("read_only_protected")));
+        assert!(opened_text.pointer("/meta/readOnlyBanner").is_some());
+
+        let preview_payload = dispatch_payload(
+            VERSION,
+            br#"{"op":"image_preview","path":".zeex-temp/pic.png","maxWidth":256,"maxHeight":256}"#,
+        )?;
+        let encoded = encode_payload(preview_payload).ok_or("encode preview")?;
+        let (preview_meta, _) = decode_binary_frame(&encoded)?;
+        assert_eq!(preview_meta.pointer("/meta/readonly"), Some(&json!(true)));
+        assert!(preview_meta.pointer("/meta/readOnlyBanner").is_some());
+
+        let rotate_err = dispatch_payload(
+            VERSION,
+            br#"{"op":"rotate_image","path":".zeex-temp/pic.png","direction":"right90","maxWidth":256,"maxHeight":256}"#,
+        );
+        assert!(matches!(rotate_err, Err(ZeexError::ReadOnlyPath { .. })));
+
+        let create_err = dispatch(
+            VERSION,
+            br#"{"op":"command","command":{"type":"create_file","sessionId":"android-main","path":".zeex-temp/nope.txt"}}"#,
+        );
+        assert!(matches!(create_err, Err(ZeexError::ReadOnlyPath { .. })));
+        if let Err(err) = create_err {
+            assert!(error_payload(&err).get("message").is_some());
+        }
 
         dispatch(VERSION, br#"{"op":"close"}"#)?;
         Ok(())
