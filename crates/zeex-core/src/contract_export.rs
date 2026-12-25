@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
-    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionId, StorageEntryKind,
+    PcAccessTransportSettings, PcSessionInfo, PendingPcPairingInfo, SessionId, StorageEntryKind,
     TabId, TransportSecurityMode, ZeexError,
 };
 use crate::contracts::{DirectoryPage, DirectoryRange, SessionAction};
@@ -147,10 +147,7 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
         "pc-access-transport-settings.schema.json",
         &mut files,
     )?;
-    export_json_schema::<PcPairingCodeSnapshot>(
-        "pc-pairing-code-snapshot.schema.json",
-        &mut files,
-    )?;
+    export_json_schema::<PendingPcPairingInfo>("pending-pc-pairing-info.schema.json", &mut files)?;
     export_json_schema::<PcSessionInfo>("pc-session-info.schema.json", &mut files)?;
     export_json_schema::<ContextAction>("context-action.schema.json", &mut files)?;
     export_json_schema::<ZeexError>("zeex-error.schema.json", &mut files)?;

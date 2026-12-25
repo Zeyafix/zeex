@@ -1,5 +1,6 @@
 mod archive;
 mod budget;
+mod discovery;
 mod download;
 mod guard;
 mod listener;
@@ -22,12 +23,15 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, PcAccessTransportSettings,
-    PcPairingCodeSnapshot, SessionId, TransportSecurityMode, ZeexError,
+    ClientKind, CoreCommand, CoreEvent, CoreRuntime, PcAccessTransportSettings, SessionId,
+    TransportSecurityMode, ZeexError,
 };
+use zeex_protocol::discovery::{DiscoveryAdvertisement, sanitize_discovery_name};
+use zeex_protocol::{PairingChallengeCreated, PairingChallengeKind, PairingChallengeRevealed};
 
 use crate::auth::{AuthConfig, AuthError, BoundWsSession, PcAuthManager, PcSessionSummary};
 use crate::server::budget::ResponseMemoryBudget;
+use crate::server::discovery::RunningDiscovery;
 use crate::server::guard::current_unix_secs;
 use crate::server::listener::{ConnectionGroup, LiveTransportConfig, RunningListener};
 use crate::server::router::{AppState, build_router, sweep_and_cleanup_expired};
@@ -38,10 +42,12 @@ use crate::transport::{
 };
 
 pub use budget::{HTTP1_MAX_BUF_BYTES, MAX_CONCURRENT_CONNECTIONS};
+pub use discovery::DiscoveryConfig;
 pub use zeex_protocol::{
-    ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
-    ExchangePairingCodeRequest, IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
-    MAX_INFLIGHT_RESPONSE_BYTES, WS_BINDING_HEADER_NAME, WsServerMessage,
+    ApiErrorResponse, CancelPairingChallengeRequest, ClaimPairingChallengeRequest,
+    CreatePairingChallengeRequest, IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+    MAX_INFLIGHT_RESPONSE_BYTES, RevealPairingChallengeRequest, WS_BINDING_HEADER_NAME,
+    WsServerMessage,
 };
 
 const EXPIRED_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(1);
@@ -147,6 +153,46 @@ impl PcAccessCoordinator {
             .on_network_changed(new_network, &mut self.auth)
     }
 
+    pub fn create_pairing_challenge(
+        &mut self,
+        client_key: &str,
+        kind: PairingChallengeKind,
+        client_label: impl AsRef<str>,
+        transport_mode: TransportSecurityMode,
+        client_commit: Option<&str>,
+        now_unix_secs: u64,
+    ) -> Result<PairingChallengeCreated, AuthError> {
+        let active_leaf = self.controller.tls_manager().leaf_sha256_bytes();
+        self.auth.create_pairing_challenge(
+            client_key,
+            kind,
+            client_label,
+            transport_mode,
+            client_commit,
+            active_leaf,
+            now_unix_secs,
+        )
+    }
+
+    pub fn reveal_manual_pairing(
+        &mut self,
+        client_key: &str,
+        challenge_id: &str,
+        claim_secret: &str,
+        client_nonce: &str,
+        now_unix_secs: u64,
+    ) -> Result<PairingChallengeRevealed, AuthError> {
+        let active_leaf = self.controller.tls_manager().leaf_sha256_bytes();
+        self.auth.reveal_manual_pairing(
+            client_key,
+            challenge_id,
+            claim_secret,
+            client_nonce,
+            active_leaf,
+            now_unix_secs,
+        )
+    }
+
     pub fn authenticate_bearer(
         &self,
         bearer_token: &str,
@@ -195,25 +241,35 @@ impl PcAccessCoordinator {
         }
 
         match command {
-            CoreCommand::IssuePcPairingCode { session_id } => {
-                self.handle_issue_pairing_code(session_id, now_unix_secs)
+            CoreCommand::ListPendingPcPairings { session_id } => {
+                let expired = self.auth.sweep_expired(now_unix_secs);
+                let requests = self.auth.list_pending_manual_pairings(now_unix_secs);
+                Ok((
+                    CoreEvent::PendingPcPairingsListed {
+                        session_id,
+                        requests,
+                    },
+                    expired,
+                ))
             }
-            CoreCommand::ApprovePcQrPairing {
+            CoreCommand::ApprovePcPairing {
                 session_id,
                 challenge_id,
                 verification_nonce,
+                observed_cert_sha256,
                 client_label,
-            } => self.handle_approve_qr_pairing(
+            } => self.handle_approve_pairing(
                 session_id,
                 &challenge_id,
-                &verification_nonce,
+                verification_nonce.as_deref(),
+                observed_cert_sha256.as_deref(),
                 client_label.as_deref(),
                 now_unix_secs,
             ),
-            CoreCommand::RejectPcQrPairing {
+            CoreCommand::RejectPcPairing {
                 session_id,
                 challenge_id,
-            } => self.handle_reject_qr_pairing(session_id, challenge_id),
+            } => self.handle_reject_pairing(session_id, challenge_id),
             CoreCommand::ListPcSessions { session_id } => {
                 let expired = self.auth.sweep_expired(now_unix_secs);
                 let sessions = self.auth.list_active_sessions(now_unix_secs);
@@ -247,47 +303,29 @@ impl PcAccessCoordinator {
         }
     }
 
-    fn handle_issue_pairing_code(
-        &mut self,
-        session_id: SessionId,
-        now_unix_secs: u64,
-    ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
-        let issued = self
-            .auth
-            .generate_pairing_code(now_unix_secs)
-            .map_err(|error| auth_error_to_zeex_error(&error, "pairingCode"))?;
-        Ok((
-            CoreEvent::PcPairingCodeIssued {
-                session_id,
-                pairing_code: PcPairingCodeSnapshot {
-                    code: issued.code,
-                    created_at_unix_secs: issued.created_at_unix_secs,
-                    expires_at_unix_secs: issued.expires_at_unix_secs,
-                },
-            },
-            Vec::new(),
-        ))
-    }
-
-    fn handle_approve_qr_pairing(
+    fn handle_approve_pairing(
         &mut self,
         session_id: SessionId,
         challenge_id: &str,
-        verification_nonce: &str,
+        verification_nonce: Option<&str>,
+        observed_cert_sha256: Option<&str>,
         client_label: Option<&str>,
         now_unix_secs: u64,
     ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
+        let active_leaf = self.controller.tls_manager().leaf_sha256_bytes();
         let details = self
             .auth
-            .approve_qr_challenge_with_label(
+            .approve_pairing_challenge(
                 challenge_id,
                 verification_nonce,
+                observed_cert_sha256,
                 client_label,
+                active_leaf,
                 now_unix_secs,
             )
             .map_err(|error| auth_error_to_zeex_error(&error, challenge_id))?;
         Ok((
-            CoreEvent::PcQrPairingApproved {
+            CoreEvent::PcPairingApproved {
                 session_id,
                 challenge_id: details.challenge_id,
                 client_label: details.client_label,
@@ -297,16 +335,16 @@ impl PcAccessCoordinator {
         ))
     }
 
-    fn handle_reject_qr_pairing(
+    fn handle_reject_pairing(
         &mut self,
         session_id: SessionId,
         challenge_id: String,
     ) -> Result<(CoreEvent, Vec<SessionId>), ZeexError> {
         self.auth
-            .reject_qr_challenge(&challenge_id)
+            .reject_pairing_challenge(&challenge_id)
             .map_err(|error| auth_error_to_zeex_error(&error, &challenge_id))?;
         Ok((
-            CoreEvent::PcQrPairingRejected {
+            CoreEvent::PcPairingRejected {
                 session_id,
                 challenge_id,
             },
@@ -346,6 +384,10 @@ pub struct PcAccessServer {
     runtime: Arc<RwLock<CoreRuntime>>,
     ws_hub: Arc<WsSessionHub>,
     listener: Mutex<Option<RunningListener>>,
+    discovery_config: Mutex<DiscoveryConfig>,
+    discovery: Mutex<Option<RunningDiscovery>>,
+    device_name: Mutex<String>,
+    instance_id: String,
     response_budget: ResponseMemoryBudget,
     connection_slots: Arc<Semaphore>,
     listing_slot: Arc<Semaphore>,
@@ -356,6 +398,15 @@ impl fmt::Debug for PcAccessServer {
         formatter
             .debug_struct("PcAccessServer")
             .finish_non_exhaustive()
+    }
+}
+
+fn generate_instance_id() -> String {
+    let mut bytes = [0_u8; 6];
+    if getrandom::fill(&mut bytes).is_ok() {
+        format!("zeex-{}", crate::auth::encode_hex(&bytes))
+    } else {
+        format!("zeex-{}", current_unix_secs())
     }
 }
 
@@ -372,10 +423,41 @@ impl PcAccessServer {
             runtime: Arc::new(RwLock::new(runtime)),
             ws_hub: Arc::new(WsSessionHub::default()),
             listener: Mutex::new(None),
+            discovery_config: Mutex::new(DiscoveryConfig::Disabled),
+            discovery: Mutex::new(None),
+            device_name: Mutex::new(String::from("ZeEx Phone")),
+            instance_id: generate_instance_id(),
             response_budget: ResponseMemoryBudget::default_budget(),
             connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             listing_slot: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub async fn set_discovery_config(&self, config: DiscoveryConfig) {
+        *self.discovery_config.lock().await = config;
+        if self.is_enabled().await {
+            self.restart_discovery().await;
+        } else {
+            self.stop_discovery().await;
+        }
+    }
+
+    pub async fn set_device_name(&self, name: impl Into<String>) {
+        let sanitized = sanitize_discovery_name(&name.into(), "ZeEx Phone");
+        *self.device_name.lock().await = sanitized;
+        if self.is_enabled().await {
+            self.sync_discovery().await;
+        }
+    }
+
+    #[must_use]
+    pub fn discovery_instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub async fn discovery_addr(&self) -> Option<SocketAddr> {
+        let slot = self.discovery.lock().await;
+        slot.as_ref().map(RunningDiscovery::local_addr)
     }
 
     #[must_use]
@@ -464,6 +546,11 @@ impl PcAccessServer {
             .tls_manager()
             .leaf_sha256_fingerprint()
             .map(ToOwned::to_owned)
+    }
+
+    pub async fn leaf_sha256_bytes(&self) -> Option<[u8; 32]> {
+        let coordinator = self.coordinator.read().await;
+        coordinator.controller().tls_manager().leaf_sha256_bytes()
     }
 
     pub async fn perimeter_policy(&self) -> Result<PerimeterPolicy, ServerError> {
@@ -700,6 +787,8 @@ impl PcAccessServer {
                 *listener_slot = Some(running);
             }
         }
+        drop(listener_slot);
+        self.sync_discovery().await;
 
         Ok(transition)
     }
@@ -759,11 +848,14 @@ impl PcAccessServer {
             perimeter,
         )?;
         *listener_slot = Some(running);
+        drop(listener_slot);
+        self.sync_discovery().await;
 
         Ok(transition)
     }
 
     pub async fn disable(&self) -> TransportTransition {
+        self.stop_discovery().await;
         let mut listener_slot = self.listener.lock().await;
         let (transition, remaining_revoked) = {
             let mut coordinator = self.coordinator.write().await;
@@ -871,6 +963,10 @@ impl PcAccessServer {
                     .await;
             }
         }
+        drop(listener_slot);
+        if transition.enabled {
+            self.sync_discovery().await;
+        }
 
         Ok(transition)
     }
@@ -928,8 +1024,61 @@ impl PcAccessServer {
                 )
                 .await;
         }
+        drop(listener_slot);
+        if transition.enabled {
+            self.sync_discovery().await;
+        }
 
         Ok(transition)
+    }
+
+    async fn build_advertisement(&self) -> Option<DiscoveryAdvertisement> {
+        let bound = self.local_addr().await?;
+        let mode = {
+            let coordinator = self.coordinator.read().await;
+            if !coordinator.controller().is_enabled() {
+                return None;
+            }
+            coordinator.controller().effective_mode()
+        };
+        let device_name = self.device_name.lock().await.clone();
+        Some(DiscoveryAdvertisement {
+            instance_id: self.instance_id.clone(),
+            device_name,
+            transport_mode: mode,
+            port: bound.port(),
+            addresses: vec![bound.ip()],
+        })
+    }
+
+    async fn sync_discovery(&self) {
+        let config = *self.discovery_config.lock().await;
+        if config == DiscoveryConfig::Disabled {
+            self.stop_discovery().await;
+            return;
+        }
+        let Some(ad) = self.build_advertisement().await else {
+            self.stop_discovery().await;
+            return;
+        };
+        let mut slot = self.discovery.lock().await;
+        if let Some(running) = slot.as_ref() {
+            running.update(ad).await;
+        } else {
+            *slot = RunningDiscovery::start(config, ad).await;
+        }
+    }
+
+    async fn restart_discovery(&self) {
+        self.stop_discovery().await;
+        self.sync_discovery().await;
+    }
+
+    async fn stop_discovery(&self) {
+        let existing = self.discovery.lock().await.take();
+        if let Some(running) = existing {
+            running.stop().await;
+        }
     }
 
     async fn cleanup_terminated_sessions(&self, session_ids: &[SessionId], reason: WsCloseReason) {
@@ -1013,12 +1162,13 @@ pub fn auth_error_to_zeex_error(error: &AuthError, resource: &str) -> ZeexError 
         }
         AuthError::ChallengeVerificationFailed
         | AuthError::InvalidClaimSecret
+        | AuthError::CertificateMismatch
+        | AuthError::CertificateCommitmentMismatch
         | AuthError::UnauthorizedSession
         | AuthError::SessionAlreadyBound
         | AuthError::SessionWsNotBound
         | AuthError::InvalidWsBinding
         | AuthError::WsConnectionMismatch
-        | AuthError::InvalidPairingCode
         | AuthError::InvalidDownloadToken
         | AuthError::DownloadTargetMismatch => ZeexError::PermissionDenied {
             path: resource.to_owned(),

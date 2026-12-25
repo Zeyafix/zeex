@@ -1,21 +1,22 @@
 use super::connection::{
-    Connection, FolderUpdate, Input, Pairing, TextOpenUpdate, TransportMode, Update,
+    Connection, FolderUpdate, Input, LanDiscovery, Pairing, PairingFocusTarget, TextOpenUpdate,
+    TransportMode, Update, validate_manual_address,
 };
 use super::qr::QrCode;
 use std::{
     fs,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeex_core::{
     ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, CoreRuntime, FolderContextAction,
-    RotationDirection, SelectionContextAction, SessionAction, SessionId, TextDocumentSaveMode,
-    TransportSecurityMode,
+    PendingPcPairingInfo, RotationDirection, SelectionContextAction, SessionAction, SessionId,
+    TextDocumentSaveMode, TransportSecurityMode,
 };
 use zeex_server::{
     auth::QrPairingPayload,
-    server::{PcAccessCoordinator, PcAccessServer},
+    server::{DiscoveryConfig, PcAccessCoordinator, PcAccessServer},
     transport::NetworkIdentity,
 };
 use zeex_ui::FolderWindow;
@@ -30,16 +31,51 @@ impl Drop for Root {
     }
 }
 
-pub(super) async fn issue_code(server: &PcAccessServer) -> Result<String> {
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
+pub(super) async fn wait_pending_manual_pairing(
+    server: &PcAccessServer,
+) -> Result<PendingPcPairingInfo> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let CoreEvent::PendingPcPairingsListed { requests, .. } = server
+            .execute_phone_command(CoreCommand::ListPendingPcPairings {
+                session_id: SessionId::new("phone")?,
+            })
+            .await?
+        else {
+            return Err("unexpected pending pairings response".into());
+        };
+        if let Some(first) = requests.into_iter().next() {
+            return Ok(first);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err("timed out waiting for pending manual pairing".into())
+}
+
+pub(super) async fn approve_next_manual_pairing(
+    server: &PcAccessServer,
+) -> Result<PendingPcPairingInfo> {
+    let pending = wait_pending_manual_pairing(server).await?;
+    server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
             session_id: SessionId::new("phone")?,
+            challenge_id: pending.challenge_id.clone(),
+            verification_nonce: None,
+            observed_cert_sha256: None,
+            client_label: None,
         })
-        .await?
-    else {
-        return Err("missing code".into());
+        .await?;
+    Ok(pending)
+}
+
+async fn connect_manual_and_approve(server: &PcAccessServer, url: &str) -> Result<Connection> {
+    let client = Connection::start(Pairing::with_manual(url))?;
+    let Update::ManualPending(display) = next(&client)? else {
+        return Err("expected manual pending update".into());
     };
-    Ok(pairing_code.code)
+    let approved = approve_next_manual_pairing(server).await?;
+    assert_eq!(display.verification_code, approved.verification_code);
+    Ok(client)
 }
 
 pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
@@ -71,18 +107,11 @@ pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing
             vec![Ipv4Addr::LOCALHOST.into()],
         )?)
         .await?;
-    let code = issue_code(&server).await?;
-    let pair = Pairing::with_code(
-        format!(
-            "https://{}",
-            server.local_addr().await.ok_or("missing endpoint")?
-        ),
-        server
-            .leaf_sha256_fingerprint()
-            .await
-            .ok_or("missing fingerprint")?,
-        code,
+    let url = format!(
+        "https://{}",
+        server.local_addr().await.ok_or("missing endpoint")?
     );
+    let pair = Pairing::with_manual(url);
     Ok((root, server, pair))
 }
 
@@ -101,7 +130,9 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::UndoAvailable { .. } => {}
             Update::Trash(_) => return Err("unexpected trash update".into()),
             Update::Conflict(_) => return Err("unexpected conflict".into()),
-            Update::QrChallenge(_) => return Err("unexpected qr challenge".into()),
+            Update::QrChallenge(_) | Update::ManualPending(_) => {
+                return Err("unexpected pairing update".into());
+            }
             Update::TextOpened(_)
             | Update::TextWindow(_)
             | Update::TextSynced(_)
@@ -121,20 +152,88 @@ fn folder(client: &Connection) -> Result<FolderWindow> {
     Ok(folder_update(client)?.window)
 }
 
+#[test]
+fn manual_address_validation_guides_missing_and_invalid_inputs_synchronously() -> Result {
+    for empty in ["", "   "] {
+        let Err(err) = validate_manual_address(empty) else {
+            return Err("empty address must fail".into());
+        };
+        assert_eq!(err.focus, PairingFocusTarget::Address);
+        assert!(err.message.contains("https://"));
+    }
+    let Err(bad_scheme) = validate_manual_address("192.168.1.42:8443") else {
+        return Err("missing scheme must fail".into());
+    };
+    assert_eq!(bad_scheme.focus, PairingFocusTarget::Address);
+    assert!(bad_scheme.message.contains("https://"));
+
+    let Err(bad_host) = validate_manual_address("https://") else {
+        return Err("missing host must fail".into());
+    };
+    assert_eq!(bad_host.focus, PairingFocusTarget::Address);
+
+    let (tls_url, tls_mode) =
+        validate_manual_address("  https://192.168.1.42:8443  ").map_err(|err| err.message)?;
+    assert_eq!(tls_url, "https://192.168.1.42:8443");
+    assert_eq!(tls_mode, TransportMode::Https);
+
+    let (plain_url, plain_mode) =
+        validate_manual_address("http://192.168.1.42:8443").map_err(|err| err.message)?;
+    assert_eq!(plain_url, "http://192.168.1.42:8443");
+    assert_eq!(plain_mode, TransportMode::TrustedHttp);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lan_discovery_finds_local_phone_over_custom_udp_target() -> Result {
+    let (_root, server, _pair) = fixture("lan-discovery").await?;
+    server.set_device_name("Pixel Office").await;
+    server
+        .set_discovery_config(DiscoveryConfig::Custom(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            0,
+        ))))
+        .await;
+    server.disable().await;
+    server
+        .enable(NetworkIdentity::new(
+            "test-lan",
+            vec![Ipv4Addr::LOCALHOST.into()],
+        )?)
+        .await?;
+    let discovery_addr = server
+        .discovery_addr()
+        .await
+        .ok_or("missing discovery socket")?;
+    let discovery = LanDiscovery::start_at(vec![discovery_addr], Duration::from_millis(600))?;
+    let phones = discovery.receiver.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(phones.len(), 1);
+    let phone = phones.first().ok_or("missing discovered phone")?;
+    assert_eq!(phone.device_name, "Pixel Office");
+    assert_eq!(phone.transport_mode, TransportSecurityMode::Tls);
+    assert_eq!(
+        phone.url,
+        format!(
+            "https://{}",
+            server.local_addr().await.ok_or("missing endpoint")?
+        )
+    );
+    server.disable().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
     let (root, server, pair) = fixture("events").await?;
-    let wrong = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        "00".repeat(32),
-        "000000",
-    ))?;
+    let wrong = Connection::start(
+        Pairing::with_manual(pair.url.clone()).with_expected_fingerprint("00".repeat(32)),
+    )?;
     let Update::Ended(wrong_message) = next(&wrong)? else {
-        return Err("expected fingerprint rejection".into());
+        return Err("expected certificate verification failure".into());
     };
-    assert!(wrong_message.to_lowercase().contains("fingerprint"));
+    assert!(wrong_message.to_lowercase().contains("certificate"));
     wrong.close();
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let first = folder(&client)?;
     assert_eq!(first.total, 301);
     assert_eq!(first.rows.len(), 96);
@@ -213,7 +312,7 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
 async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll() -> Result {
     use zeex_ui::NavigationAction as Nav;
     let (_root, server, pair) = fixture("tabs").await?;
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let initial = folder_update(&client)?;
     let original = initial.navigation.active;
     let docs = initial.window.rows.first().ok_or("Documents")?;
@@ -278,25 +377,47 @@ async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -> Result {
+async fn qr_pairing_verifies_cert_approves_rejects_cancels_and_requires_fresh_confirmation()
+-> Result {
     let (_root, server, pair) = fixture("qr").await?;
-    let qr_client =
-        Connection::start(Pairing::with_qr(pair.url.clone(), pair.fingerprint.clone()))?;
+    let tampered_client = Connection::start(Pairing::with_qr(pair.url.clone(), None))?;
+    let Update::QrChallenge(tampered_display) = next(&tampered_client)? else {
+        return Err("expected tampered qr challenge".into());
+    };
+    let tampered_parsed = QrPairingPayload::parse(&tampered_display.payload)?;
+    let tampered = server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
+            session_id: SessionId::new("phone")?,
+            challenge_id: tampered_parsed.challenge_id,
+            verification_nonce: Some(tampered_parsed.verification_nonce),
+            observed_cert_sha256: Some("00".repeat(32)),
+            client_label: None,
+        })
+        .await;
+    assert!(tampered.is_err());
+    assert!(matches!(next(&tampered_client)?, Update::Ended(_)));
+    tampered_client.close();
+
+    let qr_client = Connection::start(Pairing::with_qr(pair.url.clone(), Some("Phone".into())))?;
     let Update::QrChallenge(display) = next(&qr_client)? else {
         return Err("expected qr challenge".into());
     };
     assert_eq!(display.transport, TransportMode::Https);
+    assert_eq!(display.device_name.as_deref(), Some("Phone"));
     assert!(display.transport.label().contains("HTTPS"));
     assert!(TransportMode::TrustedHttp.label().contains("Trusted HTTP"));
     assert!(TransportMode::Invalid.label().contains("https://"));
     assert!(display.expires_at_unix_secs > 0);
     assert!(QrCode::encode(display.payload.as_bytes()).is_some());
     let parsed = QrPairingPayload::parse(&display.payload)?;
+    assert!(parsed.cert_sha256.is_some());
+
     server
-        .execute_phone_command(CoreCommand::ApprovePcQrPairing {
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
             session_id: SessionId::new("phone")?,
             challenge_id: parsed.challenge_id,
-            verification_nonce: parsed.verification_nonce,
+            verification_nonce: Some(parsed.verification_nonce),
+            observed_cert_sha256: parsed.cert_sha256,
             client_label: None,
         })
         .await?;
@@ -304,13 +425,13 @@ async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -
     assert_eq!(loaded.total, 301);
     qr_client.close();
 
-    let rejected = Connection::start(Pairing::with_qr(pair.url.clone(), pair.fingerprint.clone()))?;
+    let rejected = Connection::start(Pairing::with_qr(pair.url.clone(), None))?;
     let Update::QrChallenge(rejected_display) = next(&rejected)? else {
         return Err("expected second qr challenge".into());
     };
     let rejected_payload = QrPairingPayload::parse(&rejected_display.payload)?;
     server
-        .execute_phone_command(CoreCommand::RejectPcQrPairing {
+        .execute_phone_command(CoreCommand::RejectPcPairing {
             session_id: SessionId::new("phone")?,
             challenge_id: rejected_payload.challenge_id,
         })
@@ -321,7 +442,7 @@ async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -
     assert!(reason.to_lowercase().contains("rejected"));
     rejected.close();
 
-    let cancelled = Connection::start(Pairing::with_qr(pair.url, pair.fingerprint))?;
+    let cancelled = Connection::start(Pairing::with_qr(pair.url, None))?;
     assert!(matches!(next(&cancelled)?, Update::QrChallenge(_)));
     cancelled.close();
     server.disable().await;
@@ -329,36 +450,44 @@ async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() -> Result {
+async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Result {
     let (_root, server, pair) = fixture("http-reset").await?;
 
-    let bad_code = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        pair.fingerprint.clone(),
-        "999999",
-    ))?;
-    let Update::Ended(bad_reason) = next(&bad_code)? else {
-        return Err("expected invalid code rejection".into());
+    let cancelled = Connection::start(Pairing::with_manual(pair.url.clone()))?;
+    let Update::ManualPending(pending_cancel) = next(&cancelled)? else {
+        return Err("expected manual pending".into());
     };
-    assert!(bad_reason.to_lowercase().contains("code"));
-    bad_code.close();
+    assert!(pending_cancel.verification_code.is_some());
+    let phone_pending = wait_pending_manual_pairing(&server).await?;
+    assert_eq!(
+        pending_cancel.verification_code,
+        phone_pending.verification_code
+    );
+    cancelled.close();
+    let CoreEvent::PendingPcPairingsListed { requests, .. } = server
+        .execute_phone_command(CoreCommand::ListPendingPcPairings {
+            session_id: SessionId::new("phone")?,
+        })
+        .await?
+    else {
+        return Err("expected pending list".into());
+    };
+    assert_eq!(requests, Vec::new());
 
-    let first_code = issue_code(&server).await?;
-    let first = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        pair.fingerprint.clone(),
-        first_code.clone(),
-    ))?;
-    assert_eq!(folder(&first)?.total, 301);
-    first.close();
-
-    let reused = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        pair.fingerprint.clone(),
-        first_code,
-    ))?;
-    assert!(matches!(next(&reused)?, Update::Ended(_)));
-    reused.close();
+    let rejected = Connection::start(Pairing::with_manual(pair.url.clone()))?;
+    assert!(matches!(next(&rejected)?, Update::ManualPending(_)));
+    let phone_reject = wait_pending_manual_pairing(&server).await?;
+    server
+        .execute_phone_command(CoreCommand::RejectPcPairing {
+            session_id: SessionId::new("phone")?,
+            challenge_id: phone_reject.challenge_id,
+        })
+        .await?;
+    let Update::Ended(reject_reason) = next(&rejected)? else {
+        return Err("expected manual rejection".into());
+    };
+    assert!(reject_reason.to_lowercase().contains("rejected"));
+    rejected.close();
 
     let mut http_settings = server.settings().await;
     http_settings.security_mode = TransportSecurityMode::HttpTrustedNetwork;
@@ -370,12 +499,7 @@ async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() 
         })
         .await?;
     let http_addr = server.local_addr().await.ok_or("missing http endpoint")?;
-    let http_code = issue_code(&server).await?;
-    let http_client = Connection::start(Pairing::with_code(
-        format!("http://{http_addr}"),
-        "",
-        http_code,
-    ))?;
+    let http_client = connect_manual_and_approve(&server, &format!("http://{http_addr}")).await?;
     assert_eq!(folder(&http_client)?.total, 301);
 
     server
@@ -387,16 +511,7 @@ async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() 
     http_client.close();
 
     let tls_addr = server.local_addr().await.ok_or("missing https endpoint")?;
-    let tls_fp = server
-        .leaf_sha256_fingerprint()
-        .await
-        .ok_or("missing fingerprint")?;
-    let fresh_code = issue_code(&server).await?;
-    let reconnected = Connection::start(Pairing::with_code(
-        format!("https://{tls_addr}"),
-        tls_fp,
-        fresh_code,
-    ))?;
+    let reconnected = connect_manual_and_approve(&server, &format!("https://{tls_addr}")).await?;
     assert_eq!(folder(&reconnected)?.total, 301);
     reconnected.close();
     server.disable().await;
@@ -507,7 +622,7 @@ fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Result {
     let (_root, server, pair) = fixture("ops").await?;
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let _ = folder(&client)?;
 
     client.input.try_send(Input::CreateFolder("Work".into()))?;
@@ -659,7 +774,7 @@ fn verify_downloads_and_cancel(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uploads_downloads_streaming_zip_conflicts_cancellation_and_long_paths() -> Result {
     let (root, server, pair) = fixture("transfers").await?;
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let _ = folder(&client)?;
 
     let local_dir = root.0.join("local");
@@ -803,8 +918,11 @@ async fn text_editor_edits_undo_redo_saves_handles_conflicts_binary_and_oversize
     fs::write(storage.join("big.txt"), vec![b'x'; 2 * 1024 * 1024 + 64])?;
 
     let expected_url = pair.url.clone();
-    let expected_fp = pair.fingerprint.clone();
-    let client = Connection::start(pair)?;
+    let expected_fp = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing fingerprint")?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let Update::Connected(policy) = next(&client)? else {
         return Err("expected connected policy".into());
     };
@@ -982,7 +1100,7 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
     let storage = root.0.join("storage");
     fs::write(storage.join("diagram.png"), make_test_png(6, 4))?;
 
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let _ = folder(&client)?;
 
     client.input.try_send(Input::OpenImage {

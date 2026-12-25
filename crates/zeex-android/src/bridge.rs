@@ -130,6 +130,8 @@ enum Request {
     Network {
         key: String,
         ips: Vec<IpAddr>,
+        #[serde(default, rename = "deviceName")]
+        device_name: Option<String>,
     },
     Disable,
     Status,
@@ -276,8 +278,12 @@ impl Process {
             Request::Changed => Ok(BridgePayload::Json(
                 json!({"changed": phone.changed().await?}),
             )),
-            Request::Network { key, ips } => {
-                phone.network(key, ips).await?;
+            Request::Network {
+                key,
+                ips,
+                device_name,
+            } => {
+                phone.network(key, ips, device_name).await?;
                 Ok(BridgePayload::Json(phone.status().await))
             }
             Request::Disable => {
@@ -910,7 +916,7 @@ mod tests {
         Ok(dispatch(VERSION, &req)?)
     }
 
-    fn start_tls_pc_access() -> Result<zeex_client::Endpoint, Box<dyn std::error::Error>> {
+    fn start_tls_pc_access() -> Result<String, Box<dyn std::error::Error>> {
         let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
             .local_addr()?
             .port();
@@ -932,21 +938,17 @@ mod tests {
         dispatch(VERSION, &serde_json::to_vec(&update_port)?)?;
         let status = dispatch(
             VERSION,
-            br#"{"op":"network","key":"wifi-qr","ips":["127.0.0.1"]}"#,
+            br#"{"op":"network","key":"wifi-qr","ips":["127.0.0.1"],"deviceName":"Test Phone"}"#,
         )?;
         let url = status
             .get("url")
             .and_then(Value::as_str)
             .ok_or("missing url")?;
-        let fp = status
-            .get("fingerprint")
-            .and_then(Value::as_str)
-            .ok_or("missing fingerprint")?;
-        Ok(zeex_client::Endpoint::new(url, Some(fp))?)
+        Ok(url.to_owned())
     }
 
     #[test]
-    fn bridge_scans_qr_frames_without_leaking_secrets_and_requires_confirmation()
+    fn bridge_scans_qr_frames_verifies_cert_without_leaking_secrets_and_requires_confirmation()
     -> Result<(), Box<dyn std::error::Error>> {
         let _guard = BRIDGE_TEST_LOCK
             .lock()
@@ -967,18 +969,36 @@ mod tests {
             json!({"status":"pc_access_disabled"})
         );
 
-        let endpoint = start_tls_pc_access()?;
+        let url = start_tls_pc_access()?;
         let rt = Builder::new_current_thread().enable_all().build()?;
 
-        let challenge_reject = rt.block_on(endpoint.create_challenge(Some("Desk PC".into())))?;
+        let challenge_reject = rt.block_on(zeex_client::Endpoint::start_qr_pairing(
+            &url,
+            None,
+            Some("Desk PC".into()),
+        ))?;
+        let tampered_payload = {
+            let mut parsed =
+                zeex_server::auth::QrPairingPayload::parse(challenge_reject.qr_payload())?;
+            parsed.cert_sha256 = Some("00".repeat(32));
+            parsed.encode()
+        };
+        let qr_tampered =
+            crate::qr_decode::test_support::encode_windows_style_qr(&tampered_payload)
+                .ok_or("encode qr tampered")?;
+        assert_eq!(
+            scan_rendered_qr(&qr_tampered, 16)?,
+            json!({"status":"certificate_mismatch"})
+        );
+
         let qr_reject =
-            crate::qr_decode::test_support::encode_windows_style_qr(&challenge_reject.qr_payload)
+            crate::qr_decode::test_support::encode_windows_style_qr(challenge_reject.qr_payload())
                 .ok_or("encode qr reject")?;
         let scanned_reject = scan_rendered_qr(&qr_reject, 16)?;
         let serialized_reject = serde_json::to_string(&scanned_reject)?;
         assert!(!serialized_reject.contains("nonce"));
         assert!(!serialized_reject.contains("zeex-pair://"));
-        assert!(!serialized_reject.contains(&challenge_reject.claim_secret));
+        assert!(!serialized_reject.contains("zx_clm_"));
         assert_eq!(
             scanned_reject.get("status"),
             Some(&json!("pending_challenge"))
@@ -987,27 +1007,25 @@ mod tests {
         assert_eq!(scanned_reject.get("transportMode"), Some(&json!("tls")));
         assert_eq!(
             scanned_reject.get("challengeId"),
-            Some(&json!(challenge_reject.challenge_id))
+            Some(&json!(challenge_reject.challenge_id()))
         );
-        assert!(
-            rt.block_on(endpoint.claim_challenge(&challenge_reject))?
-                .is_none()
-        );
+        assert!(rt.block_on(challenge_reject.claim())?.is_none());
 
         let reject_cmd = json!({
             "op":"confirm_qr_pairing",
-            "challengeId":challenge_reject.challenge_id,
+            "challengeId":challenge_reject.challenge_id(),
             "approve":false
         });
         let rejected = dispatch(VERSION, &serde_json::to_vec(&reject_cmd)?)?;
-        assert_eq!(rejected.get("type"), Some(&json!("pc_qr_pairing_rejected")));
-        assert!(
-            rt.block_on(endpoint.claim_challenge(&challenge_reject))
-                .is_err()
-        );
+        assert_eq!(rejected.get("type"), Some(&json!("pc_pairing_rejected")));
+        assert!(rt.block_on(challenge_reject.claim()).is_err());
 
-        let challenge_ok = rt.block_on(endpoint.create_challenge(Some("Workstation".into())))?;
-        let qr_ok = crate::qr_decode::test_support::encode_cli_qr(&challenge_ok.qr_payload)
+        let challenge_ok = rt.block_on(zeex_client::Endpoint::start_qr_pairing(
+            &url,
+            None,
+            Some("Workstation".into()),
+        ))?;
+        let qr_ok = crate::qr_decode::test_support::encode_cli_qr(challenge_ok.qr_payload())
             .ok_or("encode qr ok")?;
         let scanned_ok = scan_rendered_qr(&qr_ok, 24)?;
         assert_eq!(scanned_ok.get("status"), Some(&json!("pending_challenge")));
@@ -1015,13 +1033,13 @@ mod tests {
 
         let approve_cmd = json!({
             "op":"confirm_qr_pairing",
-            "challengeId":challenge_ok.challenge_id,
+            "challengeId":challenge_ok.challenge_id(),
             "approve":true
         });
         let approved = dispatch(VERSION, &serde_json::to_vec(&approve_cmd)?)?;
-        assert_eq!(approved.get("type"), Some(&json!("pc_qr_pairing_approved")));
+        assert_eq!(approved.get("type"), Some(&json!("pc_pairing_approved")));
         let client = rt
-            .block_on(endpoint.claim_challenge(&challenge_ok))?
+            .block_on(challenge_ok.claim())?
             .ok_or("expected approved client")?;
         rt.block_on(client.execute(&CoreCommand::GetContractVersion))?;
         rt.block_on(client.disconnect());

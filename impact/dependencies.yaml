@@ -43,6 +43,7 @@ cargo_direct:
   - dev/zeex-server
   - normal/bytes
   - normal/futures-util
+  - normal/getrandom
   - normal/http
   - normal/http-body-util
   - normal/hyper
@@ -77,6 +78,7 @@ cargo_direct:
   - normal/schemars
   - normal/serde
   - normal/serde_json
+  - normal/sha2
   - normal/zeex-core
   zeex-server:
   - dev/jpeg-encoder

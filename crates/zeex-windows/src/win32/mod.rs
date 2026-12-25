@@ -11,7 +11,7 @@ mod uia_test;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
@@ -33,27 +33,28 @@ use windows::Win32::{
         Shell::{DragAcceptFiles, HDROP},
         WindowsAndMessaging::{
             BS_OWNERDRAW, BeginDeferWindowPos, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-            DeferWindowPos, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD,
-            EndDeferWindowPos, GetClientRect, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-            HMENU, IDC_ARROW, IsDialogMessageW, IsWindowVisible, LoadCursorW, MSG, PostQuitMessage,
-            RegisterClassW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW,
-            SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-            SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-            WM_DROPFILES, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-            WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
-            WS_VSCROLL,
+            DeferWindowPos, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, EndDeferWindowPos,
+            GetClientRect, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
+            IsDialogMessageW, IsWindowVisible, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+            SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+            SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+            SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+            WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
+            WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
-use zeex_core::SessionAction;
+use zeex_client::DiscoveredPhoneEndpoint;
+use zeex_core::{SessionAction, TransportSecurityMode};
 use zeex_ui::{
     DEFAULT_FONT_SCALE_PCT, FocusTarget, FolderToolbar, FolderWindow, Palette, ROW_STYLE,
 };
 
 use crate::connection::{
-    ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, QrDisplay, TransportMode, Update,
+    ConnectedPolicy, Connection, FolderUpdate, Input, LanDiscovery, ManualPendingDisplay, Pairing,
+    PairingFocusTarget, PairingMethod, QrDisplay, TransportMode, Update, validate_manual_address,
 };
 use crate::qr::QrCode;
 use list::{LIST_CLASS, read_font_scale_pct, read_reduced_motion, register_list_class};
@@ -69,12 +70,18 @@ const BACK: usize = 102;
 const EXIT: usize = 104;
 pub(super) const PAIR_QR: usize = 105;
 const ADDRESS_INPUT: usize = 106;
-const FINGERPRINT_INPUT: usize = 107;
-const CODE_INPUT: usize = 108;
 const TRANSPORT_LABEL: usize = 109;
 const QR_VIEW: usize = 117;
 const STATUS_LABEL: usize = 118;
+pub(super) const PAIR_DISCOVER: usize = 400;
+pub(super) const PAIR_MANUAL: usize = 401;
+const SAS_VIEW: usize = 402;
+const PAIR_HEADING: usize = 403;
+pub(super) const DISCOVERED_DEVICE: usize = 410;
+pub(super) const MAX_DISCOVERED_SLOTS: usize = 6;
 const QR_VIEW_CLASS: &str = "ZeExQrView";
+const SAS_VIEW_CLASS: &str = "ZeExSasView";
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1200);
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
@@ -208,6 +215,44 @@ extern "system" fn qr_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
+fn register_sas_class(instance: HINSTANCE) -> Result<()> {
+    let name = HSTRING::from(SAS_VIEW_CLASS);
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(sas_procedure),
+        hInstance: instance,
+        lpszClassName: PCWSTR(name.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        if RegisterClassW(&raw const class) == 0 {
+            let err = Error::from_thread();
+            if err.code().0 != -2_147_023_486_i32 {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+extern "system" fn sas_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_PAINT {
+        let painted = APP.with(|state| {
+            let state = state.try_borrow().ok()?;
+            let app = state.as_ref()?;
+            app.paint_sas(hwnd);
+            Some(())
+        });
+        if painted.is_none() {
+            theme::paint_surface_fallback(hwnd);
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ControlPlacement {
     x: i32,
@@ -291,19 +336,27 @@ struct Field {
 }
 
 impl Field {
-    fn new(parent: HWND, id: usize, label: PCWSTR, secret: bool) -> Result<Self> {
-        let style = ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 };
+    fn new(parent: HWND, id: usize, label: PCWSTR) -> Result<Self> {
         let label = control(parent, w!("STATIC"), label, 0, WINDOW_STYLE::default())?;
         let input = control(
             parent,
             w!("EDIT"),
             w!(""),
             id,
-            WS_TABSTOP | WS_BORDER | WINDOW_STYLE(style.unsigned_abs()),
+            WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL.unsigned_abs()),
         )?;
         send(input, EM_SETLIMITTEXT, 500, 0);
         Ok(Self { label, input })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairingScreenMode {
+    Discovering,
+    DevicePicker,
+    ManualForm,
+    QrPending,
+    ManualPending,
 }
 
 struct QrState {
@@ -313,15 +366,25 @@ struct QrState {
     last_remaining: u64,
 }
 
+struct ManualPendingState {
+    transport: TransportMode,
+    verification_code: Option<String>,
+    expires_at_unix_secs: u64,
+    last_remaining: u64,
+}
+
 struct App {
     root: HWND,
+    pair_heading: HWND,
     address: Field,
     transport: HWND,
-    fingerprint: Field,
-    code: Field,
     pair: HWND,
     pair_qr: HWND,
+    pair_discover: HWND,
+    pair_manual: HWND,
     qr_view: HWND,
+    sas_view: HWND,
+    discovered_buttons: Vec<HWND>,
     back: HWND,
     settings_btn: HWND,
     disconnect: HWND,
@@ -338,7 +401,12 @@ struct App {
     font: HFONT,
     connection: Option<Connection>,
     connected_policy: Option<ConnectedPolicy>,
+    pairing_mode: PairingScreenMode,
+    discovery: Option<LanDiscovery>,
+    discovered_phones: Vec<DiscoveredPhoneEndpoint>,
+    active_qr_target: Option<(String, Option<String>)>,
     qr: Option<QrState>,
+    manual_pending: Option<ManualPendingState>,
     folder: Option<FolderWindow>,
     toolbar: Option<FolderToolbar>,
     selection_anchor: Option<u32>,
@@ -350,17 +418,40 @@ struct App {
     uia: UiaBridge,
 }
 
+fn create_owner_button(parent: HWND, title: PCWSTR, id: usize) -> Result<HWND> {
+    control(
+        parent,
+        w!("BUTTON"),
+        title,
+        id,
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
+    )
+}
+
+fn create_discovered_buttons(root: HWND) -> Result<Vec<HWND>> {
+    let mut buttons = Vec::with_capacity(MAX_DISCOVERED_SLOTS);
+    for slot in 0..MAX_DISCOVERED_SLOTS {
+        buttons.push(create_owner_button(
+            root,
+            w!("Phone"),
+            DISCOVERED_DEVICE + slot,
+        )?);
+    }
+    Ok(buttons)
+}
+
+#[derive(Clone, Copy)]
+struct PairingFrame {
+    rect: RECT,
+    left: i32,
+    top: i32,
+    form: i32,
+    pad: i32,
+    h: i32,
+}
+
 impl App {
     fn new(root: HWND) -> Result<Self> {
-        let button = |title, id| {
-            control(
-                root,
-                w!("BUTTON"),
-                title,
-                id,
-                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
-            )
-        };
         let list_class = HSTRING::from(LIST_CLASS);
         let list = control(
             root,
@@ -377,14 +468,27 @@ impl App {
             QR_VIEW,
             WINDOW_STYLE::default(),
         )?;
-        let uia = UiaBridge::new(list, 96);
+        let sas_class = HSTRING::from(SAS_VIEW_CLASS);
+        let sas_view = control(
+            root,
+            PCWSTR(sas_class.as_ptr()),
+            w!("Pairing verification code"),
+            SAS_VIEW,
+            WINDOW_STYLE::default(),
+        )?;
         let app = Self {
             root,
+            pair_heading: control(
+                root,
+                w!("STATIC"),
+                w!("Connect to your phone"),
+                PAIR_HEADING,
+                WINDOW_STYLE::default(),
+            )?,
             address: Field::new(
                 root,
                 ADDRESS_INPUT,
                 w!("Phone address (https://host:port or http://host:port)"),
-                false,
             )?,
             transport: control(
                 root,
@@ -393,24 +497,21 @@ impl App {
                 TRANSPORT_LABEL,
                 WINDOW_STYLE::default(),
             )?,
-            fingerprint: Field::new(
-                root,
-                FINGERPRINT_INPUT,
-                w!("Certificate fingerprint (SHA-256)"),
-                false,
-            )?,
-            code: Field::new(root, CODE_INPUT, w!("One-time code"), true)?,
-            pair: button(w!("Connect"), PAIR)?,
-            pair_qr: button(w!("Show QR code"), PAIR_QR)?,
+            pair: create_owner_button(root, w!("Request pairing"), PAIR)?,
+            pair_qr: create_owner_button(root, w!("Show QR code"), PAIR_QR)?,
+            pair_discover: create_owner_button(root, w!("Search local network"), PAIR_DISCOVER)?,
+            pair_manual: create_owner_button(root, w!("Enter address manually"), PAIR_MANUAL)?,
             qr_view,
-            back: button(w!("Up"), BACK)?,
-            settings_btn: button(w!("Settings"), editors::SETTINGS_OPEN)?,
-            disconnect: button(w!("Disconnect"), EXIT)?,
+            sas_view,
+            discovered_buttons: create_discovered_buttons(root)?,
+            back: create_owner_button(root, w!("Up"), BACK)?,
+            settings_btn: create_owner_button(root, w!("Settings"), editors::SETTINGS_OPEN)?,
+            disconnect: create_owner_button(root, w!("Disconnect"), EXIT)?,
             status: control(
                 root,
                 w!("STATIC"),
                 w!(
-                    "Enter the address from PC access on your phone, then use a one-time code or QR challenge."
+                    "Enter the phone address from PC access, or search the local network for automatic QR pairing."
                 ),
                 STATUS_LABEL,
                 WINDOW_STYLE::default(),
@@ -427,7 +528,12 @@ impl App {
             font: HFONT::default(),
             connection: None,
             connected_policy: None,
+            pairing_mode: PairingScreenMode::ManualForm,
+            discovery: None,
+            discovered_phones: Vec::new(),
+            active_qr_target: None,
             qr: None,
+            manual_pending: None,
             folder: None,
             toolbar: None,
             selection_anchor: None,
@@ -436,7 +542,7 @@ impl App {
             list_focused: false,
             requested: false,
             transition: None,
-            uia,
+            uia: UiaBridge::new(list, 96),
         };
         Ok(app)
     }
@@ -461,10 +567,7 @@ impl App {
         for (&raw, placement) in &self.placements {
             if placement.visible {
                 let hwnd = HWND(raw as *mut _);
-                let erase = hwnd == self.address.input
-                    || hwnd == self.fingerprint.input
-                    || hwnd == self.code.input
-                    || self.ops.needs_theme_erase(hwnd);
+                let erase = hwnd == self.address.input || self.ops.needs_theme_erase(hwnd);
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, erase);
                 }
@@ -473,10 +576,10 @@ impl App {
     }
 
     fn sync_transport_mode(&self) {
-        let mode = TransportMode::detect(&read(self.address.input));
-        text(self.transport, mode.label());
-        let need_fingerprint = mode != TransportMode::TrustedHttp;
-        set_enabled(self.fingerprint.input, need_fingerprint);
+        if self.pairing_mode == PairingScreenMode::ManualForm {
+            let mode = TransportMode::detect(&read(self.address.input));
+            text(self.transport, mode.label());
+        }
     }
 
     fn paint_qr(&self, hwnd: HWND) {
@@ -487,6 +590,24 @@ impl App {
             let dpi = self.dpi;
             let palette = self.palette;
             theme::with_renderer(|drawing| drawing.render_qr(hdc, &rect, dpi, palette, &qr.code));
+        }
+        unsafe {
+            let _ = EndPaint(hwnd, &raw const ps);
+        }
+    }
+
+    fn paint_sas(&self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
+        let rect = bounds(hwnd);
+        if let Some(pending) = self.manual_pending.as_ref() {
+            let dpi = self.dpi;
+            let scale = self.font_scale_pct;
+            let palette = self.palette;
+            let code = pending.verification_code.as_deref();
+            theme::with_renderer(|drawing| {
+                drawing.render_sas_card(hdc, &rect, dpi, scale, palette, code)
+            });
         }
         unsafe {
             let _ = EndPaint(hwnd, &raw const ps);
@@ -610,91 +731,211 @@ impl App {
         h: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let showing_qr = self.qr.is_some();
-        let showing_form = !showing_qr;
+        self.hide_pairing_controls(place);
         let form = width.min(self.scale(580));
-        let left = (rect.right - form) / 2;
-        let mut y = h + pad * 2;
-        place(self.address.label, left, y, form, h, showing_form);
-        place(
-            self.address.input,
-            left,
-            y + h - pad / 2,
+        let frame = PairingFrame {
+            rect,
+            left: (rect.right - form) / 2,
+            top: h + pad * 2,
             form,
+            pad,
             h,
-            showing_form,
-        );
-        y += h * 2;
-        if showing_form {
-            place(self.transport, left, y, form, h, true);
+        };
+        place(self.pair_heading, frame.left, frame.top, form, h, true);
+        match self.pairing_mode {
+            PairingScreenMode::Discovering => self.layout_pairing_discovering(frame, place),
+            PairingScreenMode::DevicePicker => self.layout_pairing_devices(frame, place),
+            PairingScreenMode::ManualForm => self.layout_pairing_manual_form(frame, place),
+            PairingScreenMode::QrPending => self.layout_pairing_qr(frame, place),
+            PairingScreenMode::ManualPending => self.layout_pairing_manual_pending(frame, place),
         }
-        y += h + pad / 2;
-        place(self.fingerprint.label, left, y, form, h, showing_form);
-        place(
-            self.fingerprint.input,
-            left,
-            y + h - pad / 2,
-            form,
-            h,
-            showing_form,
-        );
-        y += h * 2 + pad / 2;
-        place(self.code.label, left, y, form, h, showing_form);
-        place(
-            self.code.input,
-            left,
-            y + h - pad / 2,
-            form,
-            h,
-            showing_form,
-        );
-        y += h * 2 + pad;
+    }
 
-        let pair_btn = self.scale(172).min((form - pad) / 2).max(self.scale(116));
-        if showing_qr {
-            let qr_top = h + pad * 2;
-            place(self.transport, left, qr_top, form, h, true);
-            let reserved = qr_top + h * 4 + pad * 4;
+    fn layout_pairing_discovering(
+        &self,
+        frame: PairingFrame,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let PairingFrame {
+            left,
+            top,
+            form,
+            pad,
+            h,
+            ..
+        } = frame;
+        let btn_w = ((form - pad) / 2).min(self.scale(220)).max(self.scale(130));
+        place(self.status, left, top + h + pad, form, h * 2, true);
+        let btn_y = top + h * 3 + pad * 2;
+        place(self.pair_manual, left, btn_y, btn_w, h, true);
+        place(
+            self.pair_discover,
+            left + btn_w + pad,
+            btn_y,
+            btn_w,
+            h,
+            true,
+        );
+    }
+
+    fn layout_pairing_devices(
+        &self,
+        frame: PairingFrame,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let PairingFrame {
+            left,
+            top,
+            form,
+            pad,
+            h,
+            ..
+        } = frame;
+        let mut y = top + h + pad;
+        let count = self.discovered_phones.len().min(MAX_DISCOVERED_SLOTS);
+        for (idx, &btn) in self.discovered_buttons.iter().enumerate() {
+            if idx < count {
+                place(btn, left, y, form, h, true);
+                y += h + pad / 2;
+            }
+        }
+        y += pad / 2;
+        let btn_w = ((form - pad) / 2).min(self.scale(220)).max(self.scale(130));
+        place(self.pair_discover, left, y, btn_w, h, true);
+        place(self.pair_manual, left + btn_w + pad, y, btn_w, h, true);
+        place(self.status, left, y + h + pad, form, h * 2, true);
+    }
+
+    fn layout_pairing_manual_form(
+        &self,
+        frame: PairingFrame,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let PairingFrame {
+            left,
+            top,
+            form,
+            pad,
+            h,
+            ..
+        } = frame;
+        let mut y = top + h + pad;
+        place(self.address.label, left, y, form, h, true);
+        place(self.address.input, left, y + h - pad / 2, form, h, true);
+        y += h * 2;
+        place(self.transport, left, y, form, h, true);
+        y += h + pad;
+        let btn_w = ((form - pad) / 2).min(self.scale(220)).max(self.scale(130));
+        place(self.pair, left, y, btn_w, h, true);
+        place(self.pair_qr, left + btn_w + pad, y, btn_w, h, true);
+        y += h + pad / 2;
+        place(self.pair_discover, left, y, btn_w, h, true);
+        place(self.status, left, y + h + pad, form, h * 2, true);
+    }
+
+    fn layout_pairing_qr(
+        &self,
+        frame: PairingFrame,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let PairingFrame {
+            rect,
+            left,
+            top,
+            form,
+            pad,
+            h,
+        } = frame;
+        place(self.transport, left, top + h, form, h, true);
+        let wide_three = form >= self.scale(480);
+        let btn_rows = if wide_three { 1 } else { 2 };
+        let btn_y = if self.qr.is_some() {
+            let qr_y = top + h * 2 + pad;
+            let reserved = qr_y + h * (btn_rows + 2) + pad * (btn_rows + 2);
             let qr_side = (rect.bottom - reserved)
                 .min(form)
-                .min(self.scale(280))
-                .max(self.scale(160));
-            let qr_y = qr_top + h + pad;
+                .min(self.scale(260))
+                .max(self.scale(150));
             let qr_x = left + (form - qr_side) / 2;
             place(self.qr_view, qr_x, qr_y, qr_side, qr_side, true);
-            let btn_y = qr_y + qr_side + pad;
-            place(self.pair, left, btn_y, pair_btn, h, true);
+            qr_y + qr_side + pad
+        } else {
+            top + h * 2 + pad
+        };
+        if wide_three {
+            let btn_w = (form - pad * 2) / 3;
+            place(self.pair, left, btn_y, btn_w, h, true);
+            place(self.pair_qr, left + btn_w + pad, btn_y, btn_w, h, true);
             place(
-                self.pair_qr,
-                left + pair_btn + pad,
+                self.pair_manual,
+                left + (btn_w + pad) * 2,
                 btn_y,
-                pair_btn,
+                btn_w,
                 h,
                 true,
             );
             place(self.status, left, btn_y + h + pad, form, h * 2, true);
         } else {
-            place(self.qr_view, 0, 0, 1, 1, false);
-            place(self.pair, left, y, pair_btn, h, true);
-            place(self.pair_qr, left + pair_btn + pad, y, pair_btn, h, true);
-            place(self.status, left, y + h + pad, form, h * 2, true);
+            let btn_w = ((form - pad) / 2).max(self.scale(116));
+            place(self.pair, left, btn_y, btn_w, h, true);
+            place(self.pair_qr, left + btn_w + pad, btn_y, btn_w, h, true);
+            place(self.pair_manual, left, btn_y + h + pad / 2, form, h, true);
+            place(
+                self.status,
+                left,
+                btn_y + h * 2 + pad + pad / 2,
+                form,
+                h * 2,
+                true,
+            );
         }
+    }
+
+    fn layout_pairing_manual_pending(
+        &self,
+        frame: PairingFrame,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let PairingFrame {
+            left,
+            top,
+            form,
+            pad,
+            h,
+            ..
+        } = frame;
+        place(self.transport, left, top + h, form, h, true);
+        let btn_y = if self.manual_pending.is_some() {
+            let card_y = top + h * 2 + pad;
+            let card_h = self.scale(128).max(h * 3);
+            place(self.sas_view, left, card_y, form, card_h, true);
+            card_y + card_h + pad
+        } else {
+            top + h * 2 + pad
+        };
+        let btn_w = ((form - pad) / 2).min(self.scale(220)).max(self.scale(130));
+        place(self.pair, left, btn_y, btn_w, h, true);
+        place(self.pair_qr, left + btn_w + pad, btn_y, btn_w, h, true);
+        place(self.status, left, btn_y + h + pad, form, h * 2, true);
     }
 
     fn hide_pairing_controls(&self, place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
         for hidden in [
+            self.pair_heading,
             self.address.label,
             self.address.input,
             self.transport,
-            self.fingerprint.label,
-            self.fingerprint.input,
-            self.code.label,
-            self.code.input,
             self.pair,
             self.pair_qr,
+            self.pair_discover,
+            self.pair_manual,
             self.qr_view,
+            self.sas_view,
         ] {
             place(hidden, 0, 0, 1, 1, false);
+        }
+        for &btn in &self.discovered_buttons {
+            place(btn, 0, 0, 1, 1, false);
         }
     }
 
@@ -865,11 +1106,35 @@ impl App {
     }
 
     fn connect_with(&mut self, pair: Pairing) {
-        let is_qr = matches!(pair.method, crate::connection::PairingMethod::Qr);
+        let is_qr = pair.method == PairingMethod::Qr;
+        let qr_target = is_qr.then(|| (pair.url.clone(), pair.device_name.clone()));
+        let url_for_label = pair.url.clone();
+        let transport = TransportMode::detect(&url_for_label);
         match Connection::start(pair) {
             Ok(c) => {
+                self.discovery = None;
+                self.qr = None;
+                self.manual_pending = None;
+                self.active_qr_target = qr_target;
+                self.pairing_mode = if is_qr {
+                    PairingScreenMode::QrPending
+                } else {
+                    PairingScreenMode::ManualPending
+                };
                 self.uia.set_sender(Some(c.input.clone()));
                 self.connection = Some(c);
+                text(
+                    self.pair_heading,
+                    if is_qr {
+                        "Preparing QR pairing code"
+                    } else {
+                        "Requesting pairing on your phone"
+                    },
+                );
+                text(
+                    self.transport,
+                    &format!("{} · {url_for_label}", transport.label()),
+                );
                 text(
                     self.status,
                     if is_qr {
@@ -883,6 +1148,8 @@ impl App {
                     self.pair_qr,
                     if is_qr { "New QR code" } else { "Show QR code" },
                 );
+                text(self.pair_manual, "Manual address");
+                self.layout();
                 invalidate(self.pair);
                 invalidate(self.pair_qr);
             }
@@ -896,13 +1163,26 @@ impl App {
             return;
         };
         let remaining = display.expires_at_unix_secs.saturating_sub(now_unix_secs());
-        text(self.transport, display.transport.label());
+        let heading = display.device_name.as_deref().map_or_else(
+            || "Scan QR code on your phone".to_owned(),
+            |name| format!("{name} · Scan QR on your phone"),
+        );
+        text(self.pair_heading, &heading);
+        text(
+            self.transport,
+            &format!("{} · {}", display.transport.label(), display.url),
+        );
         text(
             self.status,
-            &format!("Scan this QR code on your phone to confirm pairing · {remaining}s left"),
+            &format!(
+                "Scan this QR code in ZeEx on your phone to confirm pairing · {remaining}s left"
+            ),
         );
         text(self.pair, "Cancel");
         text(self.pair_qr, "New QR code");
+        text(self.pair_manual, "Manual address");
+        self.pairing_mode = PairingScreenMode::QrPending;
+        self.manual_pending = None;
         self.qr = Some(QrState {
             code,
             expires_at_unix_secs: display.expires_at_unix_secs,
@@ -913,12 +1193,234 @@ impl App {
         invalidate(self.qr_view);
     }
 
+    fn show_manual_pending(&mut self, display: &ManualPendingDisplay) {
+        let remaining = display.expires_at_unix_secs.saturating_sub(now_unix_secs());
+        text(self.pair_heading, "Confirm pairing on your phone");
+        text(
+            self.transport,
+            &format!("{} · {}", display.transport.label(), display.url),
+        );
+        let (sas_accessible, status_msg) = match display.verification_code.as_deref() {
+            Some(code) => (
+                format!("Verification code {code}. Match this 6-digit code on your phone."),
+                format!("Check that {code} matches the request on your phone · {remaining}s left"),
+            ),
+            None => (
+                "Trusted HTTP — unencrypted local network. Approve on your phone.".to_owned(),
+                format!("Approve this Trusted HTTP request on your phone · {remaining}s left"),
+            ),
+        };
+        text(self.sas_view, &sas_accessible);
+        text(self.status, &status_msg);
+        text(self.pair, "Cancel");
+        text(self.pair_qr, "Show QR code");
+        self.pairing_mode = PairingScreenMode::ManualPending;
+        self.qr = None;
+        self.manual_pending = Some(ManualPendingState {
+            transport: display.transport,
+            verification_code: display.verification_code.clone(),
+            expires_at_unix_secs: display.expires_at_unix_secs,
+            last_remaining: remaining,
+        });
+        self.layout();
+        invalidate(self.sas_view);
+    }
+
+    fn focus_pairing_target(&self, target: PairingFocusTarget) {
+        match target {
+            PairingFocusTarget::Address => unsafe {
+                let _ = SetFocus(Some(self.address.input));
+            },
+        }
+    }
+
+    fn enter_manual_form(&mut self, status_message: Option<&str>) {
+        self.discovery = None;
+        self.qr = None;
+        self.manual_pending = None;
+        self.active_qr_target = None;
+        self.pairing_mode = PairingScreenMode::ManualForm;
+        text(self.pair_heading, "Connect to your phone");
+        text(self.pair, "Request pairing");
+        text(self.pair_qr, "Show QR code");
+        text(self.pair_discover, "Search local network");
+        set_enabled(self.pair_discover, true);
+        if let Some(message) = status_message {
+            text(self.status, message);
+        }
+        self.sync_transport_mode();
+        self.layout();
+        self.focus_pairing_target(PairingFocusTarget::Address);
+    }
+
+    fn enter_device_picker(&mut self, status_message: &str) {
+        self.discovery = None;
+        self.qr = None;
+        self.manual_pending = None;
+        self.active_qr_target = None;
+        self.pairing_mode = PairingScreenMode::DevicePicker;
+        text(self.pair_heading, "Select a phone on this local network");
+        text(self.pair_discover, "Search again");
+        set_enabled(self.pair_discover, true);
+        text(self.pair_manual, "Enter address manually");
+        text(self.status, status_message);
+        for (idx, &btn) in self.discovered_buttons.iter().enumerate() {
+            if let Some(phone) = self.discovered_phones.get(idx) {
+                let mode = match phone.transport_mode {
+                    TransportSecurityMode::Tls => "HTTPS",
+                    TransportSecurityMode::HttpTrustedNetwork => "Trusted HTTP",
+                };
+                let label = format!("{} · {mode} · {}", phone.device_name, phone.url);
+                text(btn, &label);
+            }
+        }
+        self.layout();
+        if let Some(&first_btn) = self.discovered_buttons.first() {
+            unsafe {
+                let _ = SetFocus(Some(first_btn));
+            }
+        }
+    }
+
+    fn start_lan_discovery(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.uia.set_sender(None);
+            connection.close();
+        }
+        self.qr = None;
+        self.manual_pending = None;
+        self.active_qr_target = None;
+        self.discovered_phones.clear();
+        self.pairing_mode = PairingScreenMode::Discovering;
+        text(self.pair_heading, "Connect to your phone");
+        text(
+            self.status,
+            "Searching local network for phones running ZeEx…",
+        );
+        text(self.pair_manual, "Enter address manually");
+        text(self.pair_discover, "Searching…");
+        set_enabled(self.pair_discover, false);
+        self.layout();
+        match LanDiscovery::start(DISCOVERY_TIMEOUT) {
+            Ok(discovery) => self.discovery = Some(discovery),
+            Err(_) => self.enter_manual_form(Some(
+                "Local network discovery is unavailable. Enter your phone's address above.",
+            )),
+        }
+    }
+
+    fn poll_lan_discovery(&mut self) {
+        let discovered = self
+            .discovery
+            .as_ref()
+            .and_then(|d| d.receiver.try_recv().ok());
+        let Some(phones) = discovered else {
+            return;
+        };
+        self.discovery = None;
+        set_enabled(self.pair_discover, true);
+        if self.pairing_mode != PairingScreenMode::Discovering || self.folder.is_some() {
+            return;
+        }
+        self.discovered_phones = phones;
+        match self.discovered_phones.as_slice() {
+            [] => self.enter_manual_form(Some(
+                "No phones found on this local network. Turn on PC access on your phone, search again, or enter its address above.",
+            )),
+            [only] => {
+                let url = only.url.clone();
+                let name = only.device_name.clone();
+                text(self.address.input, &url);
+                self.connect_with(Pairing::with_qr(url, Some(name)));
+            }
+            _ => self.enter_device_picker("Choose a phone to generate a QR pairing code."),
+        }
+    }
+
+    fn start_manual_pairing(&mut self) {
+        let raw_url = read(self.address.input);
+        match validate_manual_address(&raw_url) {
+            Ok((url, _)) => {
+                if let Some(connection) = self.connection.take() {
+                    self.uia.set_sender(None);
+                    connection.close();
+                }
+                self.connect_with(Pairing::with_manual(url));
+            }
+            Err(error) => {
+                text(self.status, &error.message);
+                self.focus_pairing_target(error.focus);
+            }
+        }
+    }
+
+    fn start_qr_pairing(&mut self) {
+        let (url, device_name) = if self.pairing_mode == PairingScreenMode::QrPending
+            && let Some(target) = self.active_qr_target.clone()
+        {
+            target
+        } else {
+            let raw_url = read(self.address.input);
+            match validate_manual_address(&raw_url) {
+                Ok((validated, _)) => (validated, None),
+                Err(error) => {
+                    text(self.status, &error.message);
+                    self.focus_pairing_target(error.focus);
+                    return;
+                }
+            }
+        };
+        if let Some(connection) = self.connection.take() {
+            self.uia.set_sender(None);
+            connection.close();
+        }
+        self.connect_with(Pairing::with_qr(url, device_name));
+    }
+
+    fn select_discovered_phone(&mut self, slot: usize) {
+        let Some(phone) = self.discovered_phones.get(slot).cloned() else {
+            return;
+        };
+        let url = phone.url;
+        text(self.address.input, &url);
+        if let Some(connection) = self.connection.take() {
+            self.uia.set_sender(None);
+            connection.close();
+        }
+        self.connect_with(Pairing::with_qr(url, Some(phone.device_name)));
+    }
+
+    pub(super) fn handle_pairing_enter(&mut self) -> bool {
+        if self.pairing_mode == PairingScreenMode::ManualForm && self.connection.is_none() {
+            self.start_manual_pairing();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn cancel_pairing(&mut self) {
+        if self.connection.is_some() {
+            if let Some(connection) = self.connection.take() {
+                self.uia.set_sender(None);
+                connection.close();
+            }
+            if self.discovered_phones.len() > 1 {
+                self.enter_device_picker("Pairing cancelled. Choose a phone to try again.");
+            } else {
+                self.enter_manual_form(Some("Pairing cancelled."));
+            }
+        }
+    }
+
     fn end(&mut self, reason: &str) {
         self.uia.set_sender(None);
         if let Some(connection) = self.connection.take() {
             connection.close();
         }
+        self.discovery = None;
         self.qr = None;
+        self.manual_pending = None;
+        self.active_qr_target = None;
         self.connected_policy = None;
         self.tabs.reset();
         self.ops.reset();
@@ -936,43 +1438,32 @@ impl App {
         self.sync_uia();
         self.uia.raise_structure_changed();
         let _ = self.sync_chrome();
-        text(self.status, reason);
-        text(self.pair, "Connect");
-        text(self.pair_qr, "Show QR code");
-        self.sync_transport_mode();
-        self.layout();
-        unsafe {
-            let _ = SetFocus(Some(self.code.input));
-        }
-    }
-
-    fn start_qr_pairing(&mut self) {
-        if let Some(connection) = self.connection.take() {
-            self.uia.set_sender(None);
-            connection.close();
-        }
-        self.qr = None;
-        let pair = Pairing::with_qr(read(self.address.input), read(self.fingerprint.input));
-        self.connect_with(pair);
+        self.enter_manual_form(Some(reason));
     }
 
     fn click(&mut self, id: usize) {
         match id {
-            PAIR if self.connection.is_none() => {
-                let pair = Pairing::with_code(
-                    read(self.address.input),
-                    read(self.fingerprint.input),
-                    read(self.code.input),
-                );
-                text(self.code.input, "");
-                self.connect_with(pair);
-            }
+            PAIR if self.connection.is_none() => self.start_manual_pairing(),
+            PAIR if self.folder.is_none() => self.cancel_pairing(),
             PAIR_QR => self.start_qr_pairing(),
+            PAIR_DISCOVER => self.start_lan_discovery(),
+            PAIR_MANUAL => {
+                if let Some(connection) = self.connection.take() {
+                    self.uia.set_sender(None);
+                    connection.close();
+                }
+                self.enter_manual_form(Some(
+                    "Enter the phone address from PC access to request pairing or show a QR code.",
+                ));
+            }
+            _ if (DISCOVERED_DEVICE..DISCOVERED_DEVICE + MAX_DISCOVERED_SLOTS).contains(&id) => {
+                self.select_discovered_phone(id - DISCOVERED_DEVICE);
+            }
             PAIR | EXIT => {
                 if self.editors.has_unsaved_text() {
                     self.request_close_text_editor(editors::CloseTarget::Disconnect);
                 } else {
-                    self.end("Disconnected. Pair again with a new code or QR challenge.");
+                    self.end("Disconnected. Pair again to reconnect.");
                 }
             }
             BACK => self.submit(FolderWindow::back()),
@@ -984,7 +1475,7 @@ impl App {
         }
     }
 
-    fn update_qr_countdown(&mut self) {
+    fn update_pairing_countdown(&mut self) {
         if let Some(qr) = self.qr.as_mut() {
             let remaining = qr.expires_at_unix_secs.saturating_sub(now_unix_secs());
             if remaining != qr.last_remaining {
@@ -1000,9 +1491,41 @@ impl App {
                 text(self.status, &message);
             }
         }
+        if let Some(pending) = self.manual_pending.as_mut() {
+            let remaining = pending.expires_at_unix_secs.saturating_sub(now_unix_secs());
+            if remaining != pending.last_remaining {
+                pending.last_remaining = remaining;
+                let message = if remaining == 0 {
+                    "Pairing request expired. Request pairing again.".to_owned()
+                } else if let Some(code) = pending.verification_code.as_deref() {
+                    format!(
+                        "Check that {code} matches the request on your phone · {remaining}s left"
+                    )
+                } else {
+                    format!(
+                        "{} · Approve on your phone ({remaining}s left)",
+                        pending.transport.label()
+                    )
+                };
+                text(self.status, &message);
+            }
+        }
+    }
+
+    fn start_initial_pairing(&mut self, initial_pair: Option<Pairing>, auto_discover: bool) {
+        if let Some(pair) = initial_pair {
+            text(self.address.input, &pair.url);
+            self.sync_transport_mode();
+            self.connect_with(pair);
+        } else if auto_discover {
+            self.start_lan_discovery();
+        } else {
+            self.enter_manual_form(None);
+        }
     }
 
     fn tick(&mut self) {
+        self.poll_lan_discovery();
         while let Some(update) = self
             .connection
             .as_ref()
@@ -1010,12 +1533,15 @@ impl App {
         {
             match update {
                 Update::QrChallenge(display) => self.show_qr(&display),
+                Update::ManualPending(display) => self.show_manual_pending(&display),
                 Update::Connected(policy) => {
                     self.connected_policy = Some(policy);
                     self.refresh_settings_copy();
                 }
                 Update::Folder(folder) => {
                     self.qr = None;
+                    self.manual_pending = None;
+                    self.active_qr_target = None;
                     self.display(*folder);
                 }
                 Update::Trash(items) => self.show_trash(items),
@@ -1056,7 +1582,7 @@ impl App {
             }
         }
         self.flush_pending_text_sync(false);
-        self.update_qr_countdown();
+        self.update_pairing_countdown();
         self.animate_tabs();
         self.refresh();
     }
@@ -1266,6 +1792,7 @@ fn register_root_class(instance: HINSTANCE) -> Result<()> {
 
 fn run_window(
     initial_pair: Option<Pairing>,
+    auto_discover: bool,
     #[cfg(test)] ready: Option<std::sync::mpsc::Sender<TestWindowHandle>>,
     activate: bool,
 ) -> Result<()> {
@@ -1282,6 +1809,7 @@ fn run_window(
         editors::init_richedit();
         register_list_class(instance)?;
         register_qr_class(instance)?;
+        register_sas_class(instance)?;
         editors::register_image_class(instance)?;
         register_root_class(instance)?;
         let root = CreateWindowExW(
@@ -1330,16 +1858,13 @@ fn run_window(
             uia: app.uia.clone(),
         };
         let first = app.address.input;
-        if let Some(pair) = initial_pair {
-            text(app.address.input, &pair.url);
-            text(app.fingerprint.input, &pair.fingerprint);
-            app.sync_transport_mode();
-            app.connect_with(pair);
-        }
+        app.start_initial_pairing(initial_pair, auto_discover);
         APP.with(|state| state.replace(Some(app)));
         if activate {
             show(root, true);
-            let _ = SetFocus(Some(first));
+            if !auto_discover {
+                let _ = SetFocus(Some(first));
+            }
         } else {
             let _ = ShowWindow(root, SW_SHOWNOACTIVATE);
         }
@@ -1365,11 +1890,11 @@ fn run_window(
 pub(super) fn run() -> Result<()> {
     #[cfg(test)]
     {
-        run_window(None, None, true)
+        run_window(None, true, None, true)
     }
     #[cfg(not(test))]
     {
-        run_window(None, true)
+        run_window(None, true, true)
     }
 }
 
@@ -1378,7 +1903,7 @@ fn run_for_test(
     pair: Option<Pairing>,
     ready: std::sync::mpsc::Sender<TestWindowHandle>,
 ) -> Result<()> {
-    run_window(pair, Some(ready), false)
+    run_window(pair, false, Some(ready), false)
 }
 
 fn handle_window_shortcut(msg: &MSG) -> bool {

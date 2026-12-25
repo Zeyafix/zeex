@@ -4,7 +4,7 @@
   "commandResponseData": "core-event.schema.json",
   "contractVersion": {
     "major": 0,
-    "minor": 3,
+    "minor": 4,
     "patch": 0
   },
   "drainSessionEvents": {
@@ -43,21 +43,35 @@
     "method": "POST",
     "path": "/api/upload/folder"
   },
+  "pairing": {
+    "cancel": "/api/auth/pairing/cancel",
+    "challenge": "/api/auth/pairing/challenge",
+    "claim": "/api/auth/pairing/claim",
+    "lanDiscovery": {
+      "mdnsPort": 5353,
+      "serviceType": "_zeex._tcp.local",
+      "udpPort": 48443
+    },
+    "reveal": "/api/auth/pairing/reveal"
+  },
   "schemas": [
     "api-envelope.schema.json",
     "api-error.schema.json",
-    "code-exchange-request.schema.json",
-    "code-exchange-response.schema.json",
+    "discovered-phone-endpoint.schema.json",
     "download-token-request.schema.json",
     "download-token-response.schema.json",
     "file-upload-response.schema.json",
     "file-upload.schema.json",
     "folder-upload-entry.schema.json",
     "health-response.schema.json",
-    "qr-challenge-request.schema.json",
-    "qr-challenge-response.schema.json",
-    "qr-claim-request.schema.json",
-    "qr-claim-response.schema.json",
+    "pairing-cancel-request.schema.json",
+    "pairing-cancel-response.schema.json",
+    "pairing-challenge-request.schema.json",
+    "pairing-challenge-response.schema.json",
+    "pairing-claim-request.schema.json",
+    "pairing-claim-response.schema.json",
+    "pairing-reveal-request.schema.json",
+    "pairing-reveal-response.schema.json",
     "session-status-response.schema.json",
     "session-update.schema.json",
     "ws-client-message.schema.json",

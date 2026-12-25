@@ -20,6 +20,7 @@ use zeex_core::{
     SessionAction, SessionId, StorageRoot, TextDocumentSaveMode, TransportSecurityMode,
     TrashItemId, ZeexError,
 };
+use zeex_protocol::PairingChallengeKind;
 use zeex_server::auth::QrPairingPayload;
 use zeex_server::server::PcAccessServer;
 use zeex_server::transport::NetworkIdentity;
@@ -128,14 +129,17 @@ struct CliSession {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<std::io::Result<String>>,
+    stderr_lines: mpsc::Receiver<std::io::Result<String>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    err_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CliSession {
-    fn spawn(
+    async fn spawn_and_approve(
+        server: &PcAccessServer,
+        phone_id: &SessionId,
         server_url: &str,
         fingerprint: Option<&str>,
-        code: &str,
         download_root: Option<&Path>,
         upload_root: Option<&Path>,
     ) -> TestResult<Self> {
@@ -155,8 +159,9 @@ impl CliSession {
             command.arg("--upload-root").arg(root);
         }
         let mut child = command.spawn()?;
-        let mut stdin = child.stdin.take().ok_or("missing cli stdin")?;
+        let stdin = child.stdin.take().ok_or("missing cli stdin")?;
         let stdout = child.stdout.take().ok_or("missing cli stdout")?;
+        let stderr = child.stderr.take().ok_or("missing cli stderr")?;
         let (tx, lines) = mpsc::channel(32);
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -165,13 +170,57 @@ impl CliSession {
                 }
             }
         });
-        writeln!(stdin, "{code}")?;
-        stdin.flush()?;
+        let (err_tx, mut stderr_lines) = mpsc::channel(32);
+        let err_reader = std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                if err_tx.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let first_err = timeout(Duration::from_secs(10), stderr_lines.recv())
+            .await?
+            .ok_or("missing pairing_pending stderr line")??;
+        let pending: Value = serde_json::from_str(&first_err)?;
+        assert_eq!(data_type(&pending), Some("pairing_pending"));
+        let challenge_id = pending
+            .pointer("/data/challengeId")
+            .and_then(Value::as_str)
+            .ok_or("missing challengeId")?
+            .to_owned();
+        let cli_code = pending
+            .pointer("/data/verificationCode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let CoreEvent::PendingPcPairingsListed { requests, .. } = server
+            .execute_phone_command(CoreCommand::ListPendingPcPairings {
+                session_id: phone_id.clone(),
+            })
+            .await?
+        else {
+            return Err("expected pending pairings list".into());
+        };
+        let matching = requests
+            .iter()
+            .find(|item| item.challenge_id == challenge_id)
+            .ok_or("pending cli pairing missing on phone")?;
+        assert_eq!(matching.verification_code, cli_code);
+        server
+            .execute_phone_command(CoreCommand::ApprovePcPairing {
+                session_id: phone_id.clone(),
+                challenge_id,
+                verification_nonce: None,
+                observed_cert_sha256: None,
+                client_label: None,
+            })
+            .await?;
         Ok(Self {
             child: Some(child),
             stdin: Some(stdin),
             lines,
+            stderr_lines,
             reader: Some(reader),
+            err_reader: Some(err_reader),
         })
     }
 
@@ -224,28 +273,29 @@ impl CliSession {
         Err(format!("did not receive CLI fs_changed for {expected_path}").into())
     }
 
-    async fn wait_terminated(mut self) -> TestResult<process::Output> {
+    async fn wait_terminated(mut self) -> TestResult<(process::ExitStatus, String)> {
         timeout(Duration::from_secs(5), async {
             while self.lines.recv().await.is_some() {}
         })
         .await?;
-        drop(self.stdin.take());
-        let child = self.child.take().ok_or("cli child already finished")?;
-        let output = child.wait_with_output()?;
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        Ok(output)
+        self.finish_async().await
     }
 
-    fn finish(mut self) -> TestResult<process::Output> {
+    async fn finish_async(mut self) -> TestResult<(process::ExitStatus, String)> {
         drop(self.stdin.take());
-        let child = self.child.take().ok_or("cli child already finished")?;
-        let output = child.wait_with_output()?;
+        let mut stderr = Vec::new();
+        while let Some(line) = timeout(Duration::from_secs(5), self.stderr_lines.recv()).await? {
+            stderr.push(line?);
+        }
+        let mut child = self.child.take().ok_or("cli child already finished")?;
+        let status = child.wait()?;
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-        Ok(output)
+        if let Some(err_reader) = self.err_reader.take() {
+            let _ = err_reader.join();
+        }
+        Ok((status, stderr.join("\n")))
     }
 }
 
@@ -258,6 +308,9 @@ impl Drop for CliSession {
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
+        }
+        if let Some(err_reader) = self.err_reader.take() {
+            let _ = err_reader.join();
         }
     }
 }
@@ -305,59 +358,41 @@ async fn start_tls_server(
     Ok((dir, server, url, pin, phone_id))
 }
 
-async fn issue_code_from_phone(
-    server: &PcAccessServer,
-    phone_id: &SessionId,
-) -> TestResult<String> {
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
-            session_id: phone_id.clone(),
-        })
-        .await?
-    else {
-        return Err("expected pc pairing code issued".into());
-    };
-    Ok(pairing_code.code)
-}
-
 async fn pair_windows_client_via_qr(
     server: &PcAccessServer,
-    endpoint: &Endpoint,
+    url: &str,
     phone_id: &SessionId,
 ) -> TestResult<Client> {
-    let challenge = endpoint
-        .create_challenge(Some("Windows ZeEx".into()))
-        .await?;
-    let parsed = QrPairingPayload::parse(&challenge.qr_payload)?;
-    assert_eq!(parsed.challenge_id, challenge.challenge_id);
-    assert!(endpoint.claim_challenge(&challenge).await?.is_none());
+    let pending = Endpoint::start_qr_pairing(url, None, Some("Windows ZeEx".into())).await?;
+    let parsed = QrPairingPayload::parse(pending.qr_payload())?;
+    assert_eq!(parsed.challenge_id, pending.challenge_id());
+    assert!(pending.claim().await?.is_none());
     let approved = server
-        .execute_phone_command(CoreCommand::ApprovePcQrPairing {
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
             session_id: phone_id.clone(),
             challenge_id: parsed.challenge_id,
-            verification_nonce: parsed.verification_nonce,
+            verification_nonce: Some(parsed.verification_nonce),
+            observed_cert_sha256: parsed.cert_sha256,
             client_label: Some("Windows ZeEx".into()),
         })
         .await?;
-    assert!(matches!(approved, CoreEvent::PcQrPairingApproved { .. }));
-    let client = endpoint
-        .claim_challenge(&challenge)
+    assert!(matches!(approved, CoreEvent::PcPairingApproved { .. }));
+    let client = pending
+        .claim()
         .await?
         .ok_or("expected approved QR client")?;
     Ok(client)
 }
 
-async fn assert_wrong_fingerprint_rejected(url: &str, code: &str) -> TestResult {
+async fn assert_wrong_fingerprint_rejected(url: &str) -> TestResult {
     let bad_pin = "00".repeat(32);
-    let bad_endpoint = Endpoint::new(url, Some(&bad_pin))?;
     assert!(
-        bad_endpoint
-            .pair_with_code(code.to_owned(), None)
+        Endpoint::start_manual_pairing(url, Some(&bad_pin), None)
             .await
             .is_err()
     );
 
-    let mut bad_cli = Command::new(cli_binary())
+    let bad_cli = Command::new(cli_binary())
         .args([
             "--json",
             "session",
@@ -366,16 +401,12 @@ async fn assert_wrong_fingerprint_rejected(url: &str, code: &str) -> TestResult 
             "--tls-fingerprint",
             &bad_pin,
         ])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = bad_cli.stdin.take() {
-        writeln!(stdin, "{code}")?;
-    }
-    let bad_output = bad_cli.wait_with_output()?;
-    assert!(!bad_output.status.success());
-    let stderr = String::from_utf8_lossy(&bad_output.stderr).to_lowercase();
+        .output()?;
+    assert!(!bad_cli.status.success());
+    let stderr = String::from_utf8_lossy(&bad_cli.stderr).to_lowercase();
     assert!(stderr.contains("fingerprint") || stderr.contains("tls"));
     Ok(())
 }
@@ -389,14 +420,21 @@ async fn assert_cli_command_rejected(
     download_root: Option<&Path>,
     expected_code: &str,
 ) -> TestResult {
-    let code = issue_code_from_phone(server, phone_id).await?;
-    let mut cli = CliSession::spawn(url, Some(pin), &code, download_root, download_root)?;
+    let mut cli = CliSession::spawn_and_approve(
+        server,
+        phone_id,
+        url,
+        Some(pin),
+        download_root,
+        download_root,
+    )
+    .await?;
     cli.send(command_json)?;
-    let output = cli.finish()?;
-    assert!(!output.status.success());
-    let stderr: Value = serde_json::from_slice(&output.stderr)?;
+    let (status, stderr) = cli.finish_async().await?;
+    assert!(!status.success());
+    let parsed: Value = serde_json::from_str(stderr.trim())?;
     assert_eq!(
-        stderr.pointer("/data/code").and_then(Value::as_str),
+        parsed.pointer("/data/code").and_then(Value::as_str),
         Some(expected_code)
     );
     Ok(())
@@ -424,13 +462,13 @@ async fn assert_remote_policy_mutations_denied(
         Err(RemoteFailure::Core(ZeexError::PermissionDenied { .. }))
     ));
 
-    let windows_code = windows
-        .execute(&CoreCommand::IssuePcPairingCode {
+    let windows_pending = windows
+        .execute(&CoreCommand::ListPendingPcPairings {
             session_id: windows.session_id().clone(),
         })
         .await;
     assert!(matches!(
-        windows_code,
+        windows_pending,
         Err(RemoteFailure::Core(ZeexError::PermissionDenied { .. }))
     ));
 
@@ -465,7 +503,7 @@ async fn assert_remote_policy_mutations_denied(
         phone_id,
         url,
         pin,
-        r#"{"type":"issue_pc_pairing_code"}"#,
+        r#"{"type":"list_pending_pc_pairings"}"#,
         None,
         "permission_denied",
     )
@@ -623,12 +661,11 @@ async fn verify_isolated_sessions_and_live_updates(
 async fn phone_windows_and_cli_share_server_with_isolated_sessions_live_updates_and_policy_guards()
 -> TestResult {
     let (_dir, server, url, pin, phone_id) = start_tls_server("sessions").await?;
-    let cli_code = issue_code_from_phone(&server, &phone_id).await?;
-    assert_wrong_fingerprint_rejected(&url, &cli_code).await?;
+    assert_wrong_fingerprint_rejected(&url).await?;
 
-    let endpoint = Endpoint::new(&url, Some(&pin))?;
-    let windows = pair_windows_client_via_qr(&server, &endpoint, &phone_id).await?;
-    let mut cli = CliSession::spawn(&url, Some(&pin), &cli_code, None, None)?;
+    let windows = pair_windows_client_via_qr(&server, &url, &phone_id).await?;
+    let mut cli =
+        CliSession::spawn_and_approve(&server, &phone_id, &url, Some(&pin), None, None).await?;
 
     let cli_snap_reply = cli
         .send_and_recv(r#"{"type":"session","action":{"type":"get_snapshot"}}"#)
@@ -657,8 +694,8 @@ async fn phone_windows_and_cli_share_server_with_isolated_sessions_live_updates_
             target_session_id: cli_session_id,
         })
         .await?;
-    let revoked_output = cli.wait_terminated().await?;
-    assert!(!revoked_output.status.success());
+    let (revoked_status, _) = cli.wait_terminated().await?;
+    assert!(!revoked_status.success());
 
     let win_still_ok = windows
         .execute(&CoreCommand::ListDirectory {
@@ -677,11 +714,6 @@ async fn phone_windows_and_cli_share_server_with_isolated_sessions_live_updates_
         })
         .await?;
     assert!(matches!(win_still_ok, CoreEvent::DirectoryListed { .. }));
-
-    let mut replay_cli = CliSession::spawn(&url, Some(&pin), &cli_code, None, None)?;
-    let _ = replay_cli.send(r#"{"type":"session","action":{"type":"get_snapshot"}}"#);
-    let replay_output = replay_cli.finish()?;
-    assert!(!replay_output.status.success());
 
     windows.disconnect().await;
     server.disable().await;
@@ -914,16 +946,47 @@ async fn verify_image_rotation_parity(
 
 async fn verify_single_use_and_expiring_download_tokens(server: &PcAccessServer) -> TestResult {
     let now = PcAccessServer::now_unix_secs();
+    let leaf = server.leaf_sha256_bytes().await;
+    let leaf_hex = leaf.map(|bytes| {
+        bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
+            use std::fmt::Write as _;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        })
+    });
     let (token_session_id, issued, expiring) = server
         .with_auth_mut(|auth| {
-            let code = auth.generate_pairing_code(now)?.code;
-            let session = auth.exchange_pairing_code(
+            let challenge = auth.create_pairing_challenge(
                 "127.0.0.1",
-                &code,
+                PairingChallengeKind::Qr,
                 "DownloadTokenCheck",
                 TransportSecurityMode::Tls,
+                None,
+                leaf,
                 now,
             )?;
+            let nonce = challenge
+                .verification_nonce
+                .as_deref()
+                .ok_or("missing qr nonce")?;
+            auth.approve_pairing_challenge(
+                &challenge.challenge_id,
+                Some(nonce),
+                leaf_hex.as_deref(),
+                None,
+                leaf,
+                now,
+            )?;
+            let zeex_server::auth::PairingClaimOutcome::Approved(session) = auth
+                .claim_pairing_challenge(
+                    "127.0.0.1",
+                    &challenge.challenge_id,
+                    &challenge.claim_secret,
+                    now,
+                )?
+            else {
+                return Err("expected approved claim".into());
+            };
             let bound = auth.bind_ws_connection(&session.bearer_token, now)?;
             let first = auth.issue_download_token(
                 &session.bearer_token,
@@ -939,7 +1002,7 @@ async fn verify_single_use_and_expiring_download_tokens(server: &PcAccessServer)
                 false,
                 now,
             )?;
-            Ok::<_, zeex_server::auth::AuthError>((session.summary.session_id, first, second))
+            Ok::<_, Box<dyn Error>>((session.summary.session_id, first, second))
         })
         .await?;
     server
@@ -1055,16 +1118,16 @@ async fn equivalent_file_text_image_and_transfer_operations_are_reversible_acros
     let pc_local = dir.path().join("pc-local");
     fs::create_dir(&pc_local)?;
 
-    let endpoint = Endpoint::new(&url, Some(&pin))?;
-    let windows = pair_windows_client_via_qr(&server, &endpoint, &phone_id).await?;
-    let cli_code = issue_code_from_phone(&server, &phone_id).await?;
-    let mut cli = CliSession::spawn(
+    let windows = pair_windows_client_via_qr(&server, &url, &phone_id).await?;
+    let mut cli = CliSession::spawn_and_approve(
+        &server,
+        &phone_id,
         &url,
         Some(&pin),
-        &cli_code,
         Some(&pc_local),
         Some(&pc_local),
-    )?;
+    )
+    .await?;
 
     verify_conflict_cancel_and_trash_restore(&server, &phone_id, &windows, &mut cli, &storage)
         .await?;
@@ -1076,7 +1139,7 @@ async fn equivalent_file_text_image_and_transfer_operations_are_reversible_acros
     .await?;
 
     let _ = cli.send(r#"{"type":"disconnect"}"#);
-    let _ = cli.finish()?;
+    let _ = cli.finish_async().await?;
     windows.disconnect().await;
     server.disable().await;
     Ok(())
@@ -1114,10 +1177,9 @@ async fn trusted_http_network_changes_follow_auto_reset_policy_for_windows_and_c
         .ok_or("missing http listener")?
         .port();
     let http_url = format!("http://127.0.0.1:{http_port}");
-    let http_endpoint = Endpoint::new(&http_url, None)?;
-    let win_http = pair_windows_client_via_qr(&server, &http_endpoint, &phone_id).await?;
-    let cli_http_code = issue_code_from_phone(&server, &phone_id).await?;
-    let mut cli_http = CliSession::spawn(&http_url, None, &cli_http_code, None, None)?;
+    let win_http = pair_windows_client_via_qr(&server, &http_url, &phone_id).await?;
+    let mut cli_http =
+        CliSession::spawn_and_approve(&server, &phone_id, &http_url, None, None, None).await?;
     let http_snap = cli_http
         .send_and_recv(r#"{"type":"session","action":{"type":"get_snapshot"}}"#)
         .await?;
@@ -1135,24 +1197,31 @@ async fn trusted_http_network_changes_follow_auto_reset_policy_for_windows_and_c
     let _ = server.on_network_changed(network(3)?).await?;
     assert_eq!(server.effective_mode().await, TransportSecurityMode::Tls);
     timeout(Duration::from_secs(5), win_http.closed()).await?;
-    let ended_cli = cli_http.wait_terminated().await?;
-    assert!(!ended_cli.status.success());
+    let (ended_status, _) = cli_http.wait_terminated().await?;
+    assert!(!ended_status.success());
 
     let tls_port = server
         .local_addr()
         .await
         .ok_or("missing tls listener")?
         .port();
-    let new_pin = server
-        .leaf_sha256_fingerprint()
-        .await
-        .ok_or("missing renewed tls fingerprint")?;
     let tls_url = format!("https://127.0.0.1:{tls_port}");
-    let fresh_code = issue_code_from_phone(&server, &phone_id).await?;
-    let tls_endpoint = Endpoint::new(&tls_url, Some(&new_pin))?;
-    let reconnected = tls_endpoint
-        .pair_with_code(fresh_code, Some("Windows ZeEx".into()))
+    let pending =
+        Endpoint::start_manual_pairing(&tls_url, None, Some("Windows ZeEx".into())).await?;
+    assert!(pending.verification_code().is_some());
+    server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
+            session_id: phone_id.clone(),
+            challenge_id: pending.challenge_id().to_owned(),
+            verification_nonce: None,
+            observed_cert_sha256: None,
+            client_label: None,
+        })
         .await?;
+    let reconnected = pending
+        .claim()
+        .await?
+        .ok_or("expected approved reconnect client")?;
     reconnected
         .execute(&CoreCommand::GetContractVersion)
         .await?;

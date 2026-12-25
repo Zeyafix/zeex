@@ -7,6 +7,7 @@ mod session;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
@@ -19,7 +20,9 @@ use zeex_core::{
 };
 use zeex_protocol::{ApiEnvelope, ApiErrorResponse, health_snapshot};
 
-use crate::remote::{RemoteConfig, execute_command_with_session};
+use crate::remote::{
+    RemoteConfig, SessionConnectConfig, SessionTarget, execute_command_with_session,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliConflictPolicy {
@@ -170,13 +173,25 @@ enum CliCommand {
     },
     TransportDefaults,
     Health,
+    #[command(about = "Discover phones running ZeEx PC access on the local network.")]
+    Discover {
+        #[arg(long, default_value_t = 1500)]
+        timeout_ms: u64,
+    },
     #[command(
-        about = "Run JSON commands, one per line. Remote sessions read a pairing code first unless --qr is set. EOF ends either session. Send {\"type\":\"disconnect\"} to end your remote session without closing stdin.",
-        group(ArgGroup::new("session_target").required(true).args(["root", "server_url"]))
+        about = "Run JSON commands, one per line. Remote sessions pair via phone confirmation (6-digit visual code by default, or --qr). EOF ends either session. Send {\"type\":\"disconnect\"} to end your remote session without closing stdin.",
+        group(ArgGroup::new("session_target").required(true).args(["root", "server_url", "discover"]))
     )]
     Session {
         #[arg(long)]
         server_url: Option<String>,
+        #[arg(
+            long,
+            help = "Discover a phone on the local network automatically before pairing."
+        )]
+        discover: bool,
+        #[arg(long, requires = "discover", default_value_t = 1500)]
+        discovery_timeout_ms: u64,
         #[arg(
             long,
             alias = "local",
@@ -191,27 +206,31 @@ enum CliCommand {
         session_id: Option<String>,
         #[arg(
             long,
-            requires = "server_url",
-            help = "Display a QR code on the terminal and wait for phone approval."
+            conflicts_with = "root",
+            help = "Display a certificate-bound QR code (or emit qrPayload in --json mode) and wait for phone approval."
         )]
         qr: bool,
-        #[arg(long, requires = "server_url")]
+        #[arg(
+            long,
+            conflicts_with = "root",
+            help = "Optional expected TLS SHA-256 certificate fingerprint to verify during pairing."
+        )]
         tls_fingerprint: Option<String>,
         #[arg(
             long,
-            requires = "server_url",
+            conflicts_with = "root",
             help = "Include session_update lines. On resync_required, refresh the session snapshot and directory listings."
         )]
         events: bool,
         #[arg(
             long,
-            requires = "server_url",
+            conflicts_with = "root",
             help = "Allow download_file (optional byte offset) and download_folder (Stored ZIP) with path and destination relative to this existing folder. Send cancel_download to stop the current download. --events includes progress."
         )]
         download_root: Option<PathBuf>,
         #[arg(
             long,
-            requires = "server_url",
+            conflicts_with = "root",
             help = "Allow upload_file, upload_folder, and upload_entries commands with paths relative to this existing folder, destination or destinationDir on the phone, and optional conflict policy (overwrite, skip, rename, applyToAll). Send cancel_upload before the final block to cancel. --events includes progress."
         )]
         upload_root: Option<PathBuf>,
@@ -619,6 +638,24 @@ fn parse_trash_item_ids(raw_ids: Vec<String>, json_mode: bool) -> Result<Vec<Tra
         .collect()
 }
 
+fn run_discover(timeout_ms: u64, json_mode: bool) -> Result<(), String> {
+    let phones = remote::discover_phones(Duration::from_millis(timeout_ms.max(50)))
+        .map_err(|e| format_remote_failure(&e, json_mode))?;
+    if json_mode {
+        print_json(&ApiEnvelope::new(phones))?;
+    } else if phones.is_empty() {
+        println!("No phones discovered on the local network.");
+    } else {
+        for phone in phones {
+            println!(
+                "{}\t{:?}\t{}",
+                phone.device_name, phone.transport_mode, phone.url
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let json_mode = cli.json;
     match cli.command {
@@ -653,6 +690,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        CliCommand::Discover { timeout_ms } => run_discover(timeout_ms, json_mode),
         CliCommand::Session {
             root: Some(root),
             session_id,
@@ -660,24 +698,37 @@ fn run(cli: Cli) -> Result<(), String> {
         } => run_local_session(&root, session_id.as_deref(), json_mode),
         CliCommand::Session {
             server_url,
+            discover,
+            discovery_timeout_ms,
             qr,
             tls_fingerprint,
             events,
             download_root,
             upload_root,
             ..
-        } => remote::run_session(
-            server_url.as_deref().ok_or_else(|| {
-                format_cli_error("invalid_arguments", "missing server URL", json_mode)
-            })?,
-            tls_fingerprint.as_deref(),
-            qr,
-            json_mode,
-            events,
-            download_root.as_deref(),
-            upload_root.as_deref(),
-        )
-        .map_err(|e| format_remote_failure(&e, json_mode)),
+        } => {
+            let target = if let Some(url) = server_url.as_deref() {
+                SessionTarget::Url(url)
+            } else if discover {
+                SessionTarget::Discover(Duration::from_millis(discovery_timeout_ms.max(50)))
+            } else {
+                return Err(format_cli_error(
+                    "invalid_arguments",
+                    "missing server URL or --discover",
+                    json_mode,
+                ));
+            };
+            remote::run_session(&SessionConnectConfig {
+                target,
+                fingerprint: tls_fingerprint.as_deref(),
+                qr,
+                json_mode,
+                events,
+                download_root: download_root.as_deref(),
+                upload_root: upload_root.as_deref(),
+            })
+            .map_err(|e| format_remote_failure(&e, json_mode))
+        }
         CliCommand::Dispatch {
             root,
             remote,
@@ -1101,6 +1152,7 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::Schema { .. }
         | CliCommand::TransportDefaults
         | CliCommand::Health
+        | CliCommand::Discover { .. }
         | CliCommand::Session { .. }
         | CliCommand::Dispatch { .. }
         | CliCommand::Copy { .. }

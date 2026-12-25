@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CreatePairingChallengeRequest",
+  "type": "object",
+  "properties": {
+    "clientCommit": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "clientLabel": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "kind": {
+      "$ref": "#/$defs/PairingChallengeKind"
+    }
+  },
+  "required": [
+    "kind"
+  ],
+  "$defs": {
+    "PairingChallengeKind": {
+      "type": "string",
+      "enum": [
+        "qr",
+        "manual"
+      ]
+    }
+  }
+}

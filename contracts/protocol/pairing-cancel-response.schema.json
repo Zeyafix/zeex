@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiEnvelope",
+  "type": "object",
+  "properties": {
+    "contractVersion": {
+      "$ref": "#/$defs/ContractVersion"
+    },
+    "data": {
+      "$ref": "#/$defs/PairingCancelOutcome"
+    }
+  },
+  "required": [
+    "contractVersion",
+    "data"
+  ],
+  "$defs": {
+    "ContractVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "minor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "patch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor",
+        "patch"
+      ]
+    },
+    "PairingCancelOutcome": {
+      "type": "object",
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancelled"
+      ]
+    }
+  }
+}

@@ -82,7 +82,7 @@
       "type": "string",
       "enum": [
         "local_only",
-        "lan_pin"
+        "lan_approval"
       ]
     },
     "PcAccessTransportSettings": {

@@ -12,7 +12,7 @@ pub mod trash;
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
     CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS,
-    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionAction, SessionId,
+    PcAccessTransportSettings, PcSessionInfo, PendingPcPairingInfo, SessionAction, SessionId,
     StorageEntryKind, TabId, TransportSecurityMode, ZeexError, execute_seed_command,
 };
 pub use fs::listing::{

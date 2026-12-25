@@ -26,7 +26,8 @@ use zeex_core::{
 };
 use zeex_server::api::{ApiEnvelope, HealthSnapshot};
 use zeex_server::auth::{
-    AuthError, IssuedPcSession, PcAuthManager, PcSessionSummary, QrClaimOutcome, QrPairingPayload,
+    AuthError, IssuedPcSession, PairingChallengeKind, PairingClaimOutcome, PcAuthManager,
+    PcSessionSummary,
 };
 use zeex_server::server::{ApiErrorResponse, PcAccessServer, WS_BINDING_HEADER_NAME};
 use zeex_server::transport::{
@@ -380,15 +381,36 @@ fn pair_session_via_qr(
     mode: TransportSecurityMode,
     now_unix_secs: u64,
 ) -> Result<IssuedPcSession, Box<dyn Error>> {
-    let created = auth.create_qr_challenge(label, mode, now_unix_secs)?;
-    let parsed = QrPairingPayload::parse(&created.qr_payload)?;
-    auth.approve_qr_challenge(
-        &parsed.challenge_id,
-        &parsed.verification_nonce,
+    let cert = (mode == TransportSecurityMode::Tls).then_some([0x5a_u8; 32]);
+    let cert_hex = cert.as_ref().map(zeex_protocol::format_cert_sha256_hex);
+    let created = auth.create_pairing_challenge(
+        "127.0.0.1",
+        PairingChallengeKind::Qr,
+        label,
+        mode,
+        None,
+        cert,
         now_unix_secs,
     )?;
-    match auth.claim_qr_challenge(&created.challenge_id, &created.claim_secret, now_unix_secs)? {
-        QrClaimOutcome::Approved(session) => Ok(session),
+    let nonce = created
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing QR verification nonce")?;
+    auth.approve_pairing_challenge(
+        &created.challenge_id,
+        Some(nonce),
+        cert_hex.as_deref(),
+        None,
+        cert,
+        now_unix_secs,
+    )?;
+    match auth.claim_pairing_challenge(
+        "127.0.0.1",
+        &created.challenge_id,
+        &created.claim_secret,
+        now_unix_secs,
+    )? {
+        PairingClaimOutcome::Approved(session) => Ok(session),
         other => Err(format!("expected approved QR claim, got {other:?}").into()),
     }
 }
@@ -907,9 +929,13 @@ fn controller_auto_resets_http_on_same_key_ip_change_and_ignores_duplicate_ip_se
         false,
         now,
     )?;
-    let pending_qr = auth.create_qr_challenge(
+    let pending_qr = auth.create_pairing_challenge(
+        "127.0.0.1",
+        PairingChallengeKind::Qr,
         "Same-Key Pending QR",
         TransportSecurityMode::HttpTrustedNetwork,
+        None,
+        None,
         now,
     )?;
 
@@ -955,7 +981,12 @@ fn controller_auto_resets_http_on_same_key_ip_change_and_ignores_duplicate_ip_se
         Err(AuthError::InvalidDownloadToken)
     );
     assert_eq!(
-        auth.claim_qr_challenge(&pending_qr.challenge_id, &pending_qr.claim_secret, now),
+        auth.claim_pairing_challenge(
+            "127.0.0.1",
+            &pending_qr.challenge_id,
+            &pending_qr.claim_secret,
+            now
+        ),
         Err(AuthError::ChallengeNotFound)
     );
 
@@ -1767,7 +1798,15 @@ async fn prepare_http_session_artifacts(
         .await?;
     let pending_qr = server
         .with_auth_mut(|auth| {
-            auth.create_qr_challenge(qr_label, TransportSecurityMode::HttpTrustedNetwork, now)
+            auth.create_pairing_challenge(
+                "127.0.0.1",
+                PairingChallengeKind::Qr,
+                qr_label,
+                TransportSecurityMode::HttpTrustedNetwork,
+                None,
+                None,
+                now,
+            )
         })
         .await?;
     Ok(HttpArtifacts {
@@ -1801,7 +1840,12 @@ async fn assert_http_auth_artifacts_revoked(
     assert_eq!(
         server
             .with_auth_mut(|auth| {
-                auth.claim_qr_challenge(qr_challenge_id, qr_claim_secret, after_now)
+                auth.claim_pairing_challenge(
+                    "127.0.0.1",
+                    qr_challenge_id,
+                    qr_claim_secret,
+                    after_now,
+                )
             })
             .await,
         Err(AuthError::ChallengeNotFound)

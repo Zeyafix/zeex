@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DiscoveredPhoneEndpoint",
+  "type": "object",
+  "properties": {
+    "addresses": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "deviceName": {
+      "type": "string"
+    },
+    "instanceId": {
+      "type": "string"
+    },
+    "port": {
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "transportMode": {
+      "$ref": "#/$defs/TransportSecurityMode"
+    },
+    "url": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "instanceId",
+    "deviceName",
+    "url",
+    "transportMode",
+    "port",
+    "addresses"
+  ],
+  "$defs": {
+    "TransportSecurityMode": {
+      "type": "string",
+      "enum": [
+        "tls",
+        "http_trusted_network"
+      ]
+    }
+  }
+}

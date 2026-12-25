@@ -4,16 +4,28 @@ use schemars::schema_for;
 use serde_json::{Value, json};
 
 use crate::{
-    ApiEnvelope, ApiErrorResponse, ClaimQrChallengeRequest, ContractVersion,
-    CreateQrChallengeRequest, ExchangePairingCodeRequest, HealthSnapshot,
-    IssueDownloadTokenRequest, IssuedDownloadToken, IssuedPcSession, PcSessionSummary,
-    QrChallengeCreated, QrClaimOutcome, SessionUpdate, WS_EVENTS_HEADER, WS_EVENTS_VERSION,
-    WsClientMessage, WsServerMessage,
+    ApiEnvelope, ApiErrorResponse, CancelPairingChallengeRequest, ClaimPairingChallengeRequest,
+    ContractVersion, CreatePairingChallengeRequest, DiscoveredPhoneEndpoint, HealthSnapshot,
+    IssueDownloadTokenRequest, IssuedDownloadToken, PAIRING_CANCEL_PATH, PAIRING_CHALLENGE_PATH,
+    PAIRING_CLAIM_PATH, PAIRING_REVEAL_PATH, PairingCancelOutcome, PairingChallengeCreated,
+    PairingChallengeRevealed, PairingClaimOutcome, PcSessionSummary, RevealPairingChallengeRequest,
+    SessionUpdate, WS_EVENTS_HEADER, WS_EVENTS_VERSION, WsClientMessage, WsServerMessage,
 };
 
 fn protocol_manifest(schemas: &[&'static str]) -> Value {
     json!({
         "contractVersion": ContractVersion::current(),
+        "pairing": {
+            "challenge": PAIRING_CHALLENGE_PATH,
+            "reveal": PAIRING_REVEAL_PATH,
+            "claim": PAIRING_CLAIM_PATH,
+            "cancel": PAIRING_CANCEL_PATH,
+            "lanDiscovery": {
+                "serviceType": crate::ZEEX_SERVICE_TYPE,
+                "mdnsPort": crate::MDNS_PORT,
+                "udpPort": crate::ZEEX_DISCOVERY_PORT
+            }
+        },
         "fileUpload": {
             "method": "POST", "path": crate::FILE_UPLOAD_PATH, "contentType": crate::FILE_UPLOAD_MEDIA_TYPE,
             "body": "One UTF-8 JSON line (file-upload.schema.json), LF, then exactly sizeBytes raw bytes",
@@ -73,28 +85,40 @@ pub fn render_protocol_schemas() -> serde_json::Result<BTreeMap<&'static str, St
             schema_for!(ApiEnvelope<PcSessionSummary>),
         ),
         (
-            "qr-challenge-request.schema.json",
-            schema_for!(CreateQrChallengeRequest),
+            "discovered-phone-endpoint.schema.json",
+            schema_for!(DiscoveredPhoneEndpoint),
         ),
         (
-            "qr-challenge-response.schema.json",
-            schema_for!(ApiEnvelope<QrChallengeCreated>),
+            "pairing-challenge-request.schema.json",
+            schema_for!(CreatePairingChallengeRequest),
         ),
         (
-            "qr-claim-request.schema.json",
-            schema_for!(ClaimQrChallengeRequest),
+            "pairing-challenge-response.schema.json",
+            schema_for!(ApiEnvelope<PairingChallengeCreated>),
         ),
         (
-            "qr-claim-response.schema.json",
-            schema_for!(ApiEnvelope<QrClaimOutcome>),
+            "pairing-reveal-request.schema.json",
+            schema_for!(RevealPairingChallengeRequest),
         ),
         (
-            "code-exchange-request.schema.json",
-            schema_for!(ExchangePairingCodeRequest),
+            "pairing-reveal-response.schema.json",
+            schema_for!(ApiEnvelope<PairingChallengeRevealed>),
         ),
         (
-            "code-exchange-response.schema.json",
-            schema_for!(ApiEnvelope<IssuedPcSession>),
+            "pairing-claim-request.schema.json",
+            schema_for!(ClaimPairingChallengeRequest),
+        ),
+        (
+            "pairing-claim-response.schema.json",
+            schema_for!(ApiEnvelope<PairingClaimOutcome>),
+        ),
+        (
+            "pairing-cancel-request.schema.json",
+            schema_for!(CancelPairingChallengeRequest),
+        ),
+        (
+            "pairing-cancel-response.schema.json",
+            schema_for!(ApiEnvelope<PairingCancelOutcome>),
         ),
         (
             "download-token-request.schema.json",

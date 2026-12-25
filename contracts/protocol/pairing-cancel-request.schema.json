@@ -1,19 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ExchangePairingCodeRequest",
+  "title": "CancelPairingChallengeRequest",
   "type": "object",
   "properties": {
-    "clientLabel": {
-      "type": [
-        "string",
-        "null"
-      ]
+    "challengeId": {
+      "type": "string"
     },
-    "code": {
+    "claimSecret": {
       "type": "string"
     }
   },
   "required": [
-    "code"
+    "challengeId",
+    "claimSecret"
   ]
 }

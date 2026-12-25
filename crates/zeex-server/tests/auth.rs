@@ -23,18 +23,24 @@ use zeex_core::{
     INTERNAL_TEMP_DIR_NAME, LOCAL_RUNTIME_STATE_FILE_NAME, SessionId, TransportSecurityMode,
     ZeexError,
 };
+use zeex_protocol::{
+    PAIRING_CANCEL_PATH, PAIRING_CHALLENGE_PATH, PAIRING_CLAIM_PATH, PAIRING_REVEAL_PATH,
+    PairingChallengeCreated, PairingChallengeKind, PairingChallengeRevealed, PairingClaimOutcome,
+    compute_sas_client_commit_hex, derive_sas_verification_code, encode_hex_lower,
+    format_cert_sha256_hex, parse_nonce_128,
+};
 use zeex_server::api::ApiEnvelope;
 use zeex_server::auth::{
     AuthConfig, AuthError, DEFAULT_DOWNLOAD_TOKEN_TTL_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS,
-    DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_PENDING_QR_CHALLENGES,
-    DEFAULT_PAIRING_CODE_DIGITS, DEFAULT_PAIRING_CODE_TTL_SECS, DEFAULT_QR_CHALLENGE_TTL_SECS,
-    DEFAULT_RATE_LIMIT_MAX_FAILURES, DEFAULT_RATE_LIMIT_WINDOW_SECS, DownloadAuthorization,
-    IssuedDownloadToken, IssuedPcSession, PcAuthManager, PcSessionSummary, QrChallengeCreated,
-    QrChallengeStatus, QrClaimOutcome, QrPairingPayload, constant_time_eq, sha256_hex,
+    DEFAULT_INITIAL_WS_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_PENDING_CHALLENGES,
+    DEFAULT_PAIRING_CHALLENGE_TTL_SECS, DEFAULT_RATE_LIMIT_MAX_FAILURES,
+    DEFAULT_RATE_LIMIT_WINDOW_SECS, DownloadAuthorization, IssuedDownloadToken, IssuedPcSession,
+    PairingChallengeStatus, PcAuthManager, PcSessionSummary, QrPairingPayload, constant_time_eq,
+    sha256_hex,
 };
 use zeex_server::server::{
-    ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
-    ExchangePairingCodeRequest, IssueDownloadTokenRequest, PcAccessCoordinator, PcAccessServer,
+    ApiErrorResponse, ClaimPairingChallengeRequest, CreatePairingChallengeRequest,
+    IssueDownloadTokenRequest, PcAccessCoordinator, PcAccessServer, RevealPairingChallengeRequest,
     WS_BINDING_HEADER_NAME, WsServerMessage,
 };
 use zeex_server::transport::{NetworkIdentity, default_crypto_provider};
@@ -475,60 +481,79 @@ fn pair_via_qr(
     mode: TransportSecurityMode,
     now_unix_secs: u64,
 ) -> Result<IssuedPcSession, Box<dyn Error>> {
-    let created = manager.create_qr_challenge(label, mode, now_unix_secs)?;
-    let parsed = QrPairingPayload::parse(&created.qr_payload)?;
-    manager.approve_qr_challenge(
-        &parsed.challenge_id,
-        &parsed.verification_nonce,
+    let cert = (mode == TransportSecurityMode::Tls).then_some([0x5a_u8; 32]);
+    let created = manager.create_pairing_challenge(
+        "127.0.0.1",
+        PairingChallengeKind::Qr,
+        label,
+        mode,
+        None,
+        cert,
         now_unix_secs,
     )?;
-    match manager.claim_qr_challenge(&created.challenge_id, &created.claim_secret, now_unix_secs)? {
-        QrClaimOutcome::Approved(session) => Ok(session),
+    let nonce = created
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing QR verification nonce")?;
+    let payload = QrPairingPayload::new(created.challenge_id.clone(), nonce.to_owned(), cert);
+    let parsed = QrPairingPayload::parse(&payload.encode())?;
+    manager.approve_pairing_challenge(
+        &parsed.challenge_id,
+        Some(&parsed.verification_nonce),
+        parsed.cert_sha256.as_deref(),
+        None,
+        cert,
+        now_unix_secs,
+    )?;
+    match manager.claim_pairing_challenge(
+        "127.0.0.1",
+        &created.challenge_id,
+        &created.claim_secret,
+        now_unix_secs,
+    )? {
+        PairingClaimOutcome::Approved(session) => Ok(session),
         other => Err(format!("expected approved QR claim, got {other:?}").into()),
     }
 }
 
-fn alternate_code(code: &str, primary: &str, fallback: &str) -> &'static str {
-    if code == primary {
-        if primary == "00000000" {
-            "99999999"
-        } else if primary == "11111111" {
-            "22222222"
-        } else {
-            "44444444"
-        }
-    } else if fallback == "00000000" {
-        "00000000"
-    } else if fallback == "11111111" {
-        "11111111"
-    } else {
-        "33333333"
-    }
-}
-
 fn assert_single_client_rate_limit(manager: &mut PcAuthManager, start: u64) -> TestResult {
-    let active_code = manager.generate_pairing_code(start)?;
-    let wrong_code = alternate_code(&active_code.code, "00000000", "00000000");
+    let cert = [0x42_u8; 32];
+    let wrong_cert = [0x99_u8; 32];
+    let client_nonce = [0x11_u8; 16];
+    let bad_commit = compute_sas_client_commit_hex(&client_nonce, &wrong_cert);
     for attempt in 0..DEFAULT_RATE_LIMIT_MAX_FAILURES {
         let attempt_time = start + u64::try_from(attempt)? * 10;
+        let created = manager.create_pairing_challenge(
+            "192.168.1.99",
+            PairingChallengeKind::Manual,
+            "Brute Force Client",
+            TransportSecurityMode::Tls,
+            Some(&bad_commit),
+            Some(cert),
+            attempt_time,
+        )?;
         assert_eq!(
-            manager.exchange_pairing_code(
+            manager.reveal_manual_pairing(
                 "192.168.1.99",
-                wrong_code,
-                "Brute Force Client",
-                TransportSecurityMode::Tls,
+                &created.challenge_id,
+                &created.claim_secret,
+                &encode_hex_lower(&client_nonce),
+                Some(cert),
                 attempt_time,
             ),
-            Err(AuthError::InvalidPairingCode)
+            Err(AuthError::CertificateCommitmentMismatch)
         );
     }
 
+    let good_commit = compute_sas_client_commit_hex(&client_nonce, &cert);
     assert_eq!(
-        manager.exchange_pairing_code(
+        manager.create_pairing_challenge(
             "192.168.1.99",
-            &active_code.code,
+            PairingChallengeKind::Manual,
             "Legit Client During Lockout",
             TransportSecurityMode::Tls,
+            Some(&good_commit),
+            Some(cert),
             start + 50,
         ),
         Err(AuthError::RateLimited {
@@ -537,40 +562,166 @@ fn assert_single_client_rate_limit(manager: &mut PcAuthManager, start: u64) -> T
     );
 
     let unlocked_time = start + DEFAULT_RATE_LIMIT_WINDOW_SECS;
-    let fresh_code = manager.generate_pairing_code(unlocked_time)?;
-    let unlocked_session = manager.exchange_pairing_code(
+    let created = manager.create_pairing_challenge(
         "192.168.1.99",
-        &fresh_code.code,
+        PairingChallengeKind::Manual,
         "Unlocked Client",
         TransportSecurityMode::Tls,
+        Some(&good_commit),
+        Some(cert),
         unlocked_time,
     )?;
+    manager.reveal_manual_pairing(
+        "192.168.1.99",
+        &created.challenge_id,
+        &created.claim_secret,
+        &encode_hex_lower(&client_nonce),
+        Some(cert),
+        unlocked_time,
+    )?;
+    manager.approve_pairing_challenge(
+        &created.challenge_id,
+        None,
+        None,
+        None,
+        Some(cert),
+        unlocked_time,
+    )?;
+    let PairingClaimOutcome::Approved(unlocked_session) = manager.claim_pairing_challenge(
+        "192.168.1.99",
+        &created.challenge_id,
+        &created.claim_secret,
+        unlocked_time,
+    )?
+    else {
+        return Err("expected unlocked session".into());
+    };
     assert_eq!(unlocked_session.summary.client_label, "Unlocked Client");
     Ok(())
 }
 
+fn assert_split_rate_limits(
+    cert: [u8; 32],
+    client_nonce: [u8; 16],
+    bad_commit: &str,
+    good_commit: &str,
+) -> TestResult {
+    let custom_config = AuthConfig {
+        rate_limit_max_failures: 2,
+        rate_limit_global_max_failures: 4,
+        ..AuthConfig::secure_default()
+    };
+    let mut split_manager = PcAuthManager::with_config(custom_config)?;
+    for offset in 1..=2 {
+        let created = split_manager.create_pairing_challenge(
+            "client-a",
+            PairingChallengeKind::Manual,
+            "A",
+            TransportSecurityMode::Tls,
+            Some(bad_commit),
+            Some(cert),
+            1_000 + offset,
+        )?;
+        assert_eq!(
+            split_manager.reveal_manual_pairing(
+                "client-a",
+                &created.challenge_id,
+                &created.claim_secret,
+                &encode_hex_lower(&client_nonce),
+                Some(cert),
+                1_000 + offset,
+            ),
+            Err(AuthError::CertificateCommitmentMismatch)
+        );
+    }
+    assert!(matches!(
+        split_manager.create_pairing_challenge(
+            "client-a",
+            PairingChallengeKind::Manual,
+            "A",
+            TransportSecurityMode::Tls,
+            Some(good_commit),
+            Some(cert),
+            1_003,
+        ),
+        Err(AuthError::RateLimited { .. })
+    ));
+    let client_b = split_manager.create_pairing_challenge(
+        "client-b",
+        PairingChallengeKind::Manual,
+        "B",
+        TransportSecurityMode::Tls,
+        Some(good_commit),
+        Some(cert),
+        1_004,
+    )?;
+    split_manager.reveal_manual_pairing(
+        "client-b",
+        &client_b.challenge_id,
+        &client_b.claim_secret,
+        &encode_hex_lower(&client_nonce),
+        Some(cert),
+        1_004,
+    )?;
+    split_manager.approve_pairing_challenge(
+        &client_b.challenge_id,
+        None,
+        None,
+        None,
+        Some(cert),
+        1_004,
+    )?;
+    let PairingClaimOutcome::Approved(client_b_session) = split_manager.claim_pairing_challenge(
+        "client-b",
+        &client_b.challenge_id,
+        &client_b.claim_secret,
+        1_004,
+    )?
+    else {
+        return Err("expected client B approved".into());
+    };
+    assert_eq!(client_b_session.summary.client_label, "B");
+    Ok(())
+}
+
 fn assert_global_and_split_rate_limits(manager: &mut PcAuthManager, start: u64) -> TestResult {
-    let global_code = manager.generate_pairing_code(start)?;
-    let wrong_global_code = alternate_code(&global_code.code, "11111111", "11111111");
+    let cert = [0x42_u8; 32];
+    let wrong_cert = [0x99_u8; 32];
+    let client_nonce = [0x22_u8; 16];
+    let bad_commit = compute_sas_client_commit_hex(&client_nonce, &wrong_cert);
+    let good_commit = compute_sas_client_commit_hex(&client_nonce, &cert);
+
     for index in 0..DEFAULT_RATE_LIMIT_MAX_FAILURES {
         let client_ip = format!("10.0.0.{}", index + 1);
+        let created = manager.create_pairing_challenge(
+            &client_ip,
+            PairingChallengeKind::Manual,
+            "Distributed Probe",
+            TransportSecurityMode::Tls,
+            Some(&bad_commit),
+            Some(cert),
+            start + u64::try_from(index)?,
+        )?;
         assert_eq!(
-            manager.exchange_pairing_code(
+            manager.reveal_manual_pairing(
                 &client_ip,
-                wrong_global_code,
-                "Distributed Probe",
-                TransportSecurityMode::Tls,
+                &created.challenge_id,
+                &created.claim_secret,
+                &encode_hex_lower(&client_nonce),
+                Some(cert),
                 start + u64::try_from(index)?,
             ),
-            Err(AuthError::InvalidPairingCode)
+            Err(AuthError::CertificateCommitmentMismatch)
         );
     }
     assert_eq!(
-        manager.exchange_pairing_code(
+        manager.create_pairing_challenge(
             "10.0.0.99",
-            &global_code.code,
+            PairingChallengeKind::Manual,
             "New IP During Global Lockout",
             TransportSecurityMode::Tls,
+            Some(&good_commit),
+            Some(cert),
             start + 10,
         ),
         Err(AuthError::RateLimited {
@@ -578,45 +729,7 @@ fn assert_global_and_split_rate_limits(manager: &mut PcAuthManager, start: u64) 
         })
     );
 
-    let custom_config = AuthConfig {
-        rate_limit_max_failures: 2,
-        rate_limit_global_max_failures: 4,
-        ..AuthConfig::secure_default()
-    };
-    let mut split_manager = PcAuthManager::with_config(custom_config)?;
-    let split_code = split_manager.generate_pairing_code(1_000)?;
-    let wrong_split = alternate_code(&split_code.code, "33333333", "33333333");
-    for offset in 1..=2 {
-        assert_eq!(
-            split_manager.exchange_pairing_code(
-                "client-a",
-                wrong_split,
-                "A",
-                TransportSecurityMode::Tls,
-                1_000 + offset,
-            ),
-            Err(AuthError::InvalidPairingCode)
-        );
-    }
-    assert!(matches!(
-        split_manager.exchange_pairing_code(
-            "client-a",
-            &split_code.code,
-            "A",
-            TransportSecurityMode::Tls,
-            1_003,
-        ),
-        Err(AuthError::RateLimited { .. })
-    ));
-    let client_b_session = split_manager.exchange_pairing_code(
-        "client-b",
-        &split_code.code,
-        "B",
-        TransportSecurityMode::Tls,
-        1_004,
-    )?;
-    assert_eq!(client_b_session.summary.client_label, "B");
-    Ok(())
+    assert_split_rate_limits(cert, client_nonce, &bad_commit, &good_commit)
 }
 
 fn assert_download_revocation_and_bounds(
@@ -713,264 +826,481 @@ fn assert_download_revocation_and_bounds(
     Ok(())
 }
 
-#[test]
-fn qr_pairing_requires_phone_approval_and_prevents_replay_or_wrong_secret() -> TestResult {
-    let mut manager = PcAuthManager::new();
-    let now = 1_700_000_000;
-
-    let created = manager.create_qr_challenge("Work PC", TransportSecurityMode::Tls, now)?;
+fn assert_qr_inspect_checks(
+    manager: &PcAuthManager,
+    created: &PairingChallengeCreated,
+    parsed: &QrPairingPayload,
+    leaf: [u8; 32],
+    now: u64,
+) -> TestResult {
+    let wrong_leaf = [0x44_u8; 32];
     assert_eq!(
-        created.expires_at_unix_secs,
-        now + DEFAULT_QR_CHALLENGE_TTL_SECS
-    );
-    assert!(!created.qr_payload.contains(&created.claim_secret));
-    assert!(!format!("{created:?}").contains(&created.claim_secret));
-
-    let payload = QrPairingPayload::parse(&created.qr_payload)?;
-    assert_eq!(payload.version, 1);
-    assert_eq!(payload.challenge_id, created.challenge_id);
-    assert_ne!(payload.verification_nonce, created.claim_secret);
-
-    assert_eq!(
-        manager.inspect_qr_challenge(&created.challenge_id, "wrong-nonce", now),
+        manager.inspect_qr_challenge(
+            &created.challenge_id,
+            "wrong-nonce",
+            parsed.cert_sha256.as_deref(),
+            Some(leaf),
+            now,
+        ),
         Err(AuthError::ChallengeVerificationFailed)
     );
-    let details =
-        manager.inspect_qr_challenge(&created.challenge_id, &payload.verification_nonce, now)?;
+    assert_eq!(
+        manager.inspect_qr_challenge(
+            &created.challenge_id,
+            &parsed.verification_nonce,
+            Some(&format_cert_sha256_hex(&wrong_leaf)),
+            Some(leaf),
+            now,
+        ),
+        Err(AuthError::CertificateMismatch)
+    );
+    assert_eq!(
+        manager.inspect_qr_challenge(
+            &created.challenge_id,
+            &parsed.verification_nonce,
+            None,
+            Some(leaf),
+            now,
+        ),
+        Err(AuthError::CertificateMismatch)
+    );
+    let details = manager.inspect_qr_challenge(
+        &created.challenge_id,
+        &parsed.verification_nonce,
+        parsed.cert_sha256.as_deref(),
+        Some(leaf),
+        now,
+    )?;
     assert_eq!(details.client_label, "Work PC");
     assert_eq!(details.transport_mode, TransportSecurityMode::Tls);
-    assert_eq!(details.status, QrChallengeStatus::Pending);
+    assert_eq!(details.status, PairingChallengeStatus::PendingApproval);
+    Ok(())
+}
 
+fn assert_qr_claim_and_redaction(
+    manager: &mut PcAuthManager,
+    created: &PairingChallengeCreated,
+    now: u64,
+) -> TestResult {
     assert_eq!(
-        manager.claim_qr_challenge(&created.challenge_id, &created.claim_secret, now + 5)?,
-        QrClaimOutcome::Pending
-    );
-    assert_eq!(
-        manager.claim_qr_challenge(&created.challenge_id, &payload.verification_nonce, now + 5),
-        Err(AuthError::InvalidClaimSecret)
-    );
-    assert_eq!(
-        manager.approve_qr_challenge(&created.challenge_id, "wrong-nonce", now + 10),
-        Err(AuthError::ChallengeVerificationFailed)
-    );
-
-    manager.approve_qr_challenge(&created.challenge_id, &payload.verification_nonce, now + 10)?;
-    assert_eq!(
-        manager.approve_qr_challenge(&created.challenge_id, &payload.verification_nonce, now + 11),
-        Err(AuthError::ChallengeAlreadyFinalized)
-    );
-
-    assert_eq!(
-        manager.claim_qr_challenge(&created.challenge_id, "attacker-secret", now + 12),
+        manager.claim_pairing_challenge(
+            "192.168.1.10",
+            &created.challenge_id,
+            "attacker-secret",
+            now + 12,
+        ),
         Err(AuthError::InvalidClaimSecret)
     );
 
-    let outcome =
-        manager.claim_qr_challenge(&created.challenge_id, &created.claim_secret, now + 15)?;
-    let QrClaimOutcome::Approved(issued) = outcome else {
+    let PairingClaimOutcome::Approved(issued) = manager.claim_pairing_challenge(
+        "192.168.1.10",
+        &created.challenge_id,
+        &created.claim_secret,
+        now + 15,
+    )?
+    else {
         return Err("expected approved session on valid claim".into());
     };
     assert_eq!(issued.summary.client_label, "Work PC");
     assert_eq!(issued.summary.transport_mode, TransportSecurityMode::Tls);
     assert_eq!(issued.summary.created_at_unix_secs, now + 15);
     assert!(!issued.summary.ws_connected);
-
     assert!(!format!("{issued:?}").contains(&issued.bearer_token));
     assert!(!format!("{manager:?}").contains(&issued.bearer_token));
     let active_json = serde_json::to_string(&manager.list_active_sessions(now + 15))?;
     assert!(!active_json.contains(&issued.bearer_token));
-
-    let verified = manager.authenticate_bearer(&issued.bearer_token, now + 16)?;
-    assert_eq!(verified, issued.summary);
-
     assert_eq!(
-        manager.claim_qr_challenge(&created.challenge_id, &created.claim_secret, now + 16),
+        manager.authenticate_bearer(&issued.bearer_token, now + 16)?,
+        issued.summary
+    );
+    assert_eq!(
+        manager.claim_pairing_challenge(
+            "192.168.1.10",
+            &created.challenge_id,
+            &created.claim_secret,
+            now + 16,
+        ),
         Err(AuthError::ChallengeNotFound)
     );
     Ok(())
+}
+
+#[test]
+fn qr_pairing_requires_phone_approval_verifies_cert_and_prevents_replay_or_wrong_secret()
+-> TestResult {
+    let mut manager = PcAuthManager::new();
+    let now = 1_700_000_000;
+    let leaf = [0x33_u8; 32];
+
+    let created = manager.create_pairing_challenge(
+        "192.168.1.10",
+        PairingChallengeKind::Qr,
+        "Work PC",
+        TransportSecurityMode::Tls,
+        None,
+        Some(leaf),
+        now,
+    )?;
+    assert_eq!(
+        created.expires_at_unix_secs,
+        now + DEFAULT_PAIRING_CHALLENGE_TTL_SECS
+    );
+    let nonce = created
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing QR verification nonce")?;
+    let payload = QrPairingPayload::new(created.challenge_id.clone(), nonce.to_owned(), Some(leaf));
+    let encoded_qr = payload.encode();
+    assert!(!encoded_qr.contains(&created.claim_secret));
+    assert!(!format!("{created:?}").contains(&created.claim_secret));
+
+    let parsed = QrPairingPayload::parse(&encoded_qr)?;
+    assert_eq!(parsed.version, 2);
+    assert_eq!(parsed.challenge_id, created.challenge_id);
+    assert_ne!(parsed.verification_nonce, created.claim_secret);
+    assert_eq!(
+        parsed.cert_sha256.as_deref(),
+        Some(format_cert_sha256_hex(&leaf).as_str())
+    );
+    assert_qr_inspect_checks(&manager, &created, &parsed, leaf, now)?;
+
+    assert_eq!(
+        manager.claim_pairing_challenge(
+            "192.168.1.10",
+            &created.challenge_id,
+            &created.claim_secret,
+            now + 5,
+        )?,
+        PairingClaimOutcome::Pending
+    );
+    assert_eq!(
+        manager.claim_pairing_challenge(
+            "192.168.1.10",
+            &created.challenge_id,
+            &parsed.verification_nonce,
+            now + 5,
+        ),
+        Err(AuthError::InvalidClaimSecret)
+    );
+    assert_eq!(
+        manager.approve_pairing_challenge(
+            &created.challenge_id,
+            Some("wrong-nonce"),
+            parsed.cert_sha256.as_deref(),
+            None,
+            Some(leaf),
+            now + 10,
+        ),
+        Err(AuthError::ChallengeVerificationFailed)
+    );
+    manager.approve_pairing_challenge(
+        &created.challenge_id,
+        Some(&parsed.verification_nonce),
+        parsed.cert_sha256.as_deref(),
+        None,
+        Some(leaf),
+        now + 10,
+    )?;
+    assert_eq!(
+        manager.approve_pairing_challenge(
+            &created.challenge_id,
+            Some(&parsed.verification_nonce),
+            parsed.cert_sha256.as_deref(),
+            None,
+            Some(leaf),
+            now + 11,
+        ),
+        Err(AuthError::ChallengeAlreadyFinalized)
+    );
+
+    assert_qr_claim_and_redaction(&mut manager, &created, now)
+}
+
+fn assert_qr_flood_bounds(leaf: [u8; 32], flood_start: u64) -> TestResult {
+    let flood_config = AuthConfig {
+        pairing_global_request_max_per_window: 100,
+        ..AuthConfig::secure_default()
+    };
+    let mut flood_manager = PcAuthManager::with_config(flood_config)?;
+    for index in 0..DEFAULT_MAX_PENDING_CHALLENGES {
+        let client_ip = format!("10.2.0.{}", index + 1);
+        let _ = flood_manager.create_pairing_challenge(
+            &client_ip,
+            PairingChallengeKind::Qr,
+            format!("Client {index}"),
+            TransportSecurityMode::Tls,
+            None,
+            Some(leaf),
+            flood_start,
+        )?;
+    }
+    assert_eq!(
+        flood_manager.pending_pairing_challenge_count(flood_start),
+        DEFAULT_MAX_PENDING_CHALLENGES
+    );
+    assert_eq!(
+        flood_manager.create_pairing_challenge(
+            "10.2.1.1",
+            PairingChallengeKind::Qr,
+            "Overflow Client",
+            TransportSecurityMode::Tls,
+            None,
+            Some(leaf),
+            flood_start,
+        ),
+        Err(AuthError::TooManyPendingChallenges {
+            limit: DEFAULT_MAX_PENDING_CHALLENGES
+        })
+    );
+
+    let after_eviction = flood_start + DEFAULT_PAIRING_CHALLENGE_TTL_SECS;
+    let recovered = flood_manager.create_pairing_challenge(
+        "10.2.1.2",
+        PairingChallengeKind::Qr,
+        "Fresh Client",
+        TransportSecurityMode::Tls,
+        None,
+        Some(leaf),
+        after_eviction,
+    )?;
+    assert_eq!(
+        flood_manager.pending_pairing_challenge_count(after_eviction),
+        1
+    );
+    assert_ne!(recovered.challenge_id, "");
+    Ok(())
+}
+
+fn assert_qr_expiration_and_flood_bounds(leaf: [u8; 32], leaf_hex: &str, now: u64) -> TestResult {
+    let mut manager = PcAuthManager::new();
+    let expiring = manager.create_pairing_challenge(
+        "10.1.0.3",
+        PairingChallengeKind::Qr,
+        "Office PC",
+        TransportSecurityMode::Tls,
+        None,
+        Some(leaf),
+        now,
+    )?;
+    let expiring_nonce = expiring
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing nonce")?;
+    let expiry_time = now + DEFAULT_PAIRING_CHALLENGE_TTL_SECS;
+    assert_eq!(
+        manager.approve_pairing_challenge(
+            &expiring.challenge_id,
+            Some(expiring_nonce),
+            Some(leaf_hex),
+            None,
+            Some(leaf),
+            expiry_time,
+        ),
+        Err(AuthError::ChallengeExpired)
+    );
+    assert_eq!(
+        manager.claim_pairing_challenge(
+            "10.1.0.3",
+            &expiring.challenge_id,
+            "wrong-secret",
+            expiry_time,
+        ),
+        Err(AuthError::InvalidClaimSecret)
+    );
+    assert_eq!(
+        manager.claim_pairing_challenge(
+            "10.1.0.3",
+            &expiring.challenge_id,
+            &expiring.claim_secret,
+            expiry_time,
+        )?,
+        PairingClaimOutcome::Expired
+    );
+    assert_eq!(
+        manager.claim_pairing_challenge(
+            "10.1.0.3",
+            &expiring.challenge_id,
+            &expiring.claim_secret,
+            expiry_time,
+        ),
+        Err(AuthError::ChallengeNotFound)
+    );
+
+    assert_qr_flood_bounds(leaf, expiry_time + 100)
 }
 
 #[test]
 fn qr_pairing_supports_rejection_and_ttl_expiration() -> TestResult {
     let mut manager = PcAuthManager::new();
     let now = 2_000_000_000;
+    let leaf = [0x77_u8; 32];
+    let leaf_hex = format_cert_sha256_hex(&leaf);
 
-    let rejected_pending =
-        manager.create_qr_challenge("Home PC", TransportSecurityMode::Tls, now)?;
-    let rejected_payload = QrPairingPayload::parse(&rejected_pending.qr_payload)?;
-    manager.reject_qr_challenge(&rejected_pending.challenge_id)?;
+    let rejected_pending = manager.create_pairing_challenge(
+        "10.1.0.1",
+        PairingChallengeKind::Qr,
+        "Home PC",
+        TransportSecurityMode::Tls,
+        None,
+        Some(leaf),
+        now,
+    )?;
+    let rejected_nonce = rejected_pending
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing nonce")?;
+    manager.reject_pairing_challenge(&rejected_pending.challenge_id)?;
     assert_eq!(
-        manager.reject_qr_challenge(&rejected_pending.challenge_id),
+        manager.reject_pairing_challenge(&rejected_pending.challenge_id),
         Err(AuthError::ChallengeAlreadyFinalized)
     );
     assert_eq!(
-        manager.approve_qr_challenge(
+        manager.approve_pairing_challenge(
             &rejected_pending.challenge_id,
-            &rejected_payload.verification_nonce,
-            now + 1
+            Some(rejected_nonce),
+            Some(&leaf_hex),
+            None,
+            Some(leaf),
+            now + 1,
         ),
         Err(AuthError::ChallengeAlreadyFinalized)
     );
     assert_eq!(
-        manager.claim_qr_challenge(
+        manager.claim_pairing_challenge(
+            "10.1.0.1",
             &rejected_pending.challenge_id,
             &rejected_pending.claim_secret,
-            now + 2
+            now + 2,
         )?,
-        QrClaimOutcome::Rejected
+        PairingClaimOutcome::Rejected
     );
     assert_eq!(
-        manager.claim_qr_challenge(
+        manager.claim_pairing_challenge(
+            "10.1.0.1",
             &rejected_pending.challenge_id,
             &rejected_pending.claim_secret,
-            now + 3
+            now + 3,
         ),
         Err(AuthError::ChallengeNotFound)
     );
 
-    let revoked_before_claim =
-        manager.create_qr_challenge("Laptop", TransportSecurityMode::Tls, now)?;
-    let revoked_payload = QrPairingPayload::parse(&revoked_before_claim.qr_payload)?;
-    manager.approve_qr_challenge(
+    let revoked_before_claim = manager.create_pairing_challenge(
+        "10.1.0.2",
+        PairingChallengeKind::Qr,
+        "Laptop",
+        TransportSecurityMode::Tls,
+        None,
+        Some(leaf),
+        now,
+    )?;
+    let revoked_nonce = revoked_before_claim
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing nonce")?;
+    manager.approve_pairing_challenge(
         &revoked_before_claim.challenge_id,
-        &revoked_payload.verification_nonce,
+        Some(revoked_nonce),
+        Some(&leaf_hex),
+        None,
+        Some(leaf),
         now + 1,
     )?;
-    manager.reject_qr_challenge(&revoked_before_claim.challenge_id)?;
+    manager.reject_pairing_challenge(&revoked_before_claim.challenge_id)?;
     assert_eq!(
-        manager.claim_qr_challenge(
+        manager.claim_pairing_challenge(
+            "10.1.0.2",
             &revoked_before_claim.challenge_id,
             &revoked_before_claim.claim_secret,
-            now + 2
+            now + 2,
         )?,
-        QrClaimOutcome::Rejected
+        PairingClaimOutcome::Rejected
     );
 
-    let expiring = manager.create_qr_challenge("Office PC", TransportSecurityMode::Tls, now)?;
-    let expiring_payload = QrPairingPayload::parse(&expiring.qr_payload)?;
-    let expiry_time = now + DEFAULT_QR_CHALLENGE_TTL_SECS;
-    assert_eq!(
-        manager.approve_qr_challenge(
-            &expiring.challenge_id,
-            &expiring_payload.verification_nonce,
-            expiry_time
-        ),
-        Err(AuthError::ChallengeExpired)
-    );
-    assert_eq!(
-        manager.claim_qr_challenge(&expiring.challenge_id, "wrong-secret", expiry_time),
-        Err(AuthError::InvalidClaimSecret)
-    );
-    assert_eq!(
-        manager.claim_qr_challenge(&expiring.challenge_id, &expiring.claim_secret, expiry_time)?,
-        QrClaimOutcome::Expired
-    );
-    assert_eq!(
-        manager.claim_qr_challenge(&expiring.challenge_id, &expiring.claim_secret, expiry_time),
-        Err(AuthError::ChallengeNotFound)
-    );
-
-    let flood_start = expiry_time + 10;
-    for index in 0..DEFAULT_MAX_PENDING_QR_CHALLENGES {
-        let _ = manager.create_qr_challenge(
-            format!("Client {index}"),
-            TransportSecurityMode::Tls,
-            flood_start,
-        )?;
-    }
-    assert_eq!(
-        manager.pending_qr_challenge_count(flood_start),
-        DEFAULT_MAX_PENDING_QR_CHALLENGES
-    );
-    assert_eq!(
-        manager.create_qr_challenge("Overflow Client", TransportSecurityMode::Tls, flood_start),
-        Err(AuthError::TooManyPendingChallenges {
-            limit: DEFAULT_MAX_PENDING_QR_CHALLENGES
-        })
-    );
-
-    let after_eviction = flood_start + DEFAULT_QR_CHALLENGE_TTL_SECS;
-    let recovered =
-        manager.create_qr_challenge("Fresh Client", TransportSecurityMode::Tls, after_eviction)?;
-    assert_eq!(manager.pending_qr_challenge_count(after_eviction), 1);
-    assert_ne!(recovered.challenge_id, "");
-    Ok(())
+    assert_qr_expiration_and_flood_bounds(leaf, &leaf_hex, now)
 }
 
 #[test]
-fn one_time_code_authenticates_once_rotates_and_enforces_rate_limit_lockout() -> TestResult {
+fn manual_sas_pairing_verifies_commit_derives_code_cancels_and_enforces_rate_limits() -> TestResult
+{
     let mut manager = PcAuthManager::new();
     let base = 3_000_000_000;
+    let leaf = [0x42_u8; 32];
+    let client_nonce = [0xab_u8; 16];
+    let commit = compute_sas_client_commit_hex(&client_nonce, &leaf);
 
-    let first_code = manager.generate_pairing_code(base)?;
-    assert_eq!(first_code.code.len(), DEFAULT_PAIRING_CODE_DIGITS);
-    assert!(first_code.code.bytes().all(|byte| byte.is_ascii_digit()));
-    assert_eq!(
-        first_code.expires_at_unix_secs,
-        base + DEFAULT_PAIRING_CODE_TTL_SECS
-    );
-    assert!(!format!("{first_code:?}").contains(&first_code.code));
-    assert!(!format!("{manager:?}").contains(&first_code.code));
-    assert!(manager.has_active_pairing_code(base));
-
-    let rotated_code = manager.generate_pairing_code(base + 5)?;
-    assert_eq!(
-        manager.exchange_pairing_code(
-            "192.168.1.20",
-            &first_code.code,
-            "Client A",
-            TransportSecurityMode::Tls,
-            base + 6,
-        ),
-        Err(AuthError::InvalidPairingCode)
-    );
-
-    let session = manager.exchange_pairing_code(
+    let created = manager.create_pairing_challenge(
         "192.168.1.20",
-        &rotated_code.code,
+        PairingChallengeKind::Manual,
         "Client A",
         TransportSecurityMode::Tls,
-        base + 7,
+        Some(&commit),
+        Some(leaf),
+        base,
     )?;
+    assert_eq!(manager.list_pending_manual_pairings(base), Vec::new());
+    let server_nonce_hex = created
+        .server_nonce
+        .as_deref()
+        .ok_or("missing server nonce")?;
+    let server_nonce = parse_nonce_128("serverNonce", server_nonce_hex)?;
+
+    let revealed = manager.reveal_manual_pairing(
+        "192.168.1.20",
+        &created.challenge_id,
+        &created.claim_secret,
+        &encode_hex_lower(&client_nonce),
+        Some(leaf),
+        base + 1,
+    )?;
+    assert_eq!(revealed.challenge_id, created.challenge_id);
+
+    let expected_sas =
+        derive_sas_verification_code(&created.challenge_id, &client_nonce, &server_nonce, &leaf);
+    let pending_list = manager.list_pending_manual_pairings(base + 1);
+    assert_eq!(pending_list.len(), 1);
+    assert_eq!(
+        pending_list
+            .first()
+            .and_then(|item| item.verification_code.as_deref()),
+        Some(expected_sas.as_str())
+    );
+
+    manager.approve_pairing_challenge(
+        &created.challenge_id,
+        None,
+        None,
+        None,
+        Some(leaf),
+        base + 2,
+    )?;
+    let PairingClaimOutcome::Approved(session) = manager.claim_pairing_challenge(
+        "192.168.1.20",
+        &created.challenge_id,
+        &created.claim_secret,
+        base + 3,
+    )?
+    else {
+        return Err("expected approved manual SAS session".into());
+    };
     assert_eq!(session.summary.client_label, "Client A");
-    assert!(!manager.has_active_pairing_code(base + 7));
 
-    assert_eq!(
-        manager.exchange_pairing_code(
-            "192.168.1.21",
-            &rotated_code.code,
-            "Client B",
-            TransportSecurityMode::Tls,
-            base + 8,
-        ),
-        Err(AuthError::InvalidPairingCode)
-    );
-
-    let cleared_code = manager.generate_pairing_code(base + 10)?;
-    assert!(manager.clear_pairing_code());
-    assert!(!manager.clear_pairing_code());
-    assert_eq!(
-        manager.exchange_pairing_code(
-            "192.168.1.22",
-            &cleared_code.code,
-            "Client C",
-            TransportSecurityMode::Tls,
-            base + 11,
-        ),
-        Err(AuthError::InvalidPairingCode)
-    );
-
-    let expiring_code = manager.generate_pairing_code(base + 500)?;
-    assert_eq!(
-        manager.exchange_pairing_code(
-            "192.168.1.23",
-            &expiring_code.code,
-            "Expired Client",
-            TransportSecurityMode::Tls,
-            base + 500 + DEFAULT_PAIRING_CODE_TTL_SECS,
-        ),
-        Err(AuthError::InvalidPairingCode)
-    );
+    let cancelled = manager.create_pairing_challenge(
+        "192.168.1.21",
+        PairingChallengeKind::Manual,
+        "Cancelable HTTP",
+        TransportSecurityMode::HttpTrustedNetwork,
+        None,
+        None,
+        base + 10,
+    )?;
+    assert_eq!(manager.list_pending_manual_pairings(base + 10).len(), 1);
+    assert!(manager.cancel_pairing_challenge(
+        "192.168.1.21",
+        &cancelled.challenge_id,
+        &cancelled.claim_secret,
+        base + 11,
+    )?);
+    assert_eq!(manager.list_pending_manual_pairings(base + 11), Vec::new());
 
     let lockout_start = base + 2_000;
     assert_single_client_rate_limit(&mut manager, lockout_start)?;
@@ -1445,7 +1775,7 @@ fn crypto_primitives_config_validation_and_serde_roundtrips_work() -> TestResult
     );
 
     let invalid_config = AuthConfig {
-        qr_challenge_ttl_secs: 0,
+        pairing_challenge_ttl_secs: 0,
         ..AuthConfig::secure_default()
     };
     assert!(matches!(
@@ -1461,13 +1791,13 @@ fn crypto_primitives_config_validation_and_serde_roundtrips_work() -> TestResult
         100,
     )?;
     for outcome in [
-        QrClaimOutcome::Pending,
-        QrClaimOutcome::Rejected,
-        QrClaimOutcome::Expired,
-        QrClaimOutcome::Approved(session),
+        PairingClaimOutcome::Pending,
+        PairingClaimOutcome::Rejected,
+        PairingClaimOutcome::Expired,
+        PairingClaimOutcome::Approved(session),
     ] {
         let encoded = serde_json::to_string(&outcome)?;
-        let decoded: QrClaimOutcome = serde_json::from_str(&encoded)?;
+        let decoded: PairingClaimOutcome = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, outcome);
     }
     Ok(())
@@ -1481,58 +1811,68 @@ async fn pair_live_qr_over_https(
     initial_label: &str,
     approved_label: Option<&str>,
 ) -> Result<IssuedPcSession, Box<dyn Error>> {
-    let (status, _, created_env): (_, _, Option<ApiEnvelope<QrChallengeCreated>>) = post_json(
+    let (status, _, created_env): (_, _, Option<ApiEnvelope<PairingChallengeCreated>>) = post_json(
         addr,
         Arc::clone(&client_config),
-        "/api/auth/qr/challenge",
+        PAIRING_CHALLENGE_PATH,
         None,
         None,
-        &CreateQrChallengeRequest {
+        &CreatePairingChallengeRequest {
+            kind: PairingChallengeKind::Qr,
             client_label: Some(initial_label.to_owned()),
+            client_commit: None,
         },
     )
     .await?;
     assert_eq!(status, 200);
     let created = created_env
-        .ok_or("missing QrChallengeCreated response")?
+        .ok_or("missing PairingChallengeCreated response")?
         .data;
+    let nonce = created
+        .verification_nonce
+        .clone()
+        .ok_or("missing QR verification nonce")?;
+    let leaf = server.leaf_sha256_bytes().await.ok_or("missing leaf")?;
+    let qr_payload = QrPairingPayload::new(created.challenge_id.clone(), nonce, Some(leaf));
 
-    let (pending_status, _, pending_env): (_, _, Option<ApiEnvelope<QrClaimOutcome>>) = post_json(
-        addr,
-        Arc::clone(&client_config),
-        "/api/auth/qr/claim",
-        None,
-        None,
-        &ClaimQrChallengeRequest {
-            challenge_id: created.challenge_id.clone(),
-            claim_secret: created.claim_secret.clone(),
-        },
-    )
-    .await?;
+    let (pending_status, _, pending_env): (_, _, Option<ApiEnvelope<PairingClaimOutcome>>) =
+        post_json(
+            addr,
+            Arc::clone(&client_config),
+            PAIRING_CLAIM_PATH,
+            None,
+            None,
+            &ClaimPairingChallengeRequest {
+                challenge_id: created.challenge_id.clone(),
+                claim_secret: created.claim_secret.clone(),
+            },
+        )
+        .await?;
     assert_eq!(pending_status, 200);
     assert_eq!(
         pending_env.ok_or("missing pending claim response")?.data,
-        QrClaimOutcome::Pending
+        PairingClaimOutcome::Pending
     );
 
-    let parsed = QrPairingPayload::parse(&created.qr_payload)?;
+    let parsed = QrPairingPayload::parse(&qr_payload.encode())?;
     let approve_event = server
-        .execute_phone_command(CoreCommand::ApprovePcQrPairing {
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
             session_id: phone_session_id.clone(),
             challenge_id: parsed.challenge_id,
-            verification_nonce: parsed.verification_nonce,
+            verification_nonce: Some(parsed.verification_nonce),
+            observed_cert_sha256: parsed.cert_sha256,
             client_label: approved_label.map(ToOwned::to_owned),
         })
         .await?;
     assert!(matches!(
         approve_event,
-        CoreEvent::PcQrPairingApproved {
+        CoreEvent::PcPairingApproved {
             transport_mode: TransportSecurityMode::Tls,
             ..
         }
     ));
 
-    let claim_body = serde_json::to_string(&ClaimQrChallengeRequest {
+    let claim_body = serde_json::to_string(&ClaimPairingChallengeRequest {
         challenge_id: created.challenge_id,
         claim_secret: created.claim_secret,
     })?;
@@ -1540,7 +1880,7 @@ async fn pair_live_qr_over_https(
         addr,
         client_config,
         "POST",
-        "/api/auth/qr/claim",
+        PAIRING_CLAIM_PATH,
         None,
         None,
         Some(&claim_body),
@@ -1549,10 +1889,117 @@ async fn pair_live_qr_over_https(
     assert_eq!(claim_resp.status, 200);
     assert!(!claim_resp.body.contains("wsBindingToken"));
     assert!(!claim_resp.body.contains("zx_wsb_"));
-    let claim_env: ApiEnvelope<QrClaimOutcome> = serde_json::from_str(&claim_resp.body)?;
+    let claim_env: ApiEnvelope<PairingClaimOutcome> = serde_json::from_str(&claim_resp.body)?;
     match claim_env.data {
-        QrClaimOutcome::Approved(issued) => Ok(issued),
+        PairingClaimOutcome::Approved(issued) => Ok(issued),
         other => Err(format!("expected approved QR claim, got {other:?}").into()),
+    }
+}
+
+async fn pair_live_manual_sas_over_https(
+    server: &PcAccessServer,
+    addr: SocketAddr,
+    client_config: Arc<ClientConfig>,
+    phone_session_id: &SessionId,
+    client_label: Option<&str>,
+) -> Result<IssuedPcSession, Box<dyn Error>> {
+    let leaf = server.leaf_sha256_bytes().await.ok_or("missing leaf")?;
+    let client_nonce = [0x55_u8; 16];
+    let commit = compute_sas_client_commit_hex(&client_nonce, &leaf);
+    let (status, _, created_env): (_, _, Option<ApiEnvelope<PairingChallengeCreated>>) = post_json(
+        addr,
+        Arc::clone(&client_config),
+        PAIRING_CHALLENGE_PATH,
+        None,
+        None,
+        &CreatePairingChallengeRequest {
+            kind: PairingChallengeKind::Manual,
+            client_label: client_label.map(ToOwned::to_owned),
+            client_commit: Some(commit),
+        },
+    )
+    .await?;
+    assert_eq!(status, 200);
+    let created = created_env
+        .ok_or("missing manual PairingChallengeCreated")?
+        .data;
+    let server_nonce = parse_nonce_128(
+        "serverNonce",
+        created
+            .server_nonce
+            .as_deref()
+            .ok_or("missing serverNonce")?,
+    )?;
+
+    let (reveal_status, _, reveal_env): (_, _, Option<ApiEnvelope<PairingChallengeRevealed>>) =
+        post_json(
+            addr,
+            Arc::clone(&client_config),
+            PAIRING_REVEAL_PATH,
+            None,
+            None,
+            &RevealPairingChallengeRequest {
+                challenge_id: created.challenge_id.clone(),
+                claim_secret: created.claim_secret.clone(),
+                client_nonce: encode_hex_lower(&client_nonce),
+            },
+        )
+        .await?;
+    assert_eq!(reveal_status, 200);
+    assert_eq!(
+        reveal_env.ok_or("missing reveal")?.data.challenge_id,
+        created.challenge_id
+    );
+
+    let expected_sas =
+        derive_sas_verification_code(&created.challenge_id, &client_nonce, &server_nonce, &leaf);
+    let CoreEvent::PendingPcPairingsListed { requests, .. } = server
+        .execute_phone_command(CoreCommand::ListPendingPcPairings {
+            session_id: phone_session_id.clone(),
+        })
+        .await?
+    else {
+        return Err("expected PendingPcPairingsListed".into());
+    };
+    assert_eq!(
+        requests
+            .iter()
+            .find(|item| item.challenge_id == created.challenge_id)
+            .and_then(|item| item.verification_code.as_deref()),
+        Some(expected_sas.as_str())
+    );
+
+    server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
+            session_id: phone_session_id.clone(),
+            challenge_id: created.challenge_id.clone(),
+            verification_nonce: None,
+            observed_cert_sha256: None,
+            client_label: None,
+        })
+        .await?;
+
+    let claim_body = serde_json::to_string(&ClaimPairingChallengeRequest {
+        challenge_id: created.challenge_id,
+        claim_secret: created.claim_secret,
+    })?;
+    let claim_resp = send_https_request(
+        addr,
+        client_config,
+        "POST",
+        PAIRING_CLAIM_PATH,
+        None,
+        None,
+        Some(&claim_body),
+    )
+    .await?;
+    assert_eq!(claim_resp.status, 200);
+    assert!(!claim_resp.body.contains("wsBindingToken"));
+    assert!(!claim_resp.body.contains("zx_wsb_"));
+    let claim_env: ApiEnvelope<PairingClaimOutcome> = serde_json::from_str(&claim_resp.body)?;
+    match claim_env.data {
+        PairingClaimOutcome::Approved(issued) => Ok(issued),
+        other => Err(format!("expected approved manual claim, got {other:?}").into()),
     }
 }
 
@@ -1897,7 +2344,7 @@ async fn reopening_pc_state_cannot_restore_access_or_impersonate_the_phone() -> 
         })
         .await;
     for command in [
-        CoreCommand::IssuePcPairingCode {
+        CoreCommand::ListPendingPcPairings {
             session_id: id.clone(),
         },
         CoreCommand::ResetPcAccessTransport {
@@ -2093,12 +2540,9 @@ async fn live_https_closing_last_folder_tab_keeps_access_until_ws_disconnects() 
     Ok(())
 }
 
-async fn assert_live_code_rate_limit_lockout(
-    network: NetworkIdentity,
-    phone_session: &SessionId,
-) -> TestResult {
-    let lockout_state = TempTestDir::create("live-code-lockout-state")?;
-    let lockout_storage = TempTestDir::create("live-code-lockout-storage")?;
+async fn assert_live_sas_rate_limit_lockout(network: NetworkIdentity) -> TestResult {
+    let lockout_state = TempTestDir::create("live-sas-lockout-state")?;
+    let lockout_storage = TempTestDir::create("live-sas-lockout-storage")?;
     let lockout_config = AuthConfig {
         rate_limit_max_failures: 3,
         rate_limit_global_max_failures: 3,
@@ -2115,57 +2559,55 @@ async fn assert_live_code_rate_limit_lockout(
         .await
         .ok_or("missing bound listener addr")?;
     let lockout_tls = build_tls_client(lockout_server.ca_cert_der().await)?;
+    let wrong_cert = [0xee_u8; 32];
+    let client_nonce = [0x33_u8; 16];
+    let bad_commit = compute_sas_client_commit_hex(&client_nonce, &wrong_cert);
 
-    let CoreEvent::PcPairingCodeIssued {
-        pairing_code: first_code,
-        ..
-    } = lockout_server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
-            session_id: phone_session.clone(),
-        })
-        .await?
-    else {
-        return Err("expected PcPairingCodeIssued".into());
-    };
-    let CoreEvent::PcPairingCodeIssued {
-        pairing_code: rotated_code,
-        ..
-    } = lockout_server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
-            session_id: phone_session.clone(),
-        })
-        .await?
-    else {
-        return Err("expected rotated PcPairingCodeIssued".into());
-    };
-
-    let wrong_code = alternate_code(&rotated_code.code, "00000000", "00000000");
-    for candidate in [first_code.code.as_str(), wrong_code, wrong_code] {
-        let (status, _, _): (_, _, Option<ApiEnvelope<IssuedPcSession>>) = post_json(
-            lockout_addr,
-            Arc::clone(&lockout_tls),
-            "/api/auth/code/exchange",
-            None,
-            None,
-            &ExchangePairingCodeRequest {
-                code: candidate.to_owned(),
-                client_label: Some(String::from("Bad Attempt")),
-            },
-        )
-        .await?;
-        assert_eq!(status, 401);
+    for _ in 0..3 {
+        let (create_status, _, created_env): (_, _, Option<ApiEnvelope<PairingChallengeCreated>>) =
+            post_json(
+                lockout_addr,
+                Arc::clone(&lockout_tls),
+                PAIRING_CHALLENGE_PATH,
+                None,
+                None,
+                &CreatePairingChallengeRequest {
+                    kind: PairingChallengeKind::Manual,
+                    client_label: Some(String::from("MITM Probe")),
+                    client_commit: Some(bad_commit.clone()),
+                },
+            )
+            .await?;
+        assert_eq!(create_status, 200);
+        let created = created_env.ok_or("missing created")?.data;
+        let (reveal_status, _, _): (_, _, Option<ApiEnvelope<PairingChallengeRevealed>>) =
+            post_json(
+                lockout_addr,
+                Arc::clone(&lockout_tls),
+                PAIRING_REVEAL_PATH,
+                None,
+                None,
+                &RevealPairingChallengeRequest {
+                    challenge_id: created.challenge_id,
+                    claim_secret: created.claim_secret,
+                    client_nonce: encode_hex_lower(&client_nonce),
+                },
+            )
+            .await?;
+        assert_eq!(reveal_status, 403);
     }
 
-    let (locked_status, locked_headers, _): (_, _, Option<ApiEnvelope<IssuedPcSession>>) =
+    let (locked_status, locked_headers, _): (_, _, Option<ApiEnvelope<PairingChallengeCreated>>) =
         post_json(
             lockout_addr,
             lockout_tls,
-            "/api/auth/code/exchange",
+            PAIRING_CHALLENGE_PATH,
             None,
             None,
-            &ExchangePairingCodeRequest {
-                code: rotated_code.code,
-                client_label: Some(String::from("Valid After Lockout")),
+            &CreatePairingChallengeRequest {
+                kind: PairingChallengeKind::Manual,
+                client_label: Some(String::from("After Lockout")),
+                client_commit: Some(bad_commit),
             },
         )
         .await?;
@@ -2176,16 +2618,16 @@ async fn assert_live_code_rate_limit_lockout(
 }
 
 #[tokio::test]
-async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -> TestResult {
+async fn live_https_manual_sas_pairing_rate_limit_lockout_cancel_and_ws_session() -> TestResult {
     let network = NetworkIdentity::new(
         "wifi:home",
         vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51))],
     )?;
     let phone_session = SessionId::new("android-phone")?;
-    assert_live_code_rate_limit_lockout(network.clone(), &phone_session).await?;
+    assert_live_sas_rate_limit_lockout(network.clone()).await?;
 
-    let clean_state = TempTestDir::create("live-code-clean-state")?;
-    let clean_storage = TempTestDir::create("live-code-clean-storage")?;
+    let clean_state = TempTestDir::create("live-sas-clean-state")?;
+    let clean_storage = TempTestDir::create("live-sas-clean-storage")?;
     let server =
         PcAccessServer::with_state_and_storage_dir(clean_state.path(), clean_storage.path())?;
     let _ = server.enable_with_ephemeral_port(network).await?;
@@ -2195,49 +2637,61 @@ async fn live_https_one_time_code_exchange_rate_limit_lockout_and_ws_session() -
         .ok_or("missing bound listener addr")?;
     let tls_client = build_tls_client(server.ca_cert_der().await)?;
 
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
-            session_id: phone_session,
-        })
-        .await?
-    else {
-        return Err("expected PcPairingCodeIssued on clean server".into());
-    };
-
-    let exchange_body = serde_json::to_string(&ExchangePairingCodeRequest {
-        code: pairing_code.code.clone(),
-        client_label: None,
-    })?;
-    let exchange_resp = send_https_request(
+    let legacy_resp = send_https_request(
         addr,
         Arc::clone(&tls_client),
         "POST",
         "/api/auth/code/exchange",
         None,
         None,
-        Some(&exchange_body),
+        Some(r#"{"code":"12345678"}"#),
     )
     .await?;
-    assert_eq!(exchange_resp.status, 200);
-    assert!(!exchange_resp.body.contains("wsBindingToken"));
-    assert!(!exchange_resp.body.contains("zx_wsb_"));
-    let exchange_env: ApiEnvelope<IssuedPcSession> = serde_json::from_str(&exchange_resp.body)?;
-    let issued = exchange_env.data;
-    assert_eq!(issued.summary.client_label, "ZeEx PC");
+    assert_eq!(legacy_resp.status, 404);
 
-    let (replay_status, _, _): (_, _, Option<ApiEnvelope<IssuedPcSession>>) = post_json(
+    let leaf = server.leaf_sha256_bytes().await.ok_or("missing leaf")?;
+    let cancel_commit = compute_sas_client_commit_hex(&[0x71_u8; 16], &leaf);
+    let (_, _, cancel_created): (_, _, Option<ApiEnvelope<PairingChallengeCreated>>) = post_json(
         addr,
         Arc::clone(&tls_client),
-        "/api/auth/code/exchange",
+        PAIRING_CHALLENGE_PATH,
         None,
         None,
-        &ExchangePairingCodeRequest {
-            code: pairing_code.code,
-            client_label: Some(String::from("Replay Client")),
+        &CreatePairingChallengeRequest {
+            kind: PairingChallengeKind::Manual,
+            client_label: Some(String::from("Cancelled PC")),
+            client_commit: Some(cancel_commit),
         },
     )
     .await?;
-    assert_eq!(replay_status, 401);
+    let cancel_created = cancel_created.ok_or("missing cancel created")?.data;
+    let (cancel_status, _, _): (
+        _,
+        _,
+        Option<ApiEnvelope<zeex_protocol::PairingCancelOutcome>>,
+    ) = post_json(
+        addr,
+        Arc::clone(&tls_client),
+        PAIRING_CANCEL_PATH,
+        None,
+        None,
+        &zeex_server::server::CancelPairingChallengeRequest {
+            challenge_id: cancel_created.challenge_id,
+            claim_secret: cancel_created.claim_secret,
+        },
+    )
+    .await?;
+    assert_eq!(cancel_status, 200);
+
+    let issued = pair_live_manual_sas_over_https(
+        &server,
+        addr,
+        Arc::clone(&tls_client),
+        &phone_session,
+        None,
+    )
+    .await?;
+    assert_eq!(issued.summary.client_label, "ZeEx PC");
 
     let WsConnectOutcome::Connected(mut ws) = connect_wss(
         addr,
@@ -2284,27 +2738,14 @@ async fn setup_two_connected_pc_sessions(
         None,
     )
     .await?;
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
-            session_id: phone_session.clone(),
-        })
-        .await?
-    else {
-        return Err("expected PcPairingCodeIssued for PC Client B".into());
-    };
-    let (_, _, pc_b_env): (_, _, Option<ApiEnvelope<IssuedPcSession>>) = post_json(
+    let pc_b = pair_live_manual_sas_over_https(
+        server,
         addr,
         Arc::clone(&tls_client),
-        "/api/auth/code/exchange",
-        None,
-        None,
-        &ExchangePairingCodeRequest {
-            code: pairing_code.code,
-            client_label: Some(String::from("PC Client B")),
-        },
+        phone_session,
+        Some("PC Client B"),
     )
     .await?;
-    let pc_b = pc_b_env.ok_or("missing PC Client B session")?.data;
 
     let WsConnectOutcome::Connected(mut ws_a) = connect_wss(
         addr,

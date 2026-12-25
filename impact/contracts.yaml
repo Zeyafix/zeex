@@ -1,5 +1,5 @@
 commands:
-- approve_pc_qr_pairing
+- approve_pc_pairing
 - cancel_conflict
 - clear_clipboard
 - close_tab
@@ -12,10 +12,10 @@ commands:
 - empty_trash
 - get_contract_version
 - inspect_image
-- issue_pc_pairing_code
 - list_directory
 - list_directory_range
 - list_pc_sessions
+- list_pending_pc_pairings
 - list_trash
 - load_image_preview
 - move_entries
@@ -25,7 +25,7 @@ commands:
 - paste_clipboard
 - read_text_window
 - redo_text_document
-- reject_pc_qr_pairing
+- reject_pc_pairing
 - rename_entry
 - reset_pc_access_transport
 - resolve_conflict
@@ -56,11 +56,11 @@ events:
 - image_rotated
 - navigate_up_handled
 - pc_access_transport_updated
-- pc_pairing_code_issued
-- pc_qr_pairing_approved
-- pc_qr_pairing_rejected
+- pc_pairing_approved
+- pc_pairing_rejected
 - pc_session_revoked
 - pc_sessions_listed
+- pending_pc_pairings_listed
 - session_events
 - session_state
 - tab_closed
@@ -80,27 +80,30 @@ events:
 protocol:
 - api-envelope.schema.json
 - api-error.schema.json
-- code-exchange-request.schema.json
-- code-exchange-response.schema.json
+- discovered-phone-endpoint.schema.json
 - download-token-request.schema.json
 - download-token-response.schema.json
 - file-upload-response.schema.json
 - file-upload.schema.json
 - folder-upload-entry.schema.json
 - health-response.schema.json
+- pairing-cancel-request.schema.json
+- pairing-cancel-response.schema.json
+- pairing-challenge-request.schema.json
+- pairing-challenge-response.schema.json
+- pairing-claim-request.schema.json
+- pairing-claim-response.schema.json
+- pairing-reveal-request.schema.json
+- pairing-reveal-response.schema.json
 - protocol-manifest.json
-- qr-challenge-request.schema.json
-- qr-challenge-response.schema.json
-- qr-claim-request.schema.json
-- qr-claim-response.schema.json
 - session-status-response.schema.json
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: 837b21e04df13a9d7ea4155cb684e4617c9a02892b450615a9e4c5b1d574757c
-schemas: 82
+schema_sha256: 9d17132c8f6bbfe053bbde05e48afb1293fc4d2a64de1a31262d4160a4312fa4
+schemas: 85
 version:
   major: 0
-  minor: 3
+  minor: 4
   patch: 0
 websocket_events_version: '1'

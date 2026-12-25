@@ -10,11 +10,11 @@ use windows::Win32::Graphics::{
     },
     DirectWrite::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-        IDWriteFactory, IDWriteTextFormat,
+        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
     },
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
     Gdi::HDC,
@@ -522,6 +522,132 @@ impl Drawing {
                     }
                 }
             }
+            self.dc.EndDraw(None, None)
+        }
+    }
+
+    fn create_centered_format(
+        &self,
+        family: windows::core::PCWSTR,
+        bold: bool,
+        size: f32,
+    ) -> Result<IDWriteTextFormat> {
+        unsafe {
+            let weight = if bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let format = self.write.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-US"),
+            )?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            Ok(format)
+        }
+    }
+
+    pub(super) fn render_sas_card(
+        &mut self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        font_scale_pct: u16,
+        palette: Palette,
+        verification_code: Option<&str>,
+    ) -> Result<()> {
+        let dpi_f = f32::from(dpi.max(1));
+        let view_w =
+            f32::from(u16::try_from((bounds.right - bounds.left).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let view_h =
+            f32::from(u16::try_from((bounds.bottom - bounds.top).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let scale = f32::from(font_scale_pct.max(100)) / 100.0;
+        let (family, title_size, border_color, headline, caption, headline_color) =
+            if let Some(code) = verification_code {
+                (
+                    w!("Consolas"),
+                    (32.0 * scale).clamp(22.0, 48.0),
+                    palette.divider,
+                    code,
+                    "Match this 6-digit code on your phone",
+                    palette.ink,
+                )
+            } else {
+                (
+                    w!("Segoe UI"),
+                    (17.0 * scale).clamp(14.0, 26.0),
+                    palette.danger,
+                    "Trusted HTTP — unencrypted local network",
+                    "Approve on your phone only if you started this request",
+                    palette.danger,
+                )
+            };
+        let title_format = self.create_centered_format(family, true, title_size)?;
+        let caption_format =
+            self.create_centered_format(w!("Segoe UI"), false, (14.0 * scale).clamp(12.0, 22.0))?;
+        let card = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 1.0,
+                top: 1.0,
+                right: (view_w - 1.0).max(2.0),
+                bottom: (view_h - 1.0).max(2.0),
+            },
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let pad_x = 16.0_f32;
+        let split_y = view_h * 0.58;
+        let top_rect = D2D_RECT_F {
+            left: pad_x,
+            top: 8.0,
+            right: (view_w - pad_x).max(pad_x + 1.0),
+            bottom: split_y.max(12.0),
+        };
+        let bottom_rect = D2D_RECT_F {
+            left: pad_x,
+            top: split_y,
+            right: (view_w - pad_x).max(pad_x + 1.0),
+            bottom: (view_h - 8.0).max(split_y + 1.0),
+        };
+        let headline_wide: Vec<u16> = headline.encode_utf16().collect();
+        let caption_wide: Vec<u16> = caption.encode_utf16().collect();
+        unsafe {
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(palette.surface)));
+            self.brush.SetColor(&color(border_color));
+            self.dc
+                .DrawRoundedRectangle(&raw const card, &self.brush, 1.5, None);
+            self.brush.SetColor(&color(headline_color));
+            self.dc.DrawText(
+                &headline_wide,
+                &title_format,
+                &raw const top_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.brush.SetColor(&color(palette.muted));
+            self.dc.DrawText(
+                &caption_wide,
+                &caption_format,
+                &raw const bottom_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
             self.dc.EndDraw(None, None)
         }
     }

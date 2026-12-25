@@ -7,7 +7,7 @@
       "$ref": "#/$defs/ContractVersion"
     },
     "data": {
-      "$ref": "#/$defs/QrChallengeCreated"
+      "$ref": "#/$defs/PairingChallengeRevealed"
     }
   },
   "required": [
@@ -40,28 +40,20 @@
         "patch"
       ]
     },
-    "QrChallengeCreated": {
+    "PairingChallengeRevealed": {
       "type": "object",
       "properties": {
         "challengeId": {
-          "type": "string"
-        },
-        "claimSecret": {
           "type": "string"
         },
         "expiresAtUnixSecs": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0
-        },
-        "qrPayload": {
-          "type": "string"
         }
       },
       "required": [
         "challengeId",
-        "claimSecret",
-        "qrPayload",
         "expiresAtUnixSecs"
       ]
     }
