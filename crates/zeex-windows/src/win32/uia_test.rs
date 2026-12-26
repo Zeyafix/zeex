@@ -1151,6 +1151,10 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
     let _guard = UIA_TEST_LOCK.lock().await;
     let (root_dir, server, pair) = fixture("uia-dark-theme").await?;
     let storage = root_dir.0.join("storage");
+    fs::create_dir_all(storage.join("000-dir/Nested"))?;
+    fs::create_dir_all(storage.join("000-empty"))?;
+    fs::write(storage.join("000-dir/a.txt"), b"a")?;
+    fs::write(storage.join("000-dir/b.txt"), b"b")?;
     fs::write(storage.join("000-dark.txt"), b"dark\r\nmode")?;
     fs::write(storage.join("001-dark.png"), make_test_png(6, 4))?;
 
@@ -1204,6 +1208,18 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
                 let name = row.CurrentName().ok()?.to_string();
                 name.contains("6 by 4").then_some(())
             })?;
+            wait_until(
+                "dark_folder_counts_inspected",
+                Duration::from_secs(10),
+                || {
+                    let dir_row = find_by_automation_id(&uia, &list, "row:000-dir")?;
+                    let empty_row = find_by_automation_id(&uia, &list, "row:000-empty")?;
+                    let dir_name = dir_row.CurrentName().ok()?.to_string();
+                    let empty_name = empty_row.CurrentName().ok()?.to_string();
+                    (dir_name.contains("1 folder, 2 files") && empty_name.contains("Empty"))
+                        .then_some(())
+                },
+            )?;
             verify_connected_dark_screens_minimize_restore(&uia, root_hwnd, list_hwnd, &list)?;
 
             invoke_dialog_button(&uia, root_hwnd, SETTINGS_OPEN)?;

@@ -524,6 +524,7 @@ impl CoreRuntime {
                     entry.buffer.mark_saved(report.revision.clone());
                     entry.buffer.snapshot()
                 };
+                self.invalidate_image_dimensions_for_paths_in_volume(&volume_id, &affected_paths);
                 self.sessions.publish_fs_change_in_volume(
                     &session_id,
                     &volume_id,

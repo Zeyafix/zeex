@@ -3,7 +3,7 @@ use zeex_core::{
     DirectoryEntryDetails, PathProtection, SessionAction, SessionContextActions, StorageEntryKind,
 };
 
-use crate::{FolderPage, FolderView, format_file_metadata_subtitle};
+use crate::{FolderPage, FolderView, format_file_metadata_subtitle, format_folder_counts_subtitle};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +245,10 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
 }
 
@@ -308,6 +312,30 @@ impl Row {
         self.image_height = next_h;
         self.refresh_file_subtitle(tz_offset_secs);
         dims_changed || self.subtitle != prev_sub
+    }
+
+    #[must_use]
+    pub fn folder_counts(&self) -> Option<(u64, u64)> {
+        if !self.folder {
+            return None;
+        }
+        Some((self.folder_count?, self.file_count?))
+    }
+
+    pub fn apply_folder_counts(&mut self, counts: Option<(u64, u64)>) -> bool {
+        if !self.folder {
+            return false;
+        }
+        let next_folders = counts.map(|(folders, _)| folders);
+        let next_files = counts.map(|(_, files)| files);
+        let next_sub = counts.map(|(folders, files)| format_folder_counts_subtitle(folders, files));
+        let changed = self.folder_count != next_folders
+            || self.file_count != next_files
+            || self.subtitle != next_sub;
+        self.folder_count = next_folders;
+        self.file_count = next_files;
+        self.subtitle = next_sub;
+        changed
     }
 
     #[must_use]
@@ -419,9 +447,16 @@ impl FolderWindow {
                 .iter_mut()
                 .find(|row| row.path == detail.relative_path)
             {
-                let dims = detail.image_dimensions.map(|d| (d.width, d.height));
-                if row.apply_image_dimensions(dims, tz_offset_secs) {
-                    changed = true;
+                if row.folder {
+                    let counts = detail.folder_counts.map(|c| (c.folder_count, c.file_count));
+                    if row.apply_folder_counts(counts) {
+                        changed = true;
+                    }
+                } else {
+                    let dims = detail.image_dimensions.map(|d| (d.width, d.height));
+                    if row.apply_image_dimensions(dims, tz_offset_secs) {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -469,6 +504,8 @@ impl FolderPage<'_> {
                         modified_unix_secs: row.entry.modified_unix_secs,
                         image_width: None,
                         image_height: None,
+                        folder_count: None,
+                        file_count: None,
                         subtitle,
                     }
                 })

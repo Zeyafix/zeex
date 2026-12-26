@@ -365,7 +365,11 @@ internal class FolderBrowser(
         forceReload: Boolean,
     ) {
         val current = ++generation
-        metadataInspector.cancelInFlight()
+        if (forceReload) {
+            metadataInspector.reset()
+        } else {
+            metadataInspector.cancelInFlight()
+        }
         loading = true
         val (widthDp, heightDp) = viewportDp(activity, files)
         val visible = maxOf(files.height / rowHeight.coerceAtLeast(1) + 2, MIN_ROWS)

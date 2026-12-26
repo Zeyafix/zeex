@@ -1,6 +1,7 @@
 mod drawing;
 mod drawing_panels;
 mod editors;
+mod entry_details;
 mod icon;
 mod layout;
 mod list;
@@ -203,7 +204,7 @@ struct App {
     list_focused: bool,
     requested: bool,
     inspect_generation: u64,
-    inspected_cache: HashMap<String, Option<(u32, u32)>>,
+    inspected_cache: HashMap<String, entry_details::CachedRowDetails>,
     in_flight_inspect: HashSet<String>,
     tz_offset_secs: i32,
     transition: Option<(Instant, Vec<String>)>,

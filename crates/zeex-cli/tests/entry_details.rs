@@ -34,9 +34,13 @@ fn minimal_svg(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
-fn cli_inspect_entries_reports_image_dimensions_and_omits_text_files()
+fn cli_inspect_entries_reports_image_dimensions_and_folder_counts_and_omits_text_files()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new("local")?;
+    fs::create_dir_all(dir.0.join("Archive/Sub"))?;
+    fs::create_dir_all(dir.0.join("EmptyDir"))?;
+    fs::write(dir.0.join("Archive/a.txt"), b"a")?;
+    fs::write(dir.0.join("Archive/b.txt"), b"b")?;
     fs::write(dir.0.join("diagram.svg"), minimal_svg(320, 240))?;
     fs::write(dir.0.join("notes.txt"), b"hello world")?;
 
@@ -50,6 +54,10 @@ fn cli_inspect_entries_reports_image_dimensions_and_omits_text_files()
             "diagram.svg",
             "--path",
             "notes.txt",
+            "--path",
+            "Archive",
+            "--path",
+            "EmptyDir",
         ])
         .output()?;
     assert!(
@@ -66,7 +74,7 @@ fn cli_inspect_entries_reports_image_dimensions_and_omits_text_files()
         .pointer("/data/entries")
         .and_then(Value::as_array)
         .ok_or("missing entries array")?;
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 4);
     assert_eq!(
         entries
             .first()
@@ -80,5 +88,29 @@ fn cli_inspect_entries_reports_image_dimensions_and_omits_text_files()
         Some(&Value::from(240))
     );
     assert_eq!(entries.get(1).and_then(|e| e.get("imageDimensions")), None);
+    assert_eq!(
+        entries
+            .get(2)
+            .and_then(|e| e.pointer("/folderCounts/folderCount")),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        entries
+            .get(2)
+            .and_then(|e| e.pointer("/folderCounts/fileCount")),
+        Some(&Value::from(2))
+    );
+    assert_eq!(
+        entries
+            .get(3)
+            .and_then(|e| e.pointer("/folderCounts/folderCount")),
+        Some(&Value::from(0))
+    );
+    assert_eq!(
+        entries
+            .get(3)
+            .and_then(|e| e.pointer("/folderCounts/fileCount")),
+        Some(&Value::from(0))
+    );
     Ok(())
 }

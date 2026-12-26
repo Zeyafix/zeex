@@ -198,6 +198,8 @@ internal data class BoundRow(
     val modifiedUnixSecs: Long?,
     val imageWidth: Int?,
     val imageHeight: Int?,
+    val folderCount: Long?,
+    val fileCount: Long?,
     val subtitle: String?,
     val inspectableImage: Boolean,
     val viewerKind: String?,
@@ -232,6 +234,8 @@ internal data class BoundRow(
                 modifiedUnixSecs = entry.optNonNegativeLong("modified_unix_secs"),
                 imageWidth = entry.optPositiveInt("image_width"),
                 imageHeight = entry.optPositiveInt("image_height"),
+                folderCount = entry.optNonNegativeLong("folder_count"),
+                fileCount = entry.optNonNegativeLong("file_count"),
                 subtitle = entry.optNonEmptyString("subtitle"),
                 inspectableImage = item.optBoolean("inspectableImage", false),
                 viewerKind = item.optNonEmptyString("viewer"),
@@ -596,13 +600,15 @@ internal class Entries(
         val parsed = ArrayList<BoundRow>(raw.length())
         for (i in 0 until raw.length()) {
             var row = BoundRow.from(nextOffset + i, raw.getJSONObject(i))
-            if (row.imageWidth == null) {
+            if (row.imageWidth == null && row.folderCount == null) {
                 val cached = inspector.cachedFor(revision, row)
                 if (cached != null) {
                     row =
                         row.copy(
                             imageWidth = cached.imageWidth,
                             imageHeight = cached.imageHeight,
+                            folderCount = cached.folderCount,
+                            fileCount = cached.fileCount,
                             subtitle = cached.subtitle ?: row.subtitle,
                             label = cached.label ?: row.label,
                         )
@@ -648,6 +654,8 @@ internal class Entries(
                         row.copy(
                             imageWidth = meta.imageWidth,
                             imageHeight = meta.imageHeight,
+                            folderCount = meta.folderCount,
+                            fileCount = meta.fileCount,
                             subtitle = meta.subtitle ?: row.subtitle,
                             label = meta.label ?: row.label,
                         )

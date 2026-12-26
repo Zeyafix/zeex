@@ -527,7 +527,13 @@ fn presentation() -> Result<String> {
             modified_unix_secs: None,
             image_width: None,
             image_height: None,
-            subtitle: (!folder).then(|| String::from("1.0 KB")),
+            folder_count: folder.then_some(2),
+            file_count: folder.then_some(5),
+            subtitle: if folder {
+                Some(zeex_ui::format_folder_counts_subtitle(2, 5))
+            } else {
+                Some(String::from("1.0 KB"))
+            },
         })
         .collect();
     let rows: Vec<Value> = entries

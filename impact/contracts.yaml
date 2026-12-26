@@ -106,8 +106,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: 6f6738905bd19d6849611e296666684869c55f57030f5ce10faa4855dc339c0c
-schemas: 92
+schema_sha256: f252608dae1511d6d57bd30ccf5dc0f0fa9a9dbee39cbbb13f0039d4d737beb3
+schemas: 93
 version:
   major: 0
   minor: 4

@@ -1,6 +1,7 @@
 use zeex_ui::{
     ColorRole, DrawCommand, LayoutConfig, Row, format_file_metadata_accessible,
-    format_file_metadata_subtitle, format_modified_timestamp, is_inspectable_image_name,
+    format_file_metadata_subtitle, format_folder_counts_accessible, format_folder_counts_subtitle,
+    format_modified_timestamp, is_inspectable_image_name,
 };
 
 #[test]
@@ -66,6 +67,8 @@ fn row_draw_commands_and_accessibility_label_include_metadata_subtitle() {
         modified_unix_secs: Some(1_798_209_000),
         image_width: None,
         image_height: None,
+        folder_count: None,
+        file_count: None,
         subtitle: None,
     };
     row.refresh_file_subtitle(0);
@@ -114,4 +117,74 @@ fn row_draw_commands_and_accessibility_label_include_metadata_subtitle() {
             false
         ))
     );
+}
+
+#[test]
+fn folder_counts_formatting_and_row_accessibility_cover_singular_plural_and_empty() {
+    assert_eq!(format_folder_counts_subtitle(0, 0), "Empty");
+    assert_eq!(format_folder_counts_subtitle(1, 0), "1 folder");
+    assert_eq!(format_folder_counts_subtitle(3, 0), "3 folders");
+    assert_eq!(format_folder_counts_subtitle(0, 1), "1 file");
+    assert_eq!(format_folder_counts_subtitle(0, 12), "12 files");
+    assert_eq!(format_folder_counts_subtitle(1, 1), "1 folder · 1 file");
+    assert_eq!(format_folder_counts_subtitle(3, 12), "3 folders · 12 files");
+    assert_eq!(
+        format_folder_counts_accessible(3, 12),
+        "3 folders, 12 files"
+    );
+
+    let mut folder_row = Row {
+        path: "Documents/Archive".into(),
+        name: "Archive".into(),
+        folder: true,
+        selected: false,
+        readonly: false,
+        protected: false,
+        hidden: false,
+        size_bytes: 0,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: None,
+    };
+    assert_eq!(folder_row.label(), "Folder, Archive");
+
+    assert!(folder_row.apply_folder_counts(Some((2, 3))));
+    assert_eq!(folder_row.subtitle.as_deref(), Some("2 folders · 3 files"));
+    assert_eq!(folder_row.label(), "Folder, Archive, 2 folders, 3 files");
+
+    let geom = LayoutConfig::new(360, 640, 100, false).row_geometry(0);
+    let commands = geom.draw_commands(&folder_row, None, 0);
+    let text_cmds: Vec<_> = commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCommand::DrawText {
+                text,
+                size,
+                color,
+                ellipsis_middle,
+                ..
+            } => Some((text.as_str(), *size, *color, *ellipsis_middle)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_cmds.len(), 2);
+    assert_eq!(
+        text_cmds.first().copied(),
+        Some(("Archive", 16, ColorRole::Ink, true))
+    );
+    assert_eq!(
+        text_cmds.get(1).copied(),
+        Some(("2 folders · 3 files", 12, ColorRole::Muted, false))
+    );
+
+    assert!(folder_row.apply_folder_counts(Some((0, 0))));
+    assert_eq!(folder_row.subtitle.as_deref(), Some("Empty"));
+    assert_eq!(folder_row.label(), "Folder, Archive, Empty");
+
+    assert!(folder_row.apply_folder_counts(None));
+    assert_eq!(folder_row.subtitle, None);
+    assert_eq!(folder_row.label(), "Folder, Archive");
 }

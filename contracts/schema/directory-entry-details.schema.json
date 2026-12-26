@@ -3,6 +3,16 @@
   "title": "DirectoryEntryDetails",
   "type": "object",
   "properties": {
+    "folderCounts": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DirectoryChildCounts"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "imageDimensions": {
       "anyOf": [
         {
@@ -21,6 +31,25 @@
     "relativePath"
   ],
   "$defs": {
+    "DirectoryChildCounts": {
+      "type": "object",
+      "properties": {
+        "fileCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "folderCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "folderCount",
+        "fileCount"
+      ]
+    },
     "ImageDimensions": {
       "type": "object",
       "properties": {

@@ -3,6 +3,9 @@ rows:
     name: Documents
     folder: true
     selected: false
+    folder_count: 2
+    file_count: 5
+    subtitle: "2 folders · 5 files"
   - path: quarterly_architecture_review_2026_заявка_финал.txt
     name: quarterly_architecture_review_2026_заявка_финал.txt
     folder: false
