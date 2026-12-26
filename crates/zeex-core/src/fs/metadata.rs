@@ -10,8 +10,18 @@ use crate::fs::confined::{
     is_symlink_or_reparse_point, open_confined_dir, open_parent_for_segments,
 };
 use crate::fs::error::map_io_error;
-use crate::fs::path::{StorageRoot, parse_relative_segments};
-use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
+use crate::fs::path::{
+    StorageRoot, classify_path_protection, is_hidden_entry_metadata, parse_relative_segments,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathProtection {
+    #[default]
+    None,
+    InternalReadOnly,
+    SystemReadOnly,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +32,10 @@ pub struct StorageEntryMetadata {
     pub size_bytes: u64,
     pub modified_unix_secs: Option<u64>,
     pub readonly: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub protection: PathProtection,
 }
 
 pub(crate) fn kind_from_cap_metadata(metadata: &CapMetadata) -> StorageEntryKind {
@@ -53,13 +67,17 @@ pub(crate) fn build_entry_metadata_from_cap(
     } else {
         metadata.len()
     };
+    let protection = classify_path_protection(&relative_path, metadata);
+    let hidden = is_hidden_entry_metadata(&name, metadata);
     StorageEntryMetadata {
         name,
         relative_path,
         kind,
         size_bytes,
         modified_unix_secs: modified_unix_secs_from_cap(metadata),
-        readonly: metadata.permissions().readonly(),
+        readonly: protection != PathProtection::None,
+        hidden,
+        protection,
     }
 }
 
@@ -84,7 +102,7 @@ pub(crate) fn metadata_for_entry_in_dir(
     ))
 }
 
-pub(super) fn cmp_case_insensitive_then_exact(left: &str, right: &str) -> Ordering {
+pub(crate) fn cmp_case_insensitive_then_exact(left: &str, right: &str) -> Ordering {
     let folded = if left.is_ascii() && right.is_ascii() {
         left.bytes()
             .map(|b| b.to_ascii_lowercase())
@@ -105,7 +123,7 @@ fn cmp_entry_metadata(left: &StorageEntryMetadata, right: &StorageEntryMetadata)
         .then_with(|| cmp_case_insensitive_then_exact(&left.name, &right.name))
 }
 
-pub(super) fn visible_name(
+pub(crate) fn visible_name(
     raw: std::ffi::OsString,
     path: &str,
 ) -> Result<Option<String>, ZeexError> {
@@ -113,13 +131,10 @@ pub(super) fn visible_name(
         path: path.to_owned(),
         reason: String::from("directory contains an entry with a non-UTF-8 name"),
     })?;
-    let hidden = path.is_empty()
-        && (name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
-            || name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME));
-    Ok((!hidden).then_some(name))
+    Ok(Some(name))
 }
 
-pub(super) fn child_path(path: &str, name: &str) -> String {
+pub(crate) fn child_path(path: &str, name: &str) -> String {
     if path.is_empty() {
         name.to_owned()
     } else {

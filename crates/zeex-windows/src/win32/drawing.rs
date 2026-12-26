@@ -1,29 +1,53 @@
+use std::collections::BTreeMap;
+
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::{
     Direct2D::{
-        Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
-        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
-        D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
-        ID2D1SolidColorBrush, ID2D1StrokeStyle,
+        Common::{
+            D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
+            D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+        },
+        D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1DCRenderTarget,
+        ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     },
     DirectWrite::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-        IDWriteFactory, IDWriteTextFormat,
+        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
     },
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
     Gdi::HDC,
 };
 use windows::core::{Result, w};
-use windows_numerics::Vector2;
-use zeex_ui::{ActionIcon, DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, Stroke};
+use windows_numerics::{Matrix3x2, Vector2};
+use zeex_ui::{
+    ActionIcon, DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, Stroke, format_tab_badge,
+};
 
-use crate::qr::QrCode;
+pub(super) struct RowThumbnailDraw<'a> {
+    pub(super) rect: Rect,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) bgra_bytes: &'a [u8],
+    pub(super) is_video: bool,
+    pub(super) dimmed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VolumeVisualState {
+    pub(super) dpi: u16,
+    pub(super) font_scale_pct: u16,
+    pub(super) palette: Palette,
+    pub(super) highlighted: bool,
+    pub(super) focused: bool,
+}
 
 pub(super) struct ButtonVisual<'a> {
     pub(super) background: u32,
@@ -37,15 +61,14 @@ pub(super) struct ButtonVisual<'a> {
 }
 
 pub(super) struct Drawing {
-    dc: ID2D1DCRenderTarget,
-    write: IDWriteFactory,
-    font: IDWriteTextFormat,
-    font_size: u16,
-    brush: ID2D1SolidColorBrush,
+    pub(super) dc: ID2D1DCRenderTarget,
+    pub(super) write: IDWriteFactory,
+    fonts: BTreeMap<u16, IDWriteTextFormat>,
+    pub(super) brush: ID2D1SolidColorBrush,
     round_stroke: ID2D1StrokeStyle,
 }
 
-fn color(rgb: u32) -> D2D1_COLOR_F {
+pub(super) fn color(rgb: u32) -> D2D1_COLOR_F {
     let [_, r, g, b] = rgb.to_be_bytes();
     D2D1_COLOR_F {
         r: f32::from(r) / 255.,
@@ -118,25 +141,89 @@ impl Drawing {
             )?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let font_size = u16::from(ROW_STYLE.text);
-            let font = create_font(&write, font_size)?;
+            let mut fonts = BTreeMap::new();
+            fonts.insert(font_size, create_font(&write, font_size)?);
             Ok(Self {
                 dc,
                 write,
-                font,
-                font_size,
+                fonts,
                 brush,
                 round_stroke,
             })
         }
     }
 
-    fn ensure_font(&mut self, size: u16) -> Result<()> {
+    fn ensure_font(&mut self, size: u16) -> Result<IDWriteTextFormat> {
         let size = size.max(8);
-        if self.font_size != size {
-            self.font = create_font(&self.write, size)?;
-            self.font_size = size;
+        if let Some(existing) = self.fonts.get(&size) {
+            return Ok(existing.clone());
         }
-        Ok(())
+        let created = create_font(&self.write, size)?;
+        self.fonts.insert(size, created.clone());
+        Ok(created)
+    }
+
+    pub(super) fn create_centered_format(
+        &self,
+        family: windows::core::PCWSTR,
+        bold: bool,
+        size: f32,
+    ) -> Result<IDWriteTextFormat> {
+        unsafe {
+            let weight = if bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let format = self.write.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size.max(8.0),
+                w!("en-US"),
+            )?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            Ok(format)
+        }
+    }
+
+    pub(super) fn create_left_format(
+        &self,
+        family: windows::core::PCWSTR,
+        bold: bool,
+        size: f32,
+    ) -> Result<IDWriteTextFormat> {
+        unsafe {
+            let weight = if bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let format = self.write.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size.max(8.0),
+                w!("en-US"),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let ellipsis = self.write.CreateEllipsisTrimmingSign(&format)?;
+            format.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
+            Ok(format)
+        }
     }
 
     fn stroke_icon(&self, icon: IconKind, center: Point, size: u16, scale_permille: u16, ink: u32) {
@@ -164,7 +251,13 @@ impl Drawing {
         }
     }
 
-    fn stroke_action_icon(&self, icon: ActionIcon, center: Vector2, size_dip: f32, ink: u32) {
+    pub(super) fn stroke_action_icon(
+        &self,
+        icon: ActionIcon,
+        center: Vector2,
+        size_dip: f32,
+        ink: u32,
+    ) {
         let scale = size_dip / f32::from(ROW_STYLE.icon);
         let half = f32::from(ROW_STYLE.icon) / 2.0;
         let width = (1.9 * scale).max(1.2);
@@ -183,15 +276,14 @@ impl Drawing {
         }
     }
 
-    pub(super) fn render_button(
-        &mut self,
+    fn begin_icon_button(
+        &self,
         hdc: HDC,
         bounds: &RECT,
         dpi: u16,
-        palette: Palette,
-        visual: &ButtonVisual<'_>,
-    ) -> Result<()> {
-        self.ensure_font(visual.font_size)?;
+        surface: u32,
+        background: u32,
+    ) -> Result<(f32, f32, f32)> {
         let dpi_f = f32::from(dpi.max(1));
         let width_px = (bounds.right - bounds.left).max(1);
         let height_px = (bounds.bottom - bounds.top).max(1);
@@ -202,9 +294,8 @@ impl Drawing {
             self.dc.BindDC(hdc, bounds)?;
             self.dc.SetDpi(dpi_f, dpi_f);
             self.dc.BeginDraw();
-            self.dc.Clear(Some(&color(palette.surface)));
-
-            if visual.background != palette.surface {
+            self.dc.Clear(Some(&color(surface)));
+            if background != surface {
                 let bg_rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: 1.0,
@@ -215,11 +306,208 @@ impl Drawing {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                self.brush.SetColor(&color(visual.background));
+                self.brush.SetColor(&color(background));
                 self.dc
                     .FillRoundedRectangle(&raw const bg_rect, &self.brush);
             }
+        }
+        Ok((view_w, view_h, radius))
+    }
 
+    fn finish_icon_button(
+        &self,
+        view_w: f32,
+        view_h: f32,
+        radius: f32,
+        focus_color: Option<u32>,
+    ) -> Result<()> {
+        unsafe {
+            if let Some(focus_rgb) = focus_color {
+                let focus_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 1.5,
+                        top: 1.5,
+                        right: (view_w - 1.5).max(1.5),
+                        bottom: (view_h - 1.5).max(1.5),
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.brush.SetColor(&color(focus_rgb));
+                self.dc
+                    .DrawRoundedRectangle(&raw const focus_rect, &self.brush, 2.0, None);
+            }
+            self.dc.EndDraw(None, None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_tabs_button(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+        count: usize,
+        open: bool,
+        pressed: bool,
+        focused: bool,
+    ) -> Result<()> {
+        let (background, foreground) = if pressed {
+            (palette.folder, palette.surface)
+        } else if open {
+            (palette.selected, palette.folder)
+        } else {
+            (palette.surface, palette.action)
+        };
+        let (view_w, view_h, radius) =
+            self.begin_icon_button(hdc, bounds, dpi, palette.surface, background)?;
+        let icon_size = (view_h * 0.64)
+            .clamp(18.0, 24.0)
+            .min((view_w - 6.0).max(14.0));
+        self.stroke_action_icon(
+            ActionIcon::Tabs,
+            Vector2 {
+                X: view_w * 0.5,
+                Y: view_h * 0.5,
+            },
+            icon_size,
+            foreground,
+        );
+        let badge = format_tab_badge(count);
+        let font_size = if badge.len() > 2 {
+            (icon_size * 0.34).clamp(7.5, 9.5)
+        } else {
+            (icon_size * 0.43).clamp(8.5, 11.5)
+        };
+        let format = self.create_centered_format(w!("Segoe UI"), true, font_size)?;
+        let frame_center_y = view_h * 0.5 + icon_size * (2.0 / f32::from(ROW_STYLE.icon));
+        let half_box_w = icon_size * (7.0 / f32::from(ROW_STYLE.icon));
+        let half_box_h = icon_size * (6.0 / f32::from(ROW_STYLE.icon));
+        let text_rect = D2D_RECT_F {
+            left: view_w * 0.5 - half_box_w,
+            top: frame_center_y - half_box_h,
+            right: view_w * 0.5 + half_box_w,
+            bottom: frame_center_y + half_box_h,
+        };
+        let wide: Vec<u16> = badge.encode_utf16().collect();
+        unsafe {
+            self.brush.SetColor(&color(foreground));
+            self.dc.DrawText(
+                &wide,
+                &format,
+                &raw const text_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        self.finish_icon_button(view_w, view_h, radius, focused.then_some(palette.folder))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_pc_status_button(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+        is_http: bool,
+        pressed: bool,
+        focused: bool,
+    ) -> Result<()> {
+        let (background, foreground, badge_color) = if pressed {
+            (palette.folder, palette.surface, palette.surface)
+        } else if is_http {
+            (palette.selected, palette.danger, palette.danger)
+        } else {
+            (palette.selected, palette.action, palette.action)
+        };
+        let (view_w, view_h, radius) =
+            self.begin_icon_button(hdc, bounds, dpi, palette.surface, background)?;
+        let icon_size = (view_h * 0.56)
+            .clamp(16.0, 20.0)
+            .min((view_w - 6.0).max(12.0));
+        self.stroke_action_icon(
+            ActionIcon::PcAccess,
+            Vector2 {
+                X: view_w * 0.5,
+                Y: view_h * 0.5,
+            },
+            icon_size,
+            foreground,
+        );
+        let dot_x = (view_w - 8.5).max(view_w * 0.65);
+        let dot_y = 8.5_f32.min(view_h * 0.35);
+        unsafe {
+            self.brush.SetColor(&color(background));
+            self.dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: dot_x, Y: dot_y },
+                    radiusX: 4.5,
+                    radiusY: 4.5,
+                },
+                &self.brush,
+            );
+            self.brush.SetColor(&color(badge_color));
+            self.dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: dot_x, Y: dot_y },
+                    radiusX: 3.1,
+                    radiusY: 3.1,
+                },
+                &self.brush,
+            );
+        }
+        self.finish_icon_button(view_w, view_h, radius, focused.then_some(palette.folder))
+    }
+
+    pub(super) fn render_toolbar_divider(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+    ) -> Result<()> {
+        let dpi_f = f32::from(dpi.max(1));
+        let width_px = (bounds.right - bounds.left).max(1);
+        let height_px = (bounds.bottom - bounds.top).max(1);
+        let view_w = f32::from(u16::try_from(width_px).unwrap_or(u16::MAX)) * 96.0 / dpi_f;
+        let view_h = f32::from(u16::try_from(height_px).unwrap_or(u16::MAX)) * 96.0 / dpi_f;
+        let inset_y = (view_h * 0.22).clamp(4.0, 10.0);
+        let cx = view_w * 0.5;
+        unsafe {
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(palette.surface)));
+            self.brush.SetColor(&color(palette.divider));
+            self.dc.DrawLine(
+                Vector2 { X: cx, Y: inset_y },
+                Vector2 {
+                    X: cx,
+                    Y: (view_h - inset_y).max(inset_y + 2.0),
+                },
+                &self.brush,
+                1.0,
+                None,
+            );
+            self.dc.EndDraw(None, None)
+        }
+    }
+
+    pub(super) fn render_button(
+        &mut self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+        visual: &ButtonVisual<'_>,
+    ) -> Result<()> {
+        let font = self.ensure_font(visual.font_size)?;
+        let (view_w, view_h, radius) =
+            self.begin_icon_button(hdc, bounds, dpi, palette.surface, visual.background)?;
+        unsafe {
             if let Some(border_rgb) = visual.border {
                 let border_rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -235,27 +523,9 @@ impl Drawing {
                 self.dc
                     .DrawRoundedRectangle(&raw const border_rect, &self.brush, 1.0, None);
             }
-
-            self.draw_button_content(view_w, view_h, visual)?;
-
-            if let Some(focus_rgb) = visual.focus_color {
-                let focus_rect = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 1.5,
-                        top: 1.5,
-                        right: (view_w - 1.5).max(1.5),
-                        bottom: (view_h - 1.5).max(1.5),
-                    },
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                self.brush.SetColor(&color(focus_rgb));
-                self.dc
-                    .DrawRoundedRectangle(&raw const focus_rect, &self.brush, 2.0, None);
-            }
-
-            self.dc.EndDraw(None, None)
         }
+        self.draw_button_content(view_w, view_h, visual, &font)?;
+        self.finish_icon_button(view_w, view_h, radius, visual.focus_color)
     }
 
     fn draw_button_content(
@@ -263,6 +533,7 @@ impl Drawing {
         view_w: f32,
         view_h: f32,
         visual: &ButtonVisual<'_>,
+        font: &IDWriteTextFormat,
     ) -> Result<()> {
         let pad_x = 8.0_f32;
         let gap = 6.0_f32;
@@ -288,7 +559,7 @@ impl Drawing {
                 unsafe {
                     let layout = self
                         .write
-                        .CreateTextLayout(&wide, &self.font, avail_text, view_h)?;
+                        .CreateTextLayout(&wide, font, avail_text, view_h)?;
                     let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     let mut metrics = DWRITE_TEXT_METRICS::default();
                     let text_w = if layout.GetMetrics(&raw mut metrics).is_ok() {
@@ -327,9 +598,7 @@ impl Drawing {
                 let avail_w = (view_w - pad_x * 2.0).max(1.0);
                 let wide: Vec<u16> = caption.encode_utf16().collect();
                 unsafe {
-                    let layout = self
-                        .write
-                        .CreateTextLayout(&wide, &self.font, avail_w, view_h)?;
+                    let layout = self.write.CreateTextLayout(&wide, font, avail_w, view_h)?;
                     let alignment = if visual.align_left {
                         DWRITE_TEXT_ALIGNMENT_LEADING
                     } else {
@@ -423,14 +692,18 @@ impl Drawing {
                 DrawCommand::DrawText {
                     rect,
                     text,
+                    size,
                     color: role,
                     ..
                 } => {
+                    let Some(font) = self.fonts.get(&(*size).max(8)) else {
+                        return;
+                    };
                     self.brush.SetColor(&color(palette.resolve(*role)));
                     let wide: Vec<u16> = text.encode_utf16().collect();
                     self.dc.DrawText(
                         &wide,
-                        &self.font,
+                        font,
                         &to_d2d_rect(*rect),
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -441,13 +714,137 @@ impl Drawing {
         }
     }
 
-    pub(super) fn render_frame(
+    fn draw_row_thumbnail(&self, palette: Palette, thumb: &RowThumbnailDraw<'_>) {
+        if thumb.width == 0 || thumb.height == 0 {
+            return;
+        }
+        let max_side =
+            f32::from(u16::try_from(thumb.rect.width.min(thumb.rect.height)).unwrap_or(0)) - 12.0;
+        let side = max_side.clamp(0.0, 36.0);
+        if side <= 1.0 {
+            return;
+        }
+        let cx = dip(thumb.rect.x) + f32::from(u16::try_from(thumb.rect.width).unwrap_or(0)) * 0.5;
+        let cy = dip(thumb.rect.y) + f32::from(u16::try_from(thumb.rect.height).unwrap_or(0)) * 0.5;
+        let half = side * 0.5;
+        let dst = D2D_RECT_F {
+            left: cx - half,
+            top: cy - half,
+            right: cx + half,
+            bottom: cy + half,
+        };
+        let rounded = D2D1_ROUNDED_RECT {
+            rect: dst,
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        let bw = f32::from(u16::try_from(thumb.width).unwrap_or(1)).max(1.0);
+        let bh = f32::from(u16::try_from(thumb.height).unwrap_or(1)).max(1.0);
+        let crop_side = bw.min(bh);
+        let crop_x = (bw - crop_side) * 0.5;
+        let crop_y = (bh - crop_side) * 0.5;
+        let scale = side / crop_side;
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        let xform = D2D1_BRUSH_PROPERTIES {
+            opacity: if thumb.dimmed { 0.52 } else { 1.0 },
+            transform: Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: dst.left - scale * crop_x,
+                M32: dst.top - scale * crop_y,
+            },
+        };
+        unsafe {
+            let Ok(bitmap) = self.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: thumb.width,
+                    height: thumb.height,
+                },
+                Some(thumb.bgra_bytes.as_ptr().cast()),
+                thumb.width.saturating_mul(4),
+                &raw const props,
+            ) else {
+                return;
+            };
+            let Ok(bitmap_brush) = self.dc.CreateBitmapBrush(
+                &bitmap,
+                Some(&raw const brush_props),
+                Some(&raw const xform),
+            ) else {
+                return;
+            };
+            self.dc
+                .FillRoundedRectangle(&raw const rounded, &bitmap_brush);
+            if thumb.is_video {
+                self.draw_video_play_badge(cx, cy, side);
+            }
+            self.brush.SetColor(&color(palette.divider));
+            self.dc
+                .DrawRoundedRectangle(&raw const rounded, &self.brush, 1.0, None);
+        }
+    }
+
+    fn draw_video_play_badge(&self, cx: f32, cy: f32, side: f32) {
+        let badge_r = side * 0.21;
+        unsafe {
+            self.brush.SetColor(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.67,
+            });
+            self.dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: badge_r,
+                    radiusY: badge_r,
+                },
+                &self.brush,
+            );
+            self.brush.SetColor(&color(0xff_ff_ff));
+            let p0 = Vector2 {
+                X: cx - badge_r * 0.28,
+                Y: cy - badge_r * 0.34,
+            };
+            let p1 = Vector2 {
+                X: cx + badge_r * 0.36,
+                Y: cy,
+            };
+            let p2 = Vector2 {
+                X: cx - badge_r * 0.28,
+                Y: cy + badge_r * 0.34,
+            };
+            self.dc
+                .DrawLine(p0, p1, &self.brush, 1.8, &self.round_stroke);
+            self.dc
+                .DrawLine(p1, p2, &self.brush, 1.8, &self.round_stroke);
+            self.dc
+                .DrawLine(p2, p0, &self.brush, 1.8, &self.round_stroke);
+        }
+    }
+
+    pub(super) fn render_frame_with_thumbnails(
         &mut self,
         hdc: HDC,
         bounds: &RECT,
         dpi: u16,
         palette: Palette,
         commands: &[DrawCommand],
+        thumbnails: &[RowThumbnailDraw<'_>],
     ) -> Result<()> {
         for command in commands {
             if let DrawCommand::DrawText { size, .. } = command {
@@ -463,186 +860,10 @@ impl Drawing {
             for command in commands {
                 self.draw_command(palette, command);
             }
-            self.dc.EndDraw(None, None)
-        }
-    }
-
-    pub(super) fn render_qr(
-        &self,
-        hdc: HDC,
-        bounds: &RECT,
-        dpi: u16,
-        palette: Palette,
-        qr: &QrCode,
-    ) -> Result<()> {
-        let dpi_f = f32::from(dpi.max(1));
-        let width_px = (bounds.right - bounds.left).max(1);
-        let height_px = (bounds.bottom - bounds.top).max(1);
-        let width_dip = f32::from(u16::try_from(width_px).unwrap_or(u16::MAX)) * 96.0 / dpi_f;
-        let height_dip = f32::from(u16::try_from(height_px).unwrap_or(u16::MAX)) * 96.0 / dpi_f;
-        let side_dip = width_dip.min(height_dip);
-        let total_modules = u16::try_from(qr.size().saturating_add(8)).unwrap_or(u16::MAX);
-        let cell = (side_dip / f32::from(total_modules)).max(1.0);
-        let card = cell * f32::from(total_modules);
-        let origin_x = (width_dip - card) / 2.0;
-        let origin_y = (height_dip - card) / 2.0;
-        let quiet = cell * 4.0;
-        unsafe {
-            self.dc.BindDC(hdc, bounds)?;
-            self.dc.SetDpi(dpi_f, dpi_f);
-            self.dc.BeginDraw();
-            self.dc.Clear(Some(&color(palette.surface)));
-            let card_rect = D2D_RECT_F {
-                left: origin_x,
-                top: origin_y,
-                right: origin_x + card,
-                bottom: origin_y + card,
-            };
-            self.brush.SetColor(&color(0xff_ff_ff));
-            self.dc.FillRectangle(&raw const card_rect, &self.brush);
-            self.brush.SetColor(&color(palette.muted));
-            self.dc
-                .DrawRectangle(&raw const card_rect, &self.brush, 1.0, None);
-            self.brush.SetColor(&color(0x0011_1116));
-            for row in 0..qr.size() {
-                let y = origin_y + quiet + f32::from(u16::try_from(row).unwrap_or(0)) * cell;
-                for col in 0..qr.size() {
-                    if qr.is_dark(row, col) {
-                        let x =
-                            origin_x + quiet + f32::from(u16::try_from(col).unwrap_or(0)) * cell;
-                        self.dc.FillRectangle(
-                            &D2D_RECT_F {
-                                left: x,
-                                top: y,
-                                right: x + cell,
-                                bottom: y + cell,
-                            },
-                            &self.brush,
-                        );
-                    }
-                }
+            for thumb in thumbnails {
+                self.draw_row_thumbnail(palette, thumb);
             }
             self.dc.EndDraw(None, None)
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_image(
-        &self,
-        hdc: HDC,
-        bounds: &RECT,
-        dpi: u16,
-        palette: Palette,
-        width: u32,
-        height: u32,
-        rgba_bytes: &[u8],
-        zoom_pct: u32,
-        pan_dip: (f32, f32),
-        focused: bool,
-    ) -> Result<()> {
-        let dpi_f = f32::from(dpi.max(1));
-        let view_w =
-            f32::from(u16::try_from((bounds.right - bounds.left).max(1)).unwrap_or(u16::MAX))
-                * 96.0
-                / dpi_f;
-        let view_h =
-            f32::from(u16::try_from((bounds.bottom - bounds.top).max(1)).unwrap_or(u16::MAX))
-                * 96.0
-                / dpi_f;
-        let expected_len = usize::try_from(width)
-            .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-            .and_then(|px| px.checked_mul(4));
-
-        let bgra = expected_len
-            .filter(|&len| len > 0 && rgba_bytes.len() == len)
-            .map(|len| composite_rgba_to_bgra(rgba_bytes, palette.surface, len));
-
-        unsafe {
-            self.dc.BindDC(hdc, bounds)?;
-            self.dc.SetDpi(dpi_f, dpi_f);
-            self.dc.BeginDraw();
-            self.dc.Clear(Some(&color(palette.surface)));
-            if let Some(bgra_bytes) = bgra {
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                let pitch = width.saturating_mul(4);
-                let size = D2D_SIZE_U { width, height };
-                if let Ok(bitmap) = self.dc.CreateBitmap(
-                    size,
-                    Some(bgra_bytes.as_ptr().cast()),
-                    pitch,
-                    &raw const props,
-                ) {
-                    let img_w = f32::from(u16::try_from(width).unwrap_or(u16::MAX)).max(1.0);
-                    let img_h = f32::from(u16::try_from(height).unwrap_or(u16::MAX)).max(1.0);
-                    let margin = 16.0_f32;
-                    let avail_w = (view_w - margin * 2.0).max(1.0);
-                    let avail_h = (view_h - margin * 2.0).max(1.0);
-                    let base_scale = (avail_w / img_w).min(avail_h / img_h);
-                    let zoom =
-                        f32::from(u16::try_from(zoom_pct.clamp(100, 400)).unwrap_or(100)) / 100.0;
-                    let draw_w = img_w * base_scale * zoom;
-                    let draw_h = img_h * base_scale * zoom;
-                    let max_pan_x = ((draw_w - view_w) / 2.0).max(0.0);
-                    let max_pan_y = ((draw_h - view_h) / 2.0).max(0.0);
-                    let pan_x = pan_dip.0.clamp(-max_pan_x, max_pan_x);
-                    let pan_y = pan_dip.1.clamp(-max_pan_y, max_pan_y);
-                    let left = (view_w - draw_w) / 2.0 + pan_x;
-                    let top = (view_h - draw_h) / 2.0 + pan_y;
-                    let dest = D2D_RECT_F {
-                        left,
-                        top,
-                        right: left + draw_w,
-                        bottom: top + draw_h,
-                    };
-                    self.dc.DrawBitmap(
-                        &bitmap,
-                        Some(&raw const dest),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                }
-            }
-            if focused {
-                self.brush.SetColor(&color(palette.folder));
-                let focus_rect = D2D_RECT_F {
-                    left: 2.0,
-                    top: 2.0,
-                    right: (view_w - 2.0).max(2.0),
-                    bottom: (view_h - 2.0).max(2.0),
-                };
-                self.dc
-                    .DrawRectangle(&raw const focus_rect, &self.brush, 2.0, None);
-            }
-            self.dc.EndDraw(None, None)
-        }
-    }
-}
-
-fn composite_rgba_to_bgra(rgba: &[u8], surface_rgb: u32, len: usize) -> Vec<u8> {
-    let [_, sr, sg, sb] = surface_rgb.to_be_bytes();
-    let mut out = Vec::with_capacity(len);
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        let r = u16::from(r);
-        let g = u16::from(g);
-        let b = u16::from(b);
-        let a = u16::from(a);
-        let inv = 255_u16.saturating_sub(a);
-        let out_b = u8::try_from((b * a + u16::from(sb) * inv) / 255).unwrap_or(0);
-        let out_g = u8::try_from((g * a + u16::from(sg) * inv) / 255).unwrap_or(0);
-        let out_r = u8::try_from((r * a + u16::from(sr) * inv) / 255).unwrap_or(0);
-        out.push(out_b);
-        out.push(out_g);
-        out.push(out_r);
-        out.push(255);
-    }
-    out
 }

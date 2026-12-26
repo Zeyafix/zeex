@@ -460,7 +460,6 @@ private class CameraController(
 private class QrScannerChrome(
     private val activity: Activity,
     private val onBack: () -> Unit,
-    private val onSwitchToCode: () -> Unit,
 ) {
     val panel: View = activity.findViewById(R.id.qr_scanner_panel)
     val preview: TextureView = activity.findViewById(R.id.qr_preview)
@@ -475,8 +474,7 @@ private class QrScannerChrome(
     private var activeDialog: AlertDialog? = null
 
     init {
-        activity.findViewById<Button>(R.id.qr_fallback_code).setOnClickListener { onSwitchToCode() }
-        activity.findViewById<Button>(R.id.qr_use_code).setOnClickListener { onSwitchToCode() }
+        activity.findViewById<Button>(R.id.qr_fallback_back).setOnClickListener { onBack() }
     }
 
     fun applyStyle(style: RowStyle) {
@@ -499,11 +497,15 @@ private class QrScannerChrome(
         preview.show(true)
         overlay.show(true)
         statusBar.show(true)
-        statusText.setText(R.string.qr_status_point)
+        setStatus(R.string.qr_status_point)
     }
 
-    fun setStatus(messageRes: Int) {
+    fun setStatus(
+        messageRes: Int,
+        danger: Boolean = false,
+    ) {
         statusText.setText(messageRes)
+        statusText.setTextColor(activity.getColor(if (danger) R.color.danger else R.color.muted))
     }
 
     fun showFallback(
@@ -536,7 +538,6 @@ private class QrScannerChrome(
                 .setTitle(R.string.qr_camera_rationale_title)
                 .setMessage(R.string.qr_camera_rationale_body)
                 .setPositiveButton(R.string.qr_allow_camera) { _, _ -> onAllow() }
-                .setNeutralButton(R.string.issue_one_time_code) { _, _ -> onSwitchToCode() }
                 .setNegativeButton(R.string.cancel_action, null)
                 .setOnDismissListener { activeDialog = null }
                 .show()
@@ -610,7 +611,6 @@ internal class QrScannerPanel(
     private val activity: Activity,
     private val onRequestCameraPermission: () -> Unit,
     private val onOpenAppSettings: () -> Unit,
-    onUseOneTimeCode: () -> Unit,
     private val onPairingChanged: () -> Unit,
     private val onVisibilityChanged: (Boolean) -> Unit,
 ) {
@@ -619,10 +619,6 @@ internal class QrScannerPanel(
         QrScannerChrome(
             activity = activity,
             onBack = { handleBack() },
-            onSwitchToCode = {
-                handleBack()
-                onUseOneTimeCode()
-            },
         )
     private val camera: CameraController =
         CameraController(
@@ -776,6 +772,7 @@ internal class QrScannerPanel(
                     }
                 }
             }
+            "certificate_mismatch" -> chrome.setStatus(R.string.qr_status_cert_mismatch, danger = true)
             "invalid_qr" -> chrome.setStatus(R.string.qr_status_invalid)
             "challenge_expired" -> chrome.setStatus(R.string.qr_status_expired)
             "challenge_not_found", "challenge_invalid", "challenge_already_finalized" ->

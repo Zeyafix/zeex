@@ -210,8 +210,13 @@ fn revision_change_shrink_empty_and_rejected_command_recover_focus() -> Result {
     for i in 20..210_u32 {
         fs::remove_file(scratch.0.join(format!("file-{i:04}.txt")))?;
     }
+    let shrink_config = LayoutConfig::new(360, 640, 150, true);
     let req_shrink = folder
-        .sync_session(&refreshed_session, 16, true)
+        .sync_session(
+            &refreshed_session,
+            shrink_config.metrics().visible_rows,
+            true,
+        )
         .ok_or("missing shrink sync")?;
     drive(&mut runtime, &refreshed_session, &mut folder, req_shrink)?;
     let shrunk = folder.window().ok_or("missing shrunk window")?;
@@ -221,9 +226,7 @@ fn revision_change_shrink_empty_and_rejected_command_recover_focus() -> Result {
     assert_eq!(shrunk_focus.fallback_index, 11);
     assert_eq!(shrunk_focus.path, "file-0019.txt");
 
-    let sem = folder
-        .semantics(LayoutConfig::new(360, 640, 150, true))
-        .ok_or("missing semantics")?;
+    let sem = folder.semantics(shrink_config).ok_or("missing semantics")?;
     assert_eq!(sem.focused_node_id.as_deref(), Some("toggle:file-0019.txt"));
 
     for entry in fs::read_dir(&scratch.0)? {

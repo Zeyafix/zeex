@@ -30,6 +30,10 @@
       "format": "uint64",
       "minimum": 0
     },
+    "protection": {
+      "$ref": "#/$defs/PathProtection",
+      "default": "none"
+    },
     "readonly": {
       "type": "boolean"
     },
@@ -57,6 +61,14 @@
         "lf",
         "crlf",
         "none"
+      ]
+    },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
       ]
     }
   }

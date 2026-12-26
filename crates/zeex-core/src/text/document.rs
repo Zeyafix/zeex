@@ -5,13 +5,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
-use crate::fs::{StorageRoot, ValidatedPath};
+use crate::fs::path::{classify_path_protection, parse_non_root_segments};
+use crate::fs::{PathProtection, StorageRoot, ValidatedPath};
 use crate::text::buffer::TextEditorSnapshot;
 use crate::text::error::{ConflictActualState, TextError, map_io_error};
 use crate::text::format::{
     BINARY_PROBE_BYTES, LineEndingStyle, UTF8_BOM, check_control_byte_ratio, check_no_nul_bytes,
-    detect_line_ending, encode_text_for_save, is_txt_file_name, normalize_line_endings_to_lf,
-    strip_utf8_bom, validate_full_utf8_text, validate_prefix_probe,
+    detect_line_ending, encode_text_for_save, normalize_line_endings_to_lf, strip_utf8_bom,
+    validate_full_utf8_text, validate_prefix_probe,
 };
 use crate::text::revision::{
     TextRevision, extract_modified_timestamp, hash_bytes_hex, hash_reader_streaming,
@@ -58,6 +59,8 @@ pub struct ReadOnlyTextDocument {
     pub line_ending: LineEndingStyle,
     pub has_utf8_bom: bool,
     pub readonly: bool,
+    #[serde(default)]
+    pub protection: PathProtection,
     pub modified_unix_secs: Option<u64>,
     pub modified_subsec_nanos: Option<u32>,
 }
@@ -67,6 +70,7 @@ pub struct ReadOnlyTextDocument {
 pub enum TextOpenOutcome {
     Editable(TextDocument),
     ReadOnlyTooLarge(ReadOnlyTextDocument),
+    ReadOnlyProtected(ReadOnlyTextDocument),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -93,6 +97,11 @@ pub enum OpenedTextDocument {
     },
     #[serde(rename_all = "camelCase")]
     ReadOnlyTooLarge {
+        document: ReadOnlyTextDocument,
+        initial_window: TextWindow,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReadOnlyProtected {
         document: ReadOnlyTextDocument,
         initial_window: TextWindow,
     },
@@ -135,18 +144,14 @@ pub struct TextSaveReport {
     pub revision: TextRevision,
 }
 
-fn resolve_txt_path(root: &StorageRoot, relative_path: &str) -> Result<ValidatedPath, TextError> {
+fn resolve_text_path(root: &StorageRoot, relative_path: &str) -> Result<ValidatedPath, TextError> {
     let validated = root.resolve_non_root(relative_path)?;
-    let file_name = validated
-        .file_name()
-        .ok_or_else(|| ZeexError::InvalidPath {
+    if validated.file_name().is_none() {
+        return Err(ZeexError::InvalidPath {
             path: validated.relative_path().to_owned(),
             reason: String::from("path has no file name"),
-        })?;
-    if !is_txt_file_name(file_name) {
-        return Err(TextError::UnsupportedExtension {
-            path: validated.relative_path().to_owned(),
-        });
+        }
+        .into());
     }
     Ok(validated)
 }
@@ -157,6 +162,7 @@ fn open_read_only_summary(
     metadata: &CapMetadata,
     size_bytes: u64,
     max_editable_bytes: usize,
+    protection: PathProtection,
 ) -> Result<ReadOnlyTextDocument, TextError> {
     let probe_limit = u64::try_from(BINARY_PROBE_BYTES).unwrap_or(8 * 1024);
     let mut probe = Vec::with_capacity(BINARY_PROBE_BYTES);
@@ -176,7 +182,8 @@ fn open_read_only_summary(
         max_editable_bytes: u64::try_from(max_editable_bytes).unwrap_or(u64::MAX),
         line_ending,
         has_utf8_bom,
-        readonly: metadata.permissions().readonly(),
+        readonly: protection != PathProtection::None || metadata.permissions().readonly(),
+        protection,
         modified_unix_secs,
         modified_subsec_nanos,
     })
@@ -194,7 +201,7 @@ pub fn open_text_document_with_options(
     relative_path: &str,
     options: TextOpenOptions,
 ) -> Result<TextOpenOutcome, TextError> {
-    let validated = resolve_txt_path(root, relative_path)?;
+    let validated = resolve_text_path(root, relative_path)?;
     if options.max_editable_bytes > MAX_EDITABLE_TEXT_BYTES_LIMIT {
         return Err(TextError::LimitExceeded {
             path: validated.relative_path().to_owned(),
@@ -208,6 +215,24 @@ pub fn open_text_document_with_options(
     let (mut file, file_meta) = root.open_regular_file_with_metadata(validated.relative_path())?;
     let reported_size = file_meta.len();
     let max_bytes_u64 = u64::try_from(options.max_editable_bytes).unwrap_or(u64::MAX);
+    let path_protection = root.path_protection(validated.relative_path());
+    let file_protection = if path_protection == PathProtection::None {
+        classify_path_protection(validated.relative_path(), &file_meta)
+    } else {
+        path_protection
+    };
+
+    if file_protection != PathProtection::None {
+        let summary = open_read_only_summary(
+            &validated,
+            &mut file,
+            &file_meta,
+            reported_size,
+            options.max_editable_bytes,
+            file_protection,
+        )?;
+        return Ok(TextOpenOutcome::ReadOnlyProtected(summary));
+    }
 
     if reported_size > max_bytes_u64 {
         let summary = open_read_only_summary(
@@ -216,6 +241,7 @@ pub fn open_text_document_with_options(
             &file_meta,
             reported_size,
             options.max_editable_bytes,
+            PathProtection::None,
         )?;
         return Ok(TextOpenOutcome::ReadOnlyTooLarge(summary));
     }
@@ -249,6 +275,7 @@ pub fn open_text_document_with_options(
             line_ending,
             has_utf8_bom,
             readonly: fresh_meta.permissions().readonly(),
+            protection: PathProtection::None,
             modified_unix_secs,
             modified_subsec_nanos,
         }));
@@ -398,7 +425,7 @@ pub fn read_text_window(
     byte_offset: u64,
     max_bytes: usize,
 ) -> Result<TextWindow, TextError> {
-    let validated = resolve_txt_path(root, relative_path)?;
+    let validated = resolve_text_path(root, relative_path)?;
     let reported_path = validated.relative_path();
     if max_bytes == 0 {
         return Err(TextError::InvalidWindowRequest {
@@ -574,12 +601,27 @@ fn verify_expected_revision(
     Ok(())
 }
 
+pub fn check_text_revision(
+    root: &StorageRoot,
+    relative_path: &str,
+    expected: &TextRevision,
+) -> Result<Option<ConflictActualState>, TextError> {
+    let validated = resolve_text_path(root, relative_path)?;
+    match verify_expected_revision(root, &validated, expected) {
+        Ok(()) => Ok(None),
+        Err(TextError::RevisionConflict { actual, .. }) => Ok(Some(*actual)),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn save_text_document(
     root: &StorageRoot,
     request: &TextSaveRequest,
 ) -> Result<TextSaveReport, TextError> {
-    let validated = resolve_txt_path(root, &request.relative_path)?;
+    let validated = resolve_text_path(root, &request.relative_path)?;
     let reported_path = validated.relative_path();
+    let segments = parse_non_root_segments(reported_path)?;
+    root.ensure_writable_target(&segments, reported_path, "save text file")?;
 
     if request.content.len() > MAX_EDITABLE_TEXT_BYTES_LIMIT {
         return Err(TextError::LimitExceeded {

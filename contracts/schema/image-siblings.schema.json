@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImageSiblings",
+  "type": "object",
+  "properties": {
+    "currentPath": {
+      "type": "string"
+    },
+    "nextPath": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "parentDirectory": {
+      "type": "string"
+    },
+    "position": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "previousPath": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "total": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "currentPath",
+    "parentDirectory",
+    "position",
+    "total"
+  ]
+}

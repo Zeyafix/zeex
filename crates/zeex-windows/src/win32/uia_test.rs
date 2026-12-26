@@ -5,7 +5,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+        FillRect, GetDC, GetPixel, HBRUSH, ReleaseDC, SelectObject,
+    },
     System::{
         Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -25,17 +29,23 @@ use windows::Win32::{
             UIA_TogglePatternId,
         },
         Input::KeyboardAndMouse::{
-            VK_DELETE, VK_DOWN, VK_END, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE,
+            VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE,
         },
-        WindowsAndMessaging::{GetDlgItem, IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN},
+        WindowsAndMessaging::{
+            GCLP_HBRBACKGROUND, GetClassLongPtrW, GetClientRect, GetDlgItem, IsIconic,
+            IsWindowVisible, PostMessageW, SW_MINIMIZE, SW_RESTORE, SendMessageW, ShowWindow,
+            WM_CLOSE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
+            WM_KEYDOWN, WM_PRINTCLIENT,
+        },
     },
 };
 use windows::core::{BOOL, Interface};
 use zeex_core::{CoreCommand, SessionAction, SessionId};
 use zeex_server::server::PcAccessServer;
+use zeex_ui::Palette;
 
 use super::editors::{
-    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW,
+    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW, SETTINGS_BACK,
     SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY,
     SETTINGS_THEME_TOGGLE, TEXT_BACK, TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_PRIMARY, TEXT_DIRTY,
     TEXT_ERROR_BACK, TEXT_ERROR_LABEL, TEXT_INPUT, TEXT_NEXT_WINDOW, TEXT_REDO, TEXT_SAVE,
@@ -45,17 +55,19 @@ use super::operations::{
     CONFLICT_CANCEL, CONFLICT_OVERWRITE, PROMPT_INPUT, PROMPT_OK, TRASH_BACK, TRASH_OPEN,
     TRASH_RESTORE, UNDO_BTN,
 };
+use super::pairing::{ADDRESS_INPUT, PAIR, PAIR_QR, QR_VIEW, SAS_VIEW, TRANSPORT_LABEL};
+use super::theme::bgr;
+use super::toolbar::{TOOLBAR_DANGER, TOOLBAR_PRIMARY};
 use super::uia::UiaBridge;
-use super::{
-    ADDRESS_INPUT, CODE_INPUT, EXIT, FINGERPRINT_INPUT, PAIR, PAIR_QR, QR_VIEW, TRANSPORT_LABEL,
-    run_for_test, text,
+use super::{EXIT, PC_STATUS, STATUS_LABEL, run_for_test, text};
+use crate::connection::Input;
+use crate::tests::{
+    approve_next_manual_pairing, fixture, make_test_png, wait_pending_manual_pairing,
 };
-use crate::connection::{Input, Pairing};
-use crate::tests::{fixture, issue_code, make_test_png};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-static UIA_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static UIA_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn read_runtime_id(element: &IUIAutomationElement) -> TestResult<Vec<i32>> {
     unsafe {
@@ -175,9 +187,10 @@ fn verify_uia_toggle_roundtrip(uia: &IUIAutomation, list: &IUIAutomationElement)
     let file_toggle = wait_until("file_toggle", Duration::from_secs(5), || {
         find_by_automation_id(uia, list, "toggle:Заявка-000.txt")
     })?;
-    assert_eq!(
-        unsafe { file_row.CurrentName()? }.to_string(),
-        "File, Заявка-000.txt"
+    let file_row_name = unsafe { file_row.CurrentName()? }.to_string();
+    assert!(
+        file_row_name.starts_with("File, Заявка-000.txt, ") && file_row_name.contains(" B"),
+        "expected file row accessible name with size metadata, got: {file_row_name}"
     );
     assert_eq!(
         unsafe { file_toggle.CurrentName()? }.to_string(),
@@ -292,6 +305,81 @@ async fn verify_selection_and_focus_recovery(
     Ok(())
 }
 
+fn verify_pc_status_toolbar_and_backspace(
+    uia: &IUIAutomation,
+    root_hwnd: HWND,
+    list_hwnd: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    unsafe {
+        let pc_status_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(PC_STATUS)?)?;
+        wait_until("pc_status_visible", Duration::from_secs(5), || {
+            IsWindowVisible(pc_status_hwnd).as_bool().then_some(())
+        })?;
+        let pc_name = uia
+            .ElementFromHandle(pc_status_hwnd)?
+            .CurrentName()?
+            .to_string();
+        assert!(pc_name.contains("PC access: HTTPS"));
+        invoke_dialog_button(uia, root_hwnd, PC_STATUS)?;
+        let settings_summary =
+            GetDlgItem(Some(root_hwnd), i32::try_from(SETTINGS_POLICY_SUMMARY)?)?;
+        wait_until("pc_status_opened_settings", Duration::from_secs(5), || {
+            IsWindowVisible(settings_summary).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root_hwnd, SETTINGS_BACK)?;
+        wait_until("returned_from_pc_settings", Duration::from_secs(5), || {
+            IsWindowVisible(list_hwnd).as_bool().then_some(())
+        })?;
+
+        let primary_0 = GetDlgItem(Some(root_hwnd), i32::try_from(TOOLBAR_PRIMARY)?)?;
+        wait_until("normal_toolbar_visible", Duration::from_secs(5), || {
+            IsWindowVisible(primary_0).as_bool().then_some(())
+        })?;
+        assert_eq!(
+            uia.ElementFromHandle(primary_0)?.CurrentName()?.to_string(),
+            "Create file"
+        );
+
+        let inside_toggle = wait_until("inside_toggle", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "toggle:Documents/inside.txt")
+        })?;
+        let inside_toggle_pat: IUIAutomationTogglePattern = inside_toggle
+            .GetCurrentPattern(UIA_TogglePatternId)?
+            .cast()?;
+        inside_toggle_pat.Toggle()?;
+        let danger_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(TOOLBAR_DANGER)?)?;
+        wait_until("selection_toolbar_danger", Duration::from_secs(5), || {
+            IsWindowVisible(danger_hwnd).as_bool().then_some(())
+        })?;
+        assert_eq!(
+            uia.ElementFromHandle(danger_hwnd)?
+                .CurrentName()?
+                .to_string(),
+            "Delete"
+        );
+
+        send_key(list_hwnd, VK_BACK.0);
+        wait_until("backspace_clears_selection", Duration::from_secs(5), || {
+            (!IsWindowVisible(danger_hwnd).as_bool()).then_some(())
+        })?;
+        send_key(list_hwnd, VK_BACK.0);
+        wait_until("backspace_navigates_up", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "row:Documents")
+        })?;
+        let docs_again = wait_until("docs_again", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "row:Documents")
+        })?;
+        let invoke_docs_again: IUIAutomationInvokePattern =
+            docs_again.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_docs_again.Invoke()?;
+        wait_until("reopened_docs", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "row:Documents/inside.txt")
+        })?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() -> TestResult {
     let _guard = UIA_TEST_LOCK.lock().await;
@@ -301,6 +389,7 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
         let _ = run_for_test(Some(pair), ready_tx);
     });
     let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let _ = approve_next_manual_pairing(&server).await?;
     let root_hwnd = HWND(handle.root as *mut _);
     let list_hwnd = HWND(handle.list as *mut _);
 
@@ -371,8 +460,13 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
             let inside = wait_until("inside_file", Duration::from_secs(5), || {
                 find_by_automation_id(&uia, &list, "row:Documents/inside.txt")
             })?;
-            assert_eq!(inside.CurrentName()?.to_string(), "File, inside.txt");
+            let inside_name = inside.CurrentName()?.to_string();
+            assert!(
+                inside_name.starts_with("File, inside.txt, 0 B"),
+                "unexpected file accessibility name: {inside_name}"
+            );
 
+            verify_pc_status_toolbar_and_backspace(&uia, root_hwnd, list_hwnd, &list)?;
             verify_tab_controls(&uia, root_hwnd, &list)?;
             CoUninitialize();
             Ok(())
@@ -388,8 +482,76 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
     result
 }
 
+fn verify_empty_and_invalid_address_validation(
+    uia: &IUIAutomation,
+    address_hwnd: HWND,
+    pair_hwnd: HWND,
+    pair_qr_hwnd: HWND,
+    qr_hwnd: HWND,
+    status_hwnd: HWND,
+) -> TestResult {
+    unsafe {
+        let show_qr = uia.ElementFromHandle(pair_qr_hwnd)?;
+        let invoke_qr: IUIAutomationInvokePattern =
+            show_qr.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_qr.Invoke()?;
+
+        let pair_elem = uia.ElementFromHandle(pair_hwnd)?;
+        assert_eq!(pair_elem.CurrentName()?.to_string(), "Request pairing");
+        assert_eq!(show_qr.CurrentName()?.to_string(), "Show QR code");
+        assert!(!IsWindowVisible(qr_hwnd).as_bool());
+        assert!(IsWindowVisible(address_hwnd).as_bool());
+        let status = uia
+            .ElementFromHandle(status_hwnd)?
+            .CurrentName()?
+            .to_string();
+        assert!(status.contains("https://"));
+
+        text(address_hwnd, "192.168.1.42:8443");
+        let invoke_pair: IUIAutomationInvokePattern =
+            pair_elem.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_pair.Invoke()?;
+        assert_eq!(pair_elem.CurrentName()?.to_string(), "Request pairing");
+        assert!(!IsWindowVisible(qr_hwnd).as_bool());
+        let invalid_status = uia
+            .ElementFromHandle(status_hwnd)?
+            .CurrentName()?
+            .to_string();
+        assert!(invalid_status.contains("https://"));
+    }
+    Ok(())
+}
+
+fn verify_qr_show_and_cancel(
+    uia: &IUIAutomation,
+    pair_hwnd: HWND,
+    pair_qr_hwnd: HWND,
+    qr_hwnd: HWND,
+) -> TestResult {
+    unsafe {
+        let show_qr = uia.ElementFromHandle(pair_qr_hwnd)?;
+        let invoke_qr: IUIAutomationInvokePattern =
+            show_qr.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_qr.Invoke()?;
+        wait_until("qr_visible", Duration::from_secs(5), || {
+            IsWindowVisible(qr_hwnd).as_bool().then_some(())
+        })?;
+        let qr_control = uia.ElementFromHandle(qr_hwnd)?;
+        assert!(qr_control.CurrentName()?.to_string().contains("QR pairing"));
+
+        let cancel_btn = uia.ElementFromHandle(pair_hwnd)?;
+        let invoke_cancel: IUIAutomationInvokePattern =
+            cancel_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_cancel.Invoke()?;
+        wait_until("qr_hidden", Duration::from_secs(5), || {
+            (!IsWindowVisible(qr_hwnd).as_bool()).then_some(())
+        })?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn windows_uia_pairing_displays_transport_mode_qr_challenge_and_connects() -> TestResult {
+async fn windows_uia_pairing_validates_synchronously_shows_qr_and_sas_and_connects() -> TestResult {
     let _guard = UIA_TEST_LOCK.lock().await;
     let (_root_dir, server, pair) = fixture("uia-pair").await?;
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -405,13 +567,21 @@ async fn windows_uia_pairing_displays_transport_mode_qr_challenge_and_connects()
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let address_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(ADDRESS_INPUT)?)?;
-            let fp_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(FINGERPRINT_INPUT)?)?;
-            let code_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(CODE_INPUT)?)?;
             let transport_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(TRANSPORT_LABEL)?)?;
             let qr_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(QR_VIEW)?)?;
+            let sas_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(SAS_VIEW)?)?;
+            let status_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(STATUS_LABEL)?)?;
             let pair_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(PAIR)?)?;
             let pair_qr_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(PAIR_QR)?)?;
-            let exit_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(EXIT)?)?;
+
+            verify_empty_and_invalid_address_validation(
+                &uia,
+                address_hwnd,
+                pair_hwnd,
+                pair_qr_hwnd,
+                qr_hwnd,
+                status_hwnd,
+            )?;
 
             text(address_hwnd, "http://127.0.0.1:8080");
             wait_until("http_transport", Duration::from_secs(5), || {
@@ -425,7 +595,6 @@ async fn windows_uia_pairing_displays_transport_mode_qr_challenge_and_connects()
             })?;
 
             text(address_hwnd, &pair.url);
-            text(fp_hwnd, &pair.fingerprint);
             wait_until("https_transport", Duration::from_secs(5), || {
                 let control = uia.ElementFromHandle(transport_hwnd).ok()?;
                 control
@@ -436,45 +605,27 @@ async fn windows_uia_pairing_displays_transport_mode_qr_challenge_and_connects()
                     .then_some(())
             })?;
 
-            let show_qr = uia.ElementFromHandle(pair_qr_hwnd)?;
-            let invoke_qr: IUIAutomationInvokePattern =
-                show_qr.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
-            invoke_qr.Invoke()?;
-            wait_until("qr_visible", Duration::from_secs(5), || {
-                IsWindowVisible(qr_hwnd).as_bool().then_some(())
+            verify_qr_show_and_cancel(&uia, pair_hwnd, pair_qr_hwnd, qr_hwnd)?;
+
+            invoke_dialog_button(&uia, root_hwnd, PAIR)?;
+            wait_until("sas_visible", Duration::from_secs(5), || {
+                IsWindowVisible(sas_hwnd).as_bool().then_some(())
             })?;
-            let qr_control = uia.ElementFromHandle(qr_hwnd)?;
-            assert!(qr_control.CurrentName()?.to_string().contains("QR pairing"));
+            let phone_pending = wait_pending_manual_pairing(&server).await?;
+            let expected_code = phone_pending
+                .verification_code
+                .as_deref()
+                .ok_or("missing expected sas code")?;
+            let sas_name = uia.ElementFromHandle(sas_hwnd)?.CurrentName()?.to_string();
+            assert!(sas_name.contains(expected_code));
 
-            let cancel_btn = uia.ElementFromHandle(pair_hwnd)?;
-            let invoke_cancel: IUIAutomationInvokePattern =
-                cancel_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
-            invoke_cancel.Invoke()?;
-            wait_until("qr_hidden", Duration::from_secs(5), || {
-                (!IsWindowVisible(qr_hwnd).as_bool()).then_some(())
-            })?;
-
-            let fresh_code = issue_code(&server).await?;
-            let _ = Pairing::with_code(
-                pair.url.clone(),
-                pair.fingerprint.clone(),
-                fresh_code.clone(),
-            );
-            text(code_hwnd, &fresh_code);
-            let connect_btn = uia.ElementFromHandle(pair_hwnd)?;
-            let invoke_connect: IUIAutomationInvokePattern =
-                connect_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
-            invoke_connect.Invoke()?;
-
+            let _ = approve_next_manual_pairing(&server).await?;
             let list = uia.ElementFromHandle(list_hwnd)?;
             wait_until("connected_folder", Duration::from_secs(10), || {
                 find_by_automation_id(&uia, &list, "row:Documents")
             })?;
 
-            let exit_btn = uia.ElementFromHandle(exit_hwnd)?;
-            let invoke_exit: IUIAutomationInvokePattern =
-                exit_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
-            invoke_exit.Invoke()?;
+            invoke_dialog_button(&uia, root_hwnd, EXIT)?;
             wait_until("returned_to_pairing", Duration::from_secs(5), || {
                 IsWindowVisible(address_hwnd).as_bool().then_some(())
             })?;
@@ -545,6 +696,7 @@ async fn windows_uia_file_operations_trash_undo_and_focus_restoration() -> TestR
         let _ = run_for_test(Some(pair), ready_tx);
     });
     let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let _ = approve_next_manual_pairing(&server).await?;
     let root_hwnd = HWND(handle.root as *mut _);
     let list_hwnd = HWND(handle.list as *mut _);
 
@@ -846,6 +998,7 @@ async fn windows_uia_text_editor_image_viewer_and_settings_parity() -> TestResul
         let _ = run_for_test(Some(pair), ready_tx);
     });
     let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let _ = approve_next_manual_pairing(&server).await?;
     let root_hwnd = HWND(handle.root as *mut _);
     let list_hwnd = HWND(handle.list as *mut _);
 
@@ -856,6 +1009,231 @@ async fn windows_uia_text_editor_image_viewer_and_settings_parity() -> TestResul
             let list = uia.ElementFromHandle(list_hwnd)?;
             verify_uia_text_editor(&uia, root_hwnd, &list, &storage)?;
             verify_uia_image_and_settings(&uia, root_hwnd, &list)?;
+            CoUninitialize();
+            Ok(())
+        }
+    }
+    .await;
+
+    unsafe {
+        let _ = PostMessageW(Some(root_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = gui_thread.join();
+    server.disable().await;
+    result
+}
+
+fn verify_root_surface_and_brushes(root: HWND, expected_surface: u32) {
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(root, &raw mut client);
+        let width = (client.right - client.left).max(16);
+        let height = (client.bottom - client.top).max(16);
+        let screen = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, width, height);
+        let prev_bmp = SelectObject(mem_dc, bmp.into());
+        let sentinel = CreateSolidBrush(bgr(0x00ff_00ff));
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let expected = bgr(expected_surface);
+
+        for msg in [WM_ERASEBKGND, WM_PRINTCLIENT] {
+            let _ = FillRect(mem_dc, &raw const full, sentinel);
+            let handled = SendMessageW(root, msg, Some(WPARAM(mem_dc.0 as usize)), Some(LPARAM(0)));
+            assert_eq!(handled.0, 1);
+            assert_eq!(GetPixel(mem_dc, 8, 8), expected);
+            assert_eq!(GetPixel(mem_dc, width - 8, height - 8), expected);
+        }
+
+        for msg in [WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN] {
+            let _ = FillRect(mem_dc, &raw const full, sentinel);
+            let raw = SendMessageW(root, msg, Some(WPARAM(mem_dc.0 as usize)), Some(LPARAM(0)));
+            let hbr = HBRUSH(raw.0 as *mut _);
+            assert!(!hbr.is_invalid());
+            let _ = FillRect(mem_dc, &raw const full, hbr);
+            assert_eq!(GetPixel(mem_dc, 8, 8), expected);
+        }
+
+        let _ = DeleteObject(sentinel.into());
+        let _ = SelectObject(mem_dc, prev_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen);
+    }
+}
+
+fn verify_minimize_restore_preserves_surface(
+    root: HWND,
+    probe_control: HWND,
+    expected_surface: u32,
+) -> TestResult {
+    unsafe {
+        let mut before = RECT::default();
+        let _ = GetClientRect(probe_control, &raw mut before);
+        assert!(before.right - before.left > 1 && before.bottom - before.top > 1);
+
+        let _ = ShowWindow(root, SW_MINIMIZE);
+        wait_until("window_minimized", Duration::from_secs(5), || {
+            IsIconic(root).as_bool().then_some(())
+        })?;
+
+        let mut minimized = RECT::default();
+        let _ = GetClientRect(probe_control, &raw mut minimized);
+        assert_eq!(minimized, before);
+
+        let _ = ShowWindow(root, SW_RESTORE);
+        wait_until("window_restored", Duration::from_secs(5), || {
+            (!IsIconic(root).as_bool()).then_some(())
+        })?;
+
+        let mut after = RECT::default();
+        let _ = GetClientRect(probe_control, &raw mut after);
+        assert_eq!(after, before);
+    }
+    verify_root_surface_and_brushes(root, expected_surface);
+    Ok(())
+}
+
+fn verify_connected_dark_screens_minimize_restore(
+    uia: &IUIAutomation,
+    root_hwnd: HWND,
+    list_hwnd: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    verify_minimize_restore_preserves_surface(root_hwnd, list_hwnd, Palette::DARK.surface)?;
+
+    invoke_dialog_button(uia, root_hwnd, TRASH_OPEN)?;
+    let trash_back = unsafe { GetDlgItem(Some(root_hwnd), i32::try_from(TRASH_BACK)?)? };
+    wait_until("dark_trash_visible", Duration::from_secs(5), || unsafe {
+        IsWindowVisible(trash_back).as_bool().then_some(())
+    })?;
+    verify_minimize_restore_preserves_surface(root_hwnd, trash_back, Palette::DARK.surface)?;
+    invoke_dialog_button(uia, root_hwnd, TRASH_BACK)?;
+
+    let text_row = wait_until("dark_text_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:000-dark.txt")
+    })?;
+    unsafe {
+        let invoke_text: IUIAutomationInvokePattern =
+            text_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_text.Invoke()?;
+        let text_input = GetDlgItem(Some(root_hwnd), i32::try_from(TEXT_INPUT)?)?;
+        wait_until("dark_text_open", Duration::from_secs(5), || {
+            IsWindowVisible(text_input).as_bool().then_some(())
+        })?;
+        verify_minimize_restore_preserves_surface(root_hwnd, text_input, Palette::DARK.surface)?;
+    }
+    invoke_dialog_button(uia, root_hwnd, TEXT_BACK)?;
+
+    let image_row = wait_until("dark_image_row", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, "row:001-dark.png")
+    })?;
+    unsafe {
+        let invoke_image: IUIAutomationInvokePattern =
+            image_row.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_image.Invoke()?;
+        let image_view = GetDlgItem(Some(root_hwnd), i32::try_from(IMAGE_VIEW)?)?;
+        wait_until("dark_image_open", Duration::from_secs(5), || {
+            IsWindowVisible(image_view).as_bool().then_some(())
+        })?;
+        verify_minimize_restore_preserves_surface(root_hwnd, image_view, Palette::DARK.surface)?;
+    }
+    invoke_dialog_button(uia, root_hwnd, IMAGE_BACK)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks() -> TestResult {
+    let _guard = UIA_TEST_LOCK.lock().await;
+    let (root_dir, server, pair) = fixture("uia-dark-theme").await?;
+    let storage = root_dir.0.join("storage");
+    fs::create_dir_all(storage.join("000-dir/Nested"))?;
+    fs::create_dir_all(storage.join("000-empty"))?;
+    fs::write(storage.join("000-dir/a.txt"), b"a")?;
+    fs::write(storage.join("000-dir/b.txt"), b"b")?;
+    fs::write(storage.join("000-dark.txt"), b"dark\r\nmode")?;
+    fs::write(storage.join("001-dark.png"), make_test_png(6, 4))?;
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let gui_thread = thread::spawn(move || {
+        let _ = run_for_test(None, ready_tx);
+    });
+    let handle = ready_rx.recv_timeout(Duration::from_secs(10))?;
+    let root_hwnd = HWND(handle.root as *mut _);
+    let list_hwnd = HWND(handle.list as *mut _);
+
+    let result: TestResult = async {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            assert_eq!(GetClassLongPtrW(root_hwnd, GCLP_HBRBACKGROUND), 0);
+
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_OPEN)?;
+            let theme_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(SETTINGS_THEME_TOGGLE)?)?;
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+            wait_until("dark_theme_active", Duration::from_secs(5), || {
+                let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
+                name.to_string().contains("Light theme").then_some(())
+            })?;
+            verify_minimize_restore_preserves_surface(
+                root_hwnd,
+                theme_hwnd,
+                Palette::DARK.surface,
+            )?;
+
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_BACK)?;
+            let address_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(ADDRESS_INPUT)?)?;
+            wait_until("pairing_visible_in_dark", Duration::from_secs(5), || {
+                IsWindowVisible(address_hwnd).as_bool().then_some(())
+            })?;
+            verify_minimize_restore_preserves_surface(
+                root_hwnd,
+                address_hwnd,
+                Palette::DARK.surface,
+            )?;
+
+            text(address_hwnd, &pair.url);
+            invoke_dialog_button(&uia, root_hwnd, PAIR)?;
+            let _ = approve_next_manual_pairing(&server).await?;
+            let list = uia.ElementFromHandle(list_hwnd)?;
+            let _ = wait_until("dark_folder_connected", Duration::from_secs(10), || {
+                find_by_automation_id(&uia, &list, "row:000-dark.txt")
+            })?;
+            wait_until("dark_image_dims_inspected", Duration::from_secs(10), || {
+                let row = find_by_automation_id(&uia, &list, "row:001-dark.png")?;
+                let name = row.CurrentName().ok()?.to_string();
+                name.contains("6 by 4").then_some(())
+            })?;
+            wait_until(
+                "dark_folder_counts_inspected",
+                Duration::from_secs(10),
+                || {
+                    let dir_row = find_by_automation_id(&uia, &list, "row:000-dir")?;
+                    let empty_row = find_by_automation_id(&uia, &list, "row:000-empty")?;
+                    let dir_name = dir_row.CurrentName().ok()?.to_string();
+                    let empty_name = empty_row.CurrentName().ok()?.to_string();
+                    (dir_name.contains("1 folder, 2 files") && empty_name.contains("Empty"))
+                        .then_some(())
+                },
+            )?;
+            verify_connected_dark_screens_minimize_restore(&uia, root_hwnd, list_hwnd, &list)?;
+
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_OPEN)?;
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+            wait_until("light_theme_active", Duration::from_secs(5), || {
+                let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
+                name.to_string().contains("Dark theme").then_some(())
+            })?;
+            verify_minimize_restore_preserves_surface(
+                root_hwnd,
+                theme_hwnd,
+                Palette::LIGHT.surface,
+            )?;
+
             CoUninitialize();
             Ok(())
         }

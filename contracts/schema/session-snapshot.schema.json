@@ -91,6 +91,16 @@
         },
         "relativePath": {
           "type": "string"
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -107,6 +117,14 @@
         "cancel_clipboard"
       ]
     },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
+      ]
+    },
     "SelectionContextAction": {
       "type": "string",
       "enum": [
@@ -116,6 +134,7 @@
         "rename",
         "delete",
         "edit_text",
+        "view_text",
         "edit_image"
       ]
     },
@@ -144,6 +163,16 @@
         },
         "mode": {
           "$ref": "#/$defs/ClipboardMode"
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -175,12 +204,86 @@
     "SessionId": {
       "type": "string"
     },
+    "TabActiveView": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "folder"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "documentId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "isDirty": {
+              "type": "boolean",
+              "default": false
+            },
+            "kind": {
+              "type": "string",
+              "const": "text_editor"
+            },
+            "path": {
+              "type": "string"
+            },
+            "readOnly": {
+              "type": "boolean",
+              "default": false
+            },
+            "windowOffsetBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "default": 0,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "image_viewer"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        }
+      ]
+    },
     "TabId": {
       "type": "string"
     },
     "TabSnapshot": {
       "type": "object",
       "properties": {
+        "activeView": {
+          "$ref": "#/$defs/TabActiveView",
+          "default": {
+            "kind": "folder"
+          }
+        },
         "breadcrumbs": {
           "type": "array",
           "items": {
@@ -190,11 +293,27 @@
         "currentPath": {
           "type": "string"
         },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
+        },
+        "readonly": {
+          "type": "boolean",
+          "default": false
+        },
         "selection": {
           "$ref": "#/$defs/SelectionState"
         },
         "tabId": {
           "$ref": "#/$defs/TabId"
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId",
+          "default": "primary"
+        },
+        "volumeLabel": {
+          "type": "string",
+          "default": "Internal storage"
         }
       },
       "required": [
@@ -203,6 +322,9 @@
         "breadcrumbs",
         "selection"
       ]
+    },
+    "VolumeId": {
+      "type": "string"
     }
   }
 }

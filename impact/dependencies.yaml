@@ -43,6 +43,7 @@ cargo_direct:
   - dev/zeex-server
   - normal/bytes
   - normal/futures-util
+  - normal/getrandom
   - normal/http
   - normal/http-body-util
   - normal/hyper
@@ -56,13 +57,18 @@ cargo_direct:
   - normal/tokio
   - normal/tokio-rustls
   - normal/tokio-tungstenite
+  - normal/webpki-roots
   - normal/zeex-core
   - normal/zeex-protocol
   zeex-core:
   - dev/jpeg-encoder
   - normal/cap-std
+  - normal/gif
+  - normal/heifer
+  - normal/image-webp
   - normal/jpeg-decoder
   - normal/png
+  - normal/resvg
   - normal/rustix
   - normal/schemars
   - normal/serde
@@ -77,6 +83,7 @@ cargo_direct:
   - normal/schemars
   - normal/serde
   - normal/serde_json
+  - normal/sha2
   - normal/zeex-core
   zeex-server:
   - dev/jpeg-encoder
@@ -117,4 +124,5 @@ cargo_direct:
   - normal/zeex-core
   - normal/zeex-ui
 platforms:
-  android_library_catalog: []
+  android_library_catalog:
+  - junit:junit

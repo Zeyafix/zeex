@@ -4,9 +4,10 @@ use windows::Win32::{
     Foundation::HWND,
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_LEFT,
-            VK_MENU, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
-            VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_Y, VK_Z,
+            GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END,
+            VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6,
+            VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
+            VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_Y, VK_Z,
         },
         WindowsAndMessaging::{
             BS_OWNERDRAW, MSG, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_TABSTOP,
@@ -14,8 +15,10 @@ use windows::Win32::{
     },
 };
 use windows::core::{Result, w};
-use zeex_core::{RotationDirection, TextDocumentSaveMode};
-use zeex_ui::{Navigation, NavigationAction as Action, ROW_STYLE};
+use zeex_core::{ImageNavigationDirection, RotationDirection, TextDocumentSaveMode};
+use zeex_ui::{
+    Navigation, NavigationAction as Action, ROW_STYLE, TabViewKind, tabs_accessible_name,
+};
 
 use super::editors::CloseTarget;
 
@@ -115,49 +118,130 @@ impl TabBar {
         switched
     }
 
-    pub(super) fn is_current(&self, id: usize) -> bool {
-        let Some(nav) = &self.data else {
-            return false;
-        };
-        match id {
-            CRUMB..TILE => self.first + (id - CRUMB) + 1 == nav.breadcrumbs.len(),
-            TILE.. => {
-                let slot = if id >= CLOSE { id - CLOSE } else { id - TILE };
-                nav.tabs
-                    .get(self.page * PAGE + slot)
-                    .is_some_and(|tab| tab.id == nav.active)
-            }
-            _ => false,
+    pub(super) fn current_crumb_id(&self) -> Option<usize> {
+        let nav = self.data.as_ref()?;
+        let last = nav.breadcrumbs.len().checked_sub(1)?;
+        let offset = last.checked_sub(self.first)?;
+        (offset < TRAIL).then_some(CRUMB + offset)
+    }
+
+    pub(super) fn current_tile_slot(&self) -> Option<usize> {
+        let nav = self.data.as_ref()?;
+        (0..PAGE).find(|&slot| {
+            nav.tabs
+                .get(self.page * PAGE + slot)
+                .is_some_and(|tab| tab.id == nav.active)
+        })
+    }
+
+    pub(super) fn invalidate_highlights(&self) {
+        invalidate(self.counter);
+        for &hwnd in &self.crumbs {
+            invalidate(hwnd);
+        }
+        for &(tile, close) in &self.tiles {
+            invalidate(tile);
+            invalidate(close);
         }
     }
 
-    pub(super) fn place(&self, area: [i32; 4], place: impl Fn(HWND, i32, i32, i32, i32, bool)) {
-        let [pad, width, h, button] = area;
+    pub(super) fn hide_all(&self, place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
+        for hidden in [
+            self.counter,
+            self.new_tab,
+            self.restore,
+            self.earlier,
+            self.later,
+            self.prev_page,
+            self.next_page,
+        ] {
+            place(hidden, 0, 0, 1, 1, false);
+        }
+        for &hwnd in &self.crumbs {
+            place(hwnd, 0, 0, 1, 1, false);
+        }
+        for &(tile, close) in &self.tiles {
+            place(tile, 0, 0, 1, 1, false);
+            place(close, 0, 0, 1, 1, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_breadcrumbs(
+        &self,
+        data: Option<&Navigation>,
+        pad: i32,
+        h: i32,
+        crumb_left: i32,
+        crumb_right: i32,
+        char_px: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let depth = data.map_or(0, |nav| nav.breadcrumbs.len());
+        let show_crumbs = data.is_some();
+        let crumb_avail = (crumb_right - crumb_left).max(0);
+        let more = depth > TRAIL;
+        let show_earlier = show_crumbs && self.first > 0;
+        let show_later = show_crumbs && self.first + TRAIL < depth;
+        let left_arrow = if show_earlier { h } else { 0 };
+        let right_arrow = if show_later { h } else { 0 };
+        let inner_avail = (crumb_avail - left_arrow - right_arrow).max(0);
+        let visible_parts: Vec<&str> = (0..TRAIL)
+            .filter_map(|i| data.and_then(|nav| nav.breadcrumbs.get(self.first + i)))
+            .map(String::as_str)
+            .collect();
+        let min_crumb = (char_px * 7).max(48);
+        let max_crumb = (char_px * 26).max(160);
+        let raw_widths: Vec<i32> = visible_parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let extra = if i > 0 { 4 } else { 0 };
+                let chars = i32::try_from(part.chars().count()).unwrap_or(12);
+                ((chars + extra) * char_px + pad + 4).clamp(min_crumb, max_crumb)
+            })
+            .collect();
+        let sum_raw: i32 = raw_widths.iter().sum();
+        let widths: Vec<i32> = if sum_raw > inner_avail && sum_raw > 0 {
+            let count_i = i32::try_from(raw_widths.len()).unwrap_or(1).max(1);
+            let floor_w = (inner_avail / count_i).min(min_crumb).max(24);
+            raw_widths
+                .iter()
+                .map(|&w| (w * inner_avail / sum_raw).max(floor_w))
+                .collect()
+        } else {
+            raw_widths
+        };
+        let mut cursor_x = crumb_left;
+        place(self.earlier, cursor_x, pad, h, h, show_earlier);
+        if show_earlier {
+            cursor_x += h;
+        }
+        for (i, &hwnd) in self.crumbs.iter().enumerate() {
+            let part = visible_parts.get(i).copied();
+            text(hwnd, part.unwrap_or(""));
+            if part.is_some() {
+                let remaining = (crumb_right - right_arrow - cursor_x).max(0);
+                let w = widths.get(i).copied().unwrap_or(min_crumb).min(remaining);
+                place(hwnd, cursor_x, pad, w.max(1), h, show_crumbs && w >= 16);
+                cursor_x += w;
+            } else {
+                place(hwnd, 0, 0, 1, 1, false);
+            }
+        }
+        let later_x = if more {
+            cursor_x.min(crumb_right - h).max(crumb_left)
+        } else {
+            crumb_right - h
+        };
+        place(self.later, later_x, pad, h, h, show_later);
+    }
+
+    fn place_overview_grid(&self, area: [i32; 4], place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
+        let [pad, width, h, _button] = area;
         let data = self.data.as_ref();
         let count = data.map_or(0, |nav| nav.tabs.len());
-        let depth = data.map_or(0, |nav| nav.breadcrumbs.len());
-        text(self.counter, &format!("Tabs ({count})"));
-        place(self.counter, pad, pad, button, h, data.is_some());
-        let top = h + 2 * pad;
-        let more = depth > TRAIL;
-        let arrow = if more { h } else { 0 };
-        place(self.earlier, pad, top, h, h, self.first > 0);
-        place(
-            self.later,
-            pad + width - h,
-            top,
-            h,
-            h,
-            self.first + TRAIL < depth,
-        );
-        let crumb_width = (width - 2 * arrow) / i32::try_from(depth.clamp(1, TRAIL)).unwrap_or(1);
-        for (i, &hwnd) in self.crumbs.iter().enumerate() {
-            let part = data.and_then(|nav| nav.breadcrumbs.get(self.first + i));
-            let x = pad + arrow + i32::try_from(i).unwrap_or_default() * crumb_width;
-            text(hwnd, part.map_or("", String::as_str));
-            place(hwnd, x, top, crumb_width, h, part.is_some());
-        }
-        let y = top + h + pad;
+        let y = h + 2 * pad;
         let slot = width / 4;
         place(self.new_tab, pad, y, slot, h, self.open);
         place(
@@ -208,7 +292,19 @@ impl TabBar {
                 } else {
                     "Tab"
                 };
-                text(tile, &format!("{prefix} {} · {}", index + 1, tab.title));
+                let label = match (tab.view_kind, tab.dirty) {
+                    (TabViewKind::Text, true) => {
+                        format!("{prefix} {} · {} • Unsaved", index + 1, tab.title)
+                    }
+                    (TabViewKind::Text, false) => {
+                        format!("{prefix} {} · {} · Text", index + 1, tab.title)
+                    }
+                    (TabViewKind::Image, _) => {
+                        format!("{prefix} {} · {} · Image", index + 1, tab.title)
+                    }
+                    (TabViewKind::Folder, _) => format!("{prefix} {} · {}", index + 1, tab.title),
+                };
+                text(tile, &label);
                 text(close, &format!("Close tab {} · {}", index + 1, tab.title));
             }
             let visible = tab.is_some();
@@ -216,35 +312,84 @@ impl TabBar {
             place(close, x + tile_width - h, origin, h, 2 * h, visible);
         }
     }
+
+    pub(super) fn place_in_editor(
+        &self,
+        area: [i32; 4],
+        icon_btn: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, _width, h, _button] = area;
+        let data = self.data.as_ref();
+        let count = data.map_or(0, |nav| nav.tabs.len());
+        text(self.counter, &tabs_accessible_name(count));
+        place(self.counter, pad, pad, icon_btn, h, data.is_some());
+        place(self.earlier, 0, 0, 1, 1, false);
+        place(self.later, 0, 0, 1, 1, false);
+        for &hwnd in &self.crumbs {
+            place(hwnd, 0, 0, 1, 1, false);
+        }
+        self.place_overview_grid(area, place);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place(
+        &self,
+        area: [i32; 4],
+        icon_btn: i32,
+        crumb_left: i32,
+        crumb_right: i32,
+        char_px: i32,
+        place: impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, _width, h, _button] = area;
+        let data = self.data.as_ref();
+        let count = data.map_or(0, |nav| nav.tabs.len());
+        text(self.counter, &tabs_accessible_name(count));
+        place(self.counter, pad, pad, icon_btn, h, data.is_some());
+        self.place_breadcrumbs(data, pad, h, crumb_left, crumb_right, char_px, &place);
+        self.place_overview_grid(area, &place);
+    }
 }
 
 impl App {
     pub(super) fn show_tabs(&mut self, open: bool) {
-        let Some(nav) = self.tabs.data.as_ref() else {
+        if open {
+            self.save_active_tab_editor_viewport();
+        }
+        if self.tabs.data.is_none() {
             return;
-        };
+        }
+        if open {
+            if self.editors.text_active() {
+                self.flush_pending_text_sync(true);
+            }
+            self.volumes.open = false;
+            self.ops.trash_open = false;
+            self.clipboard.open = false;
+        }
         self.tabs.open = open;
-        let index = nav
+        let index = self
             .tabs
-            .iter()
-            .position(|tab| tab.id == nav.active)
+            .data
+            .as_ref()
+            .and_then(|nav| nav.tabs.iter().position(|tab| tab.id == nav.active))
             .unwrap_or_default();
         self.tabs.page = index / PAGE;
         self.tabs.transition = (open && !self.reduced_motion).then(Instant::now);
         self.layout();
-        self.background();
         let focus = if open {
             self.tabs
                 .tiles
                 .get(index % PAGE)
                 .map_or(self.tabs.new_tab, |pair| pair.0)
         } else {
-            self.list
+            self.editors.active_focus_handle().unwrap_or(self.list)
         };
         unsafe {
             let _ = SetFocus(Some(focus));
         }
-        self.list_focused = !open;
+        self.list_focused = !open && !self.editors.overlay_active();
         self.sync_uia();
     }
 
@@ -256,20 +401,23 @@ impl App {
                 self.tabs.transition = None;
             }
             self.layout();
-            invalidate(self.root);
         }
     }
 
     fn navigate(&mut self, action: Action) {
+        if let Action::Close { id } = action {
+            self.request_close_tab_safely(id);
+            return;
+        }
+        self.save_active_tab_editor_viewport();
         if let Some(connection) = &self.connection {
-            let leave = !matches!(action, Action::Close { .. });
             if connection
                 .input
                 .try_send(Input::Navigate(action, self.first_visible))
                 .is_err()
             {
                 text(self.status, "Waiting for the phone. Try again.");
-            } else if leave && self.tabs.open {
+            } else if self.tabs.open {
                 self.show_tabs(false);
             }
         }
@@ -312,13 +460,26 @@ impl App {
             _ => return,
         }
         self.layout();
-        self.background();
     }
 
     pub(super) fn shortcut(&mut self, msg: &MSG) -> bool {
         let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
         let key = VIRTUAL_KEY(u16::try_from(msg.wParam.0).unwrap_or_default());
-        if msg.message == WM_KEYDOWN && self.editors.settings_open {
+        if msg.message == WM_KEYDOWN && self.editors.updates_open() {
+            if key == VK_ESCAPE {
+                let _ = self.close_updates_panel();
+                return true;
+            }
+            return false;
+        }
+        if msg.message == WM_KEYDOWN && self.editors.open_with_open() {
+            if key == VK_ESCAPE {
+                let _ = self.dismiss_open_with();
+                return true;
+            }
+            return false;
+        }
+        if msg.message == WM_KEYDOWN && self.editors.settings_open() {
             if key == VK_ESCAPE {
                 self.toggle_settings(false);
                 return true;
@@ -327,19 +488,45 @@ impl App {
         }
         if msg.message == WM_KEYDOWN && down(VK_CONTROL) && key == VK_OEM_COMMA {
             if msg.lParam.0 & (1 << 30) == 0 {
-                self.toggle_settings(!self.editors.settings_open);
+                self.toggle_settings(!self.editors.settings_open());
             }
             return true;
         }
-        if self.editors.text_mode.is_some() {
+        if msg.message == WM_KEYDOWN && self.tabs.open && key == VK_ESCAPE {
+            self.show_tabs(false);
+            return true;
+        }
+        if msg.message == WM_KEYDOWN
+            && down(VK_CONTROL)
+            && self.tabs.data.is_some()
+            && self.ops.prompt.is_none()
+            && self.ops.conflict.is_none()
+            && self.handle_ctrl_tab_shortcut(msg, key, down)
+        {
+            return true;
+        }
+        if self.editors.text_active() {
             return self.text_editor_shortcut(msg, key, down);
         }
-        if self.editors.image_mode.is_some() {
+        if self.editors.image_active() {
             return self.image_viewer_shortcut(msg, key, down);
         }
-        let Some(nav) = self.tabs.data.as_ref() else {
+        if self.folder.is_none() {
+            if msg.message == WM_KEYDOWN
+                && key == VK_RETURN
+                && unsafe { GetFocus() } == self.pairing.address_input()
+            {
+                return self.handle_pairing_enter();
+            }
+            if msg.message == WM_KEYDOWN && key == VK_ESCAPE && self.connection.is_some() {
+                self.cancel_pairing();
+                return true;
+            }
             return false;
-        };
+        }
+        if self.tabs.data.is_none() {
+            return false;
+        }
         if self.ops.prompt.is_some() {
             if msg.message == WM_KEYDOWN && key == VK_RETURN {
                 self.submit_prompt();
@@ -358,36 +545,41 @@ impl App {
             }
             return false;
         }
-        if msg.message == WM_KEYDOWN && self.ops.trash_open && key == VK_ESCAPE {
-            self.toggle_trash(false);
+        if msg.message == WM_KEYDOWN && key == VK_ESCAPE && self.dismiss_navigation_overlay() {
             return true;
         }
         if msg.message == WM_SYSKEYDOWN && key == VK_LEFT && down(VK_MENU) {
-            if self.ops.trash_open {
-                self.toggle_trash(false);
-            }
-            if self.tabs.open {
-                self.show_tabs(false);
-            }
+            self.dismiss_all_navigation_overlays();
             self.submit(zeex_core::SessionAction::NavigateUp);
         } else if msg.message == WM_KEYDOWN && self.tabs.open && key == VK_ESCAPE {
             self.show_tabs(false);
-        } else if msg.message == WM_KEYDOWN && down(VK_CONTROL) {
-            let action = match key {
-                VK_T if down(VK_SHIFT) && nav.can_restore => Action::Restore,
-                VK_T if !down(VK_SHIFT) => Action::New,
-                VK_W => Action::Close {
-                    id: nav.active.clone(),
-                },
-                VK_TAB if down(VK_SHIFT) => Action::Previous,
-                VK_TAB => Action::Next,
-                _ => return false,
-            };
-            if msg.lParam.0 & (1 << 30) == 0 {
-                self.navigate(action);
-            }
         } else {
             return false;
+        }
+        true
+    }
+
+    fn handle_ctrl_tab_shortcut(
+        &mut self,
+        msg: &MSG,
+        key: VIRTUAL_KEY,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        let Some(nav) = self.tabs.data.as_ref() else {
+            return false;
+        };
+        let action = match key {
+            VK_T if down(VK_SHIFT) && nav.can_restore => Action::Restore,
+            VK_T if !down(VK_SHIFT) => Action::New,
+            VK_W => Action::Close {
+                id: nav.active.clone(),
+            },
+            VK_TAB if down(VK_SHIFT) => Action::Previous,
+            VK_TAB => Action::Next,
+            _ => return false,
+        };
+        if msg.lParam.0 & (1 << 30) == 0 {
+            self.navigate(action);
         }
         true
     }
@@ -402,19 +594,38 @@ impl App {
             return false;
         }
         if key == VK_ESCAPE {
-            if self.editors.text_confirm.is_some() {
-                self.editors.text_confirm = None;
+            if self.editors.dismiss_text_confirm() {
                 self.layout();
-                self.background();
             } else {
                 self.request_close_text_editor(CloseTarget::BackToFiles);
             }
             return true;
         }
+        let delivered_to_input = msg.hwnd == self.editors.text_input_handle();
+        if !down(VK_CONTROL)
+            && !down(VK_SHIFT)
+            && !down(VK_MENU)
+            && matches!(key, VK_PRIOR | VK_NEXT)
+        {
+            self.editors.cancel_text_scroll();
+            if !delivered_to_input {
+                self.editors.scroll_text_page(key == VK_NEXT);
+                return true;
+            }
+            return false;
+        }
         if !down(VK_CONTROL) {
             return false;
         }
         match key {
+            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) => {
+                self.editors.cancel_text_scroll();
+                if !delivered_to_input {
+                    self.editors.scroll_text_edge(key == VK_END);
+                    return true;
+                }
+                false
+            }
             VK_S => {
                 self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false);
                 true
@@ -450,16 +661,44 @@ impl App {
             VK_OEM_6 => self.rotate_active_image(RotationDirection::Right90),
             VK_LEFT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Left90),
             VK_RIGHT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Right90),
+            VK_LEFT | VK_PRIOR => self.step_active_image(ImageNavigationDirection::Previous),
+            VK_RIGHT | VK_NEXT => self.step_active_image(ImageNavigationDirection::Next),
             VK_OEM_PLUS | VK_ADD => self.zoom_image(true),
             VK_OEM_MINUS | VK_SUBTRACT => self.zoom_image(false),
-            VK_0 | VK_NUMPAD0 => {
-                self.editors.image_zoom = 100;
-                self.editors.image_pan = (0.0, 0.0);
-                self.update_image_header();
-                invalidate(self.editors.image_view);
-            }
+            VK_0 | VK_NUMPAD0 => self.reset_image_zoom(),
             _ => return false,
         }
         true
+    }
+
+    fn dismiss_navigation_overlay(&mut self) -> bool {
+        if self.volumes.open {
+            self.show_volumes(false);
+            return true;
+        }
+        if self.ops.trash_open {
+            self.toggle_trash(false);
+            return true;
+        }
+        if self.clipboard.open {
+            self.toggle_clipboard(false);
+            return true;
+        }
+        false
+    }
+
+    fn dismiss_all_navigation_overlays(&mut self) {
+        if self.volumes.open {
+            self.show_volumes(false);
+        }
+        if self.ops.trash_open {
+            self.toggle_trash(false);
+        }
+        if self.clipboard.open {
+            self.toggle_clipboard(false);
+        }
+        if self.tabs.open {
+            self.show_tabs(false);
+        }
     }
 }

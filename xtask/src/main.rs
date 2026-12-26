@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 mod compare;
+mod compare_source_size;
 mod memory;
 mod metrics;
 mod presentation;
+mod release_notes;
 mod scenarios;
 mod windows_release;
 
@@ -14,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
-use zeex_lint::{default_repo_root, runner::run_all_checks};
+use zeex_lint::default_repo_root;
+use zeex_lint::runner::run_all_checks;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -70,6 +73,15 @@ enum Action {
         #[arg(long)]
         write_sha256: Option<PathBuf>,
     },
+    #[command(about = "Generate structured release notes (Fixed, Added, Changed, Removed)")]
+    ReleaseNotes {
+        #[arg(default_value = "HEAD")]
+        tag: String,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
 }
@@ -116,6 +128,9 @@ fn main() -> Result {
         } => presentation::bench_virtualization(entries as usize, visible, width),
         Action::VerifyWindowsExe { path, write_sha256 } => {
             windows_release::verify_windows_exe(&path, write_sha256.as_deref())
+        }
+        Action::ReleaseNotes { tag, since, output } => {
+            release_notes::run(&tag, since.as_deref(), output.as_deref())
         }
     }
 }

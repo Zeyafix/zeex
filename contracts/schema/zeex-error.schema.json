@@ -95,6 +95,26 @@
       "properties": {
         "code": {
           "type": "string",
+          "const": "read_only_path"
+        },
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "path",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
           "const": "conflict"
         },
         "path": {

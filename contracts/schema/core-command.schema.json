@@ -17,6 +17,22 @@
     {
       "type": "object",
       "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "list_volumes"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "path": {
           "type": "string"
         },
@@ -167,6 +183,42 @@
         "sessionId",
         "mode",
         "paths"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "get_clipboard"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "remove_clipboard_entry"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
       ]
     },
     {
@@ -488,6 +540,34 @@
     {
       "type": "object",
       "properties": {
+        "path": {
+          "type": "string"
+        },
+        "reducedMotion": {
+          "type": "boolean",
+          "default": false
+        },
+        "request": {
+          "$ref": "#/$defs/PreviewRequest"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "load_image_animation"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path",
+        "request"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "direction": {
           "$ref": "#/$defs/RotationDirection"
         },
@@ -506,6 +586,50 @@
         "type",
         "sessionId",
         "path",
+        "direction"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "resolve_image_siblings"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "currentPath": {
+          "type": "string"
+        },
+        "direction": {
+          "$ref": "#/$defs/ImageNavigationDirection"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "step_image_sibling"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "currentPath",
         "direction"
       ]
     },
@@ -577,6 +701,26 @@
         "sessionId",
         "path",
         "offsetBytes"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "get_text_document"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId"
       ]
     },
     {
@@ -731,7 +875,7 @@
         },
         "type": {
           "type": "string",
-          "const": "issue_pc_pairing_code"
+          "const": "list_pending_pc_pairings"
         }
       },
       "required": [
@@ -749,24 +893,35 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "default": null
+        },
+        "observedCertSha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
         "type": {
           "type": "string",
-          "const": "approve_pc_qr_pairing"
+          "const": "approve_pc_pairing"
         },
         "verificationNonce": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "required": [
         "type",
         "sessionId",
-        "challengeId",
-        "verificationNonce"
+        "challengeId"
       ]
     },
     {
@@ -780,7 +935,7 @@
         },
         "type": {
           "type": "string",
-          "const": "reject_pc_qr_pairing"
+          "const": "reject_pc_pairing"
         }
       },
       "required": [
@@ -904,6 +1059,63 @@
         "path",
         "range"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "inspect_directory_entries"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "paths"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "maxSize": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "load_entry_thumbnail"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path",
+        "maxSize"
+      ]
     }
   ],
   "$defs": {
@@ -961,6 +1173,13 @@
       "required": [
         "offset",
         "limit"
+      ]
+    },
+    "ImageNavigationDirection": {
+      "type": "string",
+      "enum": [
+        "previous",
+        "next"
       ]
     },
     "PcAccessTransportSettings": {
@@ -1051,6 +1270,22 @@
           "required": [
             "type",
             "tabId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "switch_volume"
+            },
+            "volumeId": {
+              "$ref": "#/$defs/VolumeId"
+            }
+          },
+          "required": [
+            "type",
+            "volumeId"
           ]
         },
         {
@@ -1245,6 +1480,34 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "open_image_view"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "return_to_folder"
+            }
+          },
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -1269,6 +1532,9 @@
       ]
     },
     "TrashItemId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }

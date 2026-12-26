@@ -3,6 +3,10 @@
   "title": "StorageEntryMetadata",
   "type": "object",
   "properties": {
+    "hidden": {
+      "type": "boolean",
+      "default": false
+    },
     "kind": {
       "$ref": "#/$defs/StorageEntryKind"
     },
@@ -16,6 +20,10 @@
     },
     "name": {
       "type": "string"
+    },
+    "protection": {
+      "$ref": "#/$defs/PathProtection",
+      "default": "none"
     },
     "readonly": {
       "type": "boolean"
@@ -37,6 +45,14 @@
     "readonly"
   ],
   "$defs": {
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
+      ]
+    },
     "StorageEntryKind": {
       "type": "string",
       "enum": [

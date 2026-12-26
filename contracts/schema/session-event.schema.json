@@ -21,8 +21,28 @@
         "currentPath": {
           "type": "string"
         },
+        "currentVolumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "previousPath": {
           "type": "string"
+        },
+        "previousVolumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "tabId": {
           "$ref": "#/$defs/TabId"
@@ -37,6 +57,25 @@
         "tabId",
         "previousPath",
         "currentPath"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "volumes_changed"
+        },
+        "volumes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageVolumeInfo"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "volumes"
       ]
     }
   ],
@@ -66,6 +105,16 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -91,7 +140,55 @@
     "SessionId": {
       "type": "string"
     },
+    "StorageVolumeInfo": {
+      "type": "object",
+      "properties": {
+        "freeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "isPrimary": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "readonly": {
+          "type": "boolean"
+        },
+        "removable": {
+          "type": "boolean"
+        },
+        "totalBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usedBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId"
+        }
+      },
+      "required": [
+        "volumeId",
+        "label",
+        "isPrimary",
+        "removable",
+        "readonly",
+        "totalBytes",
+        "usedBytes",
+        "freeBytes"
+      ]
+    },
     "TabId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }

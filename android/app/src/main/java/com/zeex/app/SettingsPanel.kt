@@ -6,10 +6,10 @@ import android.app.UiModeManager
 import android.os.Environment
 import android.view.LayoutInflater
 import android.view.View
-import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -48,63 +48,14 @@ private class SettingsDialogs(
     private val activity: Activity,
 ) {
     private var active: AlertDialog? = null
-    private var pairingDialog: AlertDialog? = null
-    private var pairingEndpoint: Pair<String, String?>? = null
 
     fun dismissAll() {
         dismissDialog()
-        dismissPairing()
     }
 
     fun dismissDialog() {
         active?.dismiss()
         active = null
-    }
-
-    fun dismissPairing() {
-        pairingDialog?.dismiss()
-        pairingDialog = null
-        pairingEndpoint = null
-    }
-
-    fun syncPairingState(
-        allowed: Boolean,
-        access: Access?,
-    ) {
-        val activePairing = allowed && access?.pairingCodeActive == true
-        val sameEndpoint = access != null && pairingEndpoint == (access.url to access.fingerprint)
-        if (!activePairing || !sameEndpoint) {
-            dismissPairing()
-        }
-    }
-
-    fun showPairingCode(
-        current: Access,
-        code: String,
-        expiresAtUnixSecs: Long,
-    ) {
-        dismissPairing()
-        pairingEndpoint = current.url to current.fingerprint
-        activity.phone.publish(current.copy(pairingCodeActive = true))
-        val remainingMillis = TimeUnit.SECONDS.toMillis(expiresAtUnixSecs) - System.currentTimeMillis()
-        val remainingSecs = TimeUnit.MILLISECONDS.toSeconds(remainingMillis.coerceAtLeast(0))
-        val expiryLine = activity.getString(R.string.pairing_code_expiry, remainingSecs)
-        val details = listOfNotNull(code, expiryLine, current.url, current.fingerprint).joinToString("\n\n")
-        pairingDialog =
-            AlertDialog
-                .Builder(activity)
-                .setTitle(R.string.pairing_code)
-                .setMessage(details)
-                .setPositiveButton(android.R.string.ok, null)
-                .setOnDismissListener {
-                    pairingDialog = null
-                    pairingEndpoint = null
-                }.create()
-                .apply {
-                    window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    show()
-                    window?.decorView?.postDelayed({ dismiss() }, remainingMillis.coerceAtLeast(0))
-                }
     }
 
     fun confirmAllowHttp(
@@ -139,6 +90,172 @@ private class SettingsDialogs(
                 .setPositiveButton(R.string.revoke_all_sessions) { _, _ -> onConfirm() }
                 .setNegativeButton(R.string.cancel_action, null)
                 .show()
+    }
+
+    fun confirmResetAllAssociations(
+        count: Int,
+        onConfirm: () -> Unit,
+    ) {
+        dismissDialog()
+        active =
+            AlertDialog
+                .Builder(activity)
+                .setTitle(R.string.reset_all_associations)
+                .setMessage(activity.getString(R.string.reset_all_associations_confirm, count))
+                .setPositiveButton(R.string.reset_all_associations) { _, _ -> onConfirm() }
+                .setNegativeButton(R.string.cancel_action, null)
+                .show()
+    }
+}
+
+private class FileAssociationsSection(
+    private val activity: Activity,
+    private val dialogs: SettingsDialogs,
+    private val coordinator: FileOpenCoordinator,
+) {
+    private val header: TextView = activity.findViewById(R.id.settings_associations_header)
+    private val resetAllButton: Button = activity.findViewById(R.id.settings_associations_reset_all)
+    private val listContainer: LinearLayout = activity.findViewById(R.id.settings_associations_list)
+    private val emptyView: TextView = activity.findViewById(R.id.settings_associations_empty)
+
+    init {
+        resetAllButton.setOnClickListener {
+            val count = coordinator.store.listAll().size
+            if (count > 0) {
+                dialogs.confirmResetAllAssociations(count) {
+                    coordinator.store.clear()
+                    Toast.makeText(activity, R.string.all_associations_reset_done, Toast.LENGTH_SHORT).show()
+                    render()
+                }
+            }
+        }
+    }
+
+    fun render() {
+        val items = coordinator.store.listAll()
+        header.text =
+            if (items.isEmpty()) {
+                activity.getString(R.string.settings_file_associations)
+            } else {
+                activity.getString(R.string.settings_file_associations_count, items.size)
+            }
+        resetAllButton.show(items.isNotEmpty())
+        emptyView.show(items.isEmpty())
+        listContainer.removeAllViews()
+        val inflater = LayoutInflater.from(activity)
+        for (item in items) {
+            val row = inflater.inflate(R.layout.file_association_item, listContainer, false)
+            bindRow(row, item)
+            listContainer.addView(row)
+        }
+    }
+
+    private fun bindRow(
+        row: View,
+        item: SavedOpenAssociation,
+    ) {
+        row.findViewById<TextView>(R.id.assoc_type_key).text = item.typeKey
+        val handlerLabel =
+            when (val handler = item.handler) {
+                SavedOpenHandler.ZeexTextEditor -> activity.getString(R.string.zeex_text_editor_name)
+                is SavedOpenHandler.ExternalApp -> handler.displayName
+            }
+        row.findViewById<TextView>(R.id.assoc_handler_label).text = handlerLabel
+        row.findViewById<Button>(R.id.assoc_change).apply {
+            contentDescription = activity.getString(R.string.change_association_for, item.typeKey)
+            setOnClickListener { coordinator.showChangeDialog(item.typeKey) }
+        }
+        row.findViewById<Button>(R.id.assoc_reset).apply {
+            contentDescription = activity.getString(R.string.reset_association_for, item.typeKey)
+            setOnClickListener {
+                coordinator.store.remove(item.typeKey)
+                val msg = activity.getString(R.string.association_reset_done, item.typeKey)
+                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                render()
+            }
+        }
+    }
+}
+
+private class PendingPairingsSection(
+    private val activity: Activity,
+    private val onChanged: () -> Unit,
+) {
+    private val section: View = activity.findViewById(R.id.settings_pending_section)
+    private val header: TextView = activity.findViewById(R.id.settings_pending_header)
+    private val listContainer: LinearLayout = activity.findViewById(R.id.settings_pending_list)
+    private var lastRendered: List<PendingPairing>? = null
+
+    fun clear() {
+        lastRendered = null
+        section.show(false)
+        listContainer.removeAllViews()
+    }
+
+    fun render(
+        allowed: Boolean,
+        pending: List<PendingPairing>,
+    ) {
+        val visible = if (allowed) pending else emptyList()
+        if (visible == lastRendered) return
+        lastRendered = visible
+        section.show(visible.isNotEmpty())
+        listContainer.removeAllViews()
+        if (visible.isEmpty()) return
+        header.text = activity.getString(R.string.settings_pending_pairings_count, visible.size)
+        val inflater = LayoutInflater.from(activity)
+        for (item in visible) {
+            val row = inflater.inflate(R.layout.pc_pairing_item, listContainer, false)
+            bindRow(row, item)
+            listContainer.addView(row)
+        }
+    }
+
+    private fun bindRow(
+        row: View,
+        item: PendingPairing,
+    ) {
+        val clientLabel = item.clientLabel.ifBlank { activity.getString(R.string.qr_unknown_pc) }
+        row.findViewById<TextView>(R.id.pairing_client_label).text = clientLabel
+        row.findViewById<TextView>(R.id.pairing_transport).text = item.transportLabel
+        val codeView = row.findViewById<TextView>(R.id.pairing_sas_code)
+        val showCode = !item.isHttp && !item.verificationCode.isNullOrBlank()
+        codeView.show(showCode)
+        codeView.text = item.verificationCode.orEmpty()
+        val hintView = row.findViewById<TextView>(R.id.pairing_hint)
+        hintView.setText(if (item.isHttp) R.string.pairing_http_warning_hint else R.string.pairing_code_match_hint)
+        hintView.setTextColor(activity.getColor(if (item.isHttp) R.color.danger else R.color.muted))
+        val approveButton = row.findViewById<Button>(R.id.pairing_approve)
+        val rejectButton = row.findViewById<Button>(R.id.pairing_reject)
+        approveButton.setOnClickListener {
+            approveButton.isEnabled = false
+            rejectButton.isEnabled = false
+            submitDecision(item.challengeId, approve = true)
+        }
+        rejectButton.setOnClickListener {
+            approveButton.isEnabled = false
+            rejectButton.isEnabled = false
+            submitDecision(item.challengeId, approve = false)
+        }
+    }
+
+    private fun submitDecision(
+        challengeId: String,
+        approve: Boolean,
+    ) {
+        val op = if (approve) "approve_pc_pairing" else "reject_pc_pairing"
+        val payload = command(op) { put("challengeId", challengeId) }
+        activity.phone.submitRaw(payload) { response ->
+            val ok = response != null && !response.has("error")
+            val toastRes =
+                when {
+                    ok && approve -> R.string.qr_pairing_approved
+                    ok -> R.string.qr_pairing_rejected
+                    else -> R.string.action_failed
+                }
+            Toast.makeText(activity, toastRes, Toast.LENGTH_SHORT).show()
+            onChanged()
+        }
     }
 }
 
@@ -368,11 +485,14 @@ private class TransportSection(
 
 internal class SettingsPanel(
     private val activity: Activity,
+    fileOpen: FileOpenCoordinator,
     private val onTogglePcAccess: () -> Unit,
     private val onOpenQrScanner: () -> Unit,
     private val onVisibilityChanged: (Boolean) -> Unit,
 ) {
     private val panel: View = activity.findViewById(R.id.settings_panel)
+    private val scroll: ScrollView = activity.findViewById(R.id.settings_scroll)
+    private val pcSection: View = activity.findViewById(R.id.settings_pc_section)
     private val backSlot: FrameLayout = activity.findViewById(R.id.settings_back_slot)
     private val darkThemeSwitch: Switch = activity.findViewById(R.id.settings_dark_theme)
     private val pcAccessSwitch: Switch = activity.findViewById(R.id.settings_pc_access)
@@ -381,9 +501,11 @@ internal class SettingsPanel(
     private val pcUrl: TextView = activity.findViewById(R.id.settings_pc_url)
     private val fingerprintGroup: View = activity.findViewById(R.id.settings_fingerprint_group)
     private val pcFingerprint: TextView = activity.findViewById(R.id.settings_pc_fingerprint)
-    private val issueCodeButton: Button = activity.findViewById(R.id.settings_issue_code)
     private val scanQrButton: Button = activity.findViewById(R.id.settings_scan_qr)
     private val dialogs = SettingsDialogs(activity)
+    private val updates = AppUpdaterSection(activity)
+    private val associations = FileAssociationsSection(activity, dialogs, fileOpen)
+    private val pendingPairings = PendingPairingsSection(activity, ::syncAfterMutation)
     private val sessions = SessionListSection(activity, dialogs, ::syncAfterMutation)
     private val transport = TransportSection(activity, dialogs, ::syncAfterMutation)
 
@@ -412,7 +534,6 @@ internal class SettingsPanel(
                 }
             }
         }
-        issueCodeButton.setOnClickListener { issueOneTimeCode() }
         scanQrButton.setOnClickListener { onOpenQrScanner() }
     }
 
@@ -430,19 +551,30 @@ internal class SettingsPanel(
         )
     }
 
-    fun open() {
-        if (openState) return
+    fun open(focusPcAccess: Boolean = false) {
+        val wasOpen = openState
         openState = true
         obscured = false
         panel.show(true)
-        onVisibilityChanged(true)
-        lastSessionTrigger = null
-        renderAccess(
-            allowed = Environment.isExternalStorageManager(),
-            access = activity.phone.access,
-            settings = activity.phone.transportSettings,
-        )
-        syncAfterMutation()
+        if (!wasOpen) {
+            onVisibilityChanged(true)
+            lastSessionTrigger = null
+            associations.render()
+            renderAccess(
+                allowed = Environment.isExternalStorageManager(),
+                access = activity.phone.access,
+                settings = activity.phone.transportSettings,
+            )
+            syncAfterMutation()
+        }
+        scroll.post {
+            if (focusPcAccess) {
+                scroll.smoothScrollTo(0, pcSection.top)
+                pcAccessSwitch.requestFocus()
+            } else {
+                scroll.scrollTo(0, 0)
+            }
+        }
     }
 
     fun handleBack(): Boolean {
@@ -455,19 +587,23 @@ internal class SettingsPanel(
         return true
     }
 
-    fun onPause() {
-        dialogs.dismissPairing()
+    fun onResume() {
+        updates.onResume()
     }
 
     fun release() {
         dialogs.dismissAll()
+        updates.release()
+        pendingPairings.clear()
         sessions.clear()
         openState = false
         obscured = false
         panel.show(false)
     }
 
-    fun triggerOneTimeCode() = issueOneTimeCode()
+    fun refreshAssociations() {
+        if (isOpen) associations.render()
+    }
 
     fun refreshAfterPairing() = syncAfterMutation()
 
@@ -477,7 +613,6 @@ internal class SettingsPanel(
         settings: TransportSettings,
     ) {
         storageAllowed = allowed
-        dialogs.syncPairingState(allowed, access)
         binding = true
         pcAccessSwitch.isEnabled = allowed
         pcAccessSwitch.isChecked = allowed && access != null
@@ -498,6 +633,7 @@ internal class SettingsPanel(
             fingerprintGroup.show(showFingerprint)
             pcFingerprint.text = fingerprint.orEmpty()
         }
+        pendingPairings.render(allowed, access?.pendingPairings.orEmpty())
         transport.render(allowed, settings)
 
         if (isOpen) {
@@ -528,27 +664,6 @@ internal class SettingsPanel(
         activity.phone.refreshStatus {
             if (isOpen) {
                 sessions.refresh(storageAllowed)
-            }
-        }
-    }
-
-    private fun issueOneTimeCode() {
-        val current = activity.phone.access ?: return
-        activity.phone.submit(command("issue_pc_pairing_code")) { result ->
-            val issued = result?.optJSONObject("pairingCode")
-            val active = activity.phone.access
-            val sameEndpoint =
-                active != null && active.url == current.url && active.fingerprint == current.fingerprint
-            if (isOpen && sameEndpoint) {
-                if (issued != null) {
-                    dialogs.showPairingCode(
-                        current = active,
-                        code = issued.getString("code"),
-                        expiresAtUnixSecs = issued.getLong("expiresAtUnixSecs"),
-                    )
-                } else {
-                    Toast.makeText(activity, R.string.code_failed, Toast.LENGTH_LONG).show()
-                }
             }
         }
     }

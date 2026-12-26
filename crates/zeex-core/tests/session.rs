@@ -132,6 +132,16 @@ fn assert_single_selection_actions(
     );
 }
 
+fn primary_tab_healed(tab_id: TabId, previous_path: &str, current_path: &str) -> SessionEvent {
+    SessionEvent::TabPathHealed {
+        tab_id,
+        previous_path: previous_path.to_owned(),
+        current_path: current_path.to_owned(),
+        previous_volume_id: None,
+        current_volume_id: None,
+    }
+}
+
 fn assert_fs_and_heal_events(
     events: &[SessionEvent],
     expected_kind: FsChangeKind,
@@ -146,11 +156,11 @@ fn assert_fs_and_heal_events(
     ));
     assert_eq!(
         events.get(1),
-        Some(&SessionEvent::TabPathHealed {
-            tab_id: expected_tab_id.clone(),
-            previous_path: expected_previous.to_owned(),
-            current_path: expected_current.to_owned(),
-        })
+        Some(&primary_tab_healed(
+            expected_tab_id.clone(),
+            expected_previous,
+            expected_current,
+        ))
     );
 }
 
@@ -568,6 +578,13 @@ fn sessions_isolate_tabs_selection_and_clipboard_across_android_pc_and_cli() -> 
     Ok(())
 }
 
+fn crumb(name: &str, relative_path: &str) -> BreadcrumbSegment {
+    BreadcrumbSegment {
+        name: name.to_owned(),
+        relative_path: relative_path.to_owned(),
+    }
+}
+
 #[test]
 fn tabs_support_open_switch_breadcrumbs_close_last_tab_and_reversible_reopen() -> TestResult {
     let temp = TempTestDir::create("tabs-breadcrumbs-reopen")?;
@@ -587,22 +604,10 @@ fn tabs_support_open_switch_breadcrumbs_close_last_tab_and_reversible_reopen() -
     assert_eq!(
         work_tab.breadcrumbs,
         vec![
-            BreadcrumbSegment {
-                name: String::from("/"),
-                relative_path: String::new(),
-            },
-            BreadcrumbSegment {
-                name: String::from("work"),
-                relative_path: String::from("work"),
-            },
-            BreadcrumbSegment {
-                name: String::from("2026"),
-                relative_path: String::from("work/2026"),
-            },
-            BreadcrumbSegment {
-                name: String::from("specs"),
-                relative_path: String::from("work/2026/specs"),
-            },
+            crumb("/", ""),
+            crumb("work", "work"),
+            crumb("2026", "work/2026"),
+            crumb("specs", "work/2026/specs"),
         ]
     );
     assert!(
@@ -669,16 +674,16 @@ fn tabs_support_open_switch_breadcrumbs_close_last_tab_and_reversible_reopen() -
     let events = manager.drain_events(&session_id)?;
     assert_eq!(
         events,
-        vec![SessionEvent::TabPathHealed {
-            tab_id: reopened_deleted_media.tab_id,
-            previous_path: String::from("media"),
-            current_path: String::new(),
-        }]
+        vec![primary_tab_healed(
+            reopened_deleted_media.tab_id,
+            "media",
+            ""
+        )]
     );
-
-    let reopened_root = manager.reopen_last_closed_tab(&session_id)?;
-    assert_eq!(reopened_root.current_path, "");
-
+    assert_eq!(
+        manager.reopen_last_closed_tab(&session_id)?.current_path,
+        ""
+    );
     assert!(matches!(
         manager.reopen_last_closed_tab(&session_id),
         Err(ZeexError::NotFound { .. })
@@ -1114,6 +1119,50 @@ fn closed_tab_stack_and_event_queue_enforce_fixed_memory_bounds() -> TestResult 
     Ok(())
 }
 
+fn assert_read_only_internal_browsing(
+    temp_root: &Path,
+    manager: &mut SessionManager,
+    session_id: &SessionId,
+) -> TestResult {
+    fs::create_dir_all(temp_root.join(INTERNAL_TEMP_DIR_NAME))?;
+    fs::write(
+        temp_root.join(INTERNAL_TEMP_DIR_NAME).join("log.txt"),
+        b"protected",
+    )?;
+    fs::create_dir_all(temp_root.join(INTERNAL_TRASH_DIR_NAME))?;
+    let temp_tab = manager.open_tab(session_id, INTERNAL_TEMP_DIR_NAME)?;
+    assert!(temp_tab.readonly);
+    assert_eq!(
+        temp_tab.protection,
+        zeex_core::PathProtection::InternalReadOnly
+    );
+    let temp_snapshot = manager.session_snapshot(session_id)?;
+    assert_eq!(
+        temp_snapshot.context_actions.folder_actions,
+        Vec::<FolderContextAction>::new()
+    );
+    let _ = manager.select_only(session_id, ".zeex-temp/log.txt")?;
+    let selected_snapshot = manager.session_snapshot(session_id)?;
+    assert_eq!(
+        selected_snapshot.context_actions.selection_actions,
+        vec![
+            SelectionContextAction::Open,
+            SelectionContextAction::ViewText,
+            SelectionContextAction::Copy,
+        ]
+    );
+    assert!(matches!(
+        manager.cut_selected(session_id),
+        Err(ZeexError::ReadOnlyPath { .. })
+    ));
+    let copied_log = manager.copy_selected(session_id)?;
+    assert_eq!(copied_log.entries, vec![String::from(".zeex-temp/log.txt")]);
+    manager.clear_clipboard(session_id)?;
+    manager.navigate_to(session_id, INTERNAL_TRASH_DIR_NAME)?;
+    let _ = manager.close_tab(session_id, &temp_tab.tab_id)?;
+    Ok(())
+}
+
 #[test]
 fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_roundtrip() -> TestResult
 {
@@ -1148,13 +1197,7 @@ fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_round
         Err(ZeexError::NotFound { .. })
     ));
 
-    for bad_dir in [
-        "../outside",
-        "/etc",
-        "inside/ok.txt",
-        INTERNAL_TEMP_DIR_NAME,
-        INTERNAL_TRASH_DIR_NAME,
-    ] {
+    for bad_dir in ["../outside", "/etc", "inside/ok.txt"] {
         assert!(matches!(
             manager.open_tab(&session_id, bad_dir),
             Err(ZeexError::InvalidPath { .. })
@@ -1164,6 +1207,8 @@ fn session_operations_enforce_identifiers_storage_root_boundaries_and_json_round
             Err(ZeexError::InvalidPath { .. })
         ));
     }
+
+    assert_read_only_internal_browsing(temp.path(), &mut manager, &session_id)?;
 
     assert!(matches!(
         manager.toggle_selection(&session_id, "inside/ok.txt"),

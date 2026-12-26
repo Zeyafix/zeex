@@ -1,22 +1,36 @@
 #![forbid(unsafe_code)]
 
+mod clipboard;
+mod editor_scroll;
 mod editors;
+mod file_open;
 mod icons;
+mod image_nav;
 mod layout;
 mod navigation;
 mod operations;
 mod presentation;
+mod row_meta;
 mod semantics;
 mod virtualization;
+mod volumes;
+mod workspace_state;
 
+pub use clipboard::*;
+pub use editor_scroll::*;
 pub use editors::*;
+pub use file_open::*;
 pub use icons::*;
+pub use image_nav::*;
 pub use layout::*;
 pub use navigation::*;
 pub use operations::*;
 pub use presentation::*;
+pub use row_meta::*;
 pub use semantics::*;
 pub use virtualization::*;
+pub use volumes::*;
+pub use workspace_state::*;
 
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS, SelectionState,

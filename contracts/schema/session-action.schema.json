@@ -35,6 +35,22 @@
       "properties": {
         "type": {
           "type": "string",
+          "const": "switch_volume"
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId"
+        }
+      },
+      "required": [
+        "type",
+        "volumeId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
           "const": "switch_next_tab"
         }
       },
@@ -222,10 +238,41 @@
       "required": [
         "type"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "open_image_view"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "return_to_folder"
+        }
+      },
+      "required": [
+        "type"
+      ]
     }
   ],
   "$defs": {
     "TabId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }

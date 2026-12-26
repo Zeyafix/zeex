@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RevealPairingChallengeRequest",
+  "type": "object",
+  "properties": {
+    "challengeId": {
+      "type": "string"
+    },
+    "claimSecret": {
+      "type": "string"
+    },
+    "clientNonce": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "challengeId",
+    "claimSecret",
+    "clientNonce"
+  ]
+}

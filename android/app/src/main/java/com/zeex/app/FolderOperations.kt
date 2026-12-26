@@ -2,17 +2,10 @@ package com.zeex.app
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
 import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
-import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -24,439 +17,6 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.math.roundToInt
-
-internal data class ToolbarItem(
-    val id: String,
-    val label: String,
-    val icon: String,
-    val destructive: Boolean,
-) {
-    companion object {
-        fun from(data: JSONObject): ToolbarItem =
-            ToolbarItem(
-                id = data.getString("id"),
-                label = data.getString("label"),
-                icon = data.getString("icon"),
-                destructive = data.optBoolean("destructive", false),
-            )
-    }
-}
-
-internal data class ToolbarState(
-    val selectionMode: Boolean,
-    val selectedPaths: List<String>,
-    val primary: List<ToolbarItem>,
-    val danger: ToolbarItem?,
-    val trash: ToolbarItem,
-) {
-    companion object {
-        fun from(data: JSONObject): ToolbarState {
-            val pathsArray = data.getJSONArray("selectedPaths")
-            val paths = ArrayList<String>(pathsArray.length())
-            for (i in 0 until pathsArray.length()) {
-                paths.add(pathsArray.getString(i))
-            }
-            val primaryArray = data.getJSONArray("primary")
-            val primary = ArrayList<ToolbarItem>(primaryArray.length())
-            for (i in 0 until primaryArray.length()) {
-                primary.add(ToolbarItem.from(primaryArray.getJSONObject(i)))
-            }
-            val danger = data.optJSONObject("danger")?.let(ToolbarItem::from)
-            val trash = ToolbarItem.from(data.getJSONObject("trash"))
-            return ToolbarState(
-                selectionMode = data.getBoolean("selectionMode"),
-                selectedPaths = paths,
-                primary = primary,
-                danger = danger,
-                trash = trash,
-            )
-        }
-    }
-}
-
-internal class ActionIconButton(
-    context: Context,
-    private val style: RowStyle,
-    private val strokes: List<Path>,
-    private val tintColor: Int,
-    label: String,
-    onPress: () -> Unit,
-) : View(context) {
-    private val paint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = STROKE_WIDTH
-            strokeJoin = Paint.Join.ROUND
-            strokeCap = Paint.Cap.ROUND
-            color = tintColor
-        }
-    private val bgPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = this@ActionIconButton.style.selected
-        }
-    private val focusPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = FOCUS_STROKE * this@ActionIconButton.style.density
-            color = this@ActionIconButton.style.folderColor
-        }
-    private val rect = RectF()
-
-    init {
-        contentDescription = label
-        tooltipText = label
-        isClickable = true
-        isFocusable = true
-        setOnClickListener { onPress() }
-    }
-
-    fun setActionEnabled(enabled: Boolean) {
-        isEnabled = enabled
-        isClickable = enabled
-        alpha = if (enabled) 1f else DISABLED_ALPHA
-    }
-
-    override fun onMeasure(
-        widthMeasureSpec: Int,
-        heightMeasureSpec: Int,
-    ) {
-        setMeasuredDimension(style.target, style.target)
-    }
-
-    override fun drawableStateChanged() {
-        super.drawableStateChanged()
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val density = style.density
-        val pad = BG_INSET_DP * density
-        rect.set(pad, pad, width - pad, height - pad)
-        if (isPressed || isSelected) {
-            val radius = CORNER_DP * density
-            canvas.drawRoundRect(rect, radius, radius, bgPaint)
-        }
-        if (isFocused && !isInTouchMode) {
-            val radius = CORNER_DP * density
-            canvas.drawRoundRect(rect, radius, radius, focusPaint)
-        }
-        val half = style.icon / HALF_DIVISOR
-        canvas.save()
-        canvas.translate(width / HALF_DIVISOR, height / HALF_DIVISOR)
-        canvas.scale(density, density)
-        canvas.translate(-half, -half)
-        paint.color = tintColor
-        for (path in strokes) {
-            canvas.drawPath(path, paint)
-        }
-        canvas.restore()
-    }
-
-    private companion object {
-        const val STROKE_WIDTH = 2f
-        const val FOCUS_STROKE = 2f
-        const val HALF_DIVISOR = 2f
-        const val BG_INSET_DP = 4f
-        const val CORNER_DP = 10f
-        const val DISABLED_ALPHA = 0.35f
-    }
-}
-
-internal class PcAccessToggleButton(
-    context: Context,
-    private val style: RowStyle,
-    private val strokes: List<Path>,
-    onPress: () -> Unit,
-) : View(context) {
-    private val iconPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = STROKE_WIDTH
-            strokeJoin = Paint.Join.ROUND
-            strokeCap = Paint.Cap.ROUND
-            color = this@PcAccessToggleButton.style.muted
-        }
-    private val bgPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = this@PcAccessToggleButton.style.selected
-        }
-    private val focusPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = FOCUS_STROKE * this@PcAccessToggleButton.style.density
-            color = this@PcAccessToggleButton.style.folderColor
-        }
-    private val badgeFillPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = this@PcAccessToggleButton.style.action
-        }
-    private val badgeHaloPaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = this@PcAccessToggleButton.style.surface
-        }
-    private val badgeStrokePaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = BADGE_RING_DP * this@PcAccessToggleButton.style.density
-            color = this@PcAccessToggleButton.style.muted
-        }
-    private val rect = RectF()
-    private var active = false
-    private var insecureHttp = false
-
-    init {
-        isClickable = true
-        isFocusable = true
-        updateState(null)
-        setOnClickListener { onPress() }
-    }
-
-    fun updateState(access: Access?) {
-        active = access != null
-        insecureHttp = access?.isHttp == true
-        isSelected = active
-        val description =
-            if (access == null) {
-                context.getString(R.string.pc_access_toggle_off)
-            } else {
-                context.getString(R.string.pc_access_toggle_on, access.label, access.sessions)
-            }
-        contentDescription = description
-        tooltipText = description
-        invalidate()
-    }
-
-    @Suppress("DEPRECATION")
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        info.className = ACCESSIBILITY_CLASS
-        info.isCheckable = true
-        info.isChecked = active
-    }
-
-    override fun onMeasure(
-        widthMeasureSpec: Int,
-        heightMeasureSpec: Int,
-    ) {
-        setMeasuredDimension(style.target, style.target)
-    }
-
-    override fun drawableStateChanged() {
-        super.drawableStateChanged()
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val density = style.density
-        val pad = BG_INSET_DP * density
-        rect.set(pad, pad, width - pad, height - pad)
-        if (isPressed || active) {
-            val radius = CORNER_DP * density
-            canvas.drawRoundRect(rect, radius, radius, bgPaint)
-        }
-        if (isFocused && !isInTouchMode) {
-            val radius = CORNER_DP * density
-            canvas.drawRoundRect(rect, radius, radius, focusPaint)
-        }
-        val half = style.icon / HALF_DIVISOR
-        canvas.save()
-        canvas.translate(width / HALF_DIVISOR, height / HALF_DIVISOR)
-        canvas.scale(density, density)
-        canvas.translate(-half, -half)
-        iconPaint.color =
-            when {
-                !active -> style.muted
-                insecureHttp -> style.danger
-                else -> style.action
-            }
-        for (path in strokes) {
-            canvas.drawPath(path, iconPaint)
-        }
-        canvas.restore()
-        drawStatusIndicator(canvas, density)
-    }
-
-    private fun drawStatusIndicator(
-        canvas: Canvas,
-        density: Float,
-    ) {
-        val cx = width - BADGE_OFFSET_DP * density
-        val cy = BADGE_OFFSET_DP * density
-        val radius = BADGE_RADIUS_DP * density
-        if (active) {
-            badgeHaloPaint.color = style.surface
-            canvas.drawCircle(cx, cy, radius + BADGE_HALO_DP * density, badgeHaloPaint)
-            badgeFillPaint.color = if (insecureHttp) style.danger else style.action
-            canvas.drawCircle(cx, cy, radius, badgeFillPaint)
-        } else {
-            canvas.drawCircle(cx, cy, radius - BADGE_RING_INSET_DP * density, badgeStrokePaint)
-        }
-    }
-
-    private companion object {
-        const val ACCESSIBILITY_CLASS = "android.widget.Switch"
-        const val STROKE_WIDTH = 2f
-        const val FOCUS_STROKE = 2f
-        const val HALF_DIVISOR = 2f
-        const val BG_INSET_DP = 4f
-        const val CORNER_DP = 10f
-        const val BADGE_OFFSET_DP = 11f
-        const val BADGE_RADIUS_DP = 3.5f
-        const val BADGE_HALO_DP = 1.5f
-        const val BADGE_RING_DP = 1.5f
-        const val BADGE_RING_INSET_DP = 0.5f
-    }
-}
-
-internal class RightToolbar(
-    private val activity: Activity,
-    private val onTogglePcAccess: () -> Unit,
-    private val onSelect: (String) -> Unit,
-) {
-    private val container = activity.findViewById<LinearLayout>(R.id.right_toolbar)
-    private val divider = activity.findViewById<View>(R.id.toolbar_divider)
-    private val topSlot = activity.findViewById<ViewGroup>(R.id.toolbar_top)
-    private val topSeparator = activity.findViewById<View>(R.id.toolbar_top_separator)
-    private val primaryGroup = activity.findViewById<LinearLayout>(R.id.toolbar_primary)
-    private val separator = activity.findViewById<View>(R.id.toolbar_separator)
-    private val bottomGroup = activity.findViewById<LinearLayout>(R.id.toolbar_bottom)
-    private var style: RowStyle? = null
-    private var pcToggle: PcAccessToggleButton? = null
-    private var pcAllowed = false
-    private var latestAccess: Access? = null
-    private var lastState: ToolbarState? = null
-    private var lastSignature: String? = null
-    private val minRightPad = activity.resources.getDimensionPixelSize(R.dimen.edge_safe)
-
-    init {
-        container.setOnApplyWindowInsetsListener { view, insets ->
-            val gestureRight = insets.getInsets(WindowInsets.Type.systemGestures()).right
-            val safeEnd = maxOf(minRightPad, gestureRight)
-            if (view.paddingEnd != safeEnd) {
-                view.setPaddingRelative(view.paddingStart, view.paddingTop, safeEnd, view.paddingBottom)
-            }
-            insets
-        }
-    }
-
-    fun applyStyle(rowStyle: RowStyle) {
-        style = rowStyle
-        lastSignature = null
-        val toggle =
-            PcAccessToggleButton(
-                context = activity,
-                style = rowStyle,
-                strokes = rowStyle.actionIcons["pc_access"].orEmpty(),
-                onPress = onTogglePcAccess,
-            )
-        pcToggle = toggle
-        topSlot.removeAllViews()
-        topSlot.addView(toggle)
-        toggle.updateState(latestAccess)
-        updateVisibility()
-    }
-
-    fun renderPcAccess(
-        allowed: Boolean,
-        access: Access?,
-    ) {
-        pcAllowed = allowed
-        latestAccess = access
-        pcToggle?.updateState(access)
-        updateVisibility()
-    }
-
-    fun hide() {
-        lastState = null
-        lastSignature = null
-        primaryGroup.removeAllViews()
-        bottomGroup.removeAllViews()
-        updateVisibility()
-    }
-
-    fun render(state: ToolbarState?) {
-        lastState = state
-        val currentStyle = style
-        if (state == null || currentStyle == null) {
-            lastSignature = null
-            primaryGroup.removeAllViews()
-            bottomGroup.removeAllViews()
-            updateVisibility()
-            return
-        }
-        updateVisibility()
-        val bottomItem = state.danger ?: state.trash
-        val signature = buildSignature(state, bottomItem)
-        if (signature == lastSignature) return
-        lastSignature = signature
-
-        primaryGroup.removeAllViews()
-        for (item in state.primary) {
-            primaryGroup.addView(makeButton(currentStyle, item, currentStyle.action))
-        }
-        bottomGroup.removeAllViews()
-        val bottomTint = if (bottomItem.destructive) currentStyle.danger else currentStyle.muted
-        separator.show(true)
-        bottomGroup.addView(makeButton(currentStyle, bottomItem, bottomTint))
-    }
-
-    private fun updateVisibility() {
-        val hasStyle = style != null
-        val showPc = hasStyle && pcAllowed
-        val showFolderActions = hasStyle && lastState != null
-        val visible = showPc || showFolderActions
-        container.show(visible)
-        divider.show(visible)
-        topSlot.show(showPc)
-        topSeparator.show(showPc && showFolderActions)
-        separator.show(showFolderActions)
-    }
-
-    private fun buildSignature(
-        state: ToolbarState,
-        bottomItem: ToolbarItem,
-    ): String {
-        val builder = StringBuilder()
-        builder.append(state.selectionMode)
-        for (item in state.primary) {
-            builder.append('|')
-            builder.append(item.id)
-            builder.append(':')
-            builder.append(item.icon)
-        }
-        builder.append("||")
-        builder.append(bottomItem.id)
-        builder.append(':')
-        builder.append(bottomItem.destructive)
-        return builder.toString()
-    }
-
-    private fun makeButton(
-        rowStyle: RowStyle,
-        item: ToolbarItem,
-        tint: Int,
-    ): View {
-        val strokes = rowStyle.actionIcons[item.icon].orEmpty()
-        val gapPx = (BUTTON_GAP_DP * rowStyle.density).roundToInt()
-        return ActionIconButton(activity, rowStyle, strokes, tint, item.label) {
-            onSelect(item.id)
-        }.apply {
-            layoutParams =
-                LinearLayout.LayoutParams(rowStyle.target, rowStyle.target).apply {
-                    bottomMargin = gapPx
-                }
-        }
-    }
-
-    private companion object {
-        const val BUTTON_GAP_DP = 4f
-    }
-}
 
 private data class TrashItemRow(
     val id: String,
@@ -524,7 +84,14 @@ private fun showCommandError(
                 when (response.optJSONObject("error")?.optString("code", "")) {
                     "already_exists" -> activity.getString(R.string.already_exists)
                     "invalid_path" -> activity.getString(R.string.invalid_name)
-                    else -> activity.getString(R.string.action_failed)
+                    "read_only_path" ->
+                        response
+                            .optString("message", "")
+                            .ifEmpty { activity.getString(R.string.read_only_action_blocked) }
+                    else ->
+                        response
+                            .optString("message", "")
+                            .ifEmpty { activity.getString(R.string.action_failed) }
                 }
         }
     if (message != null) {
@@ -832,6 +399,31 @@ private class UndoStrip(
     }
 }
 
+private fun submitClearClipboard(
+    activity: Activity,
+    onRefresh: () -> Unit,
+) {
+    activity.phone.submitRaw(command("clear_clipboard")) { response ->
+        if (!showCommandError(activity, response)) {
+            Toast.makeText(activity, R.string.clipboard_cleared, Toast.LENGTH_SHORT).show()
+            onRefresh()
+        }
+    }
+}
+
+private fun submitRemoveClipboardEntry(
+    activity: Activity,
+    path: String,
+    onRefresh: () -> Unit,
+) {
+    val payload = command("remove_clipboard_entry") { put("path", path) }
+    activity.phone.submitRaw(payload) { response ->
+        if (!showCommandError(activity, response)) {
+            onRefresh()
+        }
+    }
+}
+
 internal class FolderOperations(
     private val activity: Activity,
     private val onRefreshFolder: () -> Unit,
@@ -840,6 +432,7 @@ internal class FolderOperations(
 ) {
     private val dialogs = OperationDialogs(activity)
     private val undo = UndoStrip(activity) { payload -> executeTransfer(payload, fromTrash = false) }
+    private var currentDir = ""
     private val trash =
         TrashPanel(
             activity = activity,
@@ -847,22 +440,51 @@ internal class FolderOperations(
             onTransfer = ::executeTransfer,
             onClearUndo = undo::clear,
             onOpenStateChanged = { opened ->
-                onOpenStateChanged(opened)
+                if (opened) clipboard.close()
+                onOpenStateChanged(opened || clipboard.isOpen)
                 if (!opened) onRefreshFolder()
             },
         )
+    private val clipboard: ClipboardController =
+        ClipboardController(
+            activity = activity,
+            onPasteHere = {
+                executeTransfer(
+                    command("paste_clipboard") {
+                        put("destinationDir", currentDir)
+                        put("conflictResolution", JSONObject.NULL)
+                    },
+                    fromTrash = false,
+                )
+            },
+            onRemoveItem = { path -> submitRemoveClipboardEntry(activity, path, onRefreshFolder) },
+            onClear = { submitClearClipboard(activity, onRefreshFolder) },
+            onOpenStateChanged = { opened ->
+                if (opened) trash.close()
+                onOpenStateChanged(opened || trash.isOpen)
+            },
+        )
 
-    val isTrashOpen: Boolean
-        get() = trash.isOpen
+    val isOverlayOpen: Boolean
+        get() = trash.isOpen || clipboard.isOpen
 
     fun applyStyle(style: RowStyle) {
         trash.applyStyle(style)
+        clipboard.applyStyle(style)
         undo.applyStyle(style)
+    }
+
+    fun renderClipboard(
+        dir: String,
+        toolbar: ToolbarState?,
+    ) {
+        currentDir = dir
+        clipboard.render(toolbar?.clipboard, toolbar?.readonly == true)
     }
 
     fun dismissDialogs() = dialogs.dismiss()
 
-    fun closeTrash(): Boolean = trash.close()
+    fun closeOverlays(): Boolean = trash.close() || clipboard.close()
 
     fun dispatch(
         actionId: String,
@@ -882,7 +504,7 @@ internal class FolderOperations(
                     },
                     fromTrash = false,
                 )
-            "cancel_clipboard" -> clearClipboard()
+            "cancel_clipboard" -> submitClearClipboard(activity, onRefreshFolder)
             "open_trash" -> trash.open()
         }
     }
@@ -899,7 +521,7 @@ internal class FolderOperations(
             "delete" -> moveToTrash(selectedPaths)
             "select_all" -> onNavigate(JSONObject().put("type", "select_all"))
             "clear_selection" -> onNavigate(JSONObject().put("type", "clear_selection"))
-            "edit_text" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "text") }
+            "edit_text", "view_text" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "text") }
             "edit_image" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "image") }
             else -> null
         } != null
@@ -946,15 +568,6 @@ internal class FolderOperations(
             if (!showCommandError(activity, response)) {
                 val msgRes = if (isCut) R.string.clipboard_cut else R.string.clipboard_copied
                 Toast.makeText(activity, activity.getString(msgRes, count), Toast.LENGTH_SHORT).show()
-                onRefreshFolder()
-            }
-        }
-    }
-
-    private fun clearClipboard() {
-        activity.phone.submitRaw(command("clear_clipboard")) { response ->
-            if (!showCommandError(activity, response)) {
-                Toast.makeText(activity, R.string.clipboard_cleared, Toast.LENGTH_SHORT).show()
                 onRefreshFolder()
             }
         }

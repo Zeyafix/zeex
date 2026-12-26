@@ -21,8 +21,30 @@
     "format": {
       "$ref": "#/$defs/ImageFormat"
     },
+    "frameCount": {
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 0
+    },
+    "isAnimated": {
+      "type": "boolean",
+      "default": false
+    },
+    "isVector": {
+      "type": "boolean",
+      "default": false
+    },
     "orientation": {
       "$ref": "#/$defs/ExifOrientation"
+    },
+    "protection": {
+      "$ref": "#/$defs/PathProtection",
+      "default": "none"
+    },
+    "readonly": {
+      "type": "boolean",
+      "default": false
     },
     "relativePath": {
       "type": "string"
@@ -41,6 +63,10 @@
       "type": "integer",
       "format": "uint32",
       "minimum": 0
+    },
+    "supportsLosslessRotation": {
+      "type": "boolean",
+      "default": false
     }
   },
   "required": [
@@ -72,7 +98,20 @@
       "type": "string",
       "enum": [
         "png",
-        "jpeg"
+        "jpeg",
+        "webp",
+        "avif",
+        "heif",
+        "gif",
+        "svg"
+      ]
+    },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
       ]
     }
   }

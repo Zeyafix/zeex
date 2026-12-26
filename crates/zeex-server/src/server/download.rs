@@ -8,7 +8,7 @@ use http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
 use http::{HeaderMap, Method, StatusCode};
-use zeex_core::{STREAM_COPY_BUFFER_BYTES, SessionId, ZeexError};
+use zeex_core::{STREAM_COPY_BUFFER_BYTES, SessionId, StorageRoot, VolumeId, ZeexError};
 use zeex_protocol::{DOWNLOAD_TOKEN_HEADER_NAME, FOLDER_DOWNLOAD_PATH};
 
 use super::archive::{MAX_ARCHIVE_BYTES, StoredZip};
@@ -104,9 +104,26 @@ fn read_failed() -> Response {
     )
 }
 
+async fn resolve_download_root(
+    state: &AppState,
+    owner: &SessionId,
+    volume_id: Option<&VolumeId>,
+) -> Result<StorageRoot, ZeexError> {
+    let runtime = state.runtime.read().await;
+    if let Some(id) = volume_id {
+        return runtime.sessions().root_for_volume(id).cloned();
+    }
+    Ok(runtime
+        .sessions()
+        .active_root(owner)
+        .unwrap_or_else(|_| runtime.root())
+        .clone())
+}
+
 async fn serve_folder(
     state: AppState,
     owner: SessionId,
+    volume_id: Option<VolumeId>,
     path: String,
     headers: HeaderMap,
 ) -> Response {
@@ -123,7 +140,10 @@ async fn serve_folder(
     else {
         return memory_budget_exhausted_response();
     };
-    let root = state.runtime.read().await.root().clone();
+    let root = match resolve_download_root(&state, &owner, volume_id.as_ref()).await {
+        Ok(root) => root,
+        Err(error) => return json_envelope_response(status_for_zeex_error(&error), error),
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
         let archive = root
@@ -162,6 +182,7 @@ async fn serve_folder(
 async fn serve_file(
     state: AppState,
     owner: SessionId,
+    volume_id: Option<VolumeId>,
     path: String,
     headers: HeaderMap,
 ) -> Response {
@@ -171,7 +192,10 @@ async fn serve_file(
     else {
         return memory_budget_exhausted_response();
     };
-    let root = state.runtime.read().await.root().clone();
+    let root = match resolve_download_root(&state, &owner, volume_id.as_ref()).await {
+        Ok(root) => root,
+        Err(error) => return json_envelope_response(status_for_zeex_error(&error), error),
+    };
     let partial = headers.contains_key(RANGE);
     let opened = tokio::task::spawn_blocking(move || {
         let mut source = root.open_file(&path)?;
@@ -265,8 +289,26 @@ pub(super) async fn entry(
         .auth_mut()
         .consume_transfer_token(token, &session, folder, current_unix_secs());
     match grant {
-        Ok(grant) if folder => serve_folder(state, session, grant.relative_path, headers).await,
-        Ok(grant) => serve_file(state, session, grant.relative_path, headers).await,
+        Ok(grant) if folder => {
+            serve_folder(
+                state,
+                session,
+                grant.volume_id,
+                grant.relative_path,
+                headers,
+            )
+            .await
+        }
+        Ok(grant) => {
+            serve_file(
+                state,
+                session,
+                grant.volume_id,
+                grant.relative_path,
+                headers,
+            )
+            .await
+        }
         Err(error) => auth_error_response(&error),
     }
 }

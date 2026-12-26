@@ -5,8 +5,10 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
@@ -16,6 +18,7 @@ internal class LanMonitor(
     context: Context,
     private val onNetwork: (JSONObject?) -> Unit,
 ) : ConnectivityManager.NetworkCallback() {
+    private val appContext = context.applicationContext
     private val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
     private var current: Network? = null
     private var properties: LinkProperties? = null
@@ -106,9 +109,23 @@ internal class LanMonitor(
                 .distinct()
                 .sorted()
         return addresses.takeIf { it.isNotEmpty() }?.let {
-            request("network").put("key", network.networkHandle.toString()).put("ips", JSONArray(it))
+            request("network")
+                .put("key", network.networkHandle.toString())
+                .put("ips", JSONArray(it))
+                .put("deviceName", deviceName())
         }
     }
+
+    private fun deviceName(): String =
+        runCatching {
+            Settings.Global.getString(appContext.contentResolver, Settings.Global.DEVICE_NAME)
+        }.getOrNull()
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: Build.MODEL
+                .orEmpty()
+                .trim()
+                .ifEmpty { "Android" }
 
     private companion object {
         const val ULA_MASK = 254

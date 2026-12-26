@@ -3,6 +3,9 @@ rows:
     name: Documents
     folder: true
     selected: false
+    folder_count: 2
+    file_count: 5
+    subtitle: "2 folders · 5 files"
   - path: quarterly_architecture_review_2026_заявка_финал.txt
     name: quarterly_architecture_review_2026_заявка_финал.txt
     folder: false
@@ -16,9 +19,10 @@ cases:
     font_scale_pct: 100
     reduced_motion: false
     expected:
-      row_height: 48
+      row_height: 56
       text_size: 16
-      visible_rows: 14
+      secondary_text_size: 12
+      visible_rows: 12
       transition_ms: 140
       label_width: 232
       toggle_x: 296
@@ -32,9 +36,10 @@ cases:
     font_scale_pct: 200
     reduced_motion: true
     expected:
-      row_height: 64
+      row_height: 94
       text_size: 32
-      visible_rows: 10
+      secondary_text_size: 24
+      visible_rows: 7
       transition_ms: 0
       label_width: 232
       toggle_x: 296
@@ -48,9 +53,10 @@ cases:
     font_scale_pct: 100
     reduced_motion: false
     expected:
-      row_height: 48
+      row_height: 56
       text_size: 16
-      visible_rows: 14
+      secondary_text_size: 12
+      visible_rows: 12
       transition_ms: 140
       label_width: 712
       toggle_x: 776
@@ -64,9 +70,10 @@ cases:
     font_scale_pct: 150
     reduced_motion: true
     expected:
-      row_height: 53
+      row_height: 75
       text_size: 24
-      visible_rows: 13
+      secondary_text_size: 18
+      visible_rows: 9
       transition_ms: 0
       label_width: 712
       toggle_x: 776

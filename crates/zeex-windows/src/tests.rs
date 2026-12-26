@@ -1,21 +1,22 @@
 use super::connection::{
-    Connection, FolderUpdate, Input, Pairing, TextOpenUpdate, TransportMode, Update,
+    Connection, FolderUpdate, Input, LanDiscovery, Pairing, PairingFocusTarget, TextOpenUpdate,
+    TransportMode, Update, validate_manual_address,
 };
 use super::qr::QrCode;
 use std::{
     fs,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeex_core::{
     ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, CoreRuntime, FolderContextAction,
-    RotationDirection, SelectionContextAction, SessionAction, SessionId, TextDocumentSaveMode,
-    TransportSecurityMode,
+    PendingPcPairingInfo, RotationDirection, SelectionContextAction, SessionAction, SessionId,
+    TextDocumentSaveMode, TransportSecurityMode,
 };
 use zeex_server::{
     auth::QrPairingPayload,
-    server::{PcAccessCoordinator, PcAccessServer},
+    server::{DiscoveryConfig, PcAccessCoordinator, PcAccessServer},
     transport::NetworkIdentity,
 };
 use zeex_ui::FolderWindow;
@@ -30,16 +31,54 @@ impl Drop for Root {
     }
 }
 
-pub(super) async fn issue_code(server: &PcAccessServer) -> Result<String> {
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = server
-        .execute_phone_command(CoreCommand::IssuePcPairingCode {
+pub(super) async fn wait_pending_manual_pairing(
+    server: &PcAccessServer,
+) -> Result<PendingPcPairingInfo> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let CoreEvent::PendingPcPairingsListed { requests, .. } = server
+            .execute_phone_command(CoreCommand::ListPendingPcPairings {
+                session_id: SessionId::new("phone")?,
+            })
+            .await?
+        else {
+            return Err("unexpected pending pairings response".into());
+        };
+        if let Some(first) = requests.into_iter().next() {
+            return Ok(first);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err("timed out waiting for pending manual pairing".into())
+}
+
+pub(super) async fn approve_next_manual_pairing(
+    server: &PcAccessServer,
+) -> Result<PendingPcPairingInfo> {
+    let pending = wait_pending_manual_pairing(server).await?;
+    server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
             session_id: SessionId::new("phone")?,
+            challenge_id: pending.challenge_id.clone(),
+            verification_nonce: None,
+            observed_cert_sha256: None,
+            client_label: None,
         })
-        .await?
-    else {
-        return Err("missing code".into());
+        .await?;
+    Ok(pending)
+}
+
+pub(super) async fn connect_manual_and_approve(
+    server: &PcAccessServer,
+    url: &str,
+) -> Result<Connection> {
+    let client = Connection::start(Pairing::with_manual(url))?;
+    let Update::ManualPending(display) = next(&client)? else {
+        return Err("expected manual pending update".into());
     };
-    Ok(pairing_code.code)
+    let approved = approve_next_manual_pairing(server).await?;
+    assert_eq!(display.verification_code, approved.verification_code);
+    Ok(client)
 }
 
 pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
@@ -71,37 +110,38 @@ pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing
             vec![Ipv4Addr::LOCALHOST.into()],
         )?)
         .await?;
-    let code = issue_code(&server).await?;
-    let pair = Pairing::with_code(
-        format!(
-            "https://{}",
-            server.local_addr().await.ok_or("missing endpoint")?
-        ),
-        server
-            .leaf_sha256_fingerprint()
-            .await
-            .ok_or("missing fingerprint")?,
-        code,
+    let url = format!(
+        "https://{}",
+        server.local_addr().await.ok_or("missing endpoint")?
     );
+    let pair = Pairing::with_manual(url);
     Ok((root, server, pair))
 }
 
-fn next(client: &Connection) -> Result<Update> {
+pub(super) fn next(client: &Connection) -> Result<Update> {
     Ok(client.updates.recv_timeout(Duration::from_secs(10))?)
 }
 
-fn folder_update(client: &Connection) -> Result<FolderUpdate> {
+pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     loop {
         match next(client)? {
             Update::Folder(data) => return Ok(*data),
             Update::Connected(_)
+            | Update::Navigation(_)
+            | Update::EntryDetails { .. }
+            | Update::ThumbnailLoaded { .. }
+            | Update::ThumbnailFailed { .. }
+            | Update::Volumes(_)
             | Update::Notice(_)
             | Update::TransferProgress { .. }
             | Update::TransferFinished(_)
+            | Update::ExternalOpenReady { .. }
             | Update::UndoAvailable { .. } => {}
             Update::Trash(_) => return Err("unexpected trash update".into()),
             Update::Conflict(_) => return Err("unexpected conflict".into()),
-            Update::QrChallenge(_) => return Err("unexpected qr challenge".into()),
+            Update::QrChallenge(_) | Update::ManualPending(_) => {
+                return Err("unexpected pairing update".into());
+            }
             Update::TextOpened(_)
             | Update::TextWindow(_)
             | Update::TextSynced(_)
@@ -110,6 +150,7 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::TextConflict { .. }
             | Update::TextError { .. }
             | Update::ImageLoaded(_)
+            | Update::ImageBoundary { .. }
             | Update::ImageError { .. } => return Err("unexpected editor update".into()),
             Update::Rejected => return Err("action rejected".into()),
             Update::Ended(message) => return Err(message.into()),
@@ -117,24 +158,92 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     }
 }
 
-fn folder(client: &Connection) -> Result<FolderWindow> {
+pub(super) fn folder(client: &Connection) -> Result<FolderWindow> {
     Ok(folder_update(client)?.window)
+}
+
+#[test]
+fn manual_address_validation_guides_missing_and_invalid_inputs_synchronously() -> Result {
+    for empty in ["", "   "] {
+        let Err(err) = validate_manual_address(empty) else {
+            return Err("empty address must fail".into());
+        };
+        assert_eq!(err.focus, PairingFocusTarget::Address);
+        assert!(err.message.contains("https://"));
+    }
+    let Err(bad_scheme) = validate_manual_address("192.168.1.42:8443") else {
+        return Err("missing scheme must fail".into());
+    };
+    assert_eq!(bad_scheme.focus, PairingFocusTarget::Address);
+    assert!(bad_scheme.message.contains("https://"));
+
+    let Err(bad_host) = validate_manual_address("https://") else {
+        return Err("missing host must fail".into());
+    };
+    assert_eq!(bad_host.focus, PairingFocusTarget::Address);
+
+    let (tls_url, tls_mode) =
+        validate_manual_address("  https://192.168.1.42:8443  ").map_err(|err| err.message)?;
+    assert_eq!(tls_url, "https://192.168.1.42:8443");
+    assert_eq!(tls_mode, TransportMode::Https);
+
+    let (plain_url, plain_mode) =
+        validate_manual_address("http://192.168.1.42:8443").map_err(|err| err.message)?;
+    assert_eq!(plain_url, "http://192.168.1.42:8443");
+    assert_eq!(plain_mode, TransportMode::TrustedHttp);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lan_discovery_finds_local_phone_over_custom_udp_target() -> Result {
+    let (_root, server, _pair) = fixture("lan-discovery").await?;
+    server.set_device_name("Pixel Office").await;
+    server
+        .set_discovery_config(DiscoveryConfig::Custom(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            0,
+        ))))
+        .await;
+    server.disable().await;
+    server
+        .enable(NetworkIdentity::new(
+            "test-lan",
+            vec![Ipv4Addr::LOCALHOST.into()],
+        )?)
+        .await?;
+    let discovery_addr = server
+        .discovery_addr()
+        .await
+        .ok_or("missing discovery socket")?;
+    let discovery = LanDiscovery::start_at(vec![discovery_addr], Duration::from_millis(600))?;
+    let phones = discovery.receiver.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(phones.len(), 1);
+    let phone = phones.first().ok_or("missing discovered phone")?;
+    assert_eq!(phone.device_name, "Pixel Office");
+    assert_eq!(phone.transport_mode, TransportSecurityMode::Tls);
+    assert_eq!(
+        phone.url,
+        format!(
+            "https://{}",
+            server.local_addr().await.ok_or("missing endpoint")?
+        )
+    );
+    server.disable().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
     let (root, server, pair) = fixture("events").await?;
-    let wrong = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        "00".repeat(32),
-        "000000",
-    ))?;
+    let wrong = Connection::start(
+        Pairing::with_manual(pair.url.clone()).with_expected_fingerprint("00".repeat(32)),
+    )?;
     let Update::Ended(wrong_message) = next(&wrong)? else {
-        return Err("expected fingerprint rejection".into());
+        return Err("expected certificate verification failure".into());
     };
-    assert!(wrong_message.to_lowercase().contains("fingerprint"));
+    assert!(wrong_message.to_lowercase().contains("certificate"));
     wrong.close();
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let first = folder(&client)?;
     assert_eq!(first.total, 301);
     assert_eq!(first.rows.len(), 96);
@@ -213,7 +322,7 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
 async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll() -> Result {
     use zeex_ui::NavigationAction as Nav;
     let (_root, server, pair) = fixture("tabs").await?;
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let initial = folder_update(&client)?;
     let original = initial.navigation.active;
     let docs = initial.window.rows.first().ok_or("Documents")?;
@@ -278,25 +387,48 @@ async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -> Result {
+async fn qr_pairing_verifies_cert_approves_rejects_cancels_and_requires_fresh_confirmation()
+-> Result {
     let (_root, server, pair) = fixture("qr").await?;
-    let qr_client =
-        Connection::start(Pairing::with_qr(pair.url.clone(), pair.fingerprint.clone()))?;
+    let tampered_client = Connection::start(Pairing::with_qr(pair.url.clone(), None))?;
+    let Update::QrChallenge(tampered_display) = next(&tampered_client)? else {
+        return Err("expected tampered qr challenge".into());
+    };
+    let tampered_parsed = QrPairingPayload::parse(&tampered_display.payload)?;
+    let tampered = server
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
+            session_id: SessionId::new("phone")?,
+            challenge_id: tampered_parsed.challenge_id,
+            verification_nonce: Some(tampered_parsed.verification_nonce),
+            observed_cert_sha256: Some("00".repeat(32)),
+            client_label: None,
+        })
+        .await;
+    assert!(tampered.is_err());
+    assert!(matches!(next(&tampered_client)?, Update::Ended(_)));
+    tampered_client.close();
+
+    let qr_client = Connection::start(Pairing::with_qr(pair.url.clone(), Some("Phone".into())))?;
     let Update::QrChallenge(display) = next(&qr_client)? else {
         return Err("expected qr challenge".into());
     };
+    assert_eq!(display.url, pair.url);
     assert_eq!(display.transport, TransportMode::Https);
+    assert_eq!(display.device_name.as_deref(), Some("Phone"));
     assert!(display.transport.label().contains("HTTPS"));
     assert!(TransportMode::TrustedHttp.label().contains("Trusted HTTP"));
     assert!(TransportMode::Invalid.label().contains("https://"));
     assert!(display.expires_at_unix_secs > 0);
     assert!(QrCode::encode(display.payload.as_bytes()).is_some());
     let parsed = QrPairingPayload::parse(&display.payload)?;
+    assert!(parsed.cert_sha256.is_some());
+
     server
-        .execute_phone_command(CoreCommand::ApprovePcQrPairing {
+        .execute_phone_command(CoreCommand::ApprovePcPairing {
             session_id: SessionId::new("phone")?,
             challenge_id: parsed.challenge_id,
-            verification_nonce: parsed.verification_nonce,
+            verification_nonce: Some(parsed.verification_nonce),
+            observed_cert_sha256: parsed.cert_sha256,
             client_label: None,
         })
         .await?;
@@ -304,13 +436,13 @@ async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -
     assert_eq!(loaded.total, 301);
     qr_client.close();
 
-    let rejected = Connection::start(Pairing::with_qr(pair.url.clone(), pair.fingerprint.clone()))?;
+    let rejected = Connection::start(Pairing::with_qr(pair.url.clone(), None))?;
     let Update::QrChallenge(rejected_display) = next(&rejected)? else {
         return Err("expected second qr challenge".into());
     };
     let rejected_payload = QrPairingPayload::parse(&rejected_display.payload)?;
     server
-        .execute_phone_command(CoreCommand::RejectPcQrPairing {
+        .execute_phone_command(CoreCommand::RejectPcPairing {
             session_id: SessionId::new("phone")?,
             challenge_id: rejected_payload.challenge_id,
         })
@@ -321,7 +453,7 @@ async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -
     assert!(reason.to_lowercase().contains("rejected"));
     rejected.close();
 
-    let cancelled = Connection::start(Pairing::with_qr(pair.url, pair.fingerprint))?;
+    let cancelled = Connection::start(Pairing::with_qr(pair.url, None))?;
     assert!(matches!(next(&cancelled)?, Update::QrChallenge(_)));
     cancelled.close();
     server.disable().await;
@@ -329,36 +461,47 @@ async fn qr_pairing_approves_rejects_cancels_and_requires_fresh_confirmation() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() -> Result {
+async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Result {
     let (_root, server, pair) = fixture("http-reset").await?;
 
-    let bad_code = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        pair.fingerprint.clone(),
-        "999999",
-    ))?;
-    let Update::Ended(bad_reason) = next(&bad_code)? else {
-        return Err("expected invalid code rejection".into());
+    let cancelled = Connection::start(Pairing::with_manual(pair.url.clone()))?;
+    let Update::ManualPending(pending_cancel) = next(&cancelled)? else {
+        return Err("expected manual pending".into());
     };
-    assert!(bad_reason.to_lowercase().contains("code"));
-    bad_code.close();
+    assert_eq!(pending_cancel.url, pair.url);
+    assert_eq!(pending_cancel.transport, TransportMode::Https);
+    assert!(pending_cancel.verification_code.is_some());
+    assert!(pending_cancel.expires_at_unix_secs > 0);
+    let phone_pending = wait_pending_manual_pairing(&server).await?;
+    assert_eq!(
+        pending_cancel.verification_code,
+        phone_pending.verification_code
+    );
+    cancelled.close();
+    let CoreEvent::PendingPcPairingsListed { requests, .. } = server
+        .execute_phone_command(CoreCommand::ListPendingPcPairings {
+            session_id: SessionId::new("phone")?,
+        })
+        .await?
+    else {
+        return Err("expected pending list".into());
+    };
+    assert_eq!(requests, Vec::new());
 
-    let first_code = issue_code(&server).await?;
-    let first = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        pair.fingerprint.clone(),
-        first_code.clone(),
-    ))?;
-    assert_eq!(folder(&first)?.total, 301);
-    first.close();
-
-    let reused = Connection::start(Pairing::with_code(
-        pair.url.clone(),
-        pair.fingerprint.clone(),
-        first_code,
-    ))?;
-    assert!(matches!(next(&reused)?, Update::Ended(_)));
-    reused.close();
+    let rejected = Connection::start(Pairing::with_manual(pair.url.clone()))?;
+    assert!(matches!(next(&rejected)?, Update::ManualPending(_)));
+    let phone_reject = wait_pending_manual_pairing(&server).await?;
+    server
+        .execute_phone_command(CoreCommand::RejectPcPairing {
+            session_id: SessionId::new("phone")?,
+            challenge_id: phone_reject.challenge_id,
+        })
+        .await?;
+    let Update::Ended(reject_reason) = next(&rejected)? else {
+        return Err("expected manual rejection".into());
+    };
+    assert!(reject_reason.to_lowercase().contains("rejected"));
+    rejected.close();
 
     let mut http_settings = server.settings().await;
     http_settings.security_mode = TransportSecurityMode::HttpTrustedNetwork;
@@ -370,12 +513,7 @@ async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() 
         })
         .await?;
     let http_addr = server.local_addr().await.ok_or("missing http endpoint")?;
-    let http_code = issue_code(&server).await?;
-    let http_client = Connection::start(Pairing::with_code(
-        format!("http://{http_addr}"),
-        "",
-        http_code,
-    ))?;
+    let http_client = connect_manual_and_approve(&server, &format!("http://{http_addr}")).await?;
     assert_eq!(folder(&http_client)?.total, 301);
 
     server
@@ -387,16 +525,7 @@ async fn trusted_http_reset_ends_session_and_reconnecting_requires_fresh_code() 
     http_client.close();
 
     let tls_addr = server.local_addr().await.ok_or("missing https endpoint")?;
-    let tls_fp = server
-        .leaf_sha256_fingerprint()
-        .await
-        .ok_or("missing fingerprint")?;
-    let fresh_code = issue_code(&server).await?;
-    let reconnected = Connection::start(Pairing::with_code(
-        format!("https://{tls_addr}"),
-        tls_fp,
-        fresh_code,
-    ))?;
+    let reconnected = connect_manual_and_approve(&server, &format!("https://{tls_addr}")).await?;
     assert_eq!(folder(&reconnected)?.total, 301);
     reconnected.close();
     server.disable().await;
@@ -507,7 +636,7 @@ fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Result {
     let (_root, server, pair) = fixture("ops").await?;
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let _ = folder(&client)?;
 
     client.input.try_send(Input::CreateFolder("Work".into()))?;
@@ -659,7 +788,7 @@ fn verify_downloads_and_cancel(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uploads_downloads_streaming_zip_conflicts_cancellation_and_long_paths() -> Result {
     let (root, server, pair) = fixture("transfers").await?;
-    let client = Connection::start(pair)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let _ = folder(&client)?;
 
     let local_dir = root.0.join("local");
@@ -803,8 +932,11 @@ async fn text_editor_edits_undo_redo_saves_handles_conflicts_binary_and_oversize
     fs::write(storage.join("big.txt"), vec![b'x'; 2 * 1024 * 1024 + 64])?;
 
     let expected_url = pair.url.clone();
-    let expected_fp = pair.fingerprint.clone();
-    let client = Connection::start(pair)?;
+    let expected_fp = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing fingerprint")?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
     let Update::Connected(policy) = next(&client)? else {
         return Err("expected connected policy".into());
     };
@@ -976,85 +1108,357 @@ fn verify_binary_and_oversized_text(client: &Connection) -> Result {
     Ok(())
 }
 
+fn assert_inspect_entries(
+    client: &Connection,
+    expected_revision: &str,
+    image_path: &str,
+    expected_dims: (u32, u32),
+    dir_path: &str,
+    expected_counts: (u64, u64),
+) -> Result {
+    client.input.try_send(Input::InspectEntries {
+        generation: 1,
+        revision: expected_revision.to_owned(),
+        paths: vec![image_path.to_owned(), dir_path.to_owned()],
+    })?;
+    loop {
+        if let Update::EntryDetails {
+            generation,
+            revision,
+            entries,
+        } = next(client)?
+        {
+            assert_eq!(generation, 1);
+            assert_eq!(revision, expected_revision);
+            assert_eq!(
+                entries
+                    .first()
+                    .and_then(|detail| detail.image_dimensions)
+                    .map(|dims| (dims.width, dims.height)),
+                Some(expected_dims)
+            );
+            assert_eq!(
+                entries
+                    .get(1)
+                    .and_then(|detail| detail.folder_counts)
+                    .map(|counts| (counts.folder_count, counts.file_count)),
+                Some(expected_counts)
+            );
+            return Ok(());
+        }
+    }
+}
+
+fn assert_entry_thumbnail_roundtrip(
+    client: &Connection,
+    expected_revision: &str,
+    valid_path: &str,
+    missing_path: &str,
+) -> Result {
+    client.input.try_send(Input::LoadThumbnail {
+        generation: 1,
+        revision: expected_revision.to_owned(),
+        path: valid_path.to_owned(),
+        max_size: 96,
+    })?;
+    loop {
+        if let Update::ThumbnailLoaded {
+            generation,
+            revision,
+            path,
+            width,
+            height,
+            is_video,
+            rgba_bytes,
+        } = next(client)?
+        {
+            assert_eq!(generation, 1);
+            assert_eq!(revision, expected_revision);
+            assert_eq!(path, valid_path);
+            assert_eq!((width, height), (6, 4));
+            assert!(!is_video);
+            assert_eq!(rgba_bytes.len(), 6 * 4 * 4);
+            break;
+        }
+    }
+    client.input.try_send(Input::LoadThumbnail {
+        generation: 1,
+        revision: expected_revision.to_owned(),
+        path: missing_path.to_owned(),
+        max_size: 96,
+    })?;
+    loop {
+        if let Update::ThumbnailFailed {
+            generation,
+            revision,
+            path,
+        } = next(client)?
+        {
+            assert_eq!(generation, 1);
+            assert_eq!(revision, expected_revision);
+            assert_eq!(path, missing_path);
+            return Ok(());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> Result {
     let (root, server, pair) = fixture("editors-image").await?;
     let storage = root.0.join("storage");
+    fs::create_dir_all(storage.join("Album/Sub"))?;
+    fs::write(storage.join("Album/note.txt"), b"hi")?;
     fs::write(storage.join("diagram.png"), make_test_png(6, 4))?;
 
-    let client = Connection::start(pair)?;
-    let _ = folder(&client)?;
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let initial_folder = folder(&client)?;
+    assert_inspect_entries(
+        &client,
+        &initial_folder.revision,
+        "diagram.png",
+        (6, 4),
+        "Album",
+        (1, 1),
+    )?;
+    assert_entry_thumbnail_roundtrip(
+        &client,
+        &initial_folder.revision,
+        "diagram.png",
+        "absent.png",
+    )?;
+
+    let wait_loaded = |c: &Connection| -> Result<Box<super::connection::ImageViewUpdate>> {
+        loop {
+            if let Update::ImageLoaded(view) = next(c)? {
+                return Ok(view);
+            }
+        }
+    };
+    let wait_err = |c: &Connection| -> Result<(u64, String, String)> {
+        loop {
+            if let Update::ImageError {
+                request_id,
+                file_name,
+                message,
+            } = next(c)?
+            {
+                return Ok((request_id, file_name, message));
+            }
+        }
+    };
 
     client.input.try_send(Input::OpenImage {
+        request_id: 1,
         path: "diagram.png".into(),
         max_width: 800,
         max_height: 600,
+        reduced_motion: false,
     })?;
-    loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            assert_eq!(view.path, "diagram.png");
-            assert_eq!(view.meta.file_name, "diagram.png");
-            assert_eq!(view.width, 6);
-            assert_eq!(view.height, 4);
-            assert_eq!(view.rgba_bytes.len(), 6 * 4 * 4);
-            break;
-        }
-    }
+    let view = wait_loaded(&client)?;
+    assert_eq!(view.path, "diagram.png");
+    assert_eq!(view.meta.file_name, "diagram.png");
+    assert_eq!((view.width, view.height), (6, 4));
+    assert_eq!(
+        view.frames.first().map(|frame| frame.rgba_bytes.len()),
+        Some(6 * 4 * 4)
+    );
 
     client.input.try_send(Input::RotateImage {
+        request_id: 2,
         path: "diagram.png".into(),
         direction: RotationDirection::Right90,
         max_width: 800,
         max_height: 600,
     })?;
-    loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            assert_eq!(view.width, 4);
-            assert_eq!(view.height, 6);
-            assert!(view.notice.as_deref().is_some_and(|n| n.contains("right")));
-            break;
-        }
-    }
+    let view = wait_loaded(&client)?;
+    assert_eq!((view.width, view.height), (4, 6));
+    assert!(view.notice.as_deref().is_some_and(|n| n.contains("right")));
 
     client.input.try_send(Input::RotateImage {
+        request_id: 3,
         path: "diagram.png".into(),
         direction: RotationDirection::Left90,
         max_width: 800,
         max_height: 600,
     })?;
-    loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            assert_eq!(view.width, 6);
-            assert_eq!(view.height, 4);
-            assert!(view.notice.as_deref().is_some_and(|n| n.contains("left")));
-            break;
-        }
-    }
+    let view = wait_loaded(&client)?;
+    assert_eq!((view.width, view.height), (6, 4));
+    assert!(view.notice.as_deref().is_some_and(|n| n.contains("left")));
 
     client.input.try_send(Input::OpenImage {
+        request_id: 4,
         path: "missing.png".into(),
         max_width: 800,
         max_height: 600,
+        reduced_motion: false,
     })?;
-    loop {
-        if let Update::ImageError { file_name, message } = next(&client)? {
-            assert_eq!(file_name, "missing.png");
-            assert_ne!(message, "");
-            break;
-        }
-    }
+    let (req_id, file_name, message) = wait_err(&client)?;
+    assert_eq!((req_id, file_name.as_str()), (4, "missing.png"));
+    assert_ne!(message, "");
 
     fs::write(storage.join("corrupt.png"), b"not-a-png")?;
     client.input.try_send(Input::OpenImage {
+        request_id: 5,
         path: "corrupt.png".into(),
         max_width: 800,
         max_height: 600,
+        reduced_motion: false,
     })?;
-    loop {
-        if let Update::ImageError { file_name, message } = next(&client)? {
-            assert_eq!(file_name, "corrupt.png");
-            assert!(message.contains("damaged or unreadable"));
+    let (req_id, file_name, message) = wait_err(&client)?;
+    assert_eq!((req_id, file_name.as_str()), (5, "corrupt.png"));
+    assert!(message.contains("damaged or unreadable"));
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volumes_update_switch_and_heal_on_unmount() -> Result {
+    let (root, server, pair) = fixture("volumes-win").await?;
+    let primary = root.0.join("storage");
+    let sd = root.0.join("sd-card");
+    fs::create_dir(&sd)?;
+    fs::write(sd.join("card-only.txt"), b"sd-content")?;
+
+    let primary_spec = || zeex_core::MountedVolumeSpec {
+        volume_id: zeex_core::VolumeId::primary(),
+        label: "Internal storage".into(),
+        root_path: primary.clone(),
+        is_primary: true,
+        removable: false,
+        capacity: Some(zeex_core::VolumeCapacity::new(128_000_000, 64_000_000)),
+    };
+    let sd_spec = zeex_core::MountedVolumeSpec {
+        volume_id: zeex_core::VolumeId::new("sd-card")?,
+        label: "SD Card".into(),
+        root_path: sd.clone(),
+        is_primary: false,
+        removable: true,
+        capacity: Some(zeex_core::VolumeCapacity::new(32_000_000, 1_000_000)),
+    };
+    let _ = server.sync_volumes(vec![primary_spec(), sd_spec]).await?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let initial = folder_update(&client)?;
+    assert_eq!(initial.volumes.len(), 2);
+    assert!(initial.volumes.first().is_some_and(|v| v.active));
+    assert!(initial.volumes.get(1).is_some_and(|v| v.high_usage));
+
+    client.input.try_send(Input::Navigate(
+        zeex_ui::NavigationAction::SwitchVolume {
+            id: zeex_core::VolumeId::new("sd-card")?,
+        },
+        0,
+    ))?;
+    let mut switched_sd = false;
+    for _ in 0..8 {
+        if let Update::Folder(data) = next(&client)?
+            && data.window.rows.iter().any(|r| r.name == "card-only.txt")
+        {
+            switched_sd = true;
             break;
+        }
+    }
+    assert!(switched_sd);
+
+    let _ = server.sync_volumes(vec![primary_spec()]).await?;
+    let mut healed_vols = false;
+    let mut healed_folder = false;
+    for _ in 0..12 {
+        match next(&client)? {
+            Update::Volumes(next_vols) if next_vols.len() == 1 => healed_vols = true,
+            Update::Folder(data) if data.window.rows.iter().any(|r| r.name == "Documents") => {
+                healed_folder = true;
+            }
+            _ => {}
+        }
+        if healed_vols && healed_folder {
+            break;
+        }
+    }
+    assert!(healed_vols);
+    assert!(healed_folder);
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("editors-image-formats").await?;
+    let storage = root.0.join("storage");
+    let fixtures_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images");
+    for name in [
+        "valid.webp",
+        "oriented.webp",
+        "animated.webp",
+        "valid.avif",
+        "oriented.avif",
+        "valid.heic",
+        "valid.heif",
+        "oriented.heic",
+        "valid.gif",
+        "animated.gif",
+        "valid.svg",
+    ] {
+        fs::copy(fixtures_dir.join(name), storage.join(name))?;
+    }
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    for (name, expected_dims, expected_frames, expected_total, reduced) in [
+        ("valid.webp", (32_u32, 16_u32), 1_usize, 1_u32, false),
+        ("oriented.webp", (16, 32), 1, 1, false),
+        ("valid.avif", (32, 16), 1, 1, false),
+        ("oriented.avif", (16, 32), 1, 1, false),
+        ("valid.heic", (32, 16), 1, 1, false),
+        ("valid.heif", (32, 16), 1, 1, false),
+        ("oriented.heic", (16, 32), 1, 1, false),
+        ("valid.gif", (32, 16), 1, 1, false),
+        ("valid.svg", (800, 400), 1, 1, false),
+        ("animated.gif", (24, 16), 3, 3, false),
+        ("animated.gif", (24, 16), 1, 3, true),
+        ("animated.webp", (24, 16), 3, 3, false),
+        ("animated.webp", (24, 16), 1, 3, true),
+    ] {
+        client.input.try_send(Input::OpenImage {
+            request_id: 10,
+            path: name.into(),
+            max_width: 800,
+            max_height: 600,
+            reduced_motion: reduced,
+        })?;
+        loop {
+            match next(&client)? {
+                Update::ImageLoaded(view) => {
+                    assert_eq!(view.path, name);
+                    assert!(!view.meta.can_rotate);
+                    assert!(!view.meta.supports_lossless_rotation);
+                    assert_eq!((view.width, view.height), expected_dims);
+                    assert_eq!(view.frames.len(), expected_frames);
+                    assert_eq!(view.total_frame_count, expected_total);
+                    assert_eq!(view.truncated, reduced);
+                    if expected_total == 1 {
+                        assert_eq!(view.loop_count, Some(1));
+                    } else {
+                        assert_ne!(view.loop_count, Some(0));
+                    }
+                    if reduced {
+                        assert!(view.static_fallback);
+                    }
+                    break;
+                }
+                Update::ImageError {
+                    file_name, message, ..
+                } => {
+                    return Err(format!("unexpected ImageError for {file_name}: {message}").into());
+                }
+                _ => {}
+            }
         }
     }
 

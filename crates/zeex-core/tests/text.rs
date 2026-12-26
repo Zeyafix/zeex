@@ -65,7 +65,8 @@ fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
 fn expect_editable(outcome: TextOpenOutcome) -> Result<TextDocument, Box<dyn Error>> {
     match outcome {
         TextOpenOutcome::Editable(document) => Ok(document),
-        TextOpenOutcome::ReadOnlyTooLarge(summary) => Err(format!(
+        TextOpenOutcome::ReadOnlyTooLarge(summary)
+        | TextOpenOutcome::ReadOnlyProtected(summary) => Err(format!(
             "expected editable document, got read-only summary for {}",
             summary.relative_path
         )
@@ -845,32 +846,36 @@ fn rejects_non_txt_paths_and_traversal_outside_storage_root() -> TestResult {
     assert!(!is_txt_file_name("notes.md"));
     assert!(!is_txt_file_name("notes.txt.bak"));
 
-    for non_txt in ["image.png", "notes.md", "notes.txt.bak", "README", ".txt"] {
-        assert!(
-            matches!(
-                open_text_document(&root, non_txt),
-                Err(TextError::UnsupportedExtension { .. })
-            ),
-            "expected UnsupportedExtension for {non_txt:?}"
-        );
-        assert!(matches!(
-            read_text_window(&root, non_txt, 0, 64),
-            Err(TextError::UnsupportedExtension { .. })
-        ));
-        assert!(matches!(
-            save_text_document(
-                &root,
-                &TextSaveRequest {
-                    relative_path: String::from(non_txt),
-                    content: String::from("hello"),
-                    line_ending: LineEndingStyle::Lf,
-                    has_utf8_bom: false,
-                    mode: TextSaveMode::ForceOverwrite,
-                }
-            ),
-            Err(TextError::UnsupportedExtension { .. })
-        ));
+    for arbitrary_name in ["notes.md", "config.json", "notes.txt.bak", "README"] {
+        let p = root.resolve_non_root(arbitrary_name)?;
+        root.atomic_write_bytes(&p, b"line one\nline two\n")?;
+        let opened = open_text_document(&root, arbitrary_name)?;
+        assert!(matches!(opened, TextOpenOutcome::Editable(_)));
+        let window = read_text_window(&root, arbitrary_name, 0, 64)?;
+        assert!(window.content.starts_with("line one"));
+        let saved = save_text_document(
+            &root,
+            &TextSaveRequest {
+                relative_path: String::from(arbitrary_name),
+                content: String::from("updated\n"),
+                line_ending: LineEndingStyle::Lf,
+                has_utf8_bom: false,
+                mode: TextSaveMode::ForceOverwrite,
+            },
+        )?;
+        assert_eq!(saved.bytes_written, 8);
     }
+
+    let binary_path = root.resolve_non_root("image.png")?;
+    root.atomic_write_bytes(&binary_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")?;
+    assert!(matches!(
+        open_text_document(&root, "image.png"),
+        Err(TextError::BinaryContent { .. })
+    ));
+    assert!(matches!(
+        read_text_window(&root, "image.png", 0, 64),
+        Err(TextError::BinaryContent { .. })
+    ));
 
     for traversal in [
         "",
@@ -879,7 +884,6 @@ fn rejects_non_txt_paths_and_traversal_outside_storage_root() -> TestResult {
         "/etc/passwd.txt",
         "C:/Windows/system.txt",
         "sub\\nested.txt",
-        ".zeex-temp/injected.txt",
     ] {
         assert!(
             matches!(
@@ -1183,5 +1187,77 @@ fn concurrent_strict_saves_across_storage_roots_yield_single_winner_and_conflict
         count_non_lock_entries_in_dir(&temp.path().join(INTERNAL_TEMP_DIR_NAME))?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn opens_protected_and_read_only_txt_strictly_read_only_and_rejects_save() -> TestResult {
+    let temp = TempTestDir::create("readonly-protected")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    fs::create_dir_all(root.internal_temp_dir())?;
+    fs::write(
+        root.internal_temp_dir().join("audit.txt"),
+        b"line one\nline two\n",
+    )?;
+    match open_text_document(&root, ".zeex-temp/audit.txt")? {
+        TextOpenOutcome::ReadOnlyProtected(doc) => {
+            assert!(doc.readonly);
+            assert_eq!(doc.protection, zeex_core::PathProtection::InternalReadOnly);
+        }
+        other => return Err(format!("expected ReadOnlyProtected, got {other:?}").into()),
+    }
+    let window = read_text_window(&root, ".zeex-temp/audit.txt", 0, 1024)?;
+    assert_eq!(window.content, "line one\nline two\n");
+    assert!(matches!(
+        save_text_document(
+            &root,
+            &TextSaveRequest {
+                relative_path: String::from(".zeex-temp/audit.txt"),
+                content: String::from("tampered"),
+                line_ending: LineEndingStyle::Lf,
+                has_utf8_bom: false,
+                mode: TextSaveMode::ForceOverwrite,
+            }
+        ),
+        Err(TextError::Storage {
+            source: ZeexError::ReadOnlyPath { .. }
+        })
+    ));
+
+    let os_ro = temp.path().join("locked.txt");
+    fs::write(&os_ro, b"immutable text")?;
+    let orig_perms = fs::metadata(&os_ro)?.permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&os_ro, ro_perms)?;
+
+    let outcome = open_text_document(&root, "locked.txt")?;
+    let save_result = save_text_document(
+        &root,
+        &TextSaveRequest {
+            relative_path: String::from("locked.txt"),
+            content: String::from("changed"),
+            line_ending: LineEndingStyle::Lf,
+            has_utf8_bom: false,
+            mode: TextSaveMode::ForceOverwrite,
+        },
+    );
+
+    fs::set_permissions(&os_ro, orig_perms)?;
+
+    match outcome {
+        TextOpenOutcome::ReadOnlyProtected(doc) => {
+            assert!(doc.readonly);
+            assert_eq!(doc.protection, zeex_core::PathProtection::SystemReadOnly);
+        }
+        other => return Err(format!("expected ReadOnlyProtected, got {other:?}").into()),
+    }
+    assert!(matches!(
+        save_result,
+        Err(TextError::Storage {
+            source: ZeexError::ReadOnlyPath { .. }
+        })
+    ));
     Ok(())
 }

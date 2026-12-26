@@ -8,6 +8,16 @@
     },
     "relativePath": {
       "type": "string"
+    },
+    "volumeId": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VolumeId"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -16,6 +26,9 @@
   ],
   "$defs": {
     "TabId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     }
   }

@@ -20,7 +20,7 @@ fn health_snapshot_reports_secure_defaults() {
     assert_eq!(snapshot.transport.security_mode, TransportSecurityMode::Tls);
     assert!(snapshot.transport.auto_reset_http_to_tls_on_disable);
     assert!(snapshot.transport.auto_reset_http_to_tls_on_network_change);
-    assert_eq!(snapshot.auth.pairing_mode, PairingMode::LanPin);
+    assert_eq!(snapshot.auth.pairing_mode, PairingMode::LanApproval);
     assert!(snapshot.auth.require_token);
 }
 

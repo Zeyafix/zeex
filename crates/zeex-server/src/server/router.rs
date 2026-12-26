@@ -8,15 +8,20 @@ use axum::routing::{get, post};
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
-use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
-use zeex_core::{DirectoryRange, DirectoryReadResult, TabId};
+use zeex_core::{ContractVersion, CoreCommand, CoreEvent, CoreRuntime, SessionId, ZeexError};
+use zeex_core::{
+    DirectoryRange, DirectoryReadResult, EntryInspectionResult, MAX_THUMBNAIL_DIMENSION,
+    MAX_THUMBNAIL_RGBA_BYTES, MIN_THUMBNAIL_DIMENSION, TabId,
+};
 use zeex_protocol::{
-    ClaimQrChallengeRequest, CreateQrChallengeRequest, ExchangePairingCodeRequest,
-    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES,
+    CancelPairingChallengeRequest, ClaimPairingChallengeRequest, CreatePairingChallengeRequest,
+    IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES, PAIRING_CANCEL_PATH,
+    PAIRING_CHALLENGE_PATH, PAIRING_CLAIM_PATH, PAIRING_REVEAL_PATH, PairingCancelOutcome,
+    RevealPairingChallengeRequest,
 };
 
 use crate::api::{HealthSnapshot, dispatch_runtime_command};
-use crate::auth::{AuthError, AuthPolicy, PcSessionSummary, QrClaimOutcome};
+use crate::auth::{AuthError, AuthPolicy, PairingClaimOutcome, PcSessionSummary};
 use crate::server::PcAccessCoordinator;
 use crate::server::budget::{ResponseBudgetPermit, ResponseMemoryBudget};
 use crate::server::guard::{
@@ -37,6 +42,7 @@ pub(crate) struct AppState {
     pub(crate) ws_hub: Arc<WsSessionHub>,
     pub(crate) response_budget: ResponseMemoryBudget,
     pub(crate) listing_slot: Arc<Semaphore>,
+    pub(crate) thumbnail_slots: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -69,6 +75,63 @@ impl AppState {
         });
         rx.await.map_err(|_| stopped())?
     }
+
+    pub(super) async fn run_entry_inspection(
+        &self,
+        session: SessionId,
+        tab: TabId,
+        paths: Vec<String>,
+    ) -> Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError> {
+        let job = self
+            .runtime
+            .write()
+            .await
+            .begin_entry_inspection(session, tab, paths)?;
+        let stopped = || ZeexError::Internal {
+            detail: "entry inspection worker stopped".into(),
+        };
+        let permit = self
+            .listing_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| stopped())?;
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = job.run(|| tx.is_closed());
+            let _ = tx.send(result.map(|details| (details, permit)));
+        });
+        rx.await.map_err(|_| stopped())?
+    }
+
+    pub(super) async fn run_entry_thumbnail(
+        &self,
+        session: SessionId,
+        tab: TabId,
+        path: String,
+        max_size: u32,
+    ) -> Result<(CoreEvent, OwnedSemaphorePermit), ZeexError> {
+        let job = self
+            .runtime
+            .write()
+            .await
+            .begin_entry_thumbnail(session, tab, &path, max_size)?;
+        let stopped = || ZeexError::Internal {
+            detail: "thumbnail worker stopped".into(),
+        };
+        let permit = self
+            .thumbnail_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| stopped())?;
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = job.run(|| tx.is_closed());
+            let _ = tx.send(result.map(|event| (event, permit)));
+        });
+        rx.await.map_err(|_| stopped())?
+    }
 }
 
 pub(crate) fn build_router(state: AppState) -> Router {
@@ -87,9 +150,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
             zeex_protocol::FOLDER_DOWNLOAD_PATH,
             get(super::download::entry),
         )
-        .route("/api/auth/qr/challenge", post(handle_qr_challenge))
-        .route("/api/auth/qr/claim", post(handle_qr_claim))
-        .route("/api/auth/code/exchange", post(handle_code_exchange))
+        .route(PAIRING_CHALLENGE_PATH, post(handle_pairing_challenge))
+        .route(PAIRING_REVEAL_PATH, post(handle_pairing_reveal))
+        .route(PAIRING_CLAIM_PATH, post(handle_pairing_claim))
+        .route(PAIRING_CANCEL_PATH, post(handle_pairing_cancel))
         .route(
             "/api/auth/download-token",
             post(handle_issue_download_token),
@@ -141,40 +205,77 @@ fn unauthorized_response(message: String) -> Response {
     json_error_response(StatusCode::UNAUTHORIZED, "unauthorized_session", message)
 }
 
-async fn handle_qr_challenge(
+async fn handle_pairing_challenge(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
     body: Bytes,
 ) -> Response {
-    let request: CreateQrChallengeRequest = if body.is_empty() {
-        CreateQrChallengeRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return json_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_payload",
-                    error.to_string(),
-                );
-            }
+    let request: CreatePairingChallengeRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_payload",
+                error.to_string(),
+            );
         }
     };
     let label = request
         .client_label
         .as_deref()
         .unwrap_or(DEFAULT_PC_CLIENT_LABEL);
+    let client_key = context.peer_addr.ip().to_string();
     let now = current_unix_secs();
 
     let created = {
         let mut coordinator = state.coordinator.write().await;
-        coordinator
-            .auth_mut()
-            .create_qr_challenge(label, context.transport_mode, now)
+        coordinator.create_pairing_challenge(
+            &client_key,
+            request.kind,
+            label,
+            context.transport_mode,
+            request.client_commit.as_deref(),
+            now,
+        )
     };
 
     match created {
         Ok(challenge) => json_envelope_response(StatusCode::OK, challenge),
+        Err(error) => auth_error_response(&error),
+    }
+}
+
+async fn handle_pairing_reveal(
+    State(state): State<AppState>,
+    Extension(context): Extension<ConnectionContext>,
+    body: Bytes,
+) -> Response {
+    let request: RevealPairingChallengeRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_payload",
+                error.to_string(),
+            );
+        }
+    };
+    let client_key = context.peer_addr.ip().to_string();
+    let now = current_unix_secs();
+
+    let revealed = {
+        let mut coordinator = state.coordinator.write().await;
+        coordinator.reveal_manual_pairing(
+            &client_key,
+            &request.challenge_id,
+            &request.claim_secret,
+            &request.client_nonce,
+            now,
+        )
+    };
+
+    match revealed {
+        Ok(outcome) => json_envelope_response(StatusCode::OK, outcome),
         Err(error) => auth_error_response(&error),
     }
 }
@@ -210,12 +311,12 @@ async fn register_pc_runtime_session(
     Ok(())
 }
 
-async fn handle_qr_claim(
+async fn handle_pairing_claim(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
     body: Bytes,
 ) -> Response {
-    let request: ClaimQrChallengeRequest = match serde_json::from_slice(&body) {
+    let request: ClaimPairingChallengeRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
         Err(error) => {
             return json_error_response(
@@ -225,18 +326,22 @@ async fn handle_qr_claim(
             );
         }
     };
+    let client_key = context.peer_addr.ip().to_string();
     let now = current_unix_secs();
     let _ = sweep_and_cleanup_expired(&state, now).await;
 
     let claim_result = {
         let mut coordinator = state.coordinator.write().await;
-        coordinator
-            .auth_mut()
-            .claim_qr_challenge(&request.challenge_id, &request.claim_secret, now)
+        coordinator.auth_mut().claim_pairing_challenge(
+            &client_key,
+            &request.challenge_id,
+            &request.claim_secret,
+            now,
+        )
     };
 
     match claim_result {
-        Ok(QrClaimOutcome::Approved(issued)) => {
+        Ok(PairingClaimOutcome::Approved(issued)) => {
             if issued.summary.transport_mode != context.transport_mode {
                 let mut coordinator = state.coordinator.write().await;
                 let _ = coordinator
@@ -245,7 +350,9 @@ async fn handle_qr_claim(
                 return json_error_response(
                     StatusCode::FORBIDDEN,
                     "transport_mode_mismatch",
-                    String::from("QR challenge transport mode does not match current transport"),
+                    String::from(
+                        "pairing challenge transport mode does not match current transport",
+                    ),
                 );
             }
             if let Err(response) =
@@ -253,19 +360,19 @@ async fn handle_qr_claim(
             {
                 return *response;
             }
-            json_envelope_response(StatusCode::OK, QrClaimOutcome::Approved(issued))
+            json_envelope_response(StatusCode::OK, PairingClaimOutcome::Approved(issued))
         }
         Ok(other) => json_envelope_response(StatusCode::OK, other),
         Err(error) => auth_error_response(&error),
     }
 }
 
-async fn handle_code_exchange(
+async fn handle_pairing_cancel(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
     body: Bytes,
 ) -> Response {
-    let request: ExchangePairingCodeRequest = match serde_json::from_slice(&body) {
+    let request: CancelPairingChallengeRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
         Err(error) => {
             return json_error_response(
@@ -275,34 +382,21 @@ async fn handle_code_exchange(
             );
         }
     };
-    let label = request
-        .client_label
-        .as_deref()
-        .unwrap_or(DEFAULT_PC_CLIENT_LABEL);
     let client_key = context.peer_addr.ip().to_string();
     let now = current_unix_secs();
-    let _ = sweep_and_cleanup_expired(&state, now).await;
 
-    let exchange_result = {
+    let cancelled = {
         let mut coordinator = state.coordinator.write().await;
-        coordinator.auth_mut().exchange_pairing_code(
+        coordinator.auth_mut().cancel_pairing_challenge(
             &client_key,
-            &request.code,
-            label,
-            context.transport_mode,
+            &request.challenge_id,
+            &request.claim_secret,
             now,
         )
     };
 
-    match exchange_result {
-        Ok(issued) => {
-            if let Err(response) =
-                register_pc_runtime_session(&state, &issued.summary.session_id).await
-            {
-                return *response;
-            }
-            json_envelope_response(StatusCode::OK, issued)
-        }
+    match cancelled {
+        Ok(cancelled) => json_envelope_response(StatusCode::OK, PairingCancelOutcome { cancelled }),
         Err(error) => auth_error_response(&error),
     }
 }
@@ -313,9 +407,10 @@ async fn handle_issue_download_token(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = authenticate_request(&state, &headers, context).await {
-        return *response;
-    }
+    let summary = match authenticate_request(&state, &headers, context).await {
+        Ok(summary) => summary,
+        Err(response) => return *response,
+    };
     let Some(token) = extract_bearer_token(&headers) else {
         return auth_error_response(&AuthError::UnauthorizedSession);
     };
@@ -334,6 +429,14 @@ async fn handle_issue_download_token(
         }
     };
 
+    let active_volume_id = {
+        let runtime = state.runtime.read().await;
+        runtime
+            .sessions()
+            .active_volume_id(&summary.session_id)
+            .ok()
+    };
+
     let now = current_unix_secs();
     let issued = {
         let mut coordinator = state.coordinator.write().await;
@@ -343,9 +446,10 @@ async fn handle_issue_download_token(
             context.transport_mode,
             now,
         ) {
-            Ok(_) => coordinator.auth_mut().issue_download_token(
+            Ok(_) => coordinator.auth_mut().issue_download_token_for_volume(
                 token,
                 ws_binding_token,
+                active_volume_id,
                 &request.relative_path,
                 request.is_directory,
                 now,
@@ -424,13 +528,45 @@ fn reserve_command_response_budget(
     command: &CoreCommand,
     session_id: &SessionId,
 ) -> Result<Option<ResponseBudgetPermit>, Box<Response>> {
-    let CoreCommand::LoadImagePreview { path, request, .. } = command else {
-        return Ok(None);
+    let root = runtime
+        .sessions()
+        .active_root(session_id)
+        .unwrap_or_else(|_| runtime.root());
+    let (path, estimate) = match command {
+        CoreCommand::LoadImagePreview { path, request, .. } => (
+            path.as_str(),
+            runtime
+                .image_engine()
+                .estimate_preview_rgba_bytes(root, path, *request),
+        ),
+        CoreCommand::LoadImageAnimation {
+            path,
+            request,
+            reduced_motion,
+            ..
+        } => (
+            path.as_str(),
+            runtime.image_engine().estimate_animation_rgba_bytes(
+                root,
+                path,
+                *request,
+                *reduced_motion,
+            ),
+        ),
+        CoreCommand::LoadEntryThumbnail { path, max_size, .. } => {
+            let clamped = (*max_size).clamp(MIN_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_DIMENSION);
+            let estimated = usize::try_from(clamped)
+                .unwrap_or(MAX_THUMBNAIL_DIMENSION as usize)
+                .saturating_mul(
+                    usize::try_from(clamped).unwrap_or(MAX_THUMBNAIL_DIMENSION as usize),
+                )
+                .saturating_mul(4)
+                .min(MAX_THUMBNAIL_RGBA_BYTES);
+            (path.as_str(), Ok(estimated))
+        }
+        _ => return Ok(None),
     };
-    match runtime
-        .image_engine()
-        .estimate_preview_rgba_bytes(runtime.root(), path, *request)
-    {
+    match estimate {
         Ok(rgba_bytes) => {
             let estimated_json = estimate_preview_response_bytes(rgba_bytes, path, session_id);
             let Some(permit) = state.response_budget.try_acquire_bytes(estimated_json) else {
@@ -487,6 +623,55 @@ fn validate_pc_command_policy(
     Ok(())
 }
 
+enum OffloadedCommandResult {
+    Listing(Result<(DirectoryReadResult, OwnedSemaphorePermit), ZeexError>),
+    Inspection(Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError>),
+    Thumbnail(Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>),
+}
+
+async fn run_offloaded_command(
+    state: &AppState,
+    command: &CoreCommand,
+) -> Option<OffloadedCommandResult> {
+    match command {
+        CoreCommand::ListDirectoryRange {
+            session_id,
+            tab_id,
+            path,
+            range,
+        } => Some(OffloadedCommandResult::Listing(
+            state
+                .run_listing(
+                    session_id.clone(),
+                    tab_id.clone(),
+                    path.clone(),
+                    range.clone(),
+                )
+                .await,
+        )),
+        CoreCommand::InspectDirectoryEntries {
+            session_id,
+            tab_id,
+            paths,
+        } => Some(OffloadedCommandResult::Inspection(
+            state
+                .run_entry_inspection(session_id.clone(), tab_id.clone(), paths.clone())
+                .await,
+        )),
+        CoreCommand::LoadEntryThumbnail {
+            session_id,
+            tab_id,
+            path,
+            max_size,
+        } => Some(OffloadedCommandResult::Thumbnail(
+            state
+                .run_entry_thumbnail(session_id.clone(), tab_id.clone(), path.clone(), *max_size)
+                .await,
+        )),
+        _ => None,
+    }
+}
+
 async fn handle_commands(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
@@ -519,24 +704,7 @@ async fn handle_commands(
         return *response;
     }
 
-    let listing = match &command {
-        CoreCommand::ListDirectoryRange {
-            session_id,
-            tab_id,
-            path,
-            range,
-        } => Some(
-            state
-                .run_listing(
-                    session_id.clone(),
-                    tab_id.clone(),
-                    path.clone(),
-                    range.clone(),
-                )
-                .await,
-        ),
-        _ => None,
-    };
+    let offloaded = run_offloaded_command(&state, &command).await;
 
     let (result, reserved_permit) = {
         let coordinator = state.coordinator.read().await;
@@ -571,12 +739,18 @@ async fn handle_commands(
                 Ok(permit) => permit,
                 Err(response) => return *response,
             };
-        let dispatch_result = if let Some(result) = listing {
-            result.and_then(|(page, _permit)| runtime.sessions_mut().finish_directory_read(page))
-        } else {
-            let result = dispatch_runtime_command(&mut runtime, command);
-            state.ws_hub.runtime_changed();
-            result
+        let dispatch_result = match offloaded {
+            Some(OffloadedCommandResult::Listing(result)) => result
+                .and_then(|(page, _permit)| runtime.sessions_mut().finish_directory_read(page)),
+            Some(OffloadedCommandResult::Inspection(result)) => {
+                result.and_then(|(details, _permit)| runtime.finish_entry_inspection(details))
+            }
+            Some(OffloadedCommandResult::Thumbnail(result)) => result.map(|(event, _permit)| event),
+            None => {
+                let result = dispatch_runtime_command(&mut runtime, command);
+                state.ws_hub.runtime_changed();
+                result
+            }
         };
         (dispatch_result, reserved_permit)
     };
@@ -629,7 +803,10 @@ pub(super) fn auth_error_response(error: &AuthError) -> Response {
             (StatusCode::CONFLICT, "challenge_already_finalized")
         }
         AuthError::InvalidClaimSecret => (StatusCode::FORBIDDEN, "invalid_claim_secret"),
-        AuthError::InvalidPairingCode => (StatusCode::UNAUTHORIZED, "invalid_pairing_code"),
+        AuthError::CertificateMismatch => (StatusCode::FORBIDDEN, "certificate_mismatch"),
+        AuthError::CertificateCommitmentMismatch => {
+            (StatusCode::FORBIDDEN, "certificate_commitment_mismatch")
+        }
         AuthError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         AuthError::UnauthorizedSession => (StatusCode::UNAUTHORIZED, "unauthorized_session"),
         AuthError::SessionAlreadyBound => (StatusCode::CONFLICT, "session_already_bound"),
@@ -667,9 +844,9 @@ pub(super) const fn status_for_zeex_error(error: &ZeexError) -> StatusCode {
         ZeexError::StaleDirectory { .. }
         | ZeexError::AlreadyExists { .. }
         | ZeexError::Conflict { .. } => StatusCode::CONFLICT,
-        ZeexError::PermissionDenied { .. } | ZeexError::TransportSecurityViolation { .. } => {
-            StatusCode::FORBIDDEN
-        }
+        ZeexError::PermissionDenied { .. }
+        | ZeexError::ReadOnlyPath { .. }
+        | ZeexError::TransportSecurityViolation { .. } => StatusCode::FORBIDDEN,
         ZeexError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

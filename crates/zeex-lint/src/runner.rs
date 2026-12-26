@@ -195,12 +195,12 @@ fn run_android_checks(repo_root: &Path) -> Result<(), LintError> {
 
     let gradlew = gradle_program(&android_dir);
     run_command(
-        "android ktlint, detekt, and debug Kotlin compilation",
+        "android ktlint, detekt, and debug unit tests",
         &gradlew,
         &[
             ":app:ktlintCheck",
             ":app:detektDebug",
-            ":app:compileDebugKotlin",
+            ":app:testDebugUnitTest",
             "--no-daemon",
         ],
         &android_dir,
@@ -209,24 +209,32 @@ fn run_android_checks(repo_root: &Path) -> Result<(), LintError> {
 }
 
 pub fn run_all_checks(repo_root: &Path) -> Result<(), LintError> {
-    println!("==> zeex-lint zero-comment and Kotlin guard");
+    println!("==> zeex-lint zero-comment, Kotlin and file-size guard");
     let report = check_repository(repo_root)?;
+    for warning in &report.size_warnings {
+        eprintln!("warning: {warning}");
+    }
     if !report.is_clean() {
         for violation in &report.violations {
             eprintln!("{violation}");
         }
+        for violation in &report.size_violations {
+            eprintln!("error: {violation}");
+        }
         return Err(LintError::StepFailed {
             step: String::from("zeex-lint"),
             detail: format!(
-                "found {} violation(s) across {} scanned files",
-                report.violations.len(),
+                "found {} violation(s) and {} size warning(s) across {} scanned files",
+                report.total_violations(),
+                report.size_warnings.len(),
                 report.files_scanned
             ),
         });
     }
     println!(
-        "zeex-lint passed ({} files scanned, 0 violations)",
-        report.files_scanned
+        "zeex-lint passed ({} files scanned, 0 violations, {} size warning(s))",
+        report.files_scanned,
+        report.size_warnings.len()
     );
 
     run_rust_checks(repo_root)?;

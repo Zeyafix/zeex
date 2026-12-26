@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PendingPcPairingInfo",
+  "type": "object",
+  "properties": {
+    "challengeId": {
+      "type": "string"
+    },
+    "clientLabel": {
+      "type": "string"
+    },
+    "createdAtUnixSecs": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "expiresAtUnixSecs": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "transportMode": {
+      "$ref": "#/$defs/TransportSecurityMode"
+    },
+    "verificationCode": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "challengeId",
+    "clientLabel",
+    "transportMode",
+    "createdAtUnixSecs",
+    "expiresAtUnixSecs"
+  ],
+  "$defs": {
+    "TransportSecurityMode": {
+      "type": "string",
+      "enum": [
+        "tls",
+        "http_trusted_network"
+      ]
+    }
+  }
+}
