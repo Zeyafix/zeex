@@ -310,6 +310,7 @@ private fun drawLockBadge(
 private class EntryView(
     context: Context,
     private val style: RowStyle,
+    private val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
     private val onAction: (BoundRow, String, JSONObject) -> Unit,
     onFocusRequest: (String, String) -> Unit,
 ) : View(context) {
@@ -335,6 +336,7 @@ private class EntryView(
     private var animation: ValueAnimator? = null
     private val primaryCache = EllipsizeCache(TextUtils.TruncateAt.MIDDLE)
     private val secondaryCache = EllipsizeCache(TextUtils.TruncateAt.END)
+    private val thumbScratch = ThumbnailDrawScratch()
     private val accessibilityProvider =
         EntryAccessibilityProvider(
             host = this,
@@ -425,24 +427,37 @@ private class EntryView(
         }
     }
 
+    private fun drawIcon(
+        canvas: Canvas,
+        item: BoundRow,
+        layout: RowGeometry,
+        density: Float,
+    ) {
+        if (layout.iconRect.width < style.icon) return
+        val thumb = if (!item.folder) thumbnailFor(item) else null
+        if (thumb != null) {
+            ThumbnailSlotRenderer.drawInSlot(canvas, layout.iconRect, style, thumb, thumbScratch)
+            return
+        }
+        val half = style.icon / HALF_DIVISOR
+        canvas.save()
+        canvas.translate(layout.iconRect.centerX(density), layout.iconRect.centerY(density))
+        canvas.scale(density, density)
+        canvas.translate(-half, -half)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = STROKE_WIDTH
+        paint.color = if (item.folder) style.folderColor else style.muted
+        canvas.drawPath(if (item.folder) style.folder else style.file, paint)
+        canvas.restore()
+    }
+
     private fun drawIconAndLabel(
         canvas: Canvas,
         item: BoundRow,
         layout: RowGeometry,
         density: Float,
     ) {
-        if (layout.iconRect.width >= style.icon) {
-            val half = style.icon / HALF_DIVISOR
-            canvas.save()
-            canvas.translate(layout.iconRect.centerX(density), layout.iconRect.centerY(density))
-            canvas.scale(density, density)
-            canvas.translate(-half, -half)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = STROKE_WIDTH
-            paint.color = if (item.folder) style.folderColor else style.muted
-            canvas.drawPath(if (item.folder) style.folder else style.file, paint)
-            canvas.restore()
-        }
+        drawIcon(canvas, item, layout, density)
         if (layout.labelRect.width > 0) {
             val subtitle = item.subtitle?.takeIf { it.isNotEmpty() }
             val primaryBox = if (subtitle != null) layout.primaryLabelRect else layout.labelRect
@@ -569,6 +584,7 @@ private class EntryView(
 
 internal class Entries(
     private val style: RowStyle,
+    private val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
     private val onAction: (BoundRow, String, JSONObject) -> Unit,
     private val onFocusRequest: (String, String) -> Unit,
 ) : BaseAdapter() {
@@ -692,7 +708,10 @@ internal class Entries(
         convertView: View?,
         parent: ViewGroup,
     ): View =
-        (convertView as? EntryView ?: EntryView(parent.context, style, onAction, onFocusRequest)).apply {
+        (
+            convertView as? EntryView
+                ?: EntryView(parent.context, style, thumbnailFor, onAction, onFocusRequest)
+        ).apply {
             val bound = getItem(position)
             val focusedPart =
                 bound?.let { item ->

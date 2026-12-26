@@ -125,6 +125,8 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             Update::Folder(data) => return Ok(*data),
             Update::Connected(_)
             | Update::EntryDetails { .. }
+            | Update::ThumbnailLoaded { .. }
+            | Update::ThumbnailFailed { .. }
             | Update::Volumes(_)
             | Update::Notice(_)
             | Update::TransferProgress { .. }
@@ -1141,6 +1143,59 @@ fn assert_inspect_entries(
     }
 }
 
+fn assert_entry_thumbnail_roundtrip(
+    client: &Connection,
+    expected_revision: &str,
+    valid_path: &str,
+    missing_path: &str,
+) -> Result {
+    client.input.try_send(Input::LoadThumbnail {
+        generation: 1,
+        revision: expected_revision.to_owned(),
+        path: valid_path.to_owned(),
+        max_size: 96,
+    })?;
+    loop {
+        if let Update::ThumbnailLoaded {
+            generation,
+            revision,
+            path,
+            width,
+            height,
+            is_video,
+            rgba_bytes,
+        } = next(client)?
+        {
+            assert_eq!(generation, 1);
+            assert_eq!(revision, expected_revision);
+            assert_eq!(path, valid_path);
+            assert_eq!((width, height), (6, 4));
+            assert!(!is_video);
+            assert_eq!(rgba_bytes.len(), 6 * 4 * 4);
+            break;
+        }
+    }
+    client.input.try_send(Input::LoadThumbnail {
+        generation: 1,
+        revision: expected_revision.to_owned(),
+        path: missing_path.to_owned(),
+        max_size: 96,
+    })?;
+    loop {
+        if let Update::ThumbnailFailed {
+            generation,
+            revision,
+            path,
+        } = next(client)?
+        {
+            assert_eq!(generation, 1);
+            assert_eq!(revision, expected_revision);
+            assert_eq!(path, missing_path);
+            return Ok(());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> Result {
     let (root, server, pair) = fixture("editors-image").await?;
@@ -1158,6 +1213,12 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         (6, 4),
         "Album",
         (1, 1),
+    )?;
+    assert_entry_thumbnail_roundtrip(
+        &client,
+        &initial_folder.revision,
+        "diagram.png",
+        "absent.png",
     )?;
 
     client.input.try_send(Input::OpenImage {

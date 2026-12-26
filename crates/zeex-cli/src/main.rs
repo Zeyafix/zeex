@@ -336,6 +336,7 @@ enum CliCommand {
         volume_id: String,
     },
     InspectEntries(Box<entries::InspectEntriesArgs>),
+    EntryThumbnail(Box<entries::EntryThumbnailArgs>),
     Copy {
         #[arg(long, alias = "local")]
         root: PathBuf,
@@ -633,7 +634,9 @@ pub(crate) fn execute_persisted(
     let event = runtime.execute(command)?;
     if !matches!(
         event,
-        CoreEvent::DirectoryRangeListed { .. } | CoreEvent::DirectoryEntriesInspected { .. }
+        CoreEvent::DirectoryRangeListed { .. }
+            | CoreEvent::DirectoryEntriesInspected { .. }
+            | CoreEvent::EntryThumbnailLoaded { .. }
     ) {
         runtime.save_persisted_state()?;
     }
@@ -920,6 +923,7 @@ fn run_local_storage_command(command: CliCommand, json_mode: bool) -> Result<(),
             )
         }
         CliCommand::InspectEntries(args) => entries::run_inspect_entries(*args, json_mode),
+        CliCommand::EntryThumbnail(args) => entries::run_entry_thumbnail(*args, json_mode),
         CliCommand::Copy {
             root,
             session_id,
@@ -1346,6 +1350,7 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::ListVolumes { .. }
         | CliCommand::SwitchVolume { .. }
         | CliCommand::InspectEntries(_)
+        | CliCommand::EntryThumbnail(_)
         | CliCommand::Copy { .. }
         | CliCommand::Move { .. }
         | CliCommand::Trash { .. }

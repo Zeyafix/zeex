@@ -114,3 +114,45 @@ fn cli_inspect_entries_reports_image_dimensions_and_folder_counts_and_omits_text
     );
     Ok(())
 }
+
+#[test]
+fn cli_entry_thumbnail_reports_bounded_image_thumbnail() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("thumb")?;
+    fs::write(dir.0.join("diagram.svg"), minimal_svg(320, 240))?;
+
+    let thumb_output = Command::new(env!("CARGO_BIN_EXE_zeex-cli"))
+        .args([
+            "--json",
+            "entry-thumbnail",
+            "--root",
+            &dir.0.to_string_lossy(),
+            "--path",
+            "diagram.svg",
+            "--max-size",
+            "64",
+        ])
+        .output()?;
+    assert!(
+        thumb_output.status.success(),
+        "cli thumbnail failed: {}",
+        String::from_utf8_lossy(&thumb_output.stderr)
+    );
+    let thumb_json: Value = serde_json::from_slice(&thumb_output.stdout)?;
+    assert_eq!(
+        thumb_json.pointer("/data/type"),
+        Some(&Value::String("entry_thumbnail_loaded".into()))
+    );
+    assert_eq!(
+        thumb_json.pointer("/data/thumbnail/width"),
+        Some(&Value::from(64))
+    );
+    assert_eq!(
+        thumb_json.pointer("/data/thumbnail/height"),
+        Some(&Value::from(48))
+    );
+    assert_eq!(
+        thumb_json.pointer("/data/thumbnail/mediaKind"),
+        Some(&Value::String("image".into()))
+    );
+    Ok(())
+}

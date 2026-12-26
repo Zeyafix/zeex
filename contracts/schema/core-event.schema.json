@@ -976,6 +976,34 @@
         "tabId",
         "entries"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "cacheHit": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "thumbnail": {
+          "$ref": "#/$defs/EntryThumbnail"
+        },
+        "type": {
+          "type": "string",
+          "const": "entry_thumbnail_loaded"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "thumbnail",
+        "cacheHit"
+      ]
     }
   ],
   "$defs": {
@@ -1363,6 +1391,43 @@
         "total",
         "revision",
         "entries"
+      ]
+    },
+    "EntryThumbnail": {
+      "type": "object",
+      "properties": {
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "mediaKind": {
+          "$ref": "#/$defs/ThumbnailMediaKind"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rgbaBytes": {
+          "type": "string"
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "relativePath",
+        "mediaKind",
+        "width",
+        "height",
+        "revision",
+        "rgbaBytes"
       ]
     },
     "ExifOrientation": {
@@ -2656,6 +2721,13 @@
         "hasMore",
         "hasUtf8Bom",
         "lineEnding"
+      ]
+    },
+    "ThumbnailMediaKind": {
+      "type": "string",
+      "enum": [
+        "image",
+        "video"
       ]
     },
     "TransferEntryOutcome": {

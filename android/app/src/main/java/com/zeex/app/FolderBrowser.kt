@@ -135,6 +135,34 @@ private class FolderKeyboard(
     }
 }
 
+private data class EnrichmentWindow(
+    val entries: Entries?,
+    val revision: String,
+    val first: Int,
+    val visibleCount: Int,
+)
+
+private fun scheduleEnrichment(
+    inspector: RowMetadataInspector,
+    thumbnails: RowThumbnailLoader,
+    window: EnrichmentWindow,
+    currentRevision: () -> String?,
+) {
+    inspector.schedule(
+        entries = window.entries,
+        revision = window.revision,
+        first = window.first,
+        visibleCount = window.visibleCount,
+        currentRevision = currentRevision,
+    )
+    thumbnails.schedule(
+        entries = window.entries,
+        revision = window.revision,
+        first = window.first,
+        visibleCount = window.visibleCount,
+    )
+}
+
 internal class FolderBrowser(
     private val activity: Activity,
     private var restore: FolderPosition?,
@@ -183,6 +211,7 @@ internal class FolderBrowser(
         )
     private val main = Handler(Looper.getMainLooper())
     private val metadataInspector = RowMetadataInspector(activity)
+    private val thumbnailLoader = RowThumbnailLoader(activity)
     private var generation = 0
     private var observing = false
     private var loading = false
@@ -286,6 +315,7 @@ internal class FolderBrowser(
         }
         val current = ++generation
         metadataInspector.cancelInFlight()
+        thumbnailLoader.cancelInFlight()
         loading = true
         val kind = action.getString("type")
         val first = files.firstVisiblePosition.coerceAtLeast(0)
@@ -329,9 +359,11 @@ internal class FolderBrowser(
                         operations.applyStyle(style)
                         volumesPanel.applyStyle(style)
                         rowHeight = style.target
+                        thumbnailLoader.setOnUpdated { entries?.notifyDataSetChanged() }
                         entries =
                             Entries(
                                 style = style,
+                                thumbnailFor = thumbnailLoader::get,
                                 onAction = { item, part, action ->
                                     activity.phone.submit(request("focus").put("path", item.path).put("part", part)) {
                                         entries?.updateFocus(RowFocus.from(it?.optJSONObject("focus")))
@@ -367,8 +399,10 @@ internal class FolderBrowser(
         val current = ++generation
         if (forceReload) {
             metadataInspector.reset()
+            thumbnailLoader.reset()
         } else {
             metadataInspector.cancelInFlight()
+            thumbnailLoader.cancelInFlight()
         }
         loading = true
         val (widthDp, heightDp) = viewportDp(activity, files)
@@ -420,6 +454,7 @@ internal class FolderBrowser(
         val locationChanged = folder != current || activeTab != tab || activeVolume != volumeId
         if (nextRevision != revision || locationChanged) {
             metadataInspector.reset()
+            thumbnailLoader.reset()
         }
         revision = nextRevision
         entries?.update(window, reduced, metadataInspector, nextRevision)
@@ -448,13 +483,11 @@ internal class FolderBrowser(
         activity.findViewById<TextView>(R.id.info).setText(R.string.empty)
         activity.findViewById<View>(R.id.resolve).show(false)
         val visibleCount = maxOf(files.height / rowHeight.coerceAtLeast(1) + 2, MIN_ROWS)
-        metadataInspector.schedule(
-            entries = entries,
-            revision = nextRevision,
-            first = files.firstVisiblePosition.coerceAtLeast(0),
-            visibleCount = visibleCount,
-            currentRevision = { revision },
-        )
+        scheduleEnrichment(
+            metadataInspector,
+            thumbnailLoader,
+            EnrichmentWindow(entries, nextRevision, files.firstVisiblePosition.coerceAtLeast(0), visibleCount),
+        ) { revision }
     }
 
     override fun onScroll(
@@ -469,6 +502,7 @@ internal class FolderBrowser(
                 fetch(first, expected, forceReload = false)
             } else {
                 metadataInspector.schedule(entries, expected, first, visible) { revision }
+                thumbnailLoader.schedule(entries, expected, first, visible)
             }
         }
     }
@@ -492,6 +526,7 @@ internal class FolderBrowser(
         toolbar.render(nextToolbar)
         revision = null
         metadataInspector.reset()
+        thumbnailLoader.reset()
         restore = null
         entries = null
         files.adapter = null

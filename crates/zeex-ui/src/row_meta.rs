@@ -22,6 +22,21 @@ pub fn inspect_entries_command(
     }
 }
 
+#[must_use]
+pub fn load_entry_thumbnail_command(
+    session_id: &SessionId,
+    tab_id: &TabId,
+    path: String,
+    max_size: u32,
+) -> CoreCommand {
+    CoreCommand::LoadEntryThumbnail {
+        session_id: session_id.clone(),
+        tab_id: tab_id.clone(),
+        path,
+        max_size,
+    }
+}
+
 const SECONDS_PER_DAY: i64 = 86_400;
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_MINUTE: i64 = 60;

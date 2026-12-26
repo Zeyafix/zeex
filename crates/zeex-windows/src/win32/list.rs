@@ -329,6 +329,7 @@ impl App {
             self.sync_uia();
             self.request_viewport_if_needed();
             self.schedule_visible_inspection();
+            self.schedule_visible_thumbnails();
             invalidate(self.list);
         }
     }
@@ -469,6 +470,7 @@ impl App {
         }
         self.request_viewport_if_needed();
         self.schedule_visible_inspection();
+        self.schedule_visible_thumbnails();
         invalidate(self.list);
     }
 
@@ -491,6 +493,7 @@ impl App {
         let metrics = config.metrics();
         let base_geom = config.row_geometry(0);
         let mut commands = Vec::new();
+        let mut thumbs = Vec::new();
 
         if let Some(folder) = self.folder.as_ref() {
             let count = metrics
@@ -502,6 +505,7 @@ impl App {
                     continue;
                 };
                 let y = i32::try_from(slot.saturating_mul(metrics.row_height)).unwrap_or(i32::MAX);
+                let row_geom = base_geom.at_y(y);
                 let focused_part = self
                     .focus
                     .as_ref()
@@ -519,13 +523,45 @@ impl App {
                     elapsed_ms,
                     self.reduced_motion,
                 );
-                commands.extend(base_geom.at_y(y).draw_commands(row, focused_part, progress));
+                let loaded_thumb = if row.folder {
+                    None
+                } else {
+                    self.thumbnails
+                        .get(&super::thumbnails::WinThumbKey::for_row(row))
+                };
+                if let Some(thumb) = loaded_thumb {
+                    commands.extend(
+                        row_geom
+                            .draw_commands(row, focused_part, progress)
+                            .into_iter()
+                            .filter(|cmd| {
+                                !matches!(
+                                    cmd,
+                                    zeex_ui::DrawCommand::StrokeIcon {
+                                        icon: zeex_ui::IconKind::File,
+                                        ..
+                                    }
+                                )
+                            }),
+                    );
+                    thumbs.push(super::drawing::RowThumbnailDraw {
+                        rect: row_geom.icon_rect,
+                        width: thumb.width,
+                        height: thumb.height,
+                        bgra_bytes: &thumb.bgra_bytes,
+                        is_video: thumb.is_video,
+                    });
+                } else {
+                    commands.extend(row_geom.draw_commands(row, focused_part, progress));
+                }
             }
         }
 
         let dpi = self.dpi;
         let palette = self.palette;
-        theme::with_renderer(|drawing| drawing.render_frame(hdc, &rect, dpi, palette, &commands));
+        theme::with_renderer(|drawing| {
+            drawing.render_frame_with_thumbnails(hdc, &rect, dpi, palette, &commands, &thumbs)
+        });
         unsafe {
             let _ = EndPaint(hwnd, &raw const ps);
         }

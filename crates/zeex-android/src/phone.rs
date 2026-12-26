@@ -17,9 +17,9 @@ use zeex_ui::{
     LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, StorageVolumeView,
     TextEditorMetaView, TrashEntryView, VirtualFolder, file_viewer_kind, format_byte_size,
     inspect_entries_command, inspect_image_command, is_inspectable_image_name,
-    load_image_animation_command, load_image_preview_command, open_text_command,
-    read_text_window_command, rotate_image_command, stable_node_id, viewer_preview_request,
-    virtual_node_id,
+    load_entry_thumbnail_command, load_image_animation_command, load_image_preview_command,
+    open_text_command, read_text_window_command, rotate_image_command, stable_node_id,
+    viewer_preview_request, virtual_node_id,
 };
 
 use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
@@ -550,6 +550,49 @@ impl Phone {
             })
             .collect();
         Ok(json!({ "revision": revision, "entries": rows }))
+    }
+
+    pub(crate) async fn entry_thumbnail(
+        &self,
+        path: String,
+        max_size: u32,
+    ) -> Result<(Value, Vec<u8>), ZeexError> {
+        let tab_id = if let Some(tab) = self.folder.active_tab().cloned() {
+            tab
+        } else {
+            self.server
+                .with_runtime(|core| {
+                    core.sessions()
+                        .session_snapshot(&self.session)
+                        .map(|snap| snap.active_tab_id)
+                })
+                .await?
+        };
+        let event = self
+            .execute(load_entry_thumbnail_command(
+                &self.session,
+                &tab_id,
+                path,
+                max_size,
+            ))
+            .await?;
+        let CoreEvent::EntryThumbnailLoaded {
+            thumbnail,
+            cache_hit,
+            ..
+        } = event
+        else {
+            return Err(internal("unexpected entry thumbnail response"));
+        };
+        let header = json!({
+            "path": thumbnail.relative_path,
+            "mediaKind": thumbnail.media_kind,
+            "width": thumbnail.width,
+            "height": thumbnail.height,
+            "revision": thumbnail.revision,
+            "cacheHit": cache_hit,
+        });
+        Ok((header, thumbnail.rgba_bytes))
     }
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {

@@ -19,6 +19,7 @@ commands:
 - list_pending_pc_pairings
 - list_trash
 - list_volumes
+- load_entry_thumbnail
 - load_image_animation
 - load_image_preview
 - move_entries
@@ -55,6 +56,7 @@ events:
 - directory_range_listed
 - entry_created
 - entry_renamed
+- entry_thumbnail_loaded
 - image_animation_loaded
 - image_inspected
 - image_preview_loaded
@@ -106,8 +108,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: f252608dae1511d6d57bd30ccf5dc0f0fa9a9dbee39cbbb13f0039d4d737beb3
-schemas: 93
+schema_sha256: ef6c33e93f729dd425d6a01883637065a7f7990b06ae7b81e8723a39645730ad
+schemas: 95
 version:
   major: 0
   minor: 4

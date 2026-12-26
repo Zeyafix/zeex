@@ -127,6 +127,12 @@ pub(super) enum Input {
         revision: String,
         paths: Vec<String>,
     },
+    LoadThumbnail {
+        generation: u64,
+        revision: String,
+        path: String,
+        max_size: u32,
+    },
 }
 
 pub(super) struct FolderUpdate {
@@ -148,6 +154,20 @@ pub(super) enum Update {
         generation: u64,
         revision: String,
         entries: Vec<DirectoryEntryDetails>,
+    },
+    ThumbnailLoaded {
+        generation: u64,
+        revision: String,
+        path: String,
+        width: u32,
+        height: u32,
+        is_video: bool,
+        rgba_bytes: Vec<u8>,
+    },
+    ThumbnailFailed {
+        generation: u64,
+        revision: String,
+        path: String,
     },
     Volumes(Vec<StorageVolumeView>),
     Trash(Vec<TrashEntryView>),
@@ -251,12 +271,19 @@ impl Connection {
                     fingerprint: client.pinned_fingerprint(),
                     session_id: client.session_id().as_str().to_owned(),
                 };
+                let client = Arc::new(client);
                 let _ = outgoing.send(Update::Connected(policy));
-                let result = tokio::select! {
-                    value = browse::browse(&client, &mut incoming, &outgoing, &cancel_worker) => value,
-                    _ = &mut stopped => Ok(()),
+                let result = {
+                    let browse_client = Arc::clone(&client);
+                    tokio::select! {
+                        value = browse::browse(browse_client, &mut incoming, &outgoing, &cancel_worker) => value,
+                        _ = &mut stopped => Ok(()),
+                    }
                 };
-                client.disconnect().await;
+                tokio::task::yield_now().await;
+                if let Ok(client) = Arc::try_unwrap(client) {
+                    client.disconnect().await;
+                }
                 result
             });
             let message = result

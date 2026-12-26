@@ -21,6 +21,10 @@ const VERSION: i32 = 4;
 const BINARY_FRAME_MAGIC: u8 = 0;
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
+const fn default_thumbnail_size() -> u32 {
+    zeex_core::DEFAULT_THUMBNAIL_MAX_DIMENSION
+}
+
 enum BridgePayload {
     Json(Value),
     Binary { header: Value, bytes: Vec<u8> },
@@ -181,6 +185,11 @@ enum Request {
         #[serde(default, rename = "tzOffsetSecs")]
         tz_offset_secs: i32,
     },
+    EntryThumbnail {
+        path: String,
+        #[serde(default = "default_thumbnail_size", rename = "maxSize")]
+        max_size: u32,
+    },
     Focus {
         #[serde(default)]
         key: Option<FocusKey>,
@@ -319,6 +328,10 @@ impl Process {
                 .inspect_entries(paths, tz_offset_secs)
                 .await
                 .map(BridgePayload::Json),
+            Request::EntryThumbnail { path, max_size } => {
+                let (header, bytes) = phone.entry_thumbnail(path, max_size).await?;
+                Ok(BridgePayload::Binary { header, bytes })
+            }
             Request::Focus { key, path, part } => {
                 Ok(BridgePayload::Json(phone.focus(key, path.as_deref(), part)))
             }

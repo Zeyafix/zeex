@@ -391,6 +391,7 @@ pub struct PcAccessServer {
     response_budget: ResponseMemoryBudget,
     connection_slots: Arc<Semaphore>,
     listing_slot: Arc<Semaphore>,
+    thumbnail_slots: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PcAccessServer {
@@ -430,6 +431,7 @@ impl PcAccessServer {
             response_budget: ResponseMemoryBudget::default_budget(),
             connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             listing_slot: Arc::new(Semaphore::new(1)),
+            thumbnail_slots: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -727,6 +729,18 @@ impl PcAccessServer {
                     .run_entry_inspection(session_id, tab_id, paths)
                     .await?;
                 self.runtime.write().await.finish_entry_inspection(result)
+            }
+            CoreCommand::LoadEntryThumbnail {
+                session_id,
+                tab_id,
+                path,
+                max_size,
+            } => {
+                let (event, _permit) = self
+                    .app_state()
+                    .run_entry_thumbnail(session_id, tab_id, path, max_size)
+                    .await?;
+                Ok(event)
             }
             other => {
                 self.with_runtime_mut(|runtime| runtime.execute(other))
@@ -1116,6 +1130,7 @@ impl PcAccessServer {
             ws_hub: Arc::clone(&self.ws_hub),
             response_budget: self.response_budget.clone(),
             listing_slot: self.listing_slot.clone(),
+            thumbnail_slots: self.thumbnail_slots.clone(),
         }
     }
 
