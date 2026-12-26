@@ -592,6 +592,50 @@
     {
       "type": "object",
       "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "resolve_image_siblings"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "currentPath": {
+          "type": "string"
+        },
+        "direction": {
+          "$ref": "#/$defs/ImageNavigationDirection"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "step_image_sibling"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "currentPath",
+        "direction"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "maxEditableBytes": {
           "type": [
             "integer",
@@ -1129,6 +1173,13 @@
       "required": [
         "offset",
         "limit"
+      ]
+    },
+    "ImageNavigationDirection": {
+      "type": "string",
+      "enum": [
+        "previous",
+        "next"
       ]
     },
     "PcAccessTransportSettings": {

@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use zeex_core::{
-    CoreCommand, MountedVolumeSpec, RotationDirection, VolumeCapacity, VolumeId, ZeexError,
+    CoreCommand, ImageNavigationDirection, MountedVolumeSpec, RotationDirection, VolumeCapacity,
+    VolumeId, ZeexError,
 };
 use zeex_ui::{
     FocusKey, RowFocusPart, image_error_message, operation_error_message, text_error_message,
@@ -152,6 +153,16 @@ enum Request {
     },
     ImagePreview {
         path: String,
+        #[serde(rename = "maxWidth")]
+        max_width: u32,
+        #[serde(rename = "maxHeight")]
+        max_height: u32,
+        #[serde(default, rename = "reducedMotion")]
+        reduced_motion: bool,
+    },
+    StepImage {
+        path: String,
+        direction: ImageNavigationDirection,
         #[serde(rename = "maxWidth")]
         max_width: u32,
         #[serde(rename = "maxHeight")]
@@ -377,6 +388,18 @@ impl Process {
             } => {
                 let (header, bytes) = phone
                     .image_preview(path, max_width, max_height, reduced_motion)
+                    .await?;
+                Ok(BridgePayload::Binary { header, bytes })
+            }
+            Request::StepImage {
+                path,
+                direction,
+                max_width,
+                max_height,
+                reduced_motion,
+            } => {
+                let (header, bytes) = phone
+                    .step_image(path, direction, max_width, max_height, reduced_motion)
                     .await?;
                 Ok(BridgePayload::Binary { header, bytes })
             }

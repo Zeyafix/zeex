@@ -272,6 +272,7 @@ async fn per_tab_text_and_image_views_switch_and_restore_over_pc_access() -> Res
     assert_ne!(tab2_folder.navigation.active, tab1);
 
     client.input.try_send(Input::OpenImage {
+        request_id: 1,
         path: "001-img.png".into(),
         max_width: 256,
         max_height: 256,
@@ -320,6 +321,84 @@ async fn per_tab_text_and_image_views_switch_and_restore_over_pc_access() -> Res
             return Err("expected editable restored text".into());
         }
     }
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("img-step-pc").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("01-first.png"), make_test_png(12, 8))?;
+    fs::write(storage.join("02-second.png"), make_test_png(14, 10))?;
+    fs::write(storage.join("03-third.png"), make_test_png(16, 12))?;
+    fs::write(storage.join("notes.txt"), b"ignored")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = super::tests::folder_update(&client)?;
+
+    client.input.try_send(Input::OpenImage {
+        request_id: 1,
+        path: "01-first.png".into(),
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let loaded = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(loaded.request_id, 1);
+    assert_eq!(
+        loaded.siblings.as_ref().map(|s| (s.position, s.total)),
+        Some((1, 3))
+    );
+
+    client.input.try_send(Input::StepImage {
+        request_id: 2,
+        current_path: "01-first.png".into(),
+        direction: zeex_core::ImageNavigationDirection::Previous,
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    loop {
+        if let Update::ImageBoundary {
+            request_id,
+            direction,
+            siblings,
+        } = next(&client)?
+        {
+            assert_eq!(request_id, 2);
+            assert_eq!(direction, zeex_core::ImageNavigationDirection::Previous);
+            assert_eq!(siblings.position, 1);
+            break;
+        }
+    }
+
+    fs::remove_file(storage.join("02-second.png"))?;
+    client.input.try_send(Input::StepImage {
+        request_id: 3,
+        current_path: "01-first.png".into(),
+        direction: zeex_core::ImageNavigationDirection::Next,
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let jumped = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(jumped.request_id, 3);
+    assert_eq!(jumped.path, "03-third.png");
+    assert_eq!(
+        jumped.siblings.as_ref().map(|s| (s.position, s.total)),
+        Some((2, 2))
+    );
 
     client.close();
     server.disable().await;

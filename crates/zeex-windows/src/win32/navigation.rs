@@ -5,9 +5,9 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_ESCAPE,
-            VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS,
-            VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
-            VK_Y, VK_Z,
+            VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS,
+            VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB,
+            VK_W, VK_Y, VK_Z,
         },
         WindowsAndMessaging::{
             BS_OWNERDRAW, MSG, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_TABSTOP,
@@ -15,7 +15,7 @@ use windows::Win32::{
     },
 };
 use windows::core::{Result, w};
-use zeex_core::{RotationDirection, TextDocumentSaveMode};
+use zeex_core::{ImageNavigationDirection, RotationDirection, TextDocumentSaveMode};
 use zeex_ui::{
     Navigation, NavigationAction as Action, ROW_STYLE, TabViewKind, tabs_accessible_name,
 };
@@ -626,6 +626,8 @@ impl App {
             VK_OEM_6 => self.rotate_active_image(RotationDirection::Right90),
             VK_LEFT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Left90),
             VK_RIGHT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Right90),
+            VK_LEFT | VK_PRIOR => self.step_active_image(ImageNavigationDirection::Previous),
+            VK_RIGHT | VK_NEXT => self.step_active_image(ImageNavigationDirection::Next),
             VK_OEM_PLUS | VK_ADD => self.zoom_image(true),
             VK_OEM_MINUS | VK_SUBTRACT => self.zoom_image(false),
             VK_0 | VK_NUMPAD0 => self.reset_image_zoom(),

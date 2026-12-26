@@ -10,9 +10,9 @@ use std::sync::{Arc, mpsc};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use zeex_core::{
-    ConflictResolution, DirectoryEntryDetails, ImageAnimationFrame, ReadOnlyTextDocument,
-    RotationDirection, SessionAction, TextDocumentSaveMode, TextEditorSnapshot, TextWindow,
-    TrashItemId,
+    ConflictResolution, DirectoryEntryDetails, ImageAnimationFrame, ImageNavigationDirection,
+    ImageSiblings, ReadOnlyTextDocument, RotationDirection, SessionAction, TextDocumentSaveMode,
+    TextEditorSnapshot, TextWindow, TrashItemId,
 };
 use zeex_ui::{
     ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView, Navigation,
@@ -55,8 +55,10 @@ pub(super) struct TextWindowUpdate {
 }
 
 pub(super) struct ImageViewUpdate {
+    pub request_id: u64,
     pub path: String,
     pub meta: ImageViewerMetaView,
+    pub siblings: Option<ImageSiblings>,
     pub width: u32,
     pub height: u32,
     pub frames: Vec<ImageAnimationFrame>,
@@ -113,12 +115,22 @@ pub(super) enum Input {
     },
     CloseText(String),
     OpenImage {
+        request_id: u64,
         path: String,
         max_width: u32,
         max_height: u32,
         reduced_motion: bool,
     },
+    StepImage {
+        request_id: u64,
+        current_path: String,
+        direction: ImageNavigationDirection,
+        max_width: u32,
+        max_height: u32,
+        reduced_motion: bool,
+    },
     RotateImage {
+        request_id: u64,
         path: String,
         direction: RotationDirection,
         max_width: u32,
@@ -203,7 +215,13 @@ pub(super) enum Update {
         message: String,
     },
     ImageLoaded(Box<ImageViewUpdate>),
+    ImageBoundary {
+        request_id: u64,
+        direction: ImageNavigationDirection,
+        siblings: ImageSiblings,
+    },
     ImageError {
+        request_id: u64,
         file_name: String,
         message: String,
     },

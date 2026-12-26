@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::fs::{DirectoryEntryDetails, StorageEntryMetadata, StorageVolumeInfo, VolumeId};
 use crate::image::{
-    EntryThumbnail, ImageAnimation, ImageMetadata, ImagePreview, ImageRotationReport,
-    PreviewRequest, RotationDirection,
+    EntryThumbnail, ImageAnimation, ImageMetadata, ImageNavigationDirection, ImagePreview,
+    ImageRotationReport, ImageSiblings, PreviewRequest, RotationDirection,
 };
 use crate::session::{
     BackActionOutcome, ClipboardMode, NavigateUpOutcome, SessionClipboard, SessionEvent,
@@ -546,6 +546,19 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    ResolveImageSiblings {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    StepImageSibling {
+        session_id: SessionId,
+        current_path: String,
+        direction: ImageNavigationDirection,
+    },
+
+    #[serde(rename_all = "camelCase")]
     OpenTextDocument {
         session_id: SessionId,
         path: String,
@@ -756,6 +769,8 @@ impl CoreCommand {
             | Self::LoadImagePreview { session_id, .. }
             | Self::LoadImageAnimation { session_id, .. }
             | Self::RotateImage { session_id, .. }
+            | Self::ResolveImageSiblings { session_id, .. }
+            | Self::StepImageSibling { session_id, .. }
             | Self::OpenTextDocument { session_id, .. }
             | Self::GetTextDocument { session_id, .. }
             | Self::ReadTextWindow { session_id, .. }
@@ -948,6 +963,20 @@ pub enum CoreEvent {
     ImageRotated {
         session_id: SessionId,
         report: ImageRotationReport,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImageSiblingsResolved {
+        session_id: SessionId,
+        siblings: ImageSiblings,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImageSiblingStepped {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_path: Option<String>,
+        siblings: ImageSiblings,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -1177,6 +1206,8 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::LoadImagePreview { .. }
         | CoreCommand::LoadImageAnimation { .. }
         | CoreCommand::RotateImage { .. }
+        | CoreCommand::ResolveImageSiblings { .. }
+        | CoreCommand::StepImageSibling { .. }
         | CoreCommand::OpenTextDocument { .. }
         | CoreCommand::GetTextDocument { .. }
         | CoreCommand::ReadTextWindow { .. }

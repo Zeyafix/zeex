@@ -610,6 +610,8 @@ fn validate_reply(
         | CoreEvent::ImagePreviewLoaded { session_id, .. }
         | CoreEvent::ImageAnimationLoaded { session_id, .. }
         | CoreEvent::ImageRotated { session_id, .. }
+        | CoreEvent::ImageSiblingsResolved { session_id, .. }
+        | CoreEvent::ImageSiblingStepped { session_id, .. }
         | CoreEvent::TextDocumentOpened { session_id, .. }
         | CoreEvent::TextWindowRead { session_id, .. }
         | CoreEvent::TextDocumentUpdated { session_id, .. }

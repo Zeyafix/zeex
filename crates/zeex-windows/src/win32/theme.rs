@@ -280,13 +280,13 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_UNDO => (Some(ActionIcon::Undo), true),
         editors::TEXT_REDO => (Some(ActionIcon::Redo), true),
         editors::TEXT_SAVE => (Some(ActionIcon::Save), true),
+        editors::IMAGE_PREV | navigation::EARLIER => (Some(ActionIcon::ChevronLeft), true),
+        editors::IMAGE_NEXT | navigation::LATER => (Some(ActionIcon::ChevronRight), true),
         editors::IMAGE_ROTATE_LEFT => (Some(ActionIcon::RotateCcw), true),
         editors::IMAGE_ROTATE_RIGHT => (Some(ActionIcon::RotateCw), true),
         editors::IMAGE_ZOOM_OUT => (Some(ActionIcon::ZoomOut), true),
         editors::IMAGE_ZOOM_RESET => (Some(ActionIcon::ZoomReset), true),
         editors::IMAGE_ZOOM_IN => (Some(ActionIcon::ZoomIn), true),
-        navigation::EARLIER => (Some(ActionIcon::ChevronLeft), true),
-        navigation::LATER => (Some(ActionIcon::ChevronRight), true),
         PAIR => {
             let icon = if raw_text == "Cancel" {
                 ActionIcon::Clear

@@ -13,11 +13,14 @@ use windows::Win32::{
     },
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
-use zeex_core::{ImageAnimationFrame, RotationDirection};
-use zeex_ui::{Palette, entry_name};
+use zeex_core::{ImageAnimationFrame, ImageNavigationDirection, ImageSiblings, RotationDirection};
+use zeex_ui::{
+    ImageEdgeZone, Palette, classify_image_edge_tap, entry_name, image_boundary_notice,
+    image_position_label, next_image_accessible_name, previous_image_accessible_name,
+};
 
 use super::super::theme;
-use super::super::{APP, App, Input, bounds, control, invalidate, text};
+use super::super::{APP, App, Input, bounds, control, invalidate, set_enabled, text};
 use super::tab_state::SavedImageViewport;
 use super::{editor_button, editor_header_label, editor_label, focus_control};
 use crate::connection::ImageViewUpdate;
@@ -35,11 +38,14 @@ pub(in crate::win32) const IMAGE_VIEW: usize = 327;
 const IMAGE_STATUS: usize = 328;
 const IMAGE_ERROR_LABEL: usize = 329;
 const IMAGE_ERROR_BACK: usize = 330;
+pub(in crate::win32) const IMAGE_PREV: usize = 331;
+pub(in crate::win32) const IMAGE_NEXT: usize = 332;
 
 const IMAGE_VIEW_CLASS: &str = "ZeExImageView";
 const ZOOM_STEP_PCT: u32 = 50;
 const MIN_ZOOM_PCT: u32 = 100;
 const MAX_ZOOM_PCT: u32 = 400;
+const DRAG_CLICK_THRESHOLD_PX: i32 = 6;
 
 pub(in crate::win32) fn register_image_class(instance: HINSTANCE) -> Result<()> {
     let name = HSTRING::from(IMAGE_VIEW_CLASS);
@@ -109,10 +115,15 @@ extern "system" fn image_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     .drag_to(signed_low(l.0), signed_high(l.0), app.dpi, hwnd);
             }
             WM_LBUTTONUP => {
-                if app.editors.image.end_drag() {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                let x = signed_low(l.0);
+                let rect = bounds(hwnd);
+                let width = rect.right - rect.left;
+                let step_dir = app.editors.image.finish_press(x, width, app.dpi);
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(direction) = step_dir {
+                    app.step_active_image(direction);
                 }
             }
             WM_MOUSEWHEEL => {
@@ -150,12 +161,19 @@ enum ImageMode {
 
 pub(super) struct ImageViewerState {
     mode: Option<ImageMode>,
+    siblings: Option<ImageSiblings>,
+    request_id: u64,
+    optimistic_path: Option<String>,
     zoom: u32,
     pan: (f32, f32),
+    press_origin: Option<(i32, i32)>,
+    drag_moved: bool,
     drag_last: Option<(i32, i32)>,
     focused: bool,
     back: HWND,
     title: HWND,
+    prev: HWND,
+    next: HWND,
     rotate_left: HWND,
     rotate_right: HWND,
     zoom_out: HWND,
@@ -179,12 +197,19 @@ impl ImageViewerState {
         )?;
         Ok(Self {
             mode: None,
+            siblings: None,
+            request_id: 0,
+            optimistic_path: None,
             zoom: MIN_ZOOM_PCT,
             pan: (0.0, 0.0),
+            press_origin: None,
+            drag_moved: false,
             drag_last: None,
             focused: false,
             back: editor_button(root, IMAGE_BACK, w!("Back to files"))?,
             title: editor_header_label(root, IMAGE_TITLE, w!(""))?,
+            prev: editor_button(root, IMAGE_PREV, w!("Previous image"))?,
+            next: editor_button(root, IMAGE_NEXT, w!("Next image"))?,
             rotate_left: editor_button(root, IMAGE_ROTATE_LEFT, w!("Rotate left 90°"))?,
             rotate_right: editor_button(root, IMAGE_ROTATE_RIGHT, w!("Rotate right 90°"))?,
             zoom_out: editor_button(root, IMAGE_ZOOM_OUT, w!("Zoom out"))?,
@@ -206,7 +231,17 @@ impl ImageViewerState {
     }
 
     pub(super) fn matches_path(&self, target_path: &str) -> bool {
-        matches!(&self.mode, Some(ImageMode::Loaded { path, .. }) if path == target_path)
+        self.optimistic_path.as_deref() == Some(target_path)
+            || matches!(&self.mode, Some(ImageMode::Loaded { path, .. }) if path == target_path)
+    }
+
+    pub(super) const fn active_request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    pub(super) fn next_request_id(&mut self) -> u64 {
+        self.request_id = self.request_id.wrapping_add(1).max(1);
+        self.request_id
     }
 
     pub(super) fn capture_viewport(&self) -> Option<SavedImageViewport> {
@@ -231,19 +266,51 @@ impl ImageViewerState {
     }
 
     pub(super) fn reset(&mut self) {
+        self.request_id = self.request_id.wrapping_add(1);
         self.mode = None;
+        self.siblings = None;
+        self.optimistic_path = None;
         self.zoom = MIN_ZOOM_PCT;
         self.pan = (0.0, 0.0);
+        self.press_origin = None;
+        self.drag_moved = false;
         self.drag_last = None;
     }
 
-    pub(super) fn begin_loading(&mut self, path: &str) {
+    pub(super) fn begin_loading(&mut self, path: &str) -> u64 {
+        let req = self.next_request_id();
         self.zoom = MIN_ZOOM_PCT;
         self.pan = (0.0, 0.0);
+        self.press_origin = None;
+        self.drag_moved = false;
+        self.drag_last = None;
+        self.optimistic_path = Some(path.to_owned());
         let name = entry_name(path);
         text(self.title, name);
         text(self.status, "Loading image preview…");
         self.mode = Some(ImageMode::Loading);
+        req
+    }
+
+    fn begin_step(&mut self, direction: ImageNavigationDirection) -> Option<(u64, String)> {
+        let current = self.optimistic_path.clone().or_else(|| match &self.mode {
+            Some(ImageMode::Loaded { path, .. }) => Some(path.clone()),
+            _ => None,
+        })?;
+        let next_optimistic = self.siblings.as_ref().and_then(|s| match direction {
+            ImageNavigationDirection::Previous => s.previous_path.clone(),
+            ImageNavigationDirection::Next => s.next_path.clone(),
+        });
+        if let Some(target) = next_optimistic {
+            self.optimistic_path = Some(target);
+        }
+        self.zoom = MIN_ZOOM_PCT;
+        self.pan = (0.0, 0.0);
+        self.press_origin = None;
+        self.drag_moved = false;
+        self.drag_last = None;
+        let req = self.next_request_id();
+        Some((req, current))
     }
 
     fn apply_loaded(&mut self, update: ImageViewUpdate, reduced_motion: bool) -> HWND {
@@ -251,6 +318,13 @@ impl ImageViewerState {
         let readonly = update.meta.readonly;
         let can_rotate = update.meta.can_rotate;
         let read_only_banner = update.meta.read_only_banner;
+        self.siblings = update.siblings;
+        self.optimistic_path = Some(update.path.clone());
+        self.zoom = MIN_ZOOM_PCT;
+        self.pan = (0.0, 0.0);
+        self.press_origin = None;
+        self.drag_moved = false;
+        self.drag_last = None;
         let is_multi_frame = update.frames.len() > 1;
         let next_frame_at = if is_multi_frame && !reduced_motion {
             let first_delay = update
@@ -352,6 +426,14 @@ impl ImageViewerState {
         self.error_back
     }
 
+    fn apply_boundary(&mut self, direction: ImageNavigationDirection, siblings: ImageSiblings) {
+        self.optimistic_path = Some(siblings.current_path.clone());
+        let notice = image_boundary_notice(direction, &siblings);
+        self.siblings = Some(siblings);
+        self.update_header();
+        text(self.status, &notice);
+    }
+
     fn update_header(&self) {
         if let Some(ImageMode::Loaded {
             path,
@@ -360,15 +442,34 @@ impl ImageViewerState {
         }) = &self.mode
         {
             let name = entry_name(path);
+            let pos = self
+                .siblings
+                .as_ref()
+                .and_then(image_position_label)
+                .map_or_else(String::new, |label| format!("  ·  {label}"));
             text(
                 self.title,
-                &format!("{name}  ·  {meta_subtitle}  ·  {}%", self.zoom),
+                &format!("{name}{pos}  ·  {meta_subtitle}  ·  {}%", self.zoom),
             );
             text(
                 self.view,
                 &format!("Image preview of {name}, zoom {}%", self.zoom),
             );
         }
+        let prev_label = previous_image_accessible_name(self.siblings.as_ref());
+        let next_label = next_image_accessible_name(self.siblings.as_ref());
+        text(self.prev, &prev_label);
+        text(self.next, &next_label);
+        let has_prev = self
+            .siblings
+            .as_ref()
+            .is_some_and(|s| s.previous_path.is_some());
+        let has_next = self
+            .siblings
+            .as_ref()
+            .is_some_and(|s| s.next_path.is_some());
+        set_enabled(self.prev, has_prev);
+        set_enabled(self.next, has_next);
     }
 
     fn apply_zoom_step(&mut self, zoom_in: bool) {
@@ -402,10 +503,18 @@ impl ImageViewerState {
     }
 
     fn begin_drag(&mut self, x: i32, y: i32) {
-        self.drag_last = Some((x, y));
+        self.press_origin = Some((x, y));
+        self.drag_moved = false;
+        self.drag_last = (self.zoom > MIN_ZOOM_PCT).then_some((x, y));
     }
 
     fn drag_to(&mut self, x: i32, y: i32, dpi: u16, hwnd: HWND) {
+        if let Some((ox, oy)) = self.press_origin
+            && ((x - ox).abs() > DRAG_CLICK_THRESHOLD_PX
+                || (y - oy).abs() > DRAG_CLICK_THRESHOLD_PX)
+        {
+            self.drag_moved = true;
+        }
         if let Some((lx, ly)) = self.drag_last {
             self.drag_last = Some((x, y));
             let dpi_f = f32::from(dpi.max(1));
@@ -417,8 +526,22 @@ impl ImageViewerState {
         }
     }
 
-    fn end_drag(&mut self) -> bool {
-        self.drag_last.take().is_some()
+    fn finish_press(&mut self, x: i32, width: i32, dpi: u16) -> Option<ImageNavigationDirection> {
+        let had_press = self.press_origin.take().is_some();
+        let moved = self.drag_moved;
+        self.drag_moved = false;
+        self.drag_last = None;
+        if !had_press || moved || !matches!(self.mode, Some(ImageMode::Loaded { .. })) {
+            return None;
+        }
+        let min_zone_px = 48.0 * f32::from(dpi.max(96)) / 96.0;
+        let x_f = f32::from(i16::try_from(x).unwrap_or(0));
+        let width_f = f32::from(i16::try_from(width).unwrap_or(0));
+        match classify_image_edge_tap(x_f, width_f, 0.0, 0.0, min_zone_px, self.zoom, false) {
+            ImageEdgeZone::Previous => Some(ImageNavigationDirection::Previous),
+            ImageEdgeZone::Next => Some(ImageNavigationDirection::Next),
+            ImageEdgeZone::Center => None,
+        }
     }
 
     fn paint(&self, hwnd: HWND, dpi: u16, palette: Palette) {
@@ -468,11 +591,16 @@ impl ImageViewerState {
     ) {
         let [pad, width, h] = area;
         let icon_btn = (h + 4).max(36);
-        let gap = pad / 2;
-        let actions_w = if show_rotate {
-            icon_btn * 5 + gap * 4 + pad
+        let gap = (pad / 2).max(4);
+        let right_slots = if show_rotate {
+            7
         } else if show_controls {
-            icon_btn * 3 + gap * 2 + pad
+            5
+        } else {
+            0
+        };
+        let actions_w = if right_slots > 0 {
+            icon_btn * right_slots + gap * (right_slots - 1) + pad
         } else {
             0
         };
@@ -486,47 +614,23 @@ impl ImageViewerState {
             h,
             visible,
         );
-        let right_edge = pad + width;
-        place(
-            self.zoom_in,
-            right_edge - icon_btn,
-            pad,
-            icon_btn,
-            h,
-            show_controls,
-        );
-        place(
-            self.zoom_reset,
-            right_edge - icon_btn * 2 - gap,
-            pad,
-            icon_btn,
-            h,
-            show_controls,
-        );
-        place(
-            self.zoom_out,
-            right_edge - icon_btn * 3 - gap * 2,
-            pad,
-            icon_btn,
-            h,
-            show_controls,
-        );
-        place(
-            self.rotate_right,
-            right_edge - icon_btn * 4 - gap * 3,
-            pad,
-            icon_btn,
-            h,
-            show_rotate,
-        );
-        place(
-            self.rotate_left,
-            right_edge - icon_btn * 5 - gap * 4,
-            pad,
-            icon_btn,
-            h,
-            show_rotate,
-        );
+        let mut cursor = pad + width - icon_btn;
+        for (hwnd, shown) in [
+            (self.zoom_in, show_controls),
+            (self.zoom_reset, show_controls),
+            (self.zoom_out, show_controls),
+            (self.rotate_right, show_rotate),
+            (self.rotate_left, show_rotate),
+            (self.next, show_controls),
+            (self.prev, show_controls),
+        ] {
+            if shown {
+                place(hwnd, cursor, pad, icon_btn, h, true);
+                cursor -= icon_btn + gap;
+            } else {
+                place(hwnd, 0, 0, 1, 1, false);
+            }
+        }
     }
 
     pub(super) fn place(
@@ -594,6 +698,9 @@ impl App {
     }
 
     pub(in crate::win32) fn handle_image_loaded(&mut self, update: ImageViewUpdate) {
+        if update.request_id != self.editors.image.active_request_id() {
+            return;
+        }
         let path = update.path.clone();
         let view = self.editors.image.apply_loaded(update, self.reduced_motion);
         if let Some(vp) = self.editors.tab_state.pending_image_restore.take()
@@ -608,6 +715,18 @@ impl App {
         }
     }
 
+    pub(in crate::win32) fn handle_image_boundary(
+        &mut self,
+        request_id: u64,
+        direction: ImageNavigationDirection,
+        siblings: ImageSiblings,
+    ) {
+        if request_id != self.editors.image.active_request_id() {
+            return;
+        }
+        self.editors.image.apply_boundary(direction, siblings);
+    }
+
     pub(in crate::win32) fn tick_image_animation(&mut self) {
         if self
             .editors
@@ -618,10 +737,37 @@ impl App {
         }
     }
 
-    pub(in crate::win32) fn handle_image_error(&mut self, file_name: &str, message: &str) {
+    pub(in crate::win32) fn handle_image_error(
+        &mut self,
+        request_id: u64,
+        file_name: &str,
+        message: &str,
+    ) {
+        if request_id != self.editors.image.active_request_id() {
+            return;
+        }
         let back = self.editors.image.apply_error(file_name, message);
         self.layout();
         focus_control(back);
+    }
+
+    pub(in crate::win32) fn step_active_image(&mut self, direction: ImageNavigationDirection) {
+        let Some((request_id, current_path)) = self.editors.image.begin_step(direction) else {
+            return;
+        };
+        if let Some(tab_id) = self.active_tab_id() {
+            self.editors.tab_state.forget_image(&tab_id);
+        }
+        self.editors.tab_state.pending_image_restore = None;
+        let (max_w, max_h) = self.image_preview_dimensions();
+        self.send_input(Input::StepImage {
+            request_id,
+            current_path,
+            direction,
+            max_width: max_w,
+            max_height: max_h,
+            reduced_motion: self.reduced_motion,
+        });
     }
 
     pub(in crate::win32) fn zoom_image(&mut self, zoom_in: bool) {
@@ -656,9 +802,11 @@ impl App {
             );
             return;
         }
+        let request_id = self.editors.image.next_request_id();
         text(self.editors.image.status, "Rotating and saving…");
         let (max_w, max_h) = self.image_preview_dimensions();
         self.send_input(Input::RotateImage {
+            request_id,
             path,
             direction,
             max_width: max_w,
@@ -669,6 +817,8 @@ impl App {
     pub(super) fn image_viewer_click(&mut self, id: usize) -> bool {
         match id {
             IMAGE_BACK | IMAGE_ERROR_BACK => self.close_image_viewer(),
+            IMAGE_PREV => self.step_active_image(ImageNavigationDirection::Previous),
+            IMAGE_NEXT => self.step_active_image(ImageNavigationDirection::Next),
             IMAGE_ROTATE_LEFT => self.rotate_active_image(RotationDirection::Left90),
             IMAGE_ROTATE_RIGHT => self.rotate_active_image(RotationDirection::Right90),
             IMAGE_ZOOM_OUT => self.zoom_image(false),
@@ -681,176 +831,5 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    fn fake_hwnd(id: usize) -> HWND {
-        HWND(std::ptr::without_provenance_mut(id))
-    }
-
-    fn fake_image_state(readonly: bool, can_rotate: bool) -> ImageViewerState {
-        ImageViewerState {
-            mode: Some(ImageMode::Loaded {
-                path: "photo.png".to_owned(),
-                meta_subtitle: "6 × 4".to_owned(),
-                readonly,
-                can_rotate,
-                width: 6,
-                height: 4,
-                frames: vec![ImageAnimationFrame {
-                    rgba_bytes: Vec::new(),
-                    delay_ms: 100,
-                }],
-                frame_index: 0,
-                loop_count: None,
-                completed_loops: 0,
-                next_frame_at: None,
-            }),
-            zoom: MIN_ZOOM_PCT,
-            pan: (12.0, -8.0),
-            drag_last: None,
-            focused: false,
-            back: fake_hwnd(1),
-            title: fake_hwnd(2),
-            rotate_left: fake_hwnd(3),
-            rotate_right: fake_hwnd(4),
-            zoom_out: fake_hwnd(5),
-            zoom_reset: fake_hwnd(6),
-            zoom_in: fake_hwnd(7),
-            view: fake_hwnd(8),
-            status: fake_hwnd(9),
-            error_label: fake_hwnd(10),
-            error_back: fake_hwnd(11),
-        }
-    }
-
-    fn collect_visibility(state: &ImageViewerState, settings_open: bool) -> BTreeMap<isize, bool> {
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: 824,
-            bottom: 611,
-        };
-        let out = RefCell::new(BTreeMap::new());
-        state.place(
-            rect,
-            [20, 784, 36, 124],
-            settings_open,
-            0,
-            &|hwnd, _, _, _, _, vis| {
-                out.borrow_mut().insert(hwnd.0 as isize, vis);
-            },
-        );
-        out.into_inner()
-    }
-
-    #[test]
-    fn readonly_or_non_rotatable_image_hides_rotation_actions_while_preserving_zoom_and_status() {
-        let readonly_state = fake_image_state(true, false);
-        let vis = collect_visibility(&readonly_state, false);
-        assert_eq!(
-            vis.get(&(readonly_state.rotate_left.0 as isize)),
-            Some(&false)
-        );
-        assert_eq!(
-            vis.get(&(readonly_state.rotate_right.0 as isize)),
-            Some(&false)
-        );
-        assert_eq!(vis.get(&(readonly_state.zoom_out.0 as isize)), Some(&true));
-        assert_eq!(
-            vis.get(&(readonly_state.zoom_reset.0 as isize)),
-            Some(&true)
-        );
-        assert_eq!(vis.get(&(readonly_state.zoom_in.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(readonly_state.view.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(readonly_state.status.0 as isize)), Some(&true));
-
-        let webp_state = fake_image_state(false, false);
-        let webp_vis = collect_visibility(&webp_state, false);
-        assert_eq!(
-            webp_vis.get(&(webp_state.rotate_left.0 as isize)),
-            Some(&false)
-        );
-        assert_eq!(
-            webp_vis.get(&(webp_state.rotate_right.0 as isize)),
-            Some(&false)
-        );
-
-        let editable_state = fake_image_state(false, true);
-        let edit_vis = collect_visibility(&editable_state, false);
-        assert_eq!(
-            edit_vis.get(&(editable_state.rotate_left.0 as isize)),
-            Some(&true)
-        );
-        assert_eq!(
-            edit_vis.get(&(editable_state.rotate_right.0 as isize)),
-            Some(&true)
-        );
-    }
-
-    #[test]
-    fn image_zoom_clamps_bounds_and_resets_pan_at_minimum_zoom() {
-        let mut state = fake_image_state(false, true);
-        state.apply_zoom_step(true);
-        assert_eq!(state.zoom, 150);
-        assert_eq!(state.pan, (12.0, -8.0));
-
-        for _ in 0..10 {
-            state.apply_zoom_step(true);
-        }
-        assert_eq!(state.zoom, MAX_ZOOM_PCT);
-
-        for _ in 0..10 {
-            state.apply_zoom_step(false);
-        }
-        assert_eq!(state.zoom, MIN_ZOOM_PCT);
-        assert_eq!(state.pan, (0.0, 0.0));
-    }
-
-    #[test]
-    fn image_animation_ticks_frames_respecting_loop_count_and_reduced_motion() {
-        let mut state = fake_image_state(false, false);
-        let start = Instant::now();
-        state.mode = Some(ImageMode::Loaded {
-            path: "anim.gif".to_owned(),
-            meta_subtitle: "GIF · Animated (2 frames)".to_owned(),
-            readonly: false,
-            can_rotate: false,
-            width: 4,
-            height: 4,
-            frames: vec![
-                ImageAnimationFrame {
-                    rgba_bytes: vec![255; 64],
-                    delay_ms: 50,
-                },
-                ImageAnimationFrame {
-                    rgba_bytes: vec![0; 64],
-                    delay_ms: 50,
-                },
-            ],
-            frame_index: 0,
-            loop_count: Some(1),
-            completed_loops: 0,
-            next_frame_at: Some(start + Duration::from_millis(50)),
-        });
-
-        assert!(!state.tick_animation(start + Duration::from_millis(20), false));
-        assert!(state.tick_animation(start + Duration::from_millis(60), false));
-        assert!(matches!(
-            state.mode,
-            Some(ImageMode::Loaded { frame_index: 1, .. })
-        ));
-        assert!(!state.tick_animation(start + Duration::from_millis(120), false));
-        assert!(matches!(
-            state.mode,
-            Some(ImageMode::Loaded {
-                next_frame_at: None,
-                ..
-            })
-        ));
-        assert!(!state.tick_animation(start + Duration::from_millis(200), true));
-    }
-}
+#[path = "image_tests.rs"]
+mod tests;

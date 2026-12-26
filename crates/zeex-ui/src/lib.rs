@@ -3,6 +3,7 @@
 mod clipboard;
 mod editors;
 mod icons;
+mod image_nav;
 mod layout;
 mod navigation;
 mod operations;
@@ -15,6 +16,7 @@ mod volumes;
 pub use clipboard::*;
 pub use editors::*;
 pub use icons::*;
+pub use image_nav::*;
 pub use layout::*;
 pub use navigation::*;
 pub use operations::*;

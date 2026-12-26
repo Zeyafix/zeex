@@ -2,7 +2,7 @@ use std::sync::{Arc, mpsc};
 
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Receiver;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use zeex_client::{Client, RemoteFailure, SessionUpdate};
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryRange, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot,
@@ -119,6 +119,7 @@ struct BrowseState<'a> {
     thumbnail_slots: Arc<Semaphore>,
     thumbnail_tasks: JoinSet<()>,
     thumbnail_revision: String,
+    image_task: Option<AbortHandle>,
 }
 
 impl BrowseState<'_> {
@@ -458,6 +459,9 @@ impl BrowseState<'_> {
                 self.send_pending(pending).await
             }
             Input::Navigate(action, first) => {
+                if let Some(task) = self.image_task.take() {
+                    task.abort();
+                }
                 self.folder.remember_position(first);
                 let next = self
                     .client
@@ -553,6 +557,45 @@ impl BrowseState<'_> {
         }
     }
 
+    fn spawn_image_load(&mut self, params: editors::ImageLoadParams) {
+        if let Some(prev) = self.image_task.take() {
+            prev.abort();
+        }
+        let client = Arc::clone(&self.client);
+        let output = self.output.clone();
+        self.image_task = Some(
+            tokio::spawn(async move {
+                editors::load_image_preview(client.as_ref(), &output, params).await;
+                if let Ok(next) = session(client.as_ref(), SessionAction::GetSnapshot).await
+                    && let Some(navigation) = Navigation::from_session(&next)
+                {
+                    let _ = output.send(Update::Navigation(Box::new(navigation)));
+                }
+            })
+            .abort_handle(),
+        );
+    }
+
+    fn spawn_image_step(&mut self, params: editors::ImageStepParams) {
+        if let Some(prev) = self.image_task.take() {
+            prev.abort();
+        }
+        let client = Arc::clone(&self.client);
+        let output = self.output.clone();
+        self.image_task = Some(
+            tokio::spawn(async move {
+                let stepped = editors::step_and_load_image(client.as_ref(), &output, params).await;
+                if stepped
+                    && let Ok(next) = session(client.as_ref(), SessionAction::GetSnapshot).await
+                    && let Some(navigation) = Navigation::from_session(&next)
+                {
+                    let _ = output.send(Update::Navigation(Box::new(navigation)));
+                }
+            })
+            .abort_handle(),
+        );
+    }
+
     async fn handle_editor_or_enrichment_input(&mut self, value: Input) -> Result<(), String> {
         match value {
             Input::OpenText(_)
@@ -568,32 +611,54 @@ impl BrowseState<'_> {
                 self.apply_editor_refresh(refresh).await
             }
             Input::OpenImage {
+                request_id,
                 path,
                 max_width,
                 max_height,
                 reduced_motion,
             } => {
-                editors::load_image_preview(
-                    self.client.as_ref(),
-                    self.output,
+                self.spawn_image_load(editors::ImageLoadParams {
+                    request_id,
                     path,
                     max_width,
                     max_height,
                     reduced_motion,
-                    None,
-                )
-                .await;
-                self.apply_editor_refresh(EditorRefresh::Navigation).await
+                    notice: None,
+                });
+                Ok(())
+            }
+            Input::StepImage {
+                request_id,
+                current_path,
+                direction,
+                max_width,
+                max_height,
+                reduced_motion,
+            } => {
+                self.spawn_image_step(editors::ImageStepParams {
+                    request_id,
+                    current_path,
+                    direction,
+                    max_width,
+                    max_height,
+                    reduced_motion,
+                });
+                Ok(())
             }
             Input::RotateImage {
+                request_id,
                 path,
                 direction,
                 max_width,
                 max_height,
             } => {
+                if let Some(prev) = self.image_task.take() {
+                    prev.abort();
+                }
                 let refresh = editors::rotate_and_reload_image(
                     self.client.as_ref(),
                     self.output,
+                    request_id,
                     path,
                     direction,
                     max_width,
@@ -724,6 +789,7 @@ pub(super) async fn browse(
         thumbnail_slots: Arc::new(Semaphore::new(2)),
         thumbnail_tasks: JoinSet::new(),
         thumbnail_revision: String::new(),
+        image_task: None,
     };
     let initial = state
         .folder

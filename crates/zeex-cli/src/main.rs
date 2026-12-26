@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod entries;
+mod image;
 mod pairing;
 mod remote;
 mod session;
@@ -369,6 +370,8 @@ enum CliCommand {
     ImagePreview(Box<ImagePreviewArgs>),
     ImageAnimation(Box<ImageAnimationArgs>),
     ImageRotate(Box<ImageRotateArgs>),
+    ImageSiblings(Box<image::ImageSiblingsArgs>),
+    ImageStep(Box<image::ImageStepArgs>),
     TextOpen(Box<text::TextOpenArgs>),
     TextGet(Box<text::TextGetArgs>),
     TextWindow(Box<text::TextWindowArgs>),
@@ -829,6 +832,8 @@ fn run(cli: Cli) -> Result<(), String> {
         CliCommand::ImagePreview(args) => run_image_preview(*args, json_mode),
         CliCommand::ImageAnimation(args) => run_image_animation(*args, json_mode),
         CliCommand::ImageRotate(args) => run_image_rotate(*args, json_mode),
+        CliCommand::ImageSiblings(args) => image::run_image_siblings(*args, json_mode),
+        CliCommand::ImageStep(args) => image::run_image_step(*args, json_mode),
         CliCommand::TextOpen(args) => text::run_text_open(*args, json_mode),
         CliCommand::TextGet(args) => text::run_text_get(*args, json_mode),
         CliCommand::TextWindow(args) => text::run_text_window(*args, json_mode),
