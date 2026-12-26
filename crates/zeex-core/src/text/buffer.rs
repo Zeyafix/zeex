@@ -10,8 +10,7 @@ use crate::text::document::{
 };
 use crate::text::error::TextError;
 use crate::text::format::{
-    LineEndingStyle, check_control_byte_ratio, check_no_nul_bytes, is_txt_file_name,
-    normalize_line_endings_to_lf,
+    LineEndingStyle, check_control_byte_ratio, check_no_nul_bytes, normalize_line_endings_to_lf,
 };
 use crate::text::revision::TextRevision;
 
@@ -348,17 +347,10 @@ impl TextEditorBuffer {
     ) -> Result<Self, ZeexError> {
         let validated_path = root.resolve_non_root(&persisted.relative_path)?;
         let normalized_path = validated_path.relative_path().to_owned();
-        let file_name = validated_path
-            .file_name()
-            .ok_or_else(|| ZeexError::InvalidPath {
-                path: normalized_path.clone(),
+        if validated_path.file_name().is_none() {
+            return Err(ZeexError::InvalidPath {
+                path: normalized_path,
                 reason: String::from("path has no file name"),
-            })?;
-        if !is_txt_file_name(file_name) {
-            return Err(ZeexError::Internal {
-                detail: format!(
-                    "persisted text document {normalized_path} does not have a .txt extension"
-                ),
             });
         }
         if persisted.revision.content_hash.trim().is_empty() {

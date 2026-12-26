@@ -404,3 +404,46 @@ async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_
     server.disable().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stages_external_open_copy_and_roundtrips_file_open_preferences() -> Result {
+    let (root, server, pair) = fixture("stage-external-open").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("report.md"), b"# Report\nhello\n")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    let staged_dest = root.0.join("staged").join("report.md");
+    fs::create_dir_all(staged_dest.parent().ok_or("missing parent")?)?;
+    client.input.try_send(Input::StageExternalOpen {
+        remote_path: "report.md".into(),
+        local_destination: staged_dest.clone(),
+        choose_app: true,
+    })?;
+
+    loop {
+        if let Update::ExternalOpenReady {
+            local_path,
+            file_name,
+            choose_app,
+        } = next(&client)?
+        {
+            assert_eq!(local_path, staged_dest);
+            assert_eq!(file_name, "report.md");
+            assert!(choose_app);
+            assert_eq!(fs::read_to_string(&local_path)?, "# Report\nhello\n");
+            break;
+        }
+    }
+
+    let prefs_path = root.0.join("file-open-prefs.txt");
+    let mut prefs = zeex_ui::FileOpenPreferences::default();
+    prefs.set(".md", zeex_ui::SavedFileHandler::ZeexTextEditor);
+    fs::write(&prefs_path, prefs.encode())?;
+    assert_eq!(crate::file_open_store::load_prefs_from(&prefs_path), prefs);
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}

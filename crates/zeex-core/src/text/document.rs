@@ -11,8 +11,8 @@ use crate::text::buffer::TextEditorSnapshot;
 use crate::text::error::{ConflictActualState, TextError, map_io_error};
 use crate::text::format::{
     BINARY_PROBE_BYTES, LineEndingStyle, UTF8_BOM, check_control_byte_ratio, check_no_nul_bytes,
-    detect_line_ending, encode_text_for_save, is_txt_file_name, normalize_line_endings_to_lf,
-    strip_utf8_bom, validate_full_utf8_text, validate_prefix_probe,
+    detect_line_ending, encode_text_for_save, normalize_line_endings_to_lf, strip_utf8_bom,
+    validate_full_utf8_text, validate_prefix_probe,
 };
 use crate::text::revision::{
     TextRevision, extract_modified_timestamp, hash_bytes_hex, hash_reader_streaming,
@@ -144,18 +144,14 @@ pub struct TextSaveReport {
     pub revision: TextRevision,
 }
 
-fn resolve_txt_path(root: &StorageRoot, relative_path: &str) -> Result<ValidatedPath, TextError> {
+fn resolve_text_path(root: &StorageRoot, relative_path: &str) -> Result<ValidatedPath, TextError> {
     let validated = root.resolve_non_root(relative_path)?;
-    let file_name = validated
-        .file_name()
-        .ok_or_else(|| ZeexError::InvalidPath {
+    if validated.file_name().is_none() {
+        return Err(ZeexError::InvalidPath {
             path: validated.relative_path().to_owned(),
             reason: String::from("path has no file name"),
-        })?;
-    if !is_txt_file_name(file_name) {
-        return Err(TextError::UnsupportedExtension {
-            path: validated.relative_path().to_owned(),
-        });
+        }
+        .into());
     }
     Ok(validated)
 }
@@ -205,7 +201,7 @@ pub fn open_text_document_with_options(
     relative_path: &str,
     options: TextOpenOptions,
 ) -> Result<TextOpenOutcome, TextError> {
-    let validated = resolve_txt_path(root, relative_path)?;
+    let validated = resolve_text_path(root, relative_path)?;
     if options.max_editable_bytes > MAX_EDITABLE_TEXT_BYTES_LIMIT {
         return Err(TextError::LimitExceeded {
             path: validated.relative_path().to_owned(),
@@ -429,7 +425,7 @@ pub fn read_text_window(
     byte_offset: u64,
     max_bytes: usize,
 ) -> Result<TextWindow, TextError> {
-    let validated = resolve_txt_path(root, relative_path)?;
+    let validated = resolve_text_path(root, relative_path)?;
     let reported_path = validated.relative_path();
     if max_bytes == 0 {
         return Err(TextError::InvalidWindowRequest {
@@ -609,7 +605,7 @@ pub fn save_text_document(
     root: &StorageRoot,
     request: &TextSaveRequest,
 ) -> Result<TextSaveReport, TextError> {
-    let validated = resolve_txt_path(root, &request.relative_path)?;
+    let validated = resolve_text_path(root, &request.relative_path)?;
     let reported_path = validated.relative_path();
     let segments = parse_non_root_segments(reported_path)?;
     root.ensure_writable_target(&segments, reported_path, "save text file")?;

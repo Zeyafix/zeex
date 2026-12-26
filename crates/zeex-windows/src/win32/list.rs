@@ -194,7 +194,7 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_UIA_OPEN_FILE => {
                 if let Some(path) = app.uia.take_pending_open() {
                     let name = zeex_ui::entry_name(&path).to_owned();
-                    let _ = app.open_file_if_supported(&path, &name);
+                    let _ = app.open_file_or_chooser(&path, &name);
                 }
             }
             _ => return None,
@@ -662,7 +662,7 @@ impl App {
                     if row.folder {
                         self.submit(row.activate());
                     } else {
-                        let _ = self.open_file_if_supported(&row.path, &row.name);
+                        let _ = self.open_file_or_chooser(&row.path, &row.name);
                     }
                 } else if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
                     let anchor = self.selection_anchor.unwrap_or(index);
@@ -827,7 +827,7 @@ impl App {
                 if let Some((row, part)) = self.focused_row() {
                     match part {
                         RowFocusPart::Row => {
-                            if row.folder || !self.open_file_if_supported(&row.path, &row.name) {
+                            if row.folder || !self.open_file_or_chooser(&row.path, &row.name) {
                                 self.submit(row.activate());
                             }
                         }

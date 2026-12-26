@@ -274,6 +274,8 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_BACK
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
+        | editors::OPEN_WITH_CANCEL
+        | editors::ASSOC_BACK
         | operations::TRASH_BACK
         | clipboard::CLIPBOARD_BACK
         | volumes::VOLUMES_BACK => (Some(ActionIcon::ArrowLeft), true),

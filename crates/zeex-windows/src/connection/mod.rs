@@ -96,6 +96,11 @@ pub(super) enum Input {
         folder: bool,
         local_destination: PathBuf,
     },
+    StageExternalOpen {
+        remote_path: String,
+        local_destination: PathBuf,
+        choose_app: bool,
+    },
     OpenText(String),
     GetOpenText(String),
     ReadTextWindow {
@@ -197,6 +202,11 @@ pub(super) enum Update {
         total_bytes: u64,
     },
     TransferFinished(String),
+    ExternalOpenReady {
+        local_path: PathBuf,
+        file_name: String,
+        choose_app: bool,
+    },
     TextOpened(Box<TextOpenUpdate>),
     TextWindow(Box<TextWindowUpdate>),
     TextSynced(Box<TextEditorSnapshot>),

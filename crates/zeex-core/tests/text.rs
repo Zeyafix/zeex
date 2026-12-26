@@ -846,32 +846,36 @@ fn rejects_non_txt_paths_and_traversal_outside_storage_root() -> TestResult {
     assert!(!is_txt_file_name("notes.md"));
     assert!(!is_txt_file_name("notes.txt.bak"));
 
-    for non_txt in ["image.png", "notes.md", "notes.txt.bak", "README", ".txt"] {
-        assert!(
-            matches!(
-                open_text_document(&root, non_txt),
-                Err(TextError::UnsupportedExtension { .. })
-            ),
-            "expected UnsupportedExtension for {non_txt:?}"
-        );
-        assert!(matches!(
-            read_text_window(&root, non_txt, 0, 64),
-            Err(TextError::UnsupportedExtension { .. })
-        ));
-        assert!(matches!(
-            save_text_document(
-                &root,
-                &TextSaveRequest {
-                    relative_path: String::from(non_txt),
-                    content: String::from("hello"),
-                    line_ending: LineEndingStyle::Lf,
-                    has_utf8_bom: false,
-                    mode: TextSaveMode::ForceOverwrite,
-                }
-            ),
-            Err(TextError::UnsupportedExtension { .. })
-        ));
+    for arbitrary_name in ["notes.md", "config.json", "notes.txt.bak", "README"] {
+        let p = root.resolve_non_root(arbitrary_name)?;
+        root.atomic_write_bytes(&p, b"line one\nline two\n")?;
+        let opened = open_text_document(&root, arbitrary_name)?;
+        assert!(matches!(opened, TextOpenOutcome::Editable(_)));
+        let window = read_text_window(&root, arbitrary_name, 0, 64)?;
+        assert!(window.content.starts_with("line one"));
+        let saved = save_text_document(
+            &root,
+            &TextSaveRequest {
+                relative_path: String::from(arbitrary_name),
+                content: String::from("updated\n"),
+                line_ending: LineEndingStyle::Lf,
+                has_utf8_bom: false,
+                mode: TextSaveMode::ForceOverwrite,
+            },
+        )?;
+        assert_eq!(saved.bytes_written, 8);
     }
+
+    let binary_path = root.resolve_non_root("image.png")?;
+    root.atomic_write_bytes(&binary_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")?;
+    assert!(matches!(
+        open_text_document(&root, "image.png"),
+        Err(TextError::BinaryContent { .. })
+    ));
+    assert!(matches!(
+        read_text_window(&root, "image.png", 0, 64),
+        Err(TextError::BinaryContent { .. })
+    ));
 
     for traversal in [
         "",

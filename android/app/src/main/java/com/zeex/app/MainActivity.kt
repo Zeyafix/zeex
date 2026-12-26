@@ -47,6 +47,14 @@ private class FileOverlays(
         )
     private lateinit var settings: SettingsPanel
     private lateinit var qrScanner: QrScannerPanel
+    internal val fileOpen =
+        FileOpenCoordinator(
+            activity = activity,
+            onOpenTextEditor = textEditor::open,
+            onAssociationsChanged = {
+                if (::settings.isInitialized) settings.refreshAssociations()
+            },
+        )
     private var pendingText: OpenTextState? = retained?.openText
     private var pendingImage: String? = retained?.openImagePath
     private var pendingSettings: Boolean = retained?.settingsOpen == true
@@ -57,6 +65,7 @@ private class FileOverlays(
         settings =
             SettingsPanel(
                 activity = activity,
+                fileOpen = fileOpen,
                 onTogglePcAccess = onTogglePcAccess,
                 onOpenQrScanner = { qrScanner.open() },
                 onVisibilityChanged = { onChanged(isOpen, false) },
@@ -149,6 +158,7 @@ private class FileOverlays(
         )
 
     fun release(closeNativeDocument: Boolean) {
+        fileOpen.dismiss()
         coordinator.clear()
         qrScanner.release()
         settings.release()
@@ -327,6 +337,7 @@ class MainActivity : Activity() {
                 restore = retained?.folder,
                 onOpenPcAccessSettings = { overlays.openSettings(focusPcAccess = true) },
                 onOpenFile = overlays::open,
+                onOpenUnknownFile = overlays.fileOpen::openUnknownFile,
                 onStyleReady = ::applyStyle,
             )
         overlays.bindLocation(browser.location)

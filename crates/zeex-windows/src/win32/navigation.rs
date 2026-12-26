@@ -465,6 +465,13 @@ impl App {
     pub(super) fn shortcut(&mut self, msg: &MSG) -> bool {
         let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
         let key = VIRTUAL_KEY(u16::try_from(msg.wParam.0).unwrap_or_default());
+        if msg.message == WM_KEYDOWN && self.editors.open_with_open() {
+            if key == VK_ESCAPE {
+                let _ = self.dismiss_open_with();
+                return true;
+            }
+            return false;
+        }
         if msg.message == WM_KEYDOWN && self.editors.settings_open() {
             if key == VK_ESCAPE {
                 self.toggle_settings(false);

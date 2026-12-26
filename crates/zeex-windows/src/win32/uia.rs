@@ -42,7 +42,7 @@ use windows_core::IUnknownImpl;
 use zeex_core::SessionAction;
 use zeex_ui::{
     FOLDER_LIST_CONTAINER_ID, FOLDER_LIST_CONTAINER_NAME, FolderSemantics, Rect, RowFocusPart,
-    SemanticNode, entry_name, file_viewer_kind, runtime_id_parts, stable_node_id,
+    SemanticNode, runtime_id_parts, stable_node_id,
 };
 
 use crate::connection::Input;
@@ -676,12 +676,10 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
 impl IInvokeProvider_Impl for RowProvider_Impl {
     fn Invoke(&self) -> Result<()> {
         if let Some((node, _, _)) = self.bridge.find_node(&self.path, RowFocusPart::Row) {
-            if !matches!(node.primary_action, SessionAction::NavigateTo { .. })
-                && file_viewer_kind(entry_name(&self.path)).is_some()
-            {
-                self.bridge.request_open_file(&self.path);
-            } else {
+            if matches!(node.primary_action, SessionAction::NavigateTo { .. }) {
                 self.bridge.dispatch(node.primary_action);
+            } else {
+                self.bridge.request_open_file(&self.path);
             }
         }
         Ok(())

@@ -21,6 +21,8 @@ mod uia_editor_scroll_test;
 #[cfg(test)]
 mod uia_image_nav_test;
 #[cfg(test)]
+mod uia_open_with_test;
+#[cfg(test)]
 mod uia_tab_views_test;
 #[cfg(test)]
 mod uia_test;
@@ -84,7 +86,8 @@ thread_local! {
 const LIST: usize = 100;
 const EXIT: usize = 104;
 pub(super) const PC_STATUS: usize = 107;
-const STATUS_LABEL: usize = 118;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const STATUS_LABEL: usize = 118;
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
@@ -383,6 +386,7 @@ impl App {
         self.clipboard.reset();
         self.volumes.reset();
         self.editors.reset_connected_views();
+        crate::file_open_store::cleanup_temp_open_dir();
         self.refresh_settings_copy();
         self.folder = None;
         self.toolbar = None;
@@ -499,6 +503,11 @@ impl App {
                 total_bytes,
             } => self.show_transfer_progress(&label, done_bytes, total_bytes),
             Update::TransferFinished(message) => self.finish_transfer(&message),
+            Update::ExternalOpenReady {
+                local_path,
+                file_name,
+                choose_app,
+            } => self.handle_external_open_ready(&local_path, &file_name, choose_app),
             Update::TextOpened(_)
             | Update::TextWindow(_)
             | Update::TextSynced(_)
@@ -573,6 +582,7 @@ impl Drop for App {
         if let Some(c) = self.connection.take() {
             c.close();
         }
+        crate::file_open_store::cleanup_temp_open_dir();
         unsafe {
             let _ = DeleteObject(self.font.into());
         }

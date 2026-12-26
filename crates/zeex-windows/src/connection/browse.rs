@@ -19,6 +19,7 @@ use zeex_ui::{
 use super::editors::{self, EditorRefresh};
 use super::transfers::{
     TransferContext, TransferQueue, TransferRefresh, describe_operation_error, run_download,
+    run_stage_external_open,
 };
 use super::{FolderUpdate, Input, TransferCancel, Update};
 
@@ -551,6 +552,15 @@ impl BrowseState<'_> {
             } => {
                 let ctx = self.transfer_context();
                 run_download(&ctx, &remote_path, folder, &local_destination).await;
+                Ok(())
+            }
+            Input::StageExternalOpen {
+                remote_path,
+                local_destination,
+                choose_app,
+            } => {
+                let ctx = self.transfer_context();
+                run_stage_external_open(&ctx, &remote_path, &local_destination, choose_app).await;
                 Ok(())
             }
             other => self.handle_editor_or_enrichment_input(other).await,
