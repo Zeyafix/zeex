@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Seek, SeekFrom};
+use std::path::Path;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{CoreEvent, SessionId, TabId, ZeexError};
-use crate::fs::{StorageRoot, VolumeId};
+use crate::fs::{StorageRoot, ValidatedPath, VolumeId};
 use crate::image::detect::{detect_supported_format, map_fs_error};
 use crate::image::{ImageEngine, PreviewRequest};
 
@@ -16,6 +17,62 @@ pub const MAX_THUMBNAIL_DIMENSION: u32 = 192;
 pub const MAX_THUMBNAIL_RGBA_BYTES: usize =
     MAX_THUMBNAIL_DIMENSION as usize * MAX_THUMBNAIL_DIMENSION as usize * 4;
 pub const DEFAULT_THUMBNAIL_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoFormat {
+    Mp4,
+    Mkv,
+    Webm,
+    Mov,
+    Avi,
+    ThreeGp,
+    M4v,
+}
+
+impl VideoFormat {
+    #[must_use]
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        if ext.eq_ignore_ascii_case("mp4") {
+            Some(Self::Mp4)
+        } else if ext.eq_ignore_ascii_case("mkv") {
+            Some(Self::Mkv)
+        } else if ext.eq_ignore_ascii_case("webm") {
+            Some(Self::Webm)
+        } else if ext.eq_ignore_ascii_case("mov") {
+            Some(Self::Mov)
+        } else if ext.eq_ignore_ascii_case("avi") {
+            Some(Self::Avi)
+        } else if ext.eq_ignore_ascii_case("3gp") {
+            Some(Self::ThreeGp)
+        } else if ext.eq_ignore_ascii_case("m4v") {
+            Some(Self::M4v)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        Self::from_extension(ext)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedVideoThumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub rgba_bytes: Vec<u8>,
+}
+
+pub trait VideoThumbnailProvider: Send + Sync + std::fmt::Debug {
+    fn extract_thumbnail(
+        &self,
+        resolved_path: &Path,
+        max_dimension: u32,
+    ) -> Option<DecodedVideoThumbnail>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -290,6 +347,15 @@ impl EntryThumbnailJob {
 }
 
 impl ImageEngine {
+    pub fn set_video_thumbnail_provider(
+        &self,
+        provider: Option<Arc<dyn VideoThumbnailProvider>>,
+    ) -> Result<(), ZeexError> {
+        let mut guard = self.lock_state()?;
+        guard.video_provider = provider;
+        Ok(())
+    }
+
     pub fn thumbnail_cache_stats(&self) -> Result<ThumbnailCacheStats, ZeexError> {
         let guard = self.lock_state()?;
         Ok(guard.thumbnails.stats())
@@ -314,7 +380,6 @@ impl ImageEngine {
         let validated = root.resolve_non_root(relative_path)?;
         let canonical_relative = validated.relative_path();
         let (mut file, file_meta) = root.open_regular_file_with_metadata(canonical_relative)?;
-        let format = detect_supported_format(&mut file, canonical_relative)?;
         let clamped_size = max_size.clamp(MIN_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_DIMENSION);
         let generation = self.path_generation(volume_id, canonical_relative)?;
         let revision = super::compute_file_revision(&file_meta, generation);
@@ -332,12 +397,49 @@ impl ImageEngine {
             }
         }
 
+        let thumbnail = if VideoFormat::from_path(Path::new(canonical_relative)).is_some() {
+            drop(file);
+            self.decode_video_thumbnail_uncached(
+                &validated,
+                canonical_relative,
+                file_meta.len(),
+                clamped_size,
+                revision,
+            )?
+        } else {
+            self.decode_image_thumbnail_uncached(
+                &mut file,
+                canonical_relative,
+                clamped_size,
+                revision,
+            )?
+        };
+
+        self.store_thumbnail_if_current(
+            volume_id,
+            canonical_relative,
+            generation,
+            cache_key,
+            &thumbnail,
+        )?;
+
+        Ok((thumbnail, false))
+    }
+
+    fn decode_image_thumbnail_uncached(
+        &self,
+        file: &mut cap_std::fs::File,
+        canonical_relative: &str,
+        clamped_size: u32,
+        revision: u64,
+    ) -> Result<EntryThumbnail, ZeexError> {
+        let format = detect_supported_format(file, canonical_relative)?;
         let _ = file
             .seek(SeekFrom::Start(0))
             .map_err(|error| map_fs_error(canonical_relative, &error))?;
 
         let preview = self.decode_preview_uncached(
-            &mut file,
+            file,
             format,
             canonical_relative,
             PreviewRequest {
@@ -353,27 +455,123 @@ impl ImageEngine {
                 reason: String::from("decoded thumbnail exceeds RGBA byte budget"),
             });
         }
-        let thumbnail = EntryThumbnail {
+        Ok(EntryThumbnail {
             relative_path: canonical_relative.to_owned(),
             media_kind: ThumbnailMediaKind::Image,
             width: preview.width,
             height: preview.height,
             revision,
             rgba_bytes: preview.rgba_bytes,
-        };
-
-        {
-            let mut guard = self.lock_state()?;
-            let current_generation = guard
-                .generations
-                .get(&(volume_id.clone(), canonical_relative.to_owned()))
-                .copied()
-                .unwrap_or(0);
-            if current_generation == generation {
-                let _ = guard.thumbnails.insert(cache_key, thumbnail.clone());
-            }
-        }
-
-        Ok((thumbnail, false))
+        })
     }
+
+    fn decode_video_thumbnail_uncached(
+        &self,
+        validated: &ValidatedPath,
+        canonical_relative: &str,
+        file_len: u64,
+        clamped_size: u32,
+        revision: u64,
+    ) -> Result<EntryThumbnail, ZeexError> {
+        if file_len == 0 {
+            return Err(ZeexError::InvalidImageData {
+                path: canonical_relative.to_owned(),
+                reason: String::from("video file is empty"),
+            });
+        }
+        let provider = {
+            let guard = self.lock_state()?;
+            guard.video_provider.clone()
+        };
+        let Some(provider) = provider else {
+            return Err(ZeexError::UnsupportedImageFormat {
+                path: canonical_relative.to_owned(),
+                reason: String::from("video thumbnail extractor is not available on this host"),
+            });
+        };
+        let Some(decoded) = provider.extract_thumbnail(validated.resolved_path(), clamped_size)
+        else {
+            return Err(ZeexError::InvalidImageData {
+                path: canonical_relative.to_owned(),
+                reason: String::from("failed to extract video thumbnail frame"),
+            });
+        };
+        validate_video_thumbnail(canonical_relative, &decoded, clamped_size)?;
+        Ok(EntryThumbnail {
+            relative_path: canonical_relative.to_owned(),
+            media_kind: ThumbnailMediaKind::Video,
+            width: decoded.width,
+            height: decoded.height,
+            revision,
+            rgba_bytes: decoded.rgba_bytes,
+        })
+    }
+
+    fn store_thumbnail_if_current(
+        &self,
+        volume_id: &VolumeId,
+        canonical_relative: &str,
+        generation: u64,
+        cache_key: ThumbnailCacheKey,
+        thumbnail: &EntryThumbnail,
+    ) -> Result<(), ZeexError> {
+        let mut guard = self.lock_state()?;
+        let current_generation = guard
+            .generations
+            .get(&(volume_id.clone(), canonical_relative.to_owned()))
+            .copied()
+            .unwrap_or(0);
+        if current_generation == generation {
+            let _ = guard.thumbnails.insert(cache_key, thumbnail.clone());
+        }
+        Ok(())
+    }
+}
+
+fn validate_video_thumbnail(
+    canonical_relative: &str,
+    decoded: &DecodedVideoThumbnail,
+    clamped_size: u32,
+) -> Result<(), ZeexError> {
+    if decoded.width == 0
+        || decoded.height == 0
+        || decoded.width > clamped_size
+        || decoded.height > clamped_size
+    {
+        return Err(ZeexError::InvalidImageData {
+            path: canonical_relative.to_owned(),
+            reason: String::from("video thumbnail dimensions are out of bounds"),
+        });
+    }
+    let expected = usize::try_from(decoded.width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(decoded.height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .and_then(|px| px.checked_mul(4));
+    let Some(expected_len) = expected else {
+        return Err(ZeexError::ResourceLimitExceeded {
+            resource: String::from("entry_thumbnail"),
+            limit_bytes: MAX_THUMBNAIL_RGBA_BYTES as u64,
+            reason: String::from("video thumbnail byte size overflow"),
+        });
+    };
+    if expected_len > MAX_THUMBNAIL_RGBA_BYTES
+        || decoded.rgba_bytes.len() > MAX_THUMBNAIL_RGBA_BYTES
+    {
+        return Err(ZeexError::ResourceLimitExceeded {
+            resource: String::from("entry_thumbnail"),
+            limit_bytes: MAX_THUMBNAIL_RGBA_BYTES as u64,
+            reason: String::from("decoded video thumbnail exceeds RGBA byte budget"),
+        });
+    }
+    if decoded.rgba_bytes.len() != expected_len {
+        return Err(ZeexError::InvalidImageData {
+            path: canonical_relative.to_owned(),
+            reason: String::from("video thumbnail RGBA buffer length mismatch"),
+        });
+    }
+    Ok(())
 }

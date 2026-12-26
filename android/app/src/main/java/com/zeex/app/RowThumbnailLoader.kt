@@ -25,6 +25,7 @@ internal data class ThumbnailKey(
     val sizeBytes: Long,
     val modifiedUnixSecs: Long,
     val maxSize: Int,
+    val isVideo: Boolean,
 )
 
 internal data class LoadedRowThumbnail(
@@ -89,7 +90,8 @@ internal class RowThumbnailDiskCache(
     }
 
     private fun fileFor(key: ThumbnailKey): File {
-        val raw = "${key.path}|${key.sizeBytes}|${key.modifiedUnixSecs}|${key.maxSize}"
+        val kind = if (key.isVideo) "v" else "i"
+        val raw = "$kind|${key.path}|${key.sizeBytes}|${key.modifiedUnixSecs}|${key.maxSize}"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
         val hex = digest.joinToString("") { byte -> "%02x".format(byte) }
         return File(cacheDir, "$hex.png")
@@ -140,7 +142,7 @@ internal class RowThumbnailLoader(
     }
 
     fun get(row: BoundRow): LoadedRowThumbnail? {
-        if (!row.inspectableImage) return null
+        if (!row.hasThumbnail) return null
         val key = keyFor(row)
         return memCache[key]?.takeUnless { it.bitmap.isRecycled }
     }
@@ -176,7 +178,7 @@ internal class RowThumbnailLoader(
         }
         val candidates = entries.sliceRows(first, visibleCount + LOOKAHEAD_ROWS)
         for (row in candidates) {
-            if (!row.inspectableImage) continue
+            if (!row.hasThumbnail) continue
             val key = keyFor(row)
             val alreadyCached = memCache[key]?.takeUnless { it.bitmap.isRecycled } != null
             val busy = key in inFlightKeys || key in queuedKeys
@@ -208,7 +210,7 @@ internal class RowThumbnailLoader(
                 }
                 if (diskBitmap != null) {
                     inFlightKeys.remove(req.key)
-                    memCache.put(req.key, LoadedRowThumbnail(diskBitmap, isVideo = false))
+                    memCache.put(req.key, LoadedRowThumbnail(diskBitmap, isVideo = req.key.isVideo))
                     onUpdated?.invoke()
                     drainQueue()
                 } else {
@@ -263,6 +265,7 @@ internal class RowThumbnailLoader(
             sizeBytes = row.sizeBytes,
             modifiedUnixSecs = row.modifiedUnixSecs ?: -1L,
             maxSize = THUMBNAIL_MAX_PX,
+            isVideo = row.inspectableVideo,
         )
 
     private data class QueuedRequest(

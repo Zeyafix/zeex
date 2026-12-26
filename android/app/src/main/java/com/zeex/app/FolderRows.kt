@@ -177,6 +177,7 @@ internal class RowStyle(
     val divider = palette.color("divider")
     val folder = data.getJSONArray("folder").stroke()
     val file = data.getJSONArray("file").stroke()
+    val video = data.getJSONArray("video").stroke()
     val check = data.getJSONArray("check").stroke()
     val actionIcons = data.optJSONObject("actionIcons")?.iconStrokes().orEmpty()
     val dot = data.getInt("dot").toFloat()
@@ -202,6 +203,7 @@ internal data class BoundRow(
     val fileCount: Long?,
     val subtitle: String?,
     val inspectableImage: Boolean,
+    val inspectableVideo: Boolean,
     val viewerKind: String?,
     val label: String,
     val toggleLabel: String,
@@ -212,6 +214,9 @@ internal data class BoundRow(
     val toggleStableId: String,
     val toggleVirtualId: Int,
 ) {
+    val hasThumbnail: Boolean
+        get() = inspectableImage || inspectableVideo
+
     companion object {
         fun from(
             index: Int,
@@ -238,6 +243,7 @@ internal data class BoundRow(
                 fileCount = entry.optNonNegativeLong("file_count"),
                 subtitle = entry.optNonEmptyString("subtitle"),
                 inspectableImage = item.optBoolean("inspectableImage", false),
+                inspectableVideo = item.optBoolean("inspectableVideo", false),
                 viewerKind = item.optNonEmptyString("viewer"),
                 label = actions.getString("label"),
                 toggleLabel = actions.getString("toggleLabel"),
@@ -447,7 +453,13 @@ private class EntryView(
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = STROKE_WIDTH
         paint.color = if (item.folder) style.folderColor else style.muted
-        canvas.drawPath(if (item.folder) style.folder else style.file, paint)
+        val iconPath =
+            when {
+                item.folder -> style.folder
+                item.inspectableVideo -> style.video
+                else -> style.file
+            }
+        canvas.drawPath(iconPath, paint)
         canvas.restore()
     }
 

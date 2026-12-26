@@ -68,7 +68,10 @@ pub(super) async fn approve_next_manual_pairing(
     Ok(pending)
 }
 
-async fn connect_manual_and_approve(server: &PcAccessServer, url: &str) -> Result<Connection> {
+pub(super) async fn connect_manual_and_approve(
+    server: &PcAccessServer,
+    url: &str,
+) -> Result<Connection> {
     let client = Connection::start(Pairing::with_manual(url))?;
     let Update::ManualPending(display) = next(&client)? else {
         return Err("expected manual pending update".into());
@@ -115,7 +118,7 @@ pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing
     Ok((root, server, pair))
 }
 
-fn next(client: &Connection) -> Result<Update> {
+pub(super) fn next(client: &Connection) -> Result<Update> {
     Ok(client.updates.recv_timeout(Duration::from_secs(10))?)
 }
 
@@ -152,7 +155,7 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     }
 }
 
-fn folder(client: &Connection) -> Result<FolderWindow> {
+pub(super) fn folder(client: &Connection) -> Result<FolderWindow> {
     Ok(folder_update(client)?.window)
 }
 

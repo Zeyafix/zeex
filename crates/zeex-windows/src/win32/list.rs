@@ -538,7 +538,7 @@ impl App {
                                 !matches!(
                                     cmd,
                                     zeex_ui::DrawCommand::StrokeIcon {
-                                        icon: zeex_ui::IconKind::File,
+                                        icon: zeex_ui::IconKind::File | zeex_ui::IconKind::Video,
                                         ..
                                     }
                                 )

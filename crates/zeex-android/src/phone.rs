@@ -16,7 +16,7 @@ use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, ImageViewerMetaView,
     LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, StorageVolumeView,
     TextEditorMetaView, TrashEntryView, VirtualFolder, file_viewer_kind, format_byte_size,
-    inspect_entries_command, inspect_image_command, is_inspectable_image_name,
+    inspect_entries_command, inspect_image_command, is_inspectable_image_name, is_video_file_name,
     load_entry_thumbnail_command, load_image_animation_command, load_image_preview_command,
     open_text_command, read_text_window_command, rotate_image_command, stable_node_id,
     viewer_preview_request, virtual_node_id,
@@ -77,6 +77,7 @@ impl Phone {
         specs: Vec<MountedVolumeSpec>,
     ) -> Result<Self, ZeexError> {
         let mut runtime = CoreRuntime::open_volumes(specs)?;
+        let _ = runtime.set_video_thumbnail_provider(crate::jni_video::current_provider());
         let session = SessionId::new("android-main")?;
         runtime
             .sessions_mut()
@@ -249,6 +250,7 @@ impl Phone {
                     "entry": row,
                     "viewer": (!row.folder).then(|| file_viewer_kind(&row.name)).flatten(),
                     "inspectableImage": !row.folder && is_inspectable_image_name(&row.name),
+                    "inspectableVideo": !row.folder && is_video_file_name(&row.name),
                     "actions": row.semantics(),
                     "rowId": {
                         "stableId": stable_node_id(&row.path, RowFocusPart::Row),
