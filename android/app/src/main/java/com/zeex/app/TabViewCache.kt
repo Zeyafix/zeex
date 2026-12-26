@@ -5,8 +5,16 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val WORKSPACE_SCHEMA_VERSION = 1
+private const val ZOOM_PERMILLE_SCALE = 1000f
+private const val PAN_MILLI_SCALE = 1000f
+private const val MIN_ZOOM_PERMILLE = 1000
+private const val MAX_ZOOM_PERMILLE = 8000
 
 internal sealed interface TabActiveViewData {
     data object Folder : TabActiveViewData
@@ -64,8 +72,23 @@ internal data class SavedImageViewport(
 )
 
 internal class TabViewCache {
-    private val textViewports = HashMap<String, SavedTextViewport>()
-    private val imageViewports = HashMap<String, SavedImageViewport>()
+    internal val folderScrolls = HashMap<String, Pair<Int, Int>>()
+    internal val textViewports = HashMap<String, SavedTextViewport>()
+    internal val imageViewports = HashMap<String, SavedImageViewport>()
+
+    fun saveFolderScroll(
+        tabId: String,
+        first: Int,
+        top: Int,
+    ) {
+        if (first <= 0 && top == 0) {
+            folderScrolls.remove(tabId)
+        } else {
+            folderScrolls[tabId] = first.coerceAtLeast(0) to top
+        }
+    }
+
+    fun getFolderScroll(tabId: String): Pair<Int, Int>? = folderScrolls[tabId]
 
     fun saveText(
         tabId: String,
@@ -85,14 +108,138 @@ internal class TabViewCache {
 
     fun getImage(tabId: String): SavedImageViewport? = imageViewports[tabId]
 
-    fun forgetTab(tabId: String) {
+    fun clearActiveViewports(tabId: String) {
         textViewports.remove(tabId)
         imageViewports.remove(tabId)
     }
 
+    fun forgetTab(tabId: String) {
+        folderScrolls.remove(tabId)
+        textViewports.remove(tabId)
+        imageViewports.remove(tabId)
+    }
+
+    fun retainTabs(liveIds: Set<String>) {
+        folderScrolls.keys.retainAll(liveIds)
+        textViewports.keys.retainAll(liveIds)
+        imageViewports.keys.retainAll(liveIds)
+    }
+
     fun clear() {
+        folderScrolls.clear()
         textViewports.clear()
         imageViewports.clear()
+    }
+}
+
+private fun decodeTextViewport(raw: JSONObject): SavedTextViewport {
+    val histArr = raw.optJSONArray("readOnlyHistory")
+    val history = ArrayList<Long>()
+    if (histArr != null) {
+        for (i in 0 until histArr.length()) {
+            history.add(histArr.optLong(i, 0L))
+        }
+    }
+    return SavedTextViewport(
+        selectionStart = raw.optInt("selectionStart", 0).coerceAtLeast(0),
+        selectionEnd = raw.optInt("selectionEnd", 0).coerceAtLeast(0),
+        scrollY = raw.optInt("scrollPos", 0).coerceAtLeast(0),
+        readOnlyHistory = history,
+        modifiedOnDisk = false,
+    )
+}
+
+private fun decodeImageViewport(raw: JSONObject): SavedImageViewport? {
+    val path = raw.optString("path", "").trim()
+    return if (path.isEmpty()) {
+        null
+    } else {
+        val zoomPermille = raw.optInt("zoomPermille", MIN_ZOOM_PERMILLE).coerceIn(MIN_ZOOM_PERMILLE, MAX_ZOOM_PERMILLE)
+        SavedImageViewport(
+            path = path,
+            zoomFactor = zoomPermille.toFloat() / ZOOM_PERMILLE_SCALE,
+            transX = raw.optInt("panXMilli", 0).toFloat() / PAN_MILLI_SCALE,
+            transY = raw.optInt("panYMilli", 0).toFloat() / PAN_MILLI_SCALE,
+            rotatedOnDisk = false,
+        )
+    }
+}
+
+internal fun applyDecodedUiState(
+    cache: TabViewCache,
+    raw: JSONObject?,
+) {
+    val tabsObj = raw?.optJSONObject("tabs") ?: return
+    val keys = tabsObj.keys()
+    while (keys.hasNext()) {
+        val tabId = keys.next()
+        val entry = tabsObj.optJSONObject(tabId)
+        if (entry != null) {
+            val first = entry.optInt("folderFirstVisible", 0)
+            val top = entry.optInt("folderTopPx", 0)
+            if (first > 0 || top != 0) cache.saveFolderScroll(tabId, first, top)
+            entry.optJSONObject("text")?.let { cache.saveText(tabId, decodeTextViewport(it)) }
+            entry.optJSONObject("image")?.let(::decodeImageViewport)?.let { cache.saveImage(tabId, it) }
+        }
+    }
+}
+
+internal fun encodeTabViewCache(cache: TabViewCache): JSONObject {
+    val allIds = LinkedHashSet<String>()
+    allIds.addAll(cache.folderScrolls.keys)
+    allIds.addAll(cache.textViewports.keys)
+    allIds.addAll(cache.imageViewports.keys)
+    val tabsObj = JSONObject()
+    for (tabId in allIds) {
+        val entry = JSONObject()
+        val scroll = cache.folderScrolls[tabId]
+        if (scroll != null) {
+            entry.put("folderFirstVisible", scroll.first.coerceAtLeast(0))
+            entry.put("folderTopPx", scroll.second)
+        }
+        val text = cache.textViewports[tabId]
+        if (text != null) {
+            val hist = JSONArray()
+            for (offset in text.readOnlyHistory) hist.put(offset)
+            entry.put(
+                "text",
+                JSONObject()
+                    .put("selectionStart", text.selectionStart.coerceAtLeast(0))
+                    .put("selectionEnd", text.selectionEnd.coerceAtLeast(0))
+                    .put("scrollPos", text.scrollY.coerceAtLeast(0))
+                    .put("readOnlyHistory", hist),
+            )
+        }
+        val image = cache.imageViewports[tabId]
+        if (image != null) {
+            val zoomP =
+                (image.zoomFactor * ZOOM_PERMILLE_SCALE)
+                    .roundToInt()
+                    .coerceIn(MIN_ZOOM_PERMILLE, MAX_ZOOM_PERMILLE)
+            entry.put(
+                "image",
+                JSONObject()
+                    .put("path", image.path)
+                    .put("zoomPermille", zoomP)
+                    .put("panXMilli", (image.transX * PAN_MILLI_SCALE).roundToInt())
+                    .put("panYMilli", (image.transY * PAN_MILLI_SCALE).roundToInt()),
+            )
+        }
+        tabsObj.put(tabId, entry)
+    }
+    return JSONObject()
+        .put("schemaVersion", WORKSPACE_SCHEMA_VERSION)
+        .put("tabs", tabsObj)
+}
+
+internal fun persistCacheToBridge(
+    activity: Activity,
+    cache: TabViewCache,
+    alsoPersistRuntime: Boolean = false,
+) {
+    activity.phone.submitRaw(request("save_ui_state").put("state", encodeTabViewCache(cache)))
+    if (alsoPersistRuntime) {
+        activity.phone.submitRaw(request("persist_state"))
     }
 }
 
@@ -102,9 +249,10 @@ internal class TabViewCoordinator(
     private val imageViewer: ImageViewerPanel,
     private val onVisibilityChanged: (Boolean, Boolean) -> Unit,
 ) {
-    private val tabCache = TabViewCache()
+    internal val tabCache = TabViewCache()
     private var location: FolderLocation? = null
     private var pendingDirtyCloseTabId: String? = null
+    private var restoredInitialView = false
 
     fun bind(target: FolderLocation) {
         location = target
@@ -123,21 +271,67 @@ internal class TabViewCoordinator(
         target.onInterceptTabAction = { action -> interceptTabAction(target, action) }
     }
 
+    fun restoreInitialActiveView(navigation: JSONObject) {
+        val target = location ?: return
+        val liveIds = HashSet<String>()
+        val tabsArr = navigation.optJSONArray("tabs")
+        if (tabsArr != null) {
+            for (i in 0 until tabsArr.length()) {
+                val id = tabsArr.optJSONObject(i)?.optString("id").orEmpty()
+                if (id.isNotEmpty()) liveIds.add(id)
+            }
+        }
+        if (liveIds.isNotEmpty()) {
+            tabCache.retainTabs(liveIds)
+        }
+        val shouldRestore = !restoredInitialView && !textEditor.isOpen && !imageViewer.isOpen
+        restoredInitialView = true
+        if (shouldRestore) {
+            val activeId = navigation.optString("active", "")
+            val view = TabActiveViewData.from(navigation.optJSONObject("activeView"))
+            if (activeId.isNotEmpty() && view !is TabActiveViewData.Folder) {
+                applyActiveView(target, activeId, view)
+            }
+        }
+    }
+
+    fun persistLifecycleSnapshot(folderPos: FolderPosition?) {
+        val activeId = location?.activeTabId
+        if (activeId != null && folderPos != null) {
+            tabCache.saveFolderScroll(activeId, folderPos.first, folderPos.top)
+        }
+        if (textEditor.isOpen) {
+            textEditor.flushForTabAction {
+                if (activeId != null) {
+                    textEditor.currentViewport?.let { tabCache.saveText(activeId, it) }
+                }
+                persistCacheToBridge(activity, tabCache, alsoPersistRuntime = true)
+            }
+        } else {
+            if (activeId != null && imageViewer.isOpen) {
+                imageViewer.currentViewport?.let { tabCache.saveImage(activeId, it) }
+            }
+            persistCacheToBridge(activity, tabCache, alsoPersistRuntime = true)
+        }
+    }
+
     fun toggleOverview() {
         location?.toggleOverview()
     }
 
     fun syncNavigation(navigation: JSONObject) {
         location?.renderNavigationOnly(navigation)
+        val activeId = navigation.optString("active", "")
+        val view = TabActiveViewData.from(navigation.optJSONObject("activeView"))
+        if (activeId.isNotEmpty() && view is TabActiveViewData.Folder) {
+            tabCache.clearActiveViewports(activeId)
+            persistCacheToBridge(activity, tabCache)
+        }
     }
 
     fun handleHeaderSwipe(direction: String) {
         val target = location ?: return
         interceptTabAction(target, JSONObject().put("type", direction))
-    }
-
-    fun clear() {
-        tabCache.clear()
     }
 
     private fun interceptTabAction(
@@ -169,6 +363,7 @@ internal class TabViewCoordinator(
                 target.dismiss()
                 textEditor.promptCloseDirtyTab(title) {
                     tabCache.forgetTab(tabId)
+                    persistCacheToBridge(activity, tabCache)
                     executeTabNavigation(target, closeAction)
                 }
             }
@@ -181,10 +376,12 @@ internal class TabViewCoordinator(
             isActive ->
                 detachActiveViewToCache(target.activeTabId) {
                     tabCache.forgetTab(tabId)
+                    persistCacheToBridge(activity, tabCache)
                     executeTabNavigation(target, closeAction)
                 }
             else -> {
                 tabCache.forgetTab(tabId)
+                persistCacheToBridge(activity, tabCache)
                 executeTabNavigation(target, closeAction)
             }
         }
@@ -197,12 +394,18 @@ internal class TabViewCoordinator(
         when {
             textEditor.isOpen ->
                 textEditor.detachForTabSwitch { saved ->
-                    if (tabId != null && saved != null) tabCache.saveText(tabId, saved)
+                    if (tabId != null && saved != null) {
+                        tabCache.saveText(tabId, saved)
+                        persistCacheToBridge(activity, tabCache)
+                    }
                     onDone()
                 }
             imageViewer.isOpen -> {
                 val saved = imageViewer.detachForTabSwitch()
-                if (tabId != null && saved != null) tabCache.saveImage(tabId, saved)
+                if (tabId != null && saved != null) {
+                    tabCache.saveImage(tabId, saved)
+                    persistCacheToBridge(activity, tabCache)
+                }
                 onDone()
             }
             else -> onDone()
@@ -245,6 +448,7 @@ internal class TabViewCoordinator(
                         val (title, _) = target.tabInfo(activeId)
                         textEditor.promptCloseDirtyTab(title) {
                             tabCache.forgetTab(activeId)
+                            persistCacheToBridge(activity, tabCache)
                             executeTabNavigation(target, JSONObject().put("type", "close").put("id", activeId))
                         }
                     }

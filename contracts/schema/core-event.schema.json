@@ -604,6 +604,16 @@
         "documentId": {
           "type": "string"
         },
+        "externalConflict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictActualState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },

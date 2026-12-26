@@ -412,11 +412,16 @@ impl App {
         } else if let Some(target) = update.scroll_to {
             self.first_visible = target;
         }
-        if folder.total == 0 {
+        let total_rows = folder.total;
+        self.sync_workspace_on_folder_display(initial, path_changed, update.first);
+        let Some(folder) = self.folder.as_ref() else {
+            return;
+        };
+        if total_rows == 0 {
             self.first_visible = 0;
-        } else if self.first_visible > folder.total.saturating_sub(1) {
+        } else if self.first_visible > total_rows.saturating_sub(1) {
             let visible = self.layout_config().metrics().visible_rows.max(1);
-            self.first_visible = folder.total.saturating_sub(visible);
+            self.first_visible = total_rows.saturating_sub(visible);
         }
         if let Some(target_index) =
             reconcile_focus(&mut self.focus, folder, path_changed, self.first_visible)

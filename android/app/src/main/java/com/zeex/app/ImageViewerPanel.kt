@@ -676,6 +676,23 @@ internal class ImageViewerPanel(
         }
     }
 
+    val currentViewport: SavedImageViewport?
+        get() {
+            val path = currentPath
+            return if (!isOpen || path == null) {
+                null
+            } else {
+                val (zoom, tx, ty) = chrome.canvas.userTransform
+                SavedImageViewport(
+                    path = path,
+                    zoomFactor = zoom,
+                    transX = tx,
+                    transY = ty,
+                    rotatedOnDisk = rotatedOnDisk,
+                )
+            }
+        }
+
     fun detachForTabSwitch(): SavedImageViewport? {
         if (!isOpen) return null
         val path = currentPath

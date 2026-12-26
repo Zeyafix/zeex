@@ -28,7 +28,7 @@ private class FileOverlays(
     onTogglePcAccess: () -> Unit,
     private val onVisibility: (Boolean, Boolean) -> Unit,
 ) {
-    private lateinit var coordinator: TabViewCoordinator
+    internal lateinit var coordinator: TabViewCoordinator
     private val textEditor =
         TextEditorPanel(
             activity = activity,
@@ -159,7 +159,7 @@ private class FileOverlays(
 
     fun release(closeNativeDocument: Boolean) {
         fileOpen.dismiss()
-        coordinator.clear()
+        coordinator.tabCache.clear()
         qrScanner.release()
         settings.release()
         textEditor.release(closeNativeDocument)
@@ -341,6 +341,17 @@ class MainActivity : Activity() {
                 onStyleReady = ::applyStyle,
             )
         overlays.bindLocation(browser.location)
+        browser.savedFolderScrollFor = overlays.coordinator.tabCache::getFolderScroll
+        browser.onFolderScrollSettled = { tabId, first, top ->
+            overlays.coordinator.tabCache.saveFolderScroll(tabId, first, top)
+            persistCacheToBridge(this, overlays.coordinator.tabCache)
+        }
+        browser.onInitialNavigation = overlays.coordinator::restoreInitialActiveView
+        if (Environment.isExternalStorageManager()) {
+            phone.submitRaw(request("load_ui_state")) { raw ->
+                applyDecodedUiState(overlays.coordinator.tabCache, raw)
+            }
+        }
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
             if (!browser.location.dismiss() && !overlays.handleBack() && !browser.back()) moveTaskToBack(true)
         }
@@ -350,7 +361,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         pairingPrompter.release()
-        overlays.release(closeNativeDocument = !isChangingConfigurations)
+        overlays.release(closeNativeDocument = false)
         super.onDestroy()
     }
 
@@ -382,9 +393,19 @@ class MainActivity : Activity() {
         mediaReceiver.unregister(this)
         phone.observer = null
         pairingPrompter.onPause()
+        if (Environment.isExternalStorageManager()) {
+            overlays.coordinator.persistLifecycleSnapshot(browser.position)
+        }
         overlays.setLifecycleActive(false)
         browser.stop()
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (Environment.isExternalStorageManager()) {
+            overlays.coordinator.persistLifecycleSnapshot(browser.position)
+        }
+        super.onStop()
     }
 
     private fun ensureHeaderStyle() {

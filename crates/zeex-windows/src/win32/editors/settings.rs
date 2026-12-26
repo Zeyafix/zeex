@@ -249,6 +249,7 @@ impl App {
         } else {
             Palette::LIGHT
         };
+        self.editors.set_dark_theme(self.palette == Palette::DARK);
         let _ = self.sync_chrome();
         self.editors.apply_theme(self.palette, self.font_scale_pct);
         self.refresh_settings_copy();

@@ -1,7 +1,6 @@
 package com.zeex.app
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -26,56 +25,6 @@ internal data class OpenTextState(
     val canRedo: Boolean,
     val subtitle: String,
 )
-
-private class TextEditorDialogs(
-    private val activity: Activity,
-) {
-    private var active: AlertDialog? = null
-
-    fun dismiss() {
-        active?.dismiss()
-        active = null
-    }
-
-    fun confirmUnsaved(
-        fileName: String,
-        onSave: () -> Unit,
-        onDiscard: () -> Unit,
-    ) {
-        dismiss()
-        active =
-            AlertDialog
-                .Builder(activity)
-                .setTitle(R.string.unsaved_changes_title)
-                .setMessage(activity.getString(R.string.unsaved_changes_body, fileName))
-                .setPositiveButton(R.string.save_file_action) { _, _ -> onSave() }
-                .setNeutralButton(R.string.discard_action) { _, _ -> onDiscard() }
-                .setNegativeButton(R.string.cancel_action, null)
-                .show()
-    }
-
-    fun showExternalConflict(
-        fileName: String,
-        deleted: Boolean,
-        onOverwrite: () -> Unit,
-        onReload: () -> Unit,
-    ) {
-        dismiss()
-        val messageRes =
-            if (deleted) R.string.external_conflict_deleted else R.string.external_conflict_modified
-        val builder =
-            AlertDialog
-                .Builder(activity)
-                .setTitle(R.string.external_conflict_title)
-                .setMessage(activity.getString(messageRes, fileName))
-                .setPositiveButton(R.string.overwrite_file_action) { _, _ -> onOverwrite() }
-                .setNegativeButton(R.string.cancel_action, null)
-        if (!deleted) {
-            builder.setNeutralButton(R.string.reload_file_action) { _, _ -> onReload() }
-        }
-        active = builder.show()
-    }
-}
 
 private data class ReadOnlyDisplay(
     val fileName: String,
@@ -769,6 +718,20 @@ internal class TextEditorPanel(
     val retainedState: OpenTextState?
         get() = currentPath?.takeIf { isOpen }?.let(editable::captureState)
 
+    val currentViewport: SavedTextViewport?
+        get() =
+            if (!isOpen) {
+                null
+            } else {
+                SavedTextViewport(
+                    selectionStart = chrome.input.selectionStart.coerceAtLeast(0),
+                    selectionEnd = chrome.input.selectionEnd.coerceAtLeast(0),
+                    scrollY = chrome.input.scrollY.coerceAtLeast(0),
+                    readOnlyHistory = pager.captureHistory(),
+                    modifiedOnDisk = editable.wasModifiedOnDisk,
+                )
+            }
+
     init {
         attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
         editable =
@@ -942,6 +905,15 @@ internal class TextEditorPanel(
                     snapshot = response.getJSONObject("snapshot"),
                 )
                 if (saved != null) restoreInputViewport(chrome.input, saved)
+                val conflict = response.optJSONObject("externalConflict")
+                if (conflict != null) {
+                    dialogs.showExternalConflict(
+                        fileName = fileName,
+                        deleted = conflict.optBoolean("deleted", false),
+                        onOverwrite = { editable.save(closeAfter = false, forceOverwrite = true) },
+                        onReload = { open(path) },
+                    )
+                }
             }
             "read_only_too_large", "read_only_protected" -> {
                 val meta = response.getJSONObject("meta")

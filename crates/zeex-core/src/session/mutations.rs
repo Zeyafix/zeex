@@ -605,11 +605,28 @@ impl SessionManager {
                             current_volume_id: persisted_vol,
                         });
                     }
+                    let view_missing = match &tab.active_view {
+                        crate::session::TabActiveView::ImageViewer { path }
+                        | crate::session::TabActiveView::TextEditor {
+                            path,
+                            document_id: None,
+                            ..
+                        } => root.entry_metadata(path).is_err(),
+                        crate::session::TabActiveView::Folder
+                        | crate::session::TabActiveView::TextEditor {
+                            document_id: Some(_),
+                            ..
+                        } => false,
+                    };
+                    if view_missing {
+                        tab.active_view = crate::session::TabActiveView::Folder;
+                    }
                 } else {
                     self.listings.forget(&session.session_id, Some(&tab.tab_id));
                     let previous_volume = mem::replace(&mut tab.volume_id, primary_id.clone());
                     let previous_path = mem::take(&mut tab.current_path);
                     tab.selected_paths.clear();
+                    tab.active_view = crate::session::TabActiveView::Folder;
                     healed_events.push(SessionEvent::TabPathHealed {
                         tab_id: tab.tab_id.clone(),
                         previous_path,

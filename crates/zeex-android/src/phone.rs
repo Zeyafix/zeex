@@ -1,10 +1,10 @@
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, MountedVolumeSpec,
-    OpenedTextDocument, PcAccessTransportSettings, SessionId, SessionSnapshot,
+    ClientKind, ConflictActualState, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS,
+    MountedVolumeSpec, OpenedTextDocument, PcAccessTransportSettings, SessionId, SessionSnapshot,
     TransportSecurityMode, VolumeId, ZeexError,
 };
 use zeex_server::auth::{AuthError, PairingChallengeStatus, QrPairingPayload};
@@ -15,7 +15,7 @@ use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, LayoutConfig, PendingRequest,
     RecoveryAction, RowFocusPart, StorageVolumeView, TextEditorMetaView, TrashEntryView,
-    VirtualFolder, file_viewer_kind, format_byte_size, get_text_document_command,
+    VirtualFolder, WorkspaceUiState, file_viewer_kind, format_byte_size, get_text_document_command,
     inspect_entries_command, is_inspectable_image_name, is_video_file_name,
     load_entry_thumbnail_command, open_text_command, read_text_window_command, stable_node_id,
     virtual_node_id,
@@ -55,6 +55,7 @@ impl FolderQuery {
 pub(crate) struct Phone {
     pub(crate) server: PcAccessServer,
     pub(crate) session: SessionId,
+    state_dir: PathBuf,
     network: Option<NetworkIdentity>,
     folder: VirtualFolder,
     pending_qr: Option<QrPairingPayload>,
@@ -75,21 +76,53 @@ impl Phone {
         state: &Path,
         specs: Vec<MountedVolumeSpec>,
     ) -> Result<Self, ZeexError> {
-        let mut runtime = CoreRuntime::open_volumes(specs)?;
+        let mut runtime = CoreRuntime::open_volumes_with_state_dir(specs, state)?;
         let _ = runtime.set_video_thumbnail_provider(crate::jni_video::current_provider());
+        let _ = runtime.load_persisted_state_or_recover()?;
         let session = SessionId::new("android-main")?;
-        runtime
-            .sessions_mut()
-            .create_session(session.clone(), ClientKind::Android)?;
+        if runtime.sessions().session_snapshot(&session).is_err() {
+            runtime
+                .sessions_mut()
+                .create_session(session.clone(), ClientKind::Android)?;
+        }
+        let _ = runtime.persist_if_configured();
         let coordinator = PcAccessCoordinator::with_state_dir(state)
             .map_err(|e| server_error_to_zeex_error(e.into()))?;
         Ok(Self {
             server: PcAccessServer::new(coordinator, runtime),
             session,
+            state_dir: state.to_path_buf(),
             network: None,
             folder: VirtualFolder::new(),
             pending_qr: None,
         })
+    }
+
+    pub(crate) async fn persist_state(&self) -> Result<Value, ZeexError> {
+        self.server.persist_runtime_state().await?;
+        Ok(json!({ "ok": true }))
+    }
+
+    pub(crate) fn load_ui_state(&self) -> Result<Value, ZeexError> {
+        let path = self.state_dir.join("workspace-ui-state.txt");
+        let state = std::fs::read(&path).map_or_else(
+            |_| WorkspaceUiState::default(),
+            |bytes| WorkspaceUiState::decode(&bytes),
+        );
+        serde_json::to_value(state).map_err(|e| internal(&e.to_string()))
+    }
+
+    pub(crate) fn save_ui_state(&self, state: &WorkspaceUiState) -> Result<Value, ZeexError> {
+        let encoded = state.encode().map_err(|e| internal(&e))?;
+        let _ = std::fs::create_dir_all(&self.state_dir);
+        let final_path = self.state_dir.join("workspace-ui-state.txt");
+        let tmp_path = self.state_dir.join("workspace-ui-state.tmp");
+        std::fs::write(&tmp_path, encoded).map_err(|e| internal(&e.to_string()))?;
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(internal(&err.to_string()));
+        }
+        Ok(json!({ "ok": true }))
     }
 
     pub(crate) async fn sync_volumes(
@@ -376,6 +409,7 @@ impl Phone {
         let CoreEvent::TextDocumentUpdated {
             document_id,
             snapshot,
+            external_conflict,
             ..
         } = event
         else {
@@ -383,12 +417,18 @@ impl Phone {
         };
         let meta = TextEditorMetaView::from_editable(&snapshot);
         let navigation = self.navigation_snapshot().await?;
+        let conflict_json = external_conflict.map(|actual| {
+            json!({
+                "deleted": matches!(actual, ConflictActualState::Deleted),
+            })
+        });
         Ok(json!({
             "mode": "editable",
             "documentId": document_id,
             "snapshot": snapshot,
             "meta": meta,
             "navigation": navigation,
+            "externalConflict": conflict_json,
         }))
     }
 

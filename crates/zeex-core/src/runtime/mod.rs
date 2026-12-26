@@ -12,7 +12,7 @@ pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::contracts::{
@@ -57,6 +57,7 @@ pub struct CoreRuntime {
     open_text_documents: BTreeMap<String, OpenTextDocumentEntry>,
     next_text_document_sequence: u64,
     state_lock: Option<crate::fs::lock::FileLock>,
+    state_dir: Option<PathBuf>,
 }
 
 impl CoreRuntime {
@@ -106,6 +107,7 @@ impl CoreRuntime {
             open_text_documents: BTreeMap::new(),
             next_text_document_sequence: 0,
             state_lock: None,
+            state_dir: None,
         }
     }
 
@@ -140,6 +142,9 @@ impl CoreRuntime {
                     .iter()
                     .any(|removed| conflict.references_volume(&primary_id, removed))
             });
+        }
+        if diff.changed {
+            let _ = self.persist_if_configured();
         }
         Ok(diff)
     }
@@ -182,7 +187,11 @@ impl CoreRuntime {
             .retain(|_, conflict| conflict.session_id != *session_id);
         self.open_text_documents
             .retain(|_, document| document.session_id != *session_id);
-        self.sessions.destroy_session(session_id).is_ok()
+        let removed = self.sessions.destroy_session(session_id).is_ok();
+        if removed {
+            let _ = self.persist_if_configured();
+        }
+        removed
     }
 
     pub fn destroy_sessions(&mut self, session_ids: &[SessionId]) -> usize {
@@ -220,6 +229,7 @@ impl CoreRuntime {
             .retain(|_, conflict| conflict.session_id != *session_id);
         self.open_text_documents
             .retain(|_, document| document.session_id != *session_id);
+        let _ = self.persist_if_configured();
         Ok(())
     }
 
@@ -229,7 +239,8 @@ impl CoreRuntime {
                 detail: String::from("PC access session command requires PcAccessServer"),
             });
         }
-        match command {
+        let should_persist = self.has_state_dir() && command.is_state_mutating();
+        let result = match command {
             CoreCommand::GetContractVersion => Ok(CoreEvent::ContractVersionReported {
                 version: crate::contracts::ContractVersion::current(),
             }),
@@ -316,12 +327,12 @@ impl CoreRuntime {
                 destination_dir,
                 conflict_resolution,
             } => self.handle_paste_clipboard(session_id, &destination_dir, conflict_resolution),
-            CoreCommand::MoveToTrash { session_id, paths } => {
-                self.handle_move_to_trash(session_id, &paths)
-            }
-            CoreCommand::ListTrash { session_id } => self.handle_list_trash(session_id),
             other => self.execute_trash_image_or_transport(other),
+        };
+        if should_persist && result.is_ok() {
+            let _ = self.persist_if_configured();
         }
+        result
     }
 
     fn execute_trash_image_or_transport(
@@ -329,6 +340,10 @@ impl CoreRuntime {
         command: CoreCommand,
     ) -> Result<CoreEvent, ZeexError> {
         match command {
+            CoreCommand::MoveToTrash { session_id, paths } => {
+                self.handle_move_to_trash(session_id, &paths)
+            }
+            CoreCommand::ListTrash { session_id } => self.handle_list_trash(session_id),
             CoreCommand::RestoreFromTrash {
                 session_id,
                 item_ids,

@@ -137,6 +137,11 @@ enum Request {
     },
     Style,
     Trash,
+    PersistState,
+    LoadUiState,
+    SaveUiState {
+        state: zeex_ui::WorkspaceUiState,
+    },
     OpenText {
         path: String,
     },
@@ -359,6 +364,9 @@ impl Process {
                 .map(BridgePayload::Json),
             Request::Volumes => phone.volumes().await.map(BridgePayload::Json),
             Request::Trash => phone.trash().await.map(BridgePayload::Json),
+            Request::PersistState => phone.persist_state().await.map(BridgePayload::Json),
+            Request::LoadUiState => phone.load_ui_state().map(BridgePayload::Json),
+            Request::SaveUiState { state } => phone.save_ui_state(&state).map(BridgePayload::Json),
             Request::OpenText { path } => phone.open_text(path).await.map(BridgePayload::Json),
             Request::GetText { document_id } => {
                 phone.get_text(document_id).await.map(BridgePayload::Json)

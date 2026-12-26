@@ -447,3 +447,61 @@ async fn stages_external_open_copy_and_roundtrips_file_open_preferences() -> Res
     server.disable().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_open_text_surfaces_external_conflict_when_file_changed_while_away() -> Result {
+    let (root, server, pair) = fixture("text-restore-conflict").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("draft.txt"), b"initial\n")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    client.input.try_send(Input::OpenText("draft.txt".into()))?;
+    let doc_id = loop {
+        if let Update::TextOpened(opened) = next(&client)? {
+            match *opened {
+                super::connection::TextOpenUpdate::Editable { document_id, .. } => {
+                    break document_id;
+                }
+                super::connection::TextOpenUpdate::ReadOnly { .. } => {
+                    return Err("expected editable text".into());
+                }
+            }
+        }
+    };
+    client.input.try_send(Input::UpdateText {
+        document_id: doc_id.clone(),
+        content: "unsaved pc edit\n".into(),
+    })?;
+    loop {
+        if matches!(next(&client)?, Update::TextSynced(_)) {
+            break;
+        }
+    }
+
+    fs::write(storage.join("draft.txt"), b"changed externally\n")?;
+    client.input.try_send(Input::GetOpenText(doc_id.clone()))?;
+    let mut saw_opened = false;
+    let mut saw_conflict = false;
+    while !(saw_opened && saw_conflict) {
+        match next(&client)? {
+            Update::TextOpened(_) => saw_opened = true,
+            Update::TextConflict {
+                document_id,
+                deleted,
+                close_after,
+            } => {
+                assert_eq!(document_id, doc_id);
+                assert!(!deleted);
+                assert!(!close_after);
+                saw_conflict = true;
+            }
+            _ => {}
+        }
+    }
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}

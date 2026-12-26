@@ -236,6 +236,12 @@ impl App {
             LIST,
             WS_TABSTOP | WS_VSCROLL,
         )?;
+        let editors = editors::EditorsPanel::new(root)?;
+        let palette = if editors.saved_dark_theme().unwrap_or(false) {
+            Palette::DARK
+        } else {
+            Palette::LIGHT
+        };
         Ok(Self {
             root,
             pairing: pairing::PairingPanel::new(root)?,
@@ -260,11 +266,11 @@ impl App {
             toolbar_bar: toolbar::ToolbarBar::new(root)?,
             ops: operations::OpsPanel::new(root)?,
             clipboard: clipboard::ClipboardPanel::new(root)?,
-            editors: editors::EditorsPanel::new(root)?,
+            editors,
             volumes: volumes::VolumesPanel::new(root)?,
             layout_state: layout::LayoutState::new(),
             icons: icon::WindowIcons::new(),
-            palette: Palette::LIGHT,
+            palette,
             dpi: 96,
             font_scale_pct: read_font_scale_pct(),
             reduced_motion: read_reduced_motion(),
@@ -578,6 +584,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.persist_workspace_before_exit();
         self.uia.set_sender(None);
         if let Some(c) = self.connection.take() {
             c.close();
@@ -605,6 +612,10 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         match msg {
             WM_CLOSE if app.editors.has_unsaved_text() => {
                 app.request_close_text_editor(editors::CloseTarget::CloseWindow);
+            }
+            WM_CLOSE => {
+                app.persist_workspace_before_exit();
+                return None;
             }
             WM_DPICHANGED if l.0 != 0 => unsafe {
                 let r = *(l.0 as *const RECT);
