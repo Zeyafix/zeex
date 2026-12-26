@@ -8,20 +8,24 @@ use thiserror::Error;
 
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, ContextAction, ContractVersion, CoreCommand, CoreEvent,
-    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionId, StorageEntryKind,
+    PcAccessTransportSettings, PcSessionInfo, PendingPcPairingInfo, SessionId, StorageEntryKind,
     TabId, TransportSecurityMode, ZeexError,
 };
 use crate::contracts::{DirectoryPage, DirectoryRange, SessionAction};
-use crate::fs::{CopyReport, MoveReport, StorageEntryMetadata};
+use crate::fs::{
+    CopyReport, DirectoryChildCounts, DirectoryEntryDetails, ImageDimensions, MoveReport,
+    PathProtection, StorageEntryMetadata, StorageVolumeInfo, VolumeId,
+};
 use crate::image::{
-    ExifOrientation, ImageChangeEvent, ImageFormat, ImageMetadata, ImagePreview,
-    ImageRotationReport, JpegRotationMode, PreviewRequest, RotationDirection,
+    EntryThumbnail, ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent,
+    ImageFormat, ImageMetadata, ImageNavigationDirection, ImagePreview, ImageRotationReport,
+    ImageSiblings, JpegRotationMode, PreviewRequest, RotationDirection, ThumbnailMediaKind,
 };
 use crate::session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
     FolderContextAction, FsChangeEvent, FsChangeKind, NavigateUpOutcome, SelectionContextAction,
     SelectionState, SessionClipboard, SessionContextActions, SessionEvent, SessionSnapshot,
-    TabSnapshot,
+    TabActiveView, TabSnapshot,
 };
 use crate::text::{
     ConflictActualState, LineEndingStyle, OpenedTextDocument, ReadOnlyTextDocument,
@@ -88,11 +92,17 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<ContractVersion>("contract-version.schema.json", &mut files)?;
     export_json_schema::<SessionId>("session-id.schema.json", &mut files)?;
     export_json_schema::<TabId>("tab-id.schema.json", &mut files)?;
+    export_json_schema::<VolumeId>("volume-id.schema.json", &mut files)?;
+    export_json_schema::<StorageVolumeInfo>("storage-volume-info.schema.json", &mut files)?;
     export_json_schema::<TrashItemId>("trash-item-id.schema.json", &mut files)?;
     export_json_schema::<StorageEntryKind>("storage-entry-kind.schema.json", &mut files)?;
+    export_json_schema::<PathProtection>("path-protection.schema.json", &mut files)?;
     export_json_schema::<StorageEntryMetadata>("storage-entry-metadata.schema.json", &mut files)?;
     export_json_schema::<DirectoryRange>("directory-range.schema.json", &mut files)?;
     export_json_schema::<DirectoryPage>("directory-page.schema.json", &mut files)?;
+    export_json_schema::<ImageDimensions>("image-dimensions.schema.json", &mut files)?;
+    export_json_schema::<DirectoryChildCounts>("directory-child-counts.schema.json", &mut files)?;
+    export_json_schema::<DirectoryEntryDetails>("directory-entry-details.schema.json", &mut files)?;
     export_json_schema::<CopyReport>("copy-report.schema.json", &mut files)?;
     export_json_schema::<MoveReport>("move-report.schema.json", &mut files)?;
     export_json_schema::<ClipboardMode>("clipboard-mode.schema.json", &mut files)?;
@@ -107,6 +117,7 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     )?;
     export_json_schema::<SessionContextActions>("session-context-actions.schema.json", &mut files)?;
     export_json_schema::<ClosedTabRecord>("closed-tab-record.schema.json", &mut files)?;
+    export_json_schema::<TabActiveView>("tab-active-view.schema.json", &mut files)?;
     export_json_schema::<TabSnapshot>("tab-snapshot.schema.json", &mut files)?;
     export_json_schema::<SessionSnapshot>("session-snapshot.schema.json", &mut files)?;
     export_json_schema::<NavigateUpOutcome>("navigate-up-outcome.schema.json", &mut files)?;
@@ -125,12 +136,21 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<RestoreEntryOutcome>("restore-entry-outcome.schema.json", &mut files)?;
     export_json_schema::<RestoreOutcome>("restore-outcome.schema.json", &mut files)?;
     export_json_schema::<ImageFormat>("image-format.schema.json", &mut files)?;
+    export_json_schema::<ImageNavigationDirection>(
+        "image-navigation-direction.schema.json",
+        &mut files,
+    )?;
+    export_json_schema::<ImageSiblings>("image-siblings.schema.json", &mut files)?;
     export_json_schema::<RotationDirection>("rotation-direction.schema.json", &mut files)?;
     export_json_schema::<ExifOrientation>("exif-orientation.schema.json", &mut files)?;
     export_json_schema::<JpegRotationMode>("jpeg-rotation-mode.schema.json", &mut files)?;
     export_json_schema::<PreviewRequest>("preview-request.schema.json", &mut files)?;
     export_json_schema::<ImageMetadata>("image-metadata.schema.json", &mut files)?;
     export_json_schema::<ImagePreview>("image-preview.schema.json", &mut files)?;
+    export_json_schema::<ThumbnailMediaKind>("thumbnail-media-kind.schema.json", &mut files)?;
+    export_json_schema::<EntryThumbnail>("entry-thumbnail.schema.json", &mut files)?;
+    export_json_schema::<ImageAnimationFrame>("image-animation-frame.schema.json", &mut files)?;
+    export_json_schema::<ImageAnimation>("image-animation.schema.json", &mut files)?;
     export_json_schema::<ImageChangeEvent>("image-change-event.schema.json", &mut files)?;
     export_json_schema::<ImageRotationReport>("image-rotation-report.schema.json", &mut files)?;
     export_json_schema::<LineEndingStyle>("line-ending-style.schema.json", &mut files)?;
@@ -147,10 +167,7 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
         "pc-access-transport-settings.schema.json",
         &mut files,
     )?;
-    export_json_schema::<PcPairingCodeSnapshot>(
-        "pc-pairing-code-snapshot.schema.json",
-        &mut files,
-    )?;
+    export_json_schema::<PendingPcPairingInfo>("pending-pc-pairing-info.schema.json", &mut files)?;
     export_json_schema::<PcSessionInfo>("pc-session-info.schema.json", &mut files)?;
     export_json_schema::<ContextAction>("context-action.schema.json", &mut files)?;
     export_json_schema::<ZeexError>("zeex-error.schema.json", &mut files)?;

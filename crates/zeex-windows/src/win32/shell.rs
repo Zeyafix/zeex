@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::{
     Foundation::HWND,
@@ -10,15 +10,16 @@ use windows::Win32::{
             DragFinish, DragQueryFileW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
             FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
             FileSaveDialog, HDROP, IFileOpenDialog, IFileSaveDialog, IShellItem, SIGDN_FILESYSPATH,
+            ShellExecuteW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, DestroyMenu, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
-            MB_YESNO, MF_SEPARATOR, MF_STRING, MessageBoxW, TPM_LEFTALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+            MB_YESNO, MF_SEPARATOR, MF_STRING, MessageBoxW, SW_SHOWNORMAL, TPM_LEFTALIGN,
+            TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
         },
     },
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, w};
 
 pub(super) enum MenuEntry {
     Item { id: u32, label: &'static str },
@@ -175,4 +176,27 @@ pub(super) fn confirm_destructive(owner: HWND, title: &str, body: &str) -> bool 
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         ) == IDYES
     }
+}
+
+pub(super) fn open_external_file(owner: HWND, path: &Path, choose_app: bool) -> bool {
+    if std::env::var_os("ZEEX_DISABLE_EXTERNAL_LAUNCH").is_some() {
+        return true;
+    }
+    let result = unsafe {
+        if choose_app {
+            let args = HSTRING::from(format!("shell32.dll,OpenAs_RunDLL {}", path.display()));
+            ShellExecuteW(
+                Some(owner),
+                w!("open"),
+                w!("rundll32.exe"),
+                &args,
+                None,
+                SW_SHOWNORMAL,
+            )
+        } else {
+            let target = HSTRING::from(path.as_os_str());
+            ShellExecuteW(Some(owner), w!("open"), &target, None, None, SW_SHOWNORMAL)
+        }
+    };
+    (result.0 as isize) > 32
 }

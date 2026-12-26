@@ -4,9 +4,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::fs::StorageEntryMetadata;
+use crate::fs::{DirectoryEntryDetails, StorageEntryMetadata, StorageVolumeInfo, VolumeId};
 use crate::image::{
-    ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest, RotationDirection,
+    EntryThumbnail, ImageAnimation, ImageMetadata, ImageNavigationDirection, ImagePreview,
+    ImageRotationReport, ImageSiblings, PreviewRequest, RotationDirection,
 };
 use crate::session::{
     BackActionOutcome, ClipboardMode, NavigateUpOutcome, SessionClipboard, SessionEvent,
@@ -52,7 +53,7 @@ pub struct DirectoryPage {
 
 pub const CURRENT_CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 0,
-    minor: 3,
+    minor: 4,
     patch: 0,
 };
 
@@ -262,6 +263,10 @@ pub enum ZeexError {
     #[serde(rename_all = "camelCase")]
     PermissionDenied { path: String },
 
+    #[error("path is read-only ({reason}): {path}")]
+    #[serde(rename_all = "camelCase")]
+    ReadOnlyPath { path: String, reason: String },
+
     #[error("conflict at {path} with policy {policy:?}")]
     #[serde(rename_all = "camelCase")]
     Conflict {
@@ -341,6 +346,10 @@ pub enum SessionAction {
         #[serde(rename = "tabId")]
         tab_id: TabId,
     },
+    SwitchVolume {
+        #[serde(rename = "volumeId")]
+        volume_id: VolumeId,
+    },
     SwitchNextTab,
     SwitchPreviousTab,
     ReopenLastClosedTab,
@@ -365,12 +374,21 @@ pub enum SessionAction {
     ClearSelection,
     CopySelected,
     CutSelected,
+    OpenImageView {
+        path: String,
+    },
+    ReturnToFolder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
     GetContractVersion,
+
+    #[serde(rename_all = "camelCase")]
+    ListVolumes {
+        session_id: SessionId,
+    },
 
     #[serde(rename_all = "camelCase")]
     OpenTab {
@@ -415,6 +433,17 @@ pub enum CoreCommand {
         session_id: SessionId,
         mode: ClipboardMode,
         paths: Vec<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    GetClipboard {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RemoveClipboardEntry {
+        session_id: SessionId,
+        path: String,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -501,10 +530,32 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    LoadImageAnimation {
+        session_id: SessionId,
+        path: String,
+        request: PreviewRequest,
+        #[serde(default)]
+        reduced_motion: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
     RotateImage {
         session_id: SessionId,
         path: String,
         direction: RotationDirection,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ResolveImageSiblings {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    StepImageSibling {
+        session_id: SessionId,
+        current_path: String,
+        direction: ImageNavigationDirection,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -521,6 +572,12 @@ pub enum CoreCommand {
         path: String,
         offset_bytes: u64,
         max_bytes: Option<u64>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    GetTextDocument {
+        session_id: SessionId,
+        document_id: String,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -567,20 +624,24 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
-    IssuePcPairingCode {
+    ListPendingPcPairings {
         session_id: SessionId,
     },
 
     #[serde(rename_all = "camelCase")]
-    ApprovePcQrPairing {
+    ApprovePcPairing {
         session_id: SessionId,
         challenge_id: String,
-        verification_nonce: String,
+        #[serde(default)]
+        verification_nonce: Option<String>,
+        #[serde(default)]
+        observed_cert_sha256: Option<String>,
+        #[serde(default)]
         client_label: Option<String>,
     },
 
     #[serde(rename_all = "camelCase")]
-    RejectPcQrPairing {
+    RejectPcPairing {
         session_id: SessionId,
         challenge_id: String,
     },
@@ -618,6 +679,21 @@ pub enum CoreCommand {
         tab_id: TabId,
         path: String,
         range: DirectoryRange,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    InspectDirectoryEntries {
+        session_id: SessionId,
+        tab_id: TabId,
+        paths: Vec<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    LoadEntryThumbnail {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        max_size: u32,
     },
 }
 
@@ -664,15 +740,20 @@ impl CoreCommand {
         match self {
             Self::GetContractVersion => None,
             Self::Session { session_id, .. }
+            | Self::ListVolumes { session_id }
             | Self::DrainSessionEvents { session_id }
             | Self::OpenTab { session_id, .. }
             | Self::CloseTab { session_id, .. }
             | Self::ListDirectory { session_id, .. }
             | Self::ListDirectoryRange { session_id, .. }
+            | Self::InspectDirectoryEntries { session_id, .. }
+            | Self::LoadEntryThumbnail { session_id, .. }
             | Self::CreateFile { session_id, .. }
             | Self::CreateDirectory { session_id, .. }
             | Self::RenameEntry { session_id, .. }
             | Self::SetClipboard { session_id, .. }
+            | Self::GetClipboard { session_id }
+            | Self::RemoveClipboardEntry { session_id, .. }
             | Self::ClearClipboard { session_id }
             | Self::CopyEntries { session_id, .. }
             | Self::MoveEntries { session_id, .. }
@@ -686,8 +767,12 @@ impl CoreCommand {
             | Self::CancelConflict { session_id, .. }
             | Self::InspectImage { session_id, .. }
             | Self::LoadImagePreview { session_id, .. }
+            | Self::LoadImageAnimation { session_id, .. }
             | Self::RotateImage { session_id, .. }
+            | Self::ResolveImageSiblings { session_id, .. }
+            | Self::StepImageSibling { session_id, .. }
             | Self::OpenTextDocument { session_id, .. }
+            | Self::GetTextDocument { session_id, .. }
             | Self::ReadTextWindow { session_id, .. }
             | Self::UpdateTextDocument { session_id, .. }
             | Self::UndoTextDocument { session_id, .. }
@@ -696,9 +781,9 @@ impl CoreCommand {
             | Self::CloseTextDocument { session_id, .. }
             | Self::UpdatePcAccessTransport { session_id, .. }
             | Self::ResetPcAccessTransport { session_id }
-            | Self::IssuePcPairingCode { session_id }
-            | Self::ApprovePcQrPairing { session_id, .. }
-            | Self::RejectPcQrPairing { session_id, .. }
+            | Self::ListPendingPcPairings { session_id }
+            | Self::ApprovePcPairing { session_id, .. }
+            | Self::RejectPcPairing { session_id, .. }
             | Self::ListPcSessions { session_id }
             | Self::RevokePcSession { session_id, .. }
             | Self::RevokeAllPcSessions { session_id } => Some(session_id),
@@ -709,33 +794,49 @@ impl CoreCommand {
     pub const fn is_phone_pc_management(&self) -> bool {
         matches!(
             self,
-            Self::IssuePcPairingCode { .. }
-                | Self::ApprovePcQrPairing { .. }
-                | Self::RejectPcQrPairing { .. }
+            Self::ListPendingPcPairings { .. }
+                | Self::ApprovePcPairing { .. }
+                | Self::RejectPcPairing { .. }
                 | Self::ListPcSessions { .. }
                 | Self::RevokePcSession { .. }
                 | Self::RevokeAllPcSessions { .. }
         )
     }
+
+    #[must_use]
+    pub const fn is_state_mutating(&self) -> bool {
+        match self {
+            Self::GetContractVersion
+            | Self::ListVolumes { .. }
+            | Self::DrainSessionEvents { .. }
+            | Self::ListDirectory { .. }
+            | Self::ListDirectoryRange { .. }
+            | Self::InspectDirectoryEntries { .. }
+            | Self::LoadEntryThumbnail { .. }
+            | Self::GetClipboard { .. }
+            | Self::ListTrash { .. }
+            | Self::InspectImage { .. }
+            | Self::LoadImagePreview { .. }
+            | Self::LoadImageAnimation { .. }
+            | Self::ResolveImageSiblings { .. }
+            | Self::GetTextDocument { .. }
+            | Self::ListPendingPcPairings { .. }
+            | Self::ListPcSessions { .. } => false,
+            Self::Session { action, .. } => !matches!(action, SessionAction::GetSnapshot),
+            _ => true,
+        }
+    }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct PcPairingCodeSnapshot {
-    pub code: String,
+pub struct PendingPcPairingInfo {
+    pub challenge_id: String,
+    pub client_label: String,
+    pub transport_mode: TransportSecurityMode,
+    pub verification_code: Option<String>,
     pub created_at_unix_secs: u64,
     pub expires_at_unix_secs: u64,
-}
-
-impl fmt::Debug for PcPairingCodeSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PcPairingCodeSnapshot")
-            .field("code", &"[REDACTED]")
-            .field("created_at_unix_secs", &self.created_at_unix_secs)
-            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -755,6 +856,13 @@ pub enum CoreEvent {
     #[serde(rename_all = "camelCase")]
     ContractVersionReported {
         version: ContractVersion,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    VolumesListed {
+        session_id: SessionId,
+        volumes: Vec<StorageVolumeInfo>,
+        active_volume_id: VolumeId,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -869,9 +977,30 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
+    ImageAnimationLoaded {
+        session_id: SessionId,
+        relative_path: String,
+        animation: ImageAnimation,
+    },
+
+    #[serde(rename_all = "camelCase")]
     ImageRotated {
         session_id: SessionId,
         report: ImageRotationReport,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImageSiblingsResolved {
+        session_id: SessionId,
+        siblings: ImageSiblings,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ImageSiblingStepped {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_path: Option<String>,
+        siblings: ImageSiblings,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -891,6 +1020,8 @@ pub enum CoreEvent {
         session_id: SessionId,
         document_id: String,
         snapshot: TextEditorSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_conflict: Option<ConflictActualState>,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -929,13 +1060,13 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
-    PcPairingCodeIssued {
+    PendingPcPairingsListed {
         session_id: SessionId,
-        pairing_code: PcPairingCodeSnapshot,
+        requests: Vec<PendingPcPairingInfo>,
     },
 
     #[serde(rename_all = "camelCase")]
-    PcQrPairingApproved {
+    PcPairingApproved {
         session_id: SessionId,
         challenge_id: String,
         client_label: String,
@@ -943,7 +1074,7 @@ pub enum CoreEvent {
     },
 
     #[serde(rename_all = "camelCase")]
-    PcQrPairingRejected {
+    PcPairingRejected {
         session_id: SessionId,
         challenge_id: String,
     },
@@ -993,6 +1124,21 @@ pub enum CoreEvent {
         tab_id: TabId,
         path: String,
         page: DirectoryPage,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    DirectoryEntriesInspected {
+        session_id: SessionId,
+        tab_id: TabId,
+        entries: Vec<DirectoryEntryDetails>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    EntryThumbnailLoaded {
+        session_id: SessionId,
+        tab_id: TabId,
+        thumbnail: EntryThumbnail,
+        cache_hit: bool,
     },
 }
 
@@ -1060,12 +1206,17 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
             })
         }
         CoreCommand::Session { .. }
+        | CoreCommand::ListVolumes { .. }
         | CoreCommand::DrainSessionEvents { .. }
         | CoreCommand::ListDirectoryRange { .. }
+        | CoreCommand::InspectDirectoryEntries { .. }
+        | CoreCommand::LoadEntryThumbnail { .. }
         | CoreCommand::CreateFile { .. }
         | CoreCommand::CreateDirectory { .. }
         | CoreCommand::RenameEntry { .. }
         | CoreCommand::SetClipboard { .. }
+        | CoreCommand::GetClipboard { .. }
+        | CoreCommand::RemoveClipboardEntry { .. }
         | CoreCommand::ClearClipboard { .. }
         | CoreCommand::CopyEntries { .. }
         | CoreCommand::MoveEntries { .. }
@@ -1079,8 +1230,12 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::CancelConflict { .. }
         | CoreCommand::InspectImage { .. }
         | CoreCommand::LoadImagePreview { .. }
+        | CoreCommand::LoadImageAnimation { .. }
         | CoreCommand::RotateImage { .. }
+        | CoreCommand::ResolveImageSiblings { .. }
+        | CoreCommand::StepImageSibling { .. }
         | CoreCommand::OpenTextDocument { .. }
+        | CoreCommand::GetTextDocument { .. }
         | CoreCommand::ReadTextWindow { .. }
         | CoreCommand::UpdateTextDocument { .. }
         | CoreCommand::UndoTextDocument { .. }
@@ -1089,9 +1244,9 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::CloseTextDocument { .. } => Err(ZeexError::Internal {
             detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
         }),
-        CoreCommand::IssuePcPairingCode { .. }
-        | CoreCommand::ApprovePcQrPairing { .. }
-        | CoreCommand::RejectPcQrPairing { .. }
+        CoreCommand::ListPendingPcPairings { .. }
+        | CoreCommand::ApprovePcPairing { .. }
+        | CoreCommand::RejectPcPairing { .. }
         | CoreCommand::ListPcSessions { .. }
         | CoreCommand::RevokePcSession { .. }
         | CoreCommand::RevokeAllPcSessions { .. } => Err(ZeexError::Internal {

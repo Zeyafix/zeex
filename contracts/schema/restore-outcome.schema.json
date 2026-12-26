@@ -175,6 +175,10 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId",
+          "default": "primary"
         }
       },
       "required": [
@@ -195,6 +199,9 @@
         "overwritten_by_move",
         "overwritten_by_restore"
       ]
+    },
+    "VolumeId": {
+      "type": "string"
     }
   }
 }

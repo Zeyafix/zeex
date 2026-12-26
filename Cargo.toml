@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "CC-BY-NC-SA-4.0"
 rust-version = "1.89"
@@ -45,6 +45,7 @@ tokio = { version = "1.50.0", features = ["io-util", "macros", "net", "rt", "rt-
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
+webpki-roots = "1.0.12"
 zeex-core = { path = "crates/zeex-core" }
 zeex-protocol = { path = "crates/zeex-protocol" }
 zeex-client = { path = "crates/zeex-client" }

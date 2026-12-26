@@ -39,6 +39,7 @@
         "rename",
         "delete",
         "edit_text",
+        "view_text",
         "edit_image"
       ]
     }

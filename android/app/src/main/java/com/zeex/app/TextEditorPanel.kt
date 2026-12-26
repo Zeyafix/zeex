@@ -1,7 +1,6 @@
 package com.zeex.app
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -11,7 +10,6 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -28,56 +26,6 @@ internal data class OpenTextState(
     val subtitle: String,
 )
 
-private class TextEditorDialogs(
-    private val activity: Activity,
-) {
-    private var active: AlertDialog? = null
-
-    fun dismiss() {
-        active?.dismiss()
-        active = null
-    }
-
-    fun confirmUnsaved(
-        fileName: String,
-        onSave: () -> Unit,
-        onDiscard: () -> Unit,
-    ) {
-        dismiss()
-        active =
-            AlertDialog
-                .Builder(activity)
-                .setTitle(R.string.unsaved_changes_title)
-                .setMessage(activity.getString(R.string.unsaved_changes_body, fileName))
-                .setPositiveButton(R.string.save_file_action) { _, _ -> onSave() }
-                .setNeutralButton(R.string.discard_action) { _, _ -> onDiscard() }
-                .setNegativeButton(R.string.cancel_action, null)
-                .show()
-    }
-
-    fun showExternalConflict(
-        fileName: String,
-        deleted: Boolean,
-        onOverwrite: () -> Unit,
-        onReload: () -> Unit,
-    ) {
-        dismiss()
-        val messageRes =
-            if (deleted) R.string.external_conflict_deleted else R.string.external_conflict_modified
-        val builder =
-            AlertDialog
-                .Builder(activity)
-                .setTitle(R.string.external_conflict_title)
-                .setMessage(activity.getString(messageRes, fileName))
-                .setPositiveButton(R.string.overwrite_file_action) { _, _ -> onOverwrite() }
-                .setNegativeButton(R.string.cancel_action, null)
-        if (!deleted) {
-            builder.setNeutralButton(R.string.reload_file_action) { _, _ -> onReload() }
-        }
-        active = builder.show()
-    }
-}
-
 private data class ReadOnlyDisplay(
     val fileName: String,
     val metaSubtitle: String,
@@ -90,16 +38,19 @@ private data class ReadOnlyDisplay(
 private class TextEditorChrome(
     private val activity: Activity,
     private val onBack: () -> Unit,
+    private val onTabs: () -> Unit,
     private val onUndo: () -> Unit,
     private val onRedo: () -> Unit,
     private val onSave: () -> Unit,
 ) {
     val panel: View = activity.findViewById(R.id.text_editor_panel)
+    val bar: View = activity.findViewById(R.id.editor_bar)
     val title: TextView = activity.findViewById(R.id.editor_title)
     val dirty: TextView = activity.findViewById(R.id.editor_dirty)
     val subtitle: TextView = activity.findViewById(R.id.editor_subtitle)
     val readonlyBanner: TextView = activity.findViewById(R.id.editor_readonly_banner)
-    val input: EditText = activity.findViewById(R.id.editor_input)
+    val input: InertialEditText = activity.findViewById(R.id.editor_input)
+    val scrollbar: EditorScrollbarView = activity.findViewById(R.id.editor_scrollbar)
     val errorContainer: View = activity.findViewById(R.id.editor_error_container)
     val errorTitle: TextView = activity.findViewById(R.id.editor_error_title)
     val errorMessage: TextView = activity.findViewById(R.id.editor_error_message)
@@ -110,25 +61,47 @@ private class TextEditorChrome(
     val windowLabel: TextView = activity.findViewById(R.id.editor_window_label)
 
     private val backSlot: FrameLayout = activity.findViewById(R.id.editor_back_slot)
+    private val tabsSlot: FrameLayout = activity.findViewById(R.id.editor_tabs_slot)
     private val actions: LinearLayout = activity.findViewById(R.id.editor_actions)
+    private var tabsButton: TabsIconButton? = null
+    private var lastTabCount = 1
     private var undoButton: ActionIconButton? = null
     private var redoButton: ActionIconButton? = null
     private var saveButton: ActionIconButton? = null
 
     init {
         activity.findViewById<Button>(R.id.editor_error_back).setOnClickListener { onBack() }
+        scrollbar.attach(input)
+        val baseInputPaddingEnd = input.paddingEnd
         panel.setOnApplyWindowInsetsListener { view, insets ->
             val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
             val navBottom = insets.getInsets(WindowInsets.Type.systemBars()).bottom
+            val rightGesture = insets.getInsets(WindowInsets.Type.systemGestures()).right
             val bottom = (imeBottom - navBottom).coerceAtLeast(0)
+            val desiredEnd = baseInputPaddingEnd + rightGesture
+            if (input.paddingEnd != desiredEnd) {
+                input.setPaddingRelative(
+                    input.paddingStart,
+                    input.paddingTop,
+                    desiredEnd,
+                    input.paddingBottom,
+                )
+            }
             if (view.paddingBottom != bottom) {
                 view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bottom)
+                input.post { scrollbar.sync() }
             }
             insets
         }
     }
 
+    fun updateTabCount(count: Int) {
+        lastTabCount = count
+        tabsButton?.updateCount(count)
+    }
+
     fun applyStyle(style: RowStyle) {
+        scrollbar.applyStyle(style)
         backSlot.removeAllViews()
         backSlot.addView(
             ActionIconButton(
@@ -140,6 +113,18 @@ private class TextEditorChrome(
                 onPress = onBack,
             ),
         )
+        tabsSlot.removeAllViews()
+        val tabs =
+            TabsIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons["tabs"].orEmpty(),
+                onPress = onTabs,
+            ).apply {
+                updateCount(lastTabCount)
+            }
+        tabsButton = tabs
+        tabsSlot.addView(tabs)
         actions.removeAllViews()
         val undo =
             ActionIconButton(
@@ -198,6 +183,7 @@ private class TextEditorChrome(
         input.inputType = EDITABLE_INPUT_TYPE
         input.setTextIsSelectable(true)
         updateActionState(isDirty, canUndo, canRedo)
+        input.post { scrollbar.sync() }
     }
 
     fun updateActionState(
@@ -225,13 +211,15 @@ private class TextEditorChrome(
         input.isCursorVisible = false
         input.inputType = READ_ONLY_INPUT_TYPE
         input.setTextIsSelectable(true)
-        pagerDivider.show(true)
-        pager.show(true)
+        val showPager = display.hasPrev || display.hasNext
+        pagerDivider.show(showPager)
+        pager.show(showPager)
         windowLabel.text = display.rangeLabel
         prevWindow.isEnabled = display.hasPrev
         prevWindow.alpha = if (display.hasPrev) 1f else DISABLED_ALPHA
         nextWindow.isEnabled = display.hasNext
         nextWindow.alpha = if (display.hasNext) 1f else DISABLED_ALPHA
+        input.post { scrollbar.sync() }
     }
 
     fun showError(
@@ -245,7 +233,9 @@ private class TextEditorChrome(
         readonlyBanner.show(false)
         pagerDivider.show(false)
         pager.show(false)
+        input.abortFling()
         input.show(false)
+        scrollbar.show(false)
         errorTitle.text = activity.getString(R.string.cannot_open_text, fileName)
         errorMessage.text = detail
         errorContainer.show(true)
@@ -259,7 +249,9 @@ private class TextEditorChrome(
         readonlyBanner.show(false)
         pagerDivider.show(false)
         pager.show(false)
+        input.abortFling()
         input.show(false)
+        scrollbar.show(false)
         errorContainer.show(false)
     }
 
@@ -310,6 +302,30 @@ private class ReadOnlyPager(
         currentOffset = 0L
         nextOffset = 0L
         hasMore = false
+    }
+
+    fun captureHistory(): List<Long> = history.toList()
+
+    fun restoreHistory(items: List<Long>) {
+        history.clear()
+        history.addAll(items)
+    }
+
+    fun loadOffset(
+        targetOffset: Long,
+        onRendered: () -> Unit = {},
+    ) {
+        val filePath = path ?: return
+        val current = ++generation
+        activity.phone.submitRaw(
+            request("text_window").put("path", filePath).put("offsetBytes", targetOffset),
+        ) { response ->
+            if (current != generation || !isActive()) return@submitRaw
+            if (response != null && !response.has("error")) {
+                render(response.getJSONObject("window"), response.optString("windowLabel", ""))
+                onRendered()
+            }
+        }
     }
 
     fun bind(
@@ -500,6 +516,7 @@ private class EditableDocumentSession(
         val cursor = if (preserveCursor) prevCursor.coerceAtMost(content.length) else 0
         chrome.input.setSelection(cursor)
         suppressWatch = false
+        chrome.input.post { chrome.scrollbar.sync() }
     }
 
     fun undoOrRedo(commandType: String) {
@@ -517,8 +534,9 @@ private class EditableDocumentSession(
     }
 
     fun save(
-        closeAfter: Boolean,
+        closeAfter: Boolean = false,
         forceOverwrite: Boolean = false,
+        onSaved: (() -> Unit)? = null,
     ) {
         val id = documentId ?: return
         flush { ok ->
@@ -532,7 +550,7 @@ private class EditableDocumentSession(
             val current = generation
             activity.phone.submitRaw(payload) { response ->
                 if (current != generation || chrome.panel.visibility != View.VISIBLE) return@submitRaw
-                handleSaveResponse(response, closeAfter)
+                handleSaveResponse(response, closeAfter, onSaved)
             }
         }
     }
@@ -554,7 +572,7 @@ private class EditableDocumentSession(
         }
     }
 
-    private fun flush(after: (Boolean) -> Unit) {
+    fun flush(after: (Boolean) -> Unit) {
         main.removeCallbacks(syncRunnable)
         val id = documentId
         if (!pendingSync || id == null) {
@@ -594,6 +612,7 @@ private class EditableDocumentSession(
     private fun handleSaveResponse(
         response: JSONObject?,
         closeAfter: Boolean,
+        onSaved: (() -> Unit)? = null,
     ) {
         if (response == null || response.has("error")) {
             val msg = response?.optString("message", "").orEmpty()
@@ -610,6 +629,7 @@ private class EditableDocumentSession(
                 modifiedOnDisk = true
                 applySnapshot(response.getJSONObject("snapshot"), updateText = false)
                 Toast.makeText(activity, R.string.file_saved, Toast.LENGTH_SHORT).show()
+                onSaved?.invoke()
                 if (closeAfter) onClose(true)
             }
             "text_document_external_conflict" -> {
@@ -618,7 +638,7 @@ private class EditableDocumentSession(
                 dialogs.showExternalConflict(
                     fileName = fileName,
                     deleted = actualKind == "deleted",
-                    onOverwrite = { save(closeAfter, forceOverwrite = true) },
+                    onOverwrite = { save(closeAfter, forceOverwrite = true, onSaved = onSaved) },
                     onReload = {
                         reset(closeRemote = true)
                         onReload()
@@ -650,9 +670,23 @@ private class EditableDocumentSession(
     }
 }
 
+private fun restoreInputViewport(
+    input: InertialEditText,
+    saved: SavedTextViewport,
+) {
+    val len = input.text?.length ?: 0
+    val start = saved.selectionStart.coerceIn(0, len)
+    val end = saved.selectionEnd.coerceIn(start, len)
+    input.setSelection(start, end)
+    input.post { input.scrollToClamped(saved.scrollY) }
+}
+
 internal class TextEditorPanel(
     private val activity: Activity,
     private val onVisibilityChanged: (Boolean, Boolean) -> Unit,
+    onTabsRequested: () -> Unit,
+    private val onNavigationUpdated: (JSONObject) -> Unit,
+    onTabSwipe: (String) -> Unit,
 ) {
     private val dialogs = TextEditorDialogs(activity)
     private lateinit var editable: EditableDocumentSession
@@ -661,6 +695,7 @@ internal class TextEditorPanel(
         TextEditorChrome(
             activity = activity,
             onBack = { handleBack() },
+            onTabs = onTabsRequested,
             onUndo = { editable.undoOrRedo("undo_text_document") },
             onRedo = { editable.undoOrRedo("redo_text_document") },
             onSave = { editable.save(closeAfter = false) },
@@ -668,11 +703,47 @@ internal class TextEditorPanel(
 
     private var currentPath: String? = null
     private var generation = 0
+    private val main = Handler(Looper.getMainLooper())
+    internal val scrollSaver =
+        EditorScrollSaver(
+            postDelayed = main::postDelayed,
+            removeCallbacks = main::removeCallbacks,
+            viewport = { currentViewport },
+        )
+    var tabCount: Int = 1
+        set(value) {
+            field = value
+            chrome.updateTabCount(value)
+        }
 
     val isOpen: Boolean
         get() = chrome.panel.visibility == View.VISIBLE
 
+    val hasUnsavedChanges: Boolean
+        get() = isOpen && editable.hasUnsavedChanges
+
+    val retainedState: OpenTextState?
+        get() = currentPath?.takeIf { isOpen }?.let(editable::captureState)
+
+    private val currentViewport: SavedTextViewport?
+        get() =
+            if (!isOpen || chrome.input.visibility != View.VISIBLE) {
+                null
+            } else {
+                SavedTextViewport(
+                    selectionStart = chrome.input.selectionStart.coerceAtLeast(0),
+                    selectionEnd = chrome.input.selectionEnd.coerceAtLeast(0),
+                    scrollY = chrome.input.scrollY.coerceAtLeast(0),
+                    readOnlyHistory = pager.captureHistory(),
+                    modifiedOnDisk = editable.wasModifiedOnDisk,
+                )
+            }
+
     init {
+        attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
+        chrome.input.setOnScrollChangeListener { _, _, y, _, oldY ->
+            if (y != oldY && chrome.input.isShown) scrollSaver.onScroll()
+        }
         editable =
             EditableDocumentSession(
                 activity = activity,
@@ -692,22 +763,76 @@ internal class TextEditorPanel(
 
     fun applyStyle(style: RowStyle) = chrome.applyStyle(style)
 
-    fun open(path: String) {
+    fun open(
+        path: String,
+        tabView: TabActiveViewData.TextEditor? = null,
+        saved: SavedTextViewport? = null,
+        onReady: () -> Unit = {},
+    ) {
+        scrollSaver.cancel()
         val current = ++generation
         dialogs.dismiss()
-        editable.reset(closeRemote = true)
+        editable.reset(closeRemote = false)
         pager.reset()
         currentPath = path
         chrome.panel.show(true)
         onVisibilityChanged(true, false)
         chrome.showLoading(path.substringAfterLast('/'))
-        activity.phone.submitRaw(request("open_text").put("path", path)) { response ->
+        val payload =
+            if (tabView?.documentId != null) {
+                request("get_text").put("documentId", tabView.documentId)
+            } else {
+                request("open_text").put("path", path)
+            }
+        activity.phone.submitRaw(payload) { response ->
             if (current != generation || !isOpen) return@submitRaw
-            applyOpenResponse(path, response)
+            response?.optJSONObject("navigation")?.let(onNavigationUpdated)
+            applyOpenResponse(path, response, saved = saved, targetOffset = tabView?.windowOffsetBytes ?: 0L)
+            onReady()
         }
     }
 
+    fun flushForTabAction(onDone: () -> Unit) {
+        if (!isOpen) {
+            onDone()
+            return
+        }
+        editable.flush { onDone() }
+    }
+
+    fun detachForTabSwitch(onDone: (SavedTextViewport?) -> Unit) {
+        if (!isOpen) {
+            onDone(null)
+            return
+        }
+        editable.flush {
+            val saved = currentViewport
+            dismissEditor(closeRemote = false)
+            onDone(saved)
+        }
+    }
+
+    fun promptCloseDirtyTab(
+        fileName: String,
+        onComplete: () -> Unit,
+    ) {
+        dialogs.confirmUnsaved(
+            fileName = fileName,
+            onSave = {
+                editable.save(closeAfter = false) {
+                    dismissEditor(closeRemote = false)
+                    onComplete()
+                }
+            },
+            onDiscard = {
+                dismissEditor(closeRemote = false)
+                onComplete()
+            },
+        )
+    }
+
     fun restore(state: OpenTextState) {
+        scrollSaver.cancel()
         ++generation
         dialogs.dismiss()
         pager.reset()
@@ -719,11 +844,6 @@ internal class TextEditorPanel(
         } else {
             open(state.path)
         }
-    }
-
-    fun captureState(): OpenTextState? {
-        val path = currentPath
-        return if (isOpen && path != null) editable.captureState(path) else null
     }
 
     fun handleBack(): Boolean {
@@ -742,6 +862,9 @@ internal class TextEditorPanel(
     }
 
     fun release(closeNativeDocument: Boolean) {
+        scrollSaver.cancel()
+        chrome.input.abortFling()
+        chrome.panel.show(false)
         generation++
         dialogs.dismiss()
         editable.reset(closeRemote = closeNativeDocument)
@@ -752,6 +875,8 @@ internal class TextEditorPanel(
     private fun applyOpenResponse(
         path: String,
         response: JSONObject?,
+        saved: SavedTextViewport?,
+        targetOffset: Long,
     ) {
         val fileName = path.substringAfterLast('/')
         if (response == null || response.has("error")) {
@@ -769,8 +894,18 @@ internal class TextEditorPanel(
                     metaSubtitle = meta.getString("subtitle"),
                     snapshot = response.getJSONObject("snapshot"),
                 )
+                if (saved != null) restoreInputViewport(chrome.input, saved)
+                val conflict = response.optJSONObject("externalConflict")
+                if (conflict != null) {
+                    dialogs.showExternalConflict(
+                        fileName = fileName,
+                        deleted = conflict.optBoolean("deleted", false),
+                        onOverwrite = { editable.save(closeAfter = false, forceOverwrite = true) },
+                        onReload = { open(path) },
+                    )
+                }
             }
-            "read_only_too_large" -> {
+            "read_only_too_large", "read_only_protected" -> {
                 val meta = response.getJSONObject("meta")
                 pager.bind(
                     filePath = path,
@@ -779,20 +914,33 @@ internal class TextEditorPanel(
                     window = response.getJSONObject("window"),
                     rangeLabel = meta.optString("windowLabel", ""),
                 )
+                if (saved != null && saved.readOnlyHistory.isNotEmpty()) {
+                    pager.restoreHistory(saved.readOnlyHistory)
+                }
+                if (targetOffset > 0L) {
+                    pager.loadOffset(targetOffset) {
+                        if (saved != null) restoreInputViewport(chrome.input, saved)
+                    }
+                } else if (saved != null) {
+                    restoreInputViewport(chrome.input, saved)
+                }
             }
             else -> chrome.showError(fileName, activity.getString(R.string.action_failed))
         }
     }
 
-    private fun closeImmediately(refreshFolder: Boolean): Boolean {
+    private fun dismissEditor(closeRemote: Boolean) {
         chrome.hideKeyboard()
-        generation++
-        dialogs.dismiss()
-        editable.reset(closeRemote = true)
-        pager.reset()
-        currentPath = null
-        chrome.panel.show(false)
-        onVisibilityChanged(false, refreshFolder)
+        release(closeNativeDocument = closeRemote)
+    }
+
+    private fun closeImmediately(refreshFolder: Boolean): Boolean {
+        dismissEditor(closeRemote = true)
+        val returnReq = request("navigate").put("action", JSONObject().put("type", "return_to_folder")).put("first", 0)
+        activity.phone.submitRaw(returnReq) { response ->
+            response?.optJSONObject("navigation")?.let(onNavigationUpdated)
+            onVisibilityChanged(false, refreshFolder)
+        }
         return true
     }
 }

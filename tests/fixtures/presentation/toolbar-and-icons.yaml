@@ -1,0 +1,107 @@
+icon_count: 39
+scissors_min_loop_span: 6
+scissors_stroke_count: 4
+tabs_stroke_count: 2
+tab_badges:
+  - count: 1
+    badge: "1"
+    accessible_name: "Tabs (1)"
+  - count: 12
+    badge: "12"
+    accessible_name: "Tabs (12)"
+  - count: 100
+    badge: "99+"
+    accessible_name: "Tabs (100)"
+toolbar_cases:
+  - id: folder_normal
+    selection_mode: false
+    readonly: false
+    total_entries: 5
+    selected_paths: []
+    clipboard_count: 0
+    folder_actions:
+      - create_file
+      - create_directory
+    selection_actions: []
+    expected_groups:
+      - kind: create
+        ids:
+          - create_file
+          - create_folder
+      - kind: selection
+        ids:
+          - select_all
+    expected_danger: null
+  - id: folder_clipboard
+    selection_mode: false
+    readonly: false
+    total_entries: 5
+    selected_paths: []
+    clipboard_count: 2
+    folder_actions:
+      - create_file
+      - create_directory
+      - paste
+      - cancel_clipboard
+    selection_actions: []
+    expected_groups:
+      - kind: create
+        ids:
+          - create_file
+          - create_folder
+      - kind: clipboard
+        ids:
+          - paste
+          - cancel_clipboard
+      - kind: selection
+        ids:
+          - select_all
+    expected_danger: null
+  - id: selection_single_text
+    selection_mode: true
+    readonly: false
+    total_entries: 5
+    selected_paths:
+      - Documents/notes.txt
+    clipboard_count: 0
+    folder_actions:
+      - create_file
+      - create_directory
+    selection_actions:
+      - edit_text
+      - copy
+      - cut
+      - rename
+      - delete
+    expected_groups:
+      - kind: file_actions
+        ids:
+          - edit_text
+          - copy
+          - cut
+          - rename
+      - kind: selection
+        ids:
+          - select_all
+          - clear_selection
+    expected_danger: delete
+  - id: selection_all_readonly
+    selection_mode: true
+    readonly: true
+    total_entries: 1
+    selected_paths:
+      - Documents/notes.txt
+    clipboard_count: 0
+    folder_actions: []
+    selection_actions:
+      - view_text
+      - copy
+    expected_groups:
+      - kind: file_actions
+        ids:
+          - view_text
+          - copy
+      - kind: selection
+        ids:
+          - clear_selection
+    expected_danger: null

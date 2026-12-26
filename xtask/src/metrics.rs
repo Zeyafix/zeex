@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use syn::visit::{self, Visit};
 use zeex_core::contract_export::render_json_schema_files;
+use zeex_lint::size::{collect_source_inventory, count_physical_lines};
 
 use crate::Result;
 
@@ -178,6 +179,17 @@ impl<'ast> Visit<'ast> for Quality {
 }
 
 impl Quality {
+    fn scan_file(&mut self, path: &Path) -> Result {
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let source = fs::read_to_string(path)?;
+        self.rust_files += 1;
+        self.rust_lines_including_tests += count_physical_lines(&source);
+        self.visit_file(&syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?);
+        Ok(())
+    }
+
     fn scan(&mut self, directory: &Path) -> Result {
         if !directory.try_exists()? {
             return Ok(());
@@ -189,12 +201,7 @@ impl Quality {
             if kind.is_dir() {
                 self.scan(&path)?;
             } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
-                let source = fs::read_to_string(&path)?;
-                self.rust_files += 1;
-                self.rust_lines_including_tests += source.lines().count();
-                self.visit_file(
-                    &syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?,
-                );
+                self.scan_file(&path)?;
             }
         }
         Ok(())
@@ -379,11 +386,133 @@ fn contracts(protocol: &BTreeMap<&str, String>) -> Result<String> {
     }))?)
 }
 
+fn compact_icon_strokes(strokes: zeex_ui::MultiStroke) -> Vec<String> {
+    strokes
+        .iter()
+        .map(|stroke| {
+            stroke
+                .iter()
+                .map(|&(x, y)| format!("{x},{y}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+fn build_sample_toolbar(
+    selected: Vec<String>,
+    readonly: bool,
+    clipboard_count: usize,
+    folder_actions: Vec<zeex_core::FolderContextAction>,
+    selection_actions: Vec<zeex_core::SelectionContextAction>,
+    total_entries: u32,
+) -> Result<zeex_ui::FolderToolbar> {
+    use zeex_core::{
+        BreadcrumbSegment, ClientKind, ClipboardMode, PathProtection, SelectionState,
+        SessionClipboard, SessionContextActions, SessionId, SessionSnapshot, TabId, TabSnapshot,
+        VolumeId, default_primary_volume_label,
+    };
+    let tab_id = TabId::new("tab-1")?;
+    let clipboard = (clipboard_count > 0).then(|| SessionClipboard {
+        mode: ClipboardMode::Copy,
+        volume_id: None,
+        entries: (0..clipboard_count)
+            .map(|i| format!("item-{i}.txt"))
+            .collect(),
+    });
+    let snapshot = SessionSnapshot {
+        session_id: SessionId::new("presentation-fixture")?,
+        client_kind: ClientKind::Android,
+        active_tab_id: tab_id.clone(),
+        tabs: vec![TabSnapshot {
+            tab_id,
+            volume_id: VolumeId::primary(),
+            volume_label: default_primary_volume_label(),
+            current_path: "Documents".into(),
+            breadcrumbs: vec![BreadcrumbSegment {
+                name: "Documents".into(),
+                relative_path: "Documents".into(),
+            }],
+            selection: SelectionState {
+                selected_paths: selected,
+            },
+            readonly,
+            protection: PathProtection::None,
+            active_view: zeex_core::TabActiveView::Folder,
+        }],
+        closed_tabs: Vec::new(),
+        clipboard,
+        context_actions: SessionContextActions {
+            folder_actions,
+            selection_actions,
+        },
+        pending_events_count: 0,
+    };
+    zeex_ui::FolderToolbar::from_session(&snapshot, total_entries)
+        .ok_or_else(|| "missing toolbar snapshot".into())
+}
+
+fn sample_toolbar_snapshots() -> Result<BTreeMap<&'static str, zeex_ui::FolderToolbar>> {
+    use zeex_core::{FolderContextAction, SelectionContextAction};
+    Ok(BTreeMap::from([
+        (
+            "folder_normal",
+            build_sample_toolbar(
+                Vec::new(),
+                false,
+                0,
+                vec![
+                    FolderContextAction::CreateFile,
+                    FolderContextAction::CreateDirectory,
+                ],
+                Vec::new(),
+                5,
+            )?,
+        ),
+        (
+            "folder_clipboard",
+            build_sample_toolbar(
+                Vec::new(),
+                false,
+                1,
+                vec![
+                    FolderContextAction::CreateFile,
+                    FolderContextAction::CreateDirectory,
+                    FolderContextAction::Paste,
+                    FolderContextAction::CancelClipboard,
+                ],
+                Vec::new(),
+                5,
+            )?,
+        ),
+        (
+            "selection_single",
+            build_sample_toolbar(
+                vec!["Documents/notes.txt".into()],
+                false,
+                0,
+                vec![
+                    FolderContextAction::CreateFile,
+                    FolderContextAction::CreateDirectory,
+                ],
+                vec![
+                    SelectionContextAction::EditText,
+                    SelectionContextAction::Copy,
+                    SelectionContextAction::Cut,
+                    SelectionContextAction::Rename,
+                    SelectionContextAction::Delete,
+                ],
+                5,
+            )?,
+        ),
+    ]))
+}
+
 fn presentation() -> Result<String> {
     use zeex_core::SessionContextActions;
     use zeex_ui::{
-        FocusTarget, FolderSemantics, FolderWindow, LayoutConfig, ROW_STYLE, Row, RowFocusPart,
-        SelectionTransition, Viewport,
+        ActionIcon, FocusTarget, FolderSemantics, FolderWindow, LayoutConfig, ROW_STYLE, Row,
+        RowFocusPart, SelectionTransition, Viewport,
     };
     let entries: Vec<Row> = [("Documents", true, false), ("Заявка.txt", false, true)]
         .into_iter()
@@ -392,6 +521,21 @@ fn presentation() -> Result<String> {
             name: name.into(),
             folder,
             selected,
+            readonly: false,
+            protected: false,
+            hidden: false,
+            size_bytes: if folder { 0 } else { 1024 },
+            modified_unix_secs: None,
+            image_width: None,
+            image_height: None,
+            folder_count: folder.then_some(2),
+            file_count: folder.then_some(5),
+            subtitle: if folder {
+                Some(zeex_ui::format_folder_counts_subtitle(2, 5))
+            } else {
+                Some(String::from("1.0 KB"))
+            },
+            clipboard_state: None,
         })
         .collect();
     let rows: Vec<Value> = entries
@@ -401,6 +545,7 @@ fn presentation() -> Result<String> {
     let sample_window = FolderWindow {
         path: String::new(),
         selected: 1,
+        readonly: false,
         actions: SessionContextActions {
             folder_actions: Vec::new(),
             selection_actions: Vec::new(),
@@ -440,8 +585,21 @@ fn presentation() -> Result<String> {
         )
     })
     .collect::<BTreeMap<_, _>>();
+    let action_icons: BTreeMap<String, Vec<String>> = ActionIcon::ALL
+        .iter()
+        .map(|&icon| {
+            let key = serde_json::to_value(icon)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            (key, compact_icon_strokes(icon.strokes()))
+        })
+        .collect();
+    let toolbars = sample_toolbar_snapshots()?;
     Ok(serde_yaml_ng::to_string(&json!({
         "style": ROW_STYLE,
+        "action_icons": action_icons,
+        "toolbars": toolbars,
         "rows": rows,
         "ranges": [Viewport::new(0, 16), Viewport::new(50_000, 32), Viewport::new(99_999, 128)],
         "layouts": layouts,
@@ -462,6 +620,7 @@ pub(crate) fn collect(protocol: &BTreeMap<&str, String>) -> Result<BTreeMap<&'st
         let mut counts = Quality::default();
         counts.scan(&root.join("src"))?;
         counts.scan(&root.join("tests"))?;
+        counts.scan_file(&root.join("build.rs"))?;
         let manifest_content = fs::read_to_string(&package.manifest_path)?;
         check_unsafe_policy(&package.name, &manifest_content, &counts)?;
         quality.insert(&package.name, counts);
@@ -477,8 +636,23 @@ pub(crate) fn collect(protocol: &BTreeMap<&str, String>) -> Result<BTreeMap<&'st
         }
         dependencies.insert(&package.name, direct);
     }
+    let source_size = collect_source_inventory(Path::new("."))?;
+    let quality_rust_files: usize = quality.values().map(|counts| counts.rust_files).sum();
+    let quality_rust_lines: usize = quality
+        .values()
+        .map(|counts| counts.rust_lines_including_tests)
+        .sum();
+    if quality_rust_files != source_size.rust_files || quality_rust_lines != source_size.rust_lines
+    {
+        return Err(format!(
+            "Rust source inventory mismatch: quality.yaml has {quality_rust_files} files / {quality_rust_lines} lines, source-size.yaml has {} files / {} lines",
+            source_size.rust_files, source_size.rust_lines
+        )
+        .into());
+    }
     Ok(BTreeMap::from([
         ("quality.yaml", serde_yaml_ng::to_string(&quality)?),
+        ("source-size.yaml", serde_yaml_ng::to_string(&source_size)?),
         ("presentation.yaml", presentation()?),
         (
             "dependencies.yaml",

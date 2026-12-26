@@ -1,0 +1,507 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use zeex_core::{DecodedVideoThumbnail, VideoThumbnailProvider};
+
+use super::connection::{Input, Update};
+use super::tests::{connect_manual_and_approve, fixture, folder, make_test_png, next};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Debug)]
+struct TestVideoThumbnailProvider;
+
+impl VideoThumbnailProvider for TestVideoThumbnailProvider {
+    fn extract_thumbnail(
+        &self,
+        resolved_path: &Path,
+        max_dimension: u32,
+    ) -> Option<DecodedVideoThumbnail> {
+        let bytes = fs::read(resolved_path).ok()?;
+        if bytes.starts_with(b"CORRUPT") {
+            return None;
+        }
+        let width = max_dimension.min(64);
+        let height = (width * 9 / 16).max(1);
+        let mut rgba_bytes = Vec::with_capacity(usize::try_from(width * height * 4).ok()?);
+        for y in 0..height {
+            for x in 0..width {
+                let r = u8::try_from((x * 255) / width.max(1)).unwrap_or(0);
+                let g = u8::try_from((y * 255) / height.max(1)).unwrap_or(0);
+                rgba_bytes.extend_from_slice(&[r, g, 180, 255]);
+            }
+        }
+        Some(DecodedVideoThumbnail {
+            width,
+            height,
+            rgba_bytes,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_thumbnails_stream_over_pc_access_and_fallback_when_provider_absent() -> Result {
+    let (root, server, pair) = fixture("video-thumbnails").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("sample_clip.mp4"), b"valid-mp4-data")?;
+    fs::write(storage.join("corrupt_clip.mkv"), b"CORRUPT-video")?;
+    fs::write(storage.join("zero_clip.webm"), b"")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let win = folder(&client)?;
+    let rev = win.revision.clone();
+
+    client.input.try_send(Input::LoadThumbnail {
+        generation: 1,
+        revision: rev.clone(),
+        path: "sample_clip.mp4".into(),
+        max_size: 96,
+    })?;
+    loop {
+        match next(&client)? {
+            Update::ThumbnailFailed {
+                generation,
+                revision,
+                path,
+            } if path == "sample_clip.mp4" => {
+                assert_eq!(generation, 1);
+                assert_eq!(revision, rev);
+                break;
+            }
+            Update::ThumbnailLoaded { path, .. } if path == "sample_clip.mp4" => {
+                return Err("expected graceful failure when video provider is not attached".into());
+            }
+            _ => {}
+        }
+    }
+
+    server
+        .with_runtime(|core| {
+            core.set_video_thumbnail_provider(Some(Arc::new(TestVideoThumbnailProvider)))
+        })
+        .await?;
+
+    client.input.try_send(Input::LoadThumbnail {
+        generation: 2,
+        revision: rev.clone(),
+        path: "sample_clip.mp4".into(),
+        max_size: 96,
+    })?;
+    loop {
+        match next(&client)? {
+            Update::ThumbnailLoaded {
+                generation,
+                revision,
+                path,
+                width,
+                height,
+                is_video,
+                rgba_bytes,
+            } if path == "sample_clip.mp4" => {
+                assert_eq!(generation, 2);
+                assert_eq!(revision, rev);
+                assert!(is_video);
+                assert_eq!((width, height), (64, 36));
+                assert_eq!(rgba_bytes.len(), 64 * 36 * 4);
+                break;
+            }
+            Update::ThumbnailFailed { path, .. } if path == "sample_clip.mp4" => {
+                return Err("expected video thumbnail to load when provider is attached".into());
+            }
+            _ => {}
+        }
+    }
+
+    for bad_name in ["corrupt_clip.mkv", "zero_clip.webm"] {
+        client.input.try_send(Input::LoadThumbnail {
+            generation: 2,
+            revision: rev.clone(),
+            path: bad_name.into(),
+            max_size: 96,
+        })?;
+        loop {
+            match next(&client)? {
+                Update::ThumbnailFailed { path, .. } if path == bad_name => break,
+                Update::ThumbnailLoaded { path, .. } if path == bad_name => {
+                    return Err(format!("expected {bad_name} to fail cleanly").into());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_queue_projects_entries_row_markers_and_supports_item_removal_over_pc_access()
+-> Result {
+    let (root, server, pair) = fixture("clipboard-visibility").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("000-alpha.txt"), b"alpha")?;
+    fs::write(storage.join("001-beta.txt"), b"beta")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    client
+        .input
+        .try_send(Input::Action(zeex_core::SessionAction::SelectMany {
+            paths: vec!["000-alpha.txt".into(), "001-beta.txt".into()],
+        }))?;
+    let _ = folder(&client)?;
+
+    client
+        .input
+        .try_send(Input::Action(zeex_core::SessionAction::CutSelected))?;
+    let after_cut = super::tests::folder_update(&client)?;
+    let clip = after_cut
+        .toolbar
+        .clipboard
+        .as_ref()
+        .ok_or("expected clipboard view after cut")?;
+    assert_eq!(clip.mode, zeex_core::ClipboardMode::Cut);
+    assert_eq!(clip.count, 2);
+    assert_eq!(clip.summary, "Cut 2 items: 000-alpha.txt, 001-beta.txt");
+    assert!(
+        after_cut
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "000-alpha.txt")
+            .is_some_and(|r| r.clipboard_state == Some(zeex_core::ClipboardMode::Cut))
+    );
+
+    client
+        .input
+        .try_send(Input::RemoveClipboardEntry("000-alpha.txt".into()))?;
+    let after_remove_one = super::tests::folder_update(&client)?;
+    let remaining = after_remove_one
+        .toolbar
+        .clipboard
+        .as_ref()
+        .ok_or("expected one clipboard item remaining")?;
+    assert_eq!(remaining.count, 1);
+    assert_eq!(remaining.summary, "Cut: 001-beta.txt");
+    assert!(
+        after_remove_one
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "000-alpha.txt")
+            .is_some_and(|r| r.clipboard_state.is_none())
+    );
+    assert!(
+        after_remove_one
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "001-beta.txt")
+            .is_some_and(|r| r.clipboard_state == Some(zeex_core::ClipboardMode::Cut))
+    );
+
+    client
+        .input
+        .try_send(Input::RemoveClipboardEntry("001-beta.txt".into()))?;
+    let after_remove_last = super::tests::folder_update(&client)?;
+    assert!(after_remove_last.toolbar.clipboard.is_none());
+    assert_eq!(after_remove_last.toolbar.clipboard_count, 0);
+    assert!(
+        after_remove_last
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "001-beta.txt")
+            .is_some_and(|r| r.clipboard_state.is_none())
+    );
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_tab_text_and_image_views_switch_and_restore_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("tab-views-pc").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("000-draft.txt"), b"initial")?;
+    fs::write(storage.join("001-img.png"), make_test_png(16, 12))?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let initial = super::tests::folder_update(&client)?;
+    let tab1 = initial.navigation.active;
+
+    client
+        .input
+        .try_send(Input::OpenText("000-draft.txt".into()))?;
+    let doc_id = loop {
+        match next(&client)? {
+            Update::TextOpened(opened) => match *opened {
+                super::connection::TextOpenUpdate::Editable { document_id, .. } => {
+                    break document_id;
+                }
+                super::connection::TextOpenUpdate::ReadOnly { .. } => {
+                    return Err("expected editable text".into());
+                }
+            },
+            Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for TextOpened".into()),
+        }
+    };
+
+    client.input.try_send(Input::UpdateText {
+        document_id: doc_id.clone(),
+        content: "unsaved draft".into(),
+    })?;
+    let dirty_nav = loop {
+        match next(&client)? {
+            Update::Navigation(nav) if nav.tabs.iter().any(|t| t.dirty) => break *nav,
+            Update::TextSynced(_) | Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for dirty nav".into()),
+        }
+    };
+    assert!(dirty_nav.tabs.first().is_some_and(|t| t.dirty));
+
+    client
+        .input
+        .try_send(Input::Navigate(zeex_ui::NavigationAction::New, 0))?;
+    let tab2_folder = super::tests::folder_update(&client)?;
+    assert_ne!(tab2_folder.navigation.active, tab1);
+
+    client.input.try_send(Input::OpenImage {
+        request_id: 1,
+        path: "001-img.png".into(),
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let img_nav = loop {
+        match next(&client)? {
+            Update::Navigation(nav)
+                if matches!(
+                    nav.active_view,
+                    zeex_core::TabActiveView::ImageViewer { .. }
+                ) =>
+            {
+                break *nav;
+            }
+            Update::ImageLoaded(_) | Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for image nav".into()),
+        }
+    };
+    assert_eq!(img_nav.tabs.len(), 2);
+
+    client.input.try_send(Input::Navigate(
+        zeex_ui::NavigationAction::Switch { id: tab1 },
+        0,
+    ))?;
+    let back_to_tab1 = super::tests::folder_update(&client)?;
+    assert!(matches!(
+        back_to_tab1.navigation.active_view,
+        zeex_core::TabActiveView::TextEditor { is_dirty: true, .. }
+    ));
+
+    client.input.try_send(Input::GetOpenText(doc_id))?;
+    let restored = loop {
+        match next(&client)? {
+            Update::TextOpened(opened) => break *opened,
+            Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for GetOpenText".into()),
+        }
+    };
+    match restored {
+        super::connection::TextOpenUpdate::Editable { snapshot, .. } => {
+            assert_eq!(snapshot.content, "unsaved draft");
+            assert!(snapshot.is_dirty);
+        }
+        super::connection::TextOpenUpdate::ReadOnly { .. } => {
+            return Err("expected editable restored text".into());
+        }
+    }
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("img-step-pc").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("01-first.png"), make_test_png(12, 8))?;
+    fs::write(storage.join("02-second.png"), make_test_png(14, 10))?;
+    fs::write(storage.join("03-third.png"), make_test_png(16, 12))?;
+    fs::write(storage.join("notes.txt"), b"ignored")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = super::tests::folder_update(&client)?;
+
+    client.input.try_send(Input::OpenImage {
+        request_id: 1,
+        path: "01-first.png".into(),
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let loaded = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(loaded.request_id, 1);
+    assert_eq!(
+        loaded.siblings.as_ref().map(|s| (s.position, s.total)),
+        Some((1, 3))
+    );
+
+    client.input.try_send(Input::StepImage {
+        request_id: 2,
+        current_path: "01-first.png".into(),
+        direction: zeex_core::ImageNavigationDirection::Previous,
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    loop {
+        if let Update::ImageBoundary {
+            request_id,
+            direction,
+            siblings,
+        } = next(&client)?
+        {
+            assert_eq!(request_id, 2);
+            assert_eq!(direction, zeex_core::ImageNavigationDirection::Previous);
+            assert_eq!(siblings.position, 1);
+            break;
+        }
+    }
+
+    fs::remove_file(storage.join("02-second.png"))?;
+    client.input.try_send(Input::StepImage {
+        request_id: 3,
+        current_path: "01-first.png".into(),
+        direction: zeex_core::ImageNavigationDirection::Next,
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let jumped = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(jumped.request_id, 3);
+    assert_eq!(jumped.path, "03-third.png");
+    assert_eq!(
+        jumped.siblings.as_ref().map(|s| (s.position, s.total)),
+        Some((2, 2))
+    );
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stages_external_open_copy_and_roundtrips_file_open_preferences() -> Result {
+    let (root, server, pair) = fixture("stage-external-open").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("report.md"), b"# Report\nhello\n")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    let staged_dest = root.0.join("staged").join("report.md");
+    fs::create_dir_all(staged_dest.parent().ok_or("missing parent")?)?;
+    client.input.try_send(Input::StageExternalOpen {
+        remote_path: "report.md".into(),
+        local_destination: staged_dest.clone(),
+        choose_app: true,
+    })?;
+
+    loop {
+        if let Update::ExternalOpenReady {
+            local_path,
+            file_name,
+            choose_app,
+        } = next(&client)?
+        {
+            assert_eq!(local_path, staged_dest);
+            assert_eq!(file_name, "report.md");
+            assert!(choose_app);
+            assert_eq!(fs::read_to_string(&local_path)?, "# Report\nhello\n");
+            break;
+        }
+    }
+
+    let prefs_path = root.0.join("file-open-prefs.txt");
+    let mut prefs = zeex_ui::FileOpenPreferences::default();
+    prefs.set(".md", zeex_ui::SavedFileHandler::ZeexTextEditor);
+    fs::write(&prefs_path, prefs.encode())?;
+    assert_eq!(crate::file_open_store::load_prefs_from(&prefs_path), prefs);
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_open_text_surfaces_external_conflict_when_file_changed_while_away() -> Result {
+    let (root, server, pair) = fixture("text-restore-conflict").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("draft.txt"), b"initial\n")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    client.input.try_send(Input::OpenText("draft.txt".into()))?;
+    let doc_id = loop {
+        if let Update::TextOpened(opened) = next(&client)? {
+            match *opened {
+                super::connection::TextOpenUpdate::Editable { document_id, .. } => {
+                    break document_id;
+                }
+                super::connection::TextOpenUpdate::ReadOnly { .. } => {
+                    return Err("expected editable text".into());
+                }
+            }
+        }
+    };
+    client.input.try_send(Input::UpdateText {
+        document_id: doc_id.clone(),
+        content: "unsaved pc edit\n".into(),
+    })?;
+    loop {
+        if matches!(next(&client)?, Update::TextSynced(_)) {
+            break;
+        }
+    }
+
+    fs::write(storage.join("draft.txt"), b"changed externally\n")?;
+    client.input.try_send(Input::GetOpenText(doc_id.clone()))?;
+    let mut saw_opened = false;
+    let mut saw_conflict = false;
+    while !(saw_opened && saw_conflict) {
+        match next(&client)? {
+            Update::TextOpened(_) => saw_opened = true,
+            Update::TextConflict {
+                document_id,
+                deleted,
+                close_after,
+            } => {
+                assert_eq!(document_id, doc_id);
+                assert!(!deleted);
+                assert!(!close_after);
+                saw_conflict = true;
+            }
+            _ => {}
+        }
+    }
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}

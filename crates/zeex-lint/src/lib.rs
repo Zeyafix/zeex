@@ -2,7 +2,10 @@
 
 pub mod lexer;
 pub mod runner;
+pub mod size;
 
+#[cfg(test)]
+mod size_tests;
 #[cfg(test)]
 mod tests;
 
@@ -14,12 +17,9 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::lexer::{Language, ViolationKind, scan_source};
-
-const IGNORED_DIRECTORIES: &[&str] = &[
-    ".git", ".gradle", ".idea", ".kotlin", "build", "target", "temp",
-];
-
-const IGNORED_RELATIVE_FILES: &[&str] = &["android/gradlew", "android/gradlew.bat"];
+use crate::size::{
+    FileSizeDiagnostic, evaluate_file_sizes, is_ignored_directory, is_ignored_relative_file,
+};
 
 #[derive(Debug, Error)]
 pub enum LintError {
@@ -57,12 +57,19 @@ impl fmt::Display for Violation {
 pub struct LintReport {
     pub files_scanned: usize,
     pub violations: Vec<Violation>,
+    pub size_warnings: Vec<FileSizeDiagnostic>,
+    pub size_violations: Vec<FileSizeDiagnostic>,
 }
 
 impl LintReport {
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.violations.is_empty()
+        self.violations.is_empty() && self.size_violations.is_empty()
+    }
+
+    #[must_use]
+    pub fn total_violations(&self) -> usize {
+        self.violations.len() + self.size_violations.len()
     }
 }
 
@@ -82,14 +89,6 @@ fn normalize_relative_path(root: &Path, path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
-}
-
-fn is_ignored_directory(name: &str) -> bool {
-    IGNORED_DIRECTORIES.contains(&name)
-}
-
-fn is_ignored_relative_file(relative_path: &str) -> bool {
-    IGNORED_RELATIVE_FILES.contains(&relative_path)
 }
 
 fn collect_candidate_files(
@@ -160,6 +159,7 @@ pub fn check_repository(root: &Path) -> Result<LintReport, LintError> {
     candidate_files.sort_by(|left, right| left.1.cmp(&right.1));
 
     let mut violations = Vec::new();
+    let mut loaded_sources = Vec::with_capacity(candidate_files.len());
     for (path, relative, language) in &candidate_files {
         let content = fs::read_to_string(path).map_err(|source| LintError::Io {
             path: path.clone(),
@@ -174,10 +174,15 @@ pub fn check_repository(root: &Path) -> Result<LintReport, LintError> {
                 column: lex_violation.column,
             });
         }
+        loaded_sources.push((relative.clone(), *language, content));
     }
+
+    let size_outcome = evaluate_file_sizes(&loaded_sources);
 
     Ok(LintReport {
         files_scanned: candidate_files.len(),
         violations,
+        size_warnings: size_outcome.warnings,
+        size_violations: size_outcome.violations,
     })
 }

@@ -8,11 +8,12 @@ pub mod runtime;
 pub mod session;
 pub mod text;
 pub mod trash;
+pub mod update;
 
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
     CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS,
-    PcAccessTransportSettings, PcPairingCodeSnapshot, PcSessionInfo, SessionAction, SessionId,
+    PcAccessTransportSettings, PcSessionInfo, PendingPcPairingInfo, SessionAction, SessionId,
     StorageEntryKind, TabId, TransportSecurityMode, ZeexError, execute_seed_command,
 };
 pub use fs::listing::{
@@ -20,17 +21,31 @@ pub use fs::listing::{
     MAX_DIRECTORY_INDEX_BYTES,
 };
 pub use fs::{
-    CopyReport, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, MoveReport,
-    STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot,
-    TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath, validate_entry_name,
+    CopyReport, DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY, DEFAULT_PRIMARY_VOLUME_LABEL,
+    DirectoryChildCounts, DirectoryEntryDetails, EntryDetailsCache, EntryInspectionJob,
+    EntryInspectionResult, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, ImageDimensions,
+    ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH, MountedVolumeSpec, MoveReport,
+    PRIMARY_VOLUME_ID, PathProtection, STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES,
+    StorageEntryMetadata, StorageRoot, StorageVolumeInfo, TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath,
+    VolumeCapacity, VolumeId, VolumeRegistry, VolumeSyncDiff, default_primary_volume_label,
+    is_protected_internal_path, validate_entry_name,
 };
 pub use image::{
-    DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation, ImageChangeEvent, ImageEngine,
-    ImageEngineConfig, ImageFormat, ImageMetadata, ImagePreview, ImagePreviewCache,
-    ImageRotationReport, JpegRotationMode, MAX_JPEG_DCT_ROTATION_MEMORY_BYTES,
-    MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES, MAX_PREVIEW_DIMENSION,
-    MAX_PREVIEW_RGBA_BYTES, MIN_PREVIEW_DIMENSION, PreviewCacheKey, PreviewCacheStats,
-    PreviewRequest, RotationDirection,
+    DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_PREVIEW_CACHE_MAX_BYTES,
+    DEFAULT_THUMBNAIL_CACHE_MAX_BYTES, DEFAULT_THUMBNAIL_MAX_DIMENSION, DecodedVideoThumbnail,
+    EntryThumbnail, EntryThumbnailJob, ExifOrientation, ImageAnimation, ImageAnimationFrame,
+    ImageChangeEvent, ImageEngine, ImageEngineConfig, ImageFormat, ImageMetadata,
+    ImageNavigationDirection, ImagePreview, ImagePreviewCache, ImageRotationReport, ImageSiblings,
+    JpegRotationMode, MAX_ANIMATION_FRAME_DELAY_MS, MAX_ANIMATION_FRAMES,
+    MAX_ANIMATION_PREVIEW_DIMENSION, MAX_ANIMATION_TOTAL_RGBA_BYTES, MAX_GIF_DECODE_BYTES,
+    MAX_HEIF_CANVAS_PIXELS, MAX_HEIF_DECODE_BYTES, MAX_HEIF_SINGLE_DECODE_PIXELS,
+    MAX_JPEG_DCT_ROTATION_MEMORY_BYTES, MAX_JPEG_PREVIEW_DECODE_BYTES, MAX_PNG_ROTATION_RGBA_BYTES,
+    MAX_PREVIEW_DIMENSION, MAX_PREVIEW_RGBA_BYTES, MAX_SVG_ELEMENTS, MAX_SVG_FILE_BYTES,
+    MAX_SVG_FILTER_ELEMENTS, MAX_SVG_USE_ELEMENTS, MAX_SVG_XML_DEPTH, MAX_THUMBNAIL_DIMENSION,
+    MAX_THUMBNAIL_RGBA_BYTES, MAX_WEBP_DECODE_BYTES, MIN_ANIMATION_FRAME_DELAY_MS,
+    MIN_PREVIEW_DIMENSION, MIN_THUMBNAIL_DIMENSION, PreviewCacheKey, PreviewCacheStats,
+    PreviewRequest, RotationDirection, ThumbnailCache, ThumbnailCacheKey, ThumbnailCacheStats,
+    ThumbnailMediaKind, VideoFormat, VideoThumbnailProvider,
 };
 pub use runtime::{
     CoreRuntime, LOCAL_RUNTIME_STATE_FILE_NAME, MAX_OPEN_TEXT_DOCUMENTS,
@@ -40,7 +55,8 @@ pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
     FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,
     NavigateUpOutcome, SelectionContextAction, SelectionState, SessionClipboard,
-    SessionContextActions, SessionEvent, SessionManager, SessionSnapshot, TabSnapshot,
+    SessionContextActions, SessionEvent, SessionManager, SessionSnapshot, TabActiveView,
+    TabSnapshot,
 };
 pub use text::{
     BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
@@ -48,12 +64,20 @@ pub use text::{
     MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, OpenedTextDocument,
     ReadOnlyTextDocument, TextBufferLimits, TextDocument, TextDocumentSaveMode, TextEditorBuffer,
     TextEditorSnapshot, TextError, TextOpenOptions, TextOpenOutcome, TextRevision, TextSaveMode,
-    TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM, is_txt_file_name, open_text_document,
-    open_text_document_with_options, read_text_window, save_text_document,
+    TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM, check_text_revision, is_txt_file_name,
+    open_text_document, open_text_document_with_options, read_text_window, save_text_document,
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
     ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, SingleTransferOutcome,
     TRASH_LOCK_FILE_NAME, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
     TrashReason, generate_non_conflicting_name,
+};
+pub use update::{
+    APP_VERSION, AvailableRelease, ChangelogSection, ChangelogSectionKind, DEFAULT_RELEASES_URL,
+    GITHUB_REPOSITORY, MAX_RELEASE_METADATA_BYTES, MAX_SHA256_FILE_BYTES, MAX_UPDATE_ASSET_BYTES,
+    ReleaseAssetInfo, SemVer, StructuredChangelog, UpdateCheckReport, UpdateError, UpdatePlatform,
+    UpdateStatus, VersionComparison, classify_conventional_subject, compare_versions,
+    format_asset_size, format_release_date, format_structured_release_notes, parse_changelog,
+    parse_github_release_json, parse_sha256_checksum, validate_update_url, verify_sha256_hex,
 };

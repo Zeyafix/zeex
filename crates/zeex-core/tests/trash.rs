@@ -107,21 +107,19 @@ fn reserves_internal_trash_directory_from_direct_user_access_and_root_listing() 
         ".Zeex-Trash/escaped.txt",
     ];
     for candidate in reserved_candidates {
-        assert!(matches!(
-            root.resolve(candidate),
-            Err(ZeexError::InvalidPath { .. })
-        ));
+        let resolved = root.resolve(candidate)?;
+        assert!(root.is_path_read_only(resolved.relative_path()));
         assert!(matches!(
             root.create_file(candidate),
-            Err(ZeexError::InvalidPath { .. })
+            Err(ZeexError::ReadOnlyPath { .. })
         ));
         assert!(matches!(
             root.create_directory(candidate),
-            Err(ZeexError::InvalidPath { .. })
+            Err(ZeexError::ReadOnlyPath { .. })
         ));
         assert!(matches!(
             root.move_to_trash(candidate, TrashReason::Deleted),
-            Err(ZeexError::InvalidPath { .. })
+            Err(ZeexError::ReadOnlyPath { .. })
         ));
     }
 
@@ -138,27 +136,35 @@ fn reserves_internal_trash_directory_from_direct_user_access_and_root_listing() 
     assert!(root.internal_trash_dir().is_dir());
 
     let root_entries = root.list_directory("")?;
-    assert_eq!(root_entries.len(), 1);
-    let visible = root_entries.first().ok_or("missing visible entry")?;
-    assert_eq!(visible.name, "visible.txt");
-    assert!(
-        !root_entries
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME))
+    assert!(root_entries.iter().any(|entry| entry.name == "visible.txt"));
+    let trash_entry = root_entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME))
+        .ok_or("expected .zeex-trash to be visible in root listing")?;
+    assert!(trash_entry.hidden);
+    assert!(trash_entry.readonly);
+    assert_eq!(
+        trash_entry.protection,
+        zeex_core::PathProtection::InternalReadOnly
     );
-    assert!(
-        !root_entries
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME))
+    let temp_entry = root_entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME))
+        .ok_or("expected .zeex-temp to be visible in root listing")?;
+    assert!(temp_entry.hidden);
+    assert!(temp_entry.readonly);
+    assert_eq!(
+        temp_entry.protection,
+        zeex_core::PathProtection::InternalReadOnly
     );
 
     assert!(matches!(
         root.copy_entry_with_conflict("visible.txt", ".zeex-trash/injected.txt", None),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::ReadOnlyPath { .. })
     ));
     assert!(matches!(
         root.move_entry_with_conflict("visible.txt", ".zeex-trash/injected.txt", None),
-        Err(ZeexError::InvalidPath { .. })
+        Err(ZeexError::ReadOnlyPath { .. })
     ));
     assert_eq!(root.get_trash_item(&trashed.id)?, trashed);
     Ok(())
@@ -1198,6 +1204,7 @@ fn write_orphan_trash_metadata(
     let id = TrashItemId::new(id_str)?;
     let metadata = TrashItemMetadata {
         id: id.clone(),
+        volume_id: zeex_core::VolumeId::primary(),
         original_relative_path: original_relative_path.to_owned(),
         original_name: original_name.to_owned(),
         kind,

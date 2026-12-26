@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::time::timeout;
-use zeex_client::{Client, Endpoint, SessionUpdate};
+use zeex_client::{Client, Endpoint, SessionUpdate, discover_lan_phones_at};
 use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionId, TransportSecurityMode};
+use zeex_server::auth::PairingChallengeKind;
+use zeex_server::server::DiscoveryConfig;
 
 use crate::phone::{FolderQuery, Phone};
 
@@ -51,24 +53,37 @@ fn addresses() -> Vec<IpAddr> {
 
 async fn pair(phone: &Phone) -> Result<Client> {
     let status = phone.status().await;
-    let endpoint = Endpoint::new(
-        status
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("no URL")?,
-        status
-            .get("fingerprint")
-            .and_then(serde_json::Value::as_str),
-    )?;
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = phone
-        .execute(CoreCommand::IssuePcPairingCode {
+    let url = status
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no URL")?;
+    let pending = Endpoint::start_manual_pairing(url, None, Some("Paired PC".into())).await?;
+    let CoreEvent::PendingPcPairingsListed { requests, .. } = phone
+        .execute(CoreCommand::ListPendingPcPairings {
             session_id: phone.session.clone(),
         })
         .await?
     else {
-        return Err("no code".into());
+        return Err("missing pending pairing list".into());
     };
-    Ok(endpoint.pair_with_code(pairing_code.code, None).await?)
+    let entry = requests
+        .iter()
+        .find(|item| item.challenge_id == pending.challenge_id())
+        .ok_or("pending manual pairing not listed on phone")?;
+    assert_eq!(
+        entry.verification_code.as_deref(),
+        pending.verification_code()
+    );
+    phone
+        .execute(CoreCommand::ApprovePcPairing {
+            session_id: phone.session.clone(),
+            challenge_id: pending.challenge_id().to_owned(),
+            verification_nonce: None,
+            observed_cert_sha256: None,
+            client_label: None,
+        })
+        .await?;
+    Ok(pending.claim().await?.ok_or("expected approved client")?)
 }
 
 #[tokio::test]
@@ -121,7 +136,7 @@ async fn phone_and_https_client_exchange_changes_and_keep_independent_state() ->
             path: String::new(),
         })
         .await?;
-    phone.network("wifi".into(), addresses()).await?;
+    phone.network("wifi".into(), addresses(), None).await?;
     let client = pair(&phone).await?;
     let mut updates = client.subscribe()?;
     phone
@@ -199,7 +214,7 @@ async fn phone_and_https_client_exchange_changes_and_keep_independent_state() ->
     );
     assert!(local.clipboard.is_some());
     assert!(phone.folder(FolderQuery::simple(0, 16)).await.is_ok());
-    phone.network("wifi".into(), addresses()).await?;
+    phone.network("wifi".into(), addresses(), None).await?;
     assert_eq!(
         phone.status().await.get("sessions"),
         Some(&serde_json::json!(0))
@@ -228,10 +243,10 @@ async fn duplicate_callback_keeps_http_but_real_changes_and_shutdown_apply_the_p
     let fixture = Fixture::new("network")?;
     let mut phone = fixture.phone().await?;
     for reset in [false, true] {
-        phone.network("wifi".into(), addresses()).await?;
+        phone.network("wifi".into(), addresses(), None).await?;
         http(&phone, reset, reset).await?;
         let client = pair(&phone).await?;
-        phone.network("wifi".into(), addresses()).await?;
+        phone.network("wifi".into(), addresses(), None).await?;
         assert_eq!(
             phone.server.effective_mode().await,
             TransportSecurityMode::HttpTrustedNetwork
@@ -240,7 +255,7 @@ async fn duplicate_callback_keeps_http_but_real_changes_and_shutdown_apply_the_p
             phone.status().await.get("sessions"),
             Some(&serde_json::json!(1))
         );
-        phone.network("other".into(), addresses()).await?;
+        phone.network("other".into(), addresses(), None).await?;
         assert_eq!(
             phone.server.effective_mode().await == TransportSecurityMode::Tls,
             reset
@@ -251,7 +266,7 @@ async fn duplicate_callback_keeps_http_but_real_changes_and_shutdown_apply_the_p
         http(&phone, reset, reset).await?;
         let mut ips = addresses();
         ips.push("192.168.1.15".parse()?);
-        phone.network("other".into(), ips).await?;
+        phone.network("other".into(), ips, None).await?;
         assert_eq!(
             phone.server.effective_mode().await == TransportSecurityMode::Tls,
             reset
@@ -280,28 +295,34 @@ async fn duplicate_callback_keeps_http_but_real_changes_and_shutdown_apply_the_p
 async fn disable_invalidates_unclaimed_pairing_and_bad_network_stops_the_listener() -> Result {
     let fixture = Fixture::new("shutdown")?;
     let mut phone = fixture.phone().await?;
-    phone.network("wifi".into(), addresses()).await?;
+    phone.network("wifi".into(), addresses(), None).await?;
     let now = zeex_server::server::PcAccessServer::now_unix_secs();
+    let leaf = phone.server.leaf_sha256_bytes().await;
     phone
         .server
         .with_auth_mut(|auth| -> Result {
-            auth.create_qr_challenge("test", TransportSecurityMode::Tls, now)?;
-            auth.generate_pairing_code(now)?;
-            assert_eq!(auth.pending_qr_challenge_count(now), 1);
-            assert!(auth.has_active_pairing_code(now));
+            auth.create_pairing_challenge(
+                "127.0.0.1",
+                PairingChallengeKind::Qr,
+                "test",
+                TransportSecurityMode::Tls,
+                None,
+                leaf,
+                now,
+            )?;
+            assert_eq!(auth.pending_pairing_challenge_count(now), 1);
             Ok(())
         })
         .await?;
     phone.disable().await;
-    phone.network("wifi".into(), addresses()).await?;
+    phone.network("wifi".into(), addresses(), None).await?;
     phone
         .server
         .with_auth(|auth| {
-            assert!(!auth.has_active_pairing_code(now));
-            assert_eq!(auth.pending_qr_challenge_count(now), 0);
+            assert_eq!(auth.pending_pairing_challenge_count(now), 0);
         })
         .await;
-    assert!(phone.network("wifi".into(), vec![]).await.is_err());
+    assert!(phone.network("wifi".into(), vec![], None).await.is_err());
     assert!(!phone.server.is_enabled().await);
     assert!(phone.folder(FolderQuery::simple(0, 16)).await.is_ok());
     Ok(())
@@ -314,7 +335,7 @@ async fn preconfigured_http_and_reenable_follow_network_and_disable_policies() -
     let second_loopback = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
     http(&phone, true, false).await?;
     phone
-        .network("wifi-a".into(), vec![second_loopback])
+        .network("wifi-a".into(), vec![second_loopback], None)
         .await?;
     assert_eq!(
         phone.server.effective_mode().await,
@@ -330,14 +351,14 @@ async fn preconfigured_http_and_reenable_follow_network_and_disable_policies() -
         TransportSecurityMode::HttpTrustedNetwork
     );
     phone
-        .network("wifi-a".into(), vec![second_loopback])
+        .network("wifi-a".into(), vec![second_loopback], None)
         .await?;
     assert_eq!(
         phone.server.effective_mode().await,
         TransportSecurityMode::HttpTrustedNetwork
     );
     phone.disable().await;
-    phone.network("wifi-b".into(), addresses()).await?;
+    phone.network("wifi-b".into(), addresses(), None).await?;
     assert_eq!(
         phone.server.effective_mode().await,
         TransportSecurityMode::Tls
@@ -367,7 +388,9 @@ async fn live_primary_ip_transition_rebinds_refreshes_tls_and_updates_perimeter(
     let lan_b: IpAddr = "192.168.20.2".parse()?;
     let lan_c: IpAddr = "192.168.30.2".parse()?;
 
-    phone.network("wifi-a".into(), vec![ip_a, lan_a]).await?;
+    phone
+        .network("wifi-a".into(), vec![ip_a, lan_a], None)
+        .await?;
     let fp_a = phone
         .server
         .leaf_sha256_fingerprint()
@@ -382,7 +405,9 @@ async fn live_primary_ip_transition_rebinds_refreshes_tls_and_updates_perimeter(
         })
         .await?;
 
-    phone.network("wifi-b".into(), vec![ip_b, lan_b]).await?;
+    phone
+        .network("wifi-b".into(), vec![ip_b, lan_b], None)
+        .await?;
     assert_eq!(
         phone.server.local_addr().await.map(|addr| addr.ip()),
         Some(ip_b)
@@ -411,7 +436,9 @@ async fn live_primary_ip_transition_rebinds_refreshes_tls_and_updates_perimeter(
     client_a.disconnect().await;
 
     http(&phone, false, true).await?;
-    phone.network("wifi-c".into(), vec![ip_a, lan_c]).await?;
+    phone
+        .network("wifi-c".into(), vec![ip_a, lan_c], None)
+        .await?;
     assert_eq!(
         phone.server.effective_mode().await,
         TransportSecurityMode::HttpTrustedNetwork
@@ -444,56 +471,75 @@ async fn live_primary_ip_transition_rebinds_refreshes_tls_and_updates_perimeter(
 }
 
 #[tokio::test]
-async fn pairing_code_status_clears_after_fast_pair_and_disconnect_or_disable() -> Result {
+async fn pending_manual_pairing_status_tracks_approval_cancel_and_disable() -> Result {
     let fixture = Fixture::new("pairing-status")?;
     let mut phone = fixture.phone().await?;
-    phone.network("wifi".into(), addresses()).await?;
-    assert_eq!(
-        phone.status().await.get("pairingCodeActive"),
-        Some(&serde_json::json!(false))
-    );
-    let status = phone.status().await;
-    let endpoint = Endpoint::new(
-        status
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("no URL")?,
-        status
-            .get("fingerprint")
-            .and_then(serde_json::Value::as_str),
-    )?;
-    let CoreEvent::PcPairingCodeIssued { pairing_code, .. } = phone
-        .execute(CoreCommand::IssuePcPairingCode {
-            session_id: phone.session.clone(),
-        })
-        .await?
-    else {
-        return Err("no code".into());
-    };
-    assert_eq!(
-        phone.status().await.get("pairingCodeActive"),
-        Some(&serde_json::json!(true))
-    );
-    let client = endpoint.pair_with_code(pairing_code.code, None).await?;
-    client.disconnect().await;
-    assert_eq!(
-        phone.status().await.get("pairingCodeActive"),
-        Some(&serde_json::json!(false))
-    );
     phone
-        .execute(CoreCommand::IssuePcPairingCode {
-            session_id: phone.session.clone(),
-        })
+        .server
+        .set_discovery_config(DiscoveryConfig::Custom("127.0.0.1:0".parse()?))
+        .await;
+    phone
+        .network("wifi".into(), addresses(), Some("Galaxy A32".into()))
         .await?;
+    let disc_addr = phone
+        .server
+        .discovery_addr()
+        .await
+        .ok_or("missing discovery addr")?;
+    let found = discover_lan_phones_at(&[disc_addr], Duration::from_millis(200)).await?;
+    assert_eq!(found.len(), 1);
     assert_eq!(
-        phone.status().await.get("pairingCodeActive"),
-        Some(&serde_json::json!(true))
+        found.first().map(|item| item.device_name.as_str()),
+        Some("Galaxy A32")
+    );
+    assert_eq!(
+        phone.status().await.get("pendingPairings"),
+        Some(&serde_json::json!([]))
+    );
+    let url = phone
+        .status()
+        .await
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no URL")?
+        .to_owned();
+
+    let pending = Endpoint::start_manual_pairing(&url, None, Some("Desk PC".into())).await?;
+    let sas = pending
+        .verification_code()
+        .ok_or("missing SAS verification code")?;
+    let status = phone.status().await;
+    assert_eq!(
+        status.pointer("/pendingPairings/0/challengeId"),
+        Some(&json!(pending.challenge_id()))
+    );
+    assert_eq!(
+        status.pointer("/pendingPairings/0/verificationCode"),
+        Some(&json!(sas))
+    );
+    assert!(pending.cancel().await?);
+    assert_eq!(
+        phone.status().await.get("pendingPairings"),
+        Some(&serde_json::json!([]))
+    );
+
+    let second = Endpoint::start_manual_pairing(&url, None, Some("Laptop".into())).await?;
+    assert_eq!(
+        phone
+            .status()
+            .await
+            .get("pendingPairings")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
     );
     phone.disable().await;
     assert_eq!(
-        phone.status().await.get("pairingCodeActive"),
-        Some(&serde_json::json!(false))
+        phone.status().await.get("pendingPairings"),
+        Some(&serde_json::json!([]))
     );
+    assert!(phone.server.discovery_addr().await.is_none());
+    assert!(second.claim().await.is_err());
     Ok(())
 }
 
@@ -502,7 +548,7 @@ async fn transport_reset_and_session_revocation_commands_work_for_settings_scree
     let fixture = Fixture::new("settings-transport-sessions")?;
     let mut phone = fixture.phone().await?;
     let id = phone.session.clone();
-    phone.network("wifi".into(), addresses()).await?;
+    phone.network("wifi".into(), addresses(), None).await?;
     let initial_addr = phone.server.local_addr().await.ok_or("no initial addr")?;
 
     let first = pair(&phone).await?;
@@ -587,27 +633,24 @@ async fn transport_reset_and_session_revocation_commands_work_for_settings_scree
 }
 
 #[tokio::test]
-async fn qr_pairing_works_alongside_one_time_code_transport_toggle_and_revocation() -> Result {
+async fn qr_pairing_verifies_cert_rejects_mitm_and_works_alongside_sas_and_http() -> Result {
     let fixture = Fixture::new("qr-end-to-end")?;
     let mut phone = fixture.phone().await?;
-    phone.network("wifi".into(), addresses()).await?;
+    phone
+        .network("wifi".into(), addresses(), Some("Galaxy A32".into()))
+        .await?;
 
     let status = phone.status().await;
-    let tls_endpoint = Endpoint::new(
-        status
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("missing tls url")?,
-        status
-            .get("fingerprint")
-            .and_then(serde_json::Value::as_str),
-    )?;
+    let tls_url = status
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing tls url")?
+        .to_owned();
 
-    let code_client = pair(&phone).await?;
-    let challenge = tls_endpoint
-        .create_challenge(Some("Windows Companion".into()))
-        .await?;
-    let qr = crate::qr_decode::test_support::encode_windows_style_qr(&challenge.qr_payload)
+    let sas_client = pair(&phone).await?;
+    let challenge =
+        Endpoint::start_qr_pairing(&tls_url, None, Some("Windows Companion".into())).await?;
+    let qr = crate::qr_decode::test_support::encode_windows_style_qr(challenge.qr_payload())
         .ok_or("encode qr")?;
     let (w, h, stride, pixels) = crate::qr_decode::test_support::render_qr_grayscale(&qr, 6, 4, 20);
 
@@ -615,14 +658,14 @@ async fn qr_pairing_works_alongside_one_time_code_transport_toggle_and_revocatio
     assert_eq!(scan.get("status"), Some(&json!("pending_challenge")));
     assert_eq!(scan.get("clientLabel"), Some(&json!("Windows Companion")));
     assert_eq!(scan.get("transportMode"), Some(&json!("tls")));
-    assert!(tls_endpoint.claim_challenge(&challenge).await?.is_none());
+    assert!(challenge.claim().await?.is_none());
 
     let approved = phone
-        .confirm_qr_pairing(challenge.challenge_id.clone(), true)
+        .confirm_qr_pairing(challenge.challenge_id().to_owned(), true)
         .await?;
-    assert_eq!(approved.get("type"), Some(&json!("pc_qr_pairing_approved")));
-    let qr_client = tls_endpoint
-        .claim_challenge(&challenge)
+    assert_eq!(approved.get("type"), Some(&json!("pc_pairing_approved")));
+    let qr_client = challenge
+        .claim()
         .await?
         .ok_or("expected claimed tls client")?;
     assert_eq!(phone.status().await.get("sessions"), Some(&json!(2)));
@@ -643,21 +686,18 @@ async fn qr_pairing_works_alongside_one_time_code_transport_toggle_and_revocatio
         .await?;
     timeout(Duration::from_secs(5), qr_client.closed()).await?;
     assert_eq!(phone.status().await.get("sessions"), Some(&json!(1)));
-    code_client.disconnect().await;
+    sas_client.disconnect().await;
 
     http(&phone, true, true).await?;
     let http_status = phone.status().await;
-    let http_endpoint = Endpoint::new(
-        http_status
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("missing http url")?,
-        None,
-    )?;
-    let http_challenge = http_endpoint
-        .create_challenge(Some("ZeEx CLI".into()))
-        .await?;
-    let http_qr = crate::qr_decode::test_support::encode_cli_qr(&http_challenge.qr_payload)
+    let http_url = http_status
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing http url")?
+        .to_owned();
+    let http_challenge =
+        Endpoint::start_qr_pairing(&http_url, None, Some("ZeEx CLI".into())).await?;
+    let http_qr = crate::qr_decode::test_support::encode_cli_qr(http_challenge.qr_payload())
         .ok_or("encode http qr")?;
     let (hw, hh, hstride, hpixels) =
         crate::qr_decode::test_support::render_qr_grayscale(&http_qr, 6, 4, 12);
@@ -668,10 +708,10 @@ async fn qr_pairing_works_alongside_one_time_code_transport_toggle_and_revocatio
         Some(&json!("http_trusted_network"))
     );
     phone
-        .confirm_qr_pairing(http_challenge.challenge_id.clone(), true)
+        .confirm_qr_pairing(http_challenge.challenge_id().to_owned(), true)
         .await?;
-    let http_client = http_endpoint
-        .claim_challenge(&http_challenge)
+    let http_client = http_challenge
+        .claim()
         .await?
         .ok_or("expected claimed http client")?;
     http_client
@@ -684,5 +724,121 @@ async fn qr_pairing_works_alongside_one_time_code_transport_toggle_and_revocatio
         phone.server.effective_mode().await,
         TransportSecurityMode::Tls
     );
+    Ok(())
+}
+
+async fn assert_phone_animated_format(phone: &mut Phone, animated_name: &str) -> Result {
+    let (header, bytes) = phone
+        .image_preview(animated_name.into(), 256, 256, false)
+        .await?;
+    assert_eq!(header.get("animated"), Some(&json!(true)));
+    assert_eq!(header.get("staticFallback"), Some(&json!(false)));
+    let frames = header
+        .get("frames")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing animation frames")?;
+    assert_eq!(frames.len(), 3);
+    let expected_total: usize = frames
+        .iter()
+        .map(|item| {
+            usize::try_from(
+                item.get("byteLength")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .unwrap_or(0)
+        })
+        .sum();
+    assert_eq!(bytes.len(), expected_total);
+
+    let (reduced_header, reduced_bytes) = phone
+        .image_preview(animated_name.into(), 256, 256, true)
+        .await?;
+    assert_eq!(reduced_header.get("animated"), Some(&json!(true)));
+    assert_eq!(reduced_header.get("staticFallback"), Some(&json!(true)));
+    assert_eq!(
+        reduced_header
+            .get("frames")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(reduced_bytes.len(), 24 * 16 * 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phone_image_viewer_supports_webp_avif_heif_gif_svg_and_bounded_animation() -> Result {
+    let fixture = Fixture::new("image-formats")?;
+    let mut phone = fixture.phone().await?;
+    let fixtures_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images");
+    let storage = fixture.0.join("storage");
+    for name in [
+        "valid.webp",
+        "oriented.webp",
+        "animated.webp",
+        "valid.avif",
+        "oriented.avif",
+        "valid.heic",
+        "valid.heif",
+        "oriented.heic",
+        "valid.gif",
+        "animated.gif",
+        "valid.svg",
+    ] {
+        fs::copy(fixtures_dir.join(name), storage.join(name))?;
+    }
+
+    let page = phone.folder(FolderQuery::simple(0, 32)).await?;
+    let rows = page
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing folder rows")?;
+    assert_eq!(rows.len(), 11);
+    for row in rows {
+        assert_eq!(row.get("viewer"), Some(&json!("image")));
+    }
+
+    for (name, expected_fmt, expected_dims, expected_vector) in [
+        ("valid.webp", "webp", (32_u64, 16_u64), false),
+        ("oriented.webp", "webp", (16, 32), false),
+        ("valid.avif", "avif", (32, 16), false),
+        ("oriented.avif", "avif", (16, 32), false),
+        ("valid.heic", "heif", (32, 16), false),
+        ("valid.heif", "heif", (32, 16), false),
+        ("oriented.heic", "heif", (16, 32), false),
+        ("valid.gif", "gif", (32, 16), false),
+        ("valid.svg", "svg", (256, 128), true),
+    ] {
+        let (header, rgba) = phone.image_preview(name.into(), 256, 256, false).await?;
+        assert_eq!(header.get("format"), Some(&json!(expected_fmt)));
+        assert_eq!(header.get("width"), Some(&json!(expected_dims.0)));
+        assert_eq!(header.get("height"), Some(&json!(expected_dims.1)));
+        assert_eq!(
+            header.pointer("/meta/supportsLosslessRotation"),
+            Some(&json!(false))
+        );
+        assert_eq!(header.pointer("/meta/canRotate"), Some(&json!(false)));
+        assert_eq!(
+            header.pointer("/meta/isVector"),
+            Some(&json!(expected_vector))
+        );
+        assert_eq!(
+            u64::try_from(rgba.len())?,
+            expected_dims.0 * expected_dims.1 * 4
+        );
+        assert!(
+            phone
+                .rotate_image(name.into(), zeex_core::RotationDirection::Right90, 256, 256)
+                .await
+                .is_err()
+        );
+    }
+
+    for animated_name in ["animated.gif", "animated.webp"] {
+        assert_phone_animated_format(&mut phone, animated_name).await?;
+    }
+
     Ok(())
 }

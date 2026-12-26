@@ -1,45 +1,66 @@
+mod clipboard;
 mod drawing;
+mod drawing_panels;
 mod editors;
+mod entry_details;
+mod icon;
+mod layout;
 mod list;
 mod navigation;
 mod operations;
+mod pairing;
 mod shell;
 mod theme;
+mod thumbnails;
+mod toolbar;
 mod uia;
 #[cfg(test)]
+mod uia_clipboard_test;
+#[cfg(test)]
+mod uia_editor_scroll_test;
+#[cfg(test)]
+mod uia_image_nav_test;
+#[cfg(test)]
+mod uia_open_with_test;
+#[cfg(test)]
+mod uia_tab_views_test;
+#[cfg(test)]
 mod uia_test;
+#[cfg(test)]
+mod uia_updates_test;
+mod volumes;
 
 use std::cell::RefCell;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW,
-        DEFAULT_CHARSET, DeleteObject, EndPaint, GetMonitorInfoW, GetSysColorBrush, HFONT,
-        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DeleteObject,
+        GetMonitorInfoW, HBRUSH, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromWindow, OUT_DEFAULT_PRECIS,
     },
     System::{
         Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         LibraryLoader::GetModuleHandleW,
     },
     UI::{
-        Controls::EM_SETLIMITTEXT,
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetProcessDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus},
         Shell::{DragAcceptFiles, HDROP},
         WindowsAndMessaging::{
             BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-            EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetMessageW, GetWindowTextW,
-            HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-            SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-            SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-            WM_DROPFILES, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-            WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+            EN_CHANGE, GetClientRect, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU,
+            IDC_ARROW, IsDialogMessageW, IsWindowVisible, LoadCursorW, MSG, PostQuitMessage,
+            RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+            TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+            WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
+            WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
             WS_VSCROLL,
         },
     },
@@ -51,11 +72,13 @@ use zeex_ui::{
 };
 
 use crate::connection::{
-    ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, QrDisplay, TransportMode, Update,
+    ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, TransportMode, Update,
 };
-use crate::qr::QrCode;
-use drawing::Drawing;
-use list::{LIST_CLASS, read_font_scale_pct, read_reduced_motion, register_list_class};
+use list::{
+    LIST_CLASS, read_font_scale_pct, read_local_tz_offset_secs, read_reduced_motion,
+    register_list_class,
+};
+use pairing::{ADDRESS_INPUT, PAIR};
 use uia::UiaBridge;
 
 thread_local! {
@@ -63,17 +86,10 @@ thread_local! {
 }
 
 const LIST: usize = 100;
-pub(super) const PAIR: usize = 101;
-const BACK: usize = 102;
 const EXIT: usize = 104;
-pub(super) const PAIR_QR: usize = 105;
-const ADDRESS_INPUT: usize = 106;
-const FINGERPRINT_INPUT: usize = 107;
-const CODE_INPUT: usize = 108;
-const TRANSPORT_LABEL: usize = 109;
-const QR_VIEW: usize = 117;
-const STATUS_LABEL: usize = 118;
-const QR_VIEW_CLASS: &str = "ZeExQrView";
+pub(super) const PC_STATUS: usize = 107;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const STATUS_LABEL: usize = 118;
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
@@ -81,7 +97,30 @@ fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
 
 fn text(hwnd: HWND, value: &str) {
     unsafe {
+        if value.len() < 500 {
+            let current_len = GetWindowTextLengthW(hwnd);
+            if current_len >= 0
+                && usize::try_from(current_len).ok() == Some(value.encode_utf16().count())
+                && read(hwnd) == value
+            {
+                return;
+            }
+        }
         let _ = SetWindowTextW(hwnd, &HSTRING::from(value));
+        if IsWindowVisible(hwnd).as_bool() {
+            invalidate(hwnd);
+        }
+    }
+}
+
+fn set_enabled(hwnd: HWND, enabled: bool) {
+    unsafe {
+        if IsWindowEnabled(hwnd).as_bool() != enabled {
+            let _ = EnableWindow(hwnd, enabled);
+            if IsWindowVisible(hwnd).as_bool() {
+                invalidate(hwnd);
+            }
+        }
     }
 }
 
@@ -140,95 +179,32 @@ fn control(
     }
 }
 
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
-fn register_qr_class(instance: HINSTANCE) -> Result<()> {
-    let name = HSTRING::from(QR_VIEW_CLASS);
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(qr_procedure),
-        hInstance: instance,
-        lpszClassName: PCWSTR(name.as_ptr()),
-        ..Default::default()
-    };
-    unsafe {
-        if RegisterClassW(&raw const class) == 0 {
-            let err = Error::from_thread();
-            if err.code().0 != -2_147_023_486_i32 {
-                return Err(err);
-            }
-        }
-    }
-    Ok(())
-}
-
-extern "system" fn qr_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if msg == WM_ERASEBKGND {
-        return LRESULT(1);
-    }
-    if msg == WM_PAINT {
-        let painted = APP.with(|state| {
-            let mut state = state.try_borrow_mut().ok()?;
-            let app = state.as_mut()?;
-            app.paint_qr(hwnd);
-            Some(())
-        });
-        if painted.is_some() {
-            return LRESULT(0);
-        }
-    }
-    unsafe { DefWindowProcW(hwnd, msg, w, l) }
-}
-
-struct Field {
-    label: HWND,
-    input: HWND,
-}
-
-impl Field {
-    fn new(parent: HWND, id: usize, label: PCWSTR, secret: bool) -> Result<Self> {
-        let style = ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 };
-        let label = control(parent, w!("STATIC"), label, 0, WINDOW_STYLE::default())?;
-        let input = control(
-            parent,
-            w!("EDIT"),
-            w!(""),
-            id,
-            WS_TABSTOP | WS_BORDER | WINDOW_STYLE(style.unsigned_abs()),
-        )?;
-        send(input, EM_SETLIMITTEXT, 500, 0);
-        Ok(Self { label, input })
-    }
-}
-
-struct QrState {
-    code: QrCode,
-    expires_at_unix_secs: u64,
-    transport: TransportMode,
-    last_remaining: u64,
+fn create_owner_button(parent: HWND, title: PCWSTR, id: usize) -> Result<HWND> {
+    control(
+        parent,
+        w!("BUTTON"),
+        title,
+        id,
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
+    )
 }
 
 struct App {
     root: HWND,
-    address: Field,
-    transport: HWND,
-    fingerprint: Field,
-    code: Field,
-    pair: HWND,
-    pair_qr: HWND,
-    qr_view: HWND,
-    back: HWND,
+    pairing: pairing::PairingPanel,
+    pc_status_btn: HWND,
     settings_btn: HWND,
     disconnect: HWND,
     status: HWND,
     list: HWND,
     tabs: navigation::TabBar,
+    toolbar_bar: toolbar::ToolbarBar,
     ops: operations::OpsPanel,
+    clipboard: clipboard::ClipboardPanel,
     editors: editors::EditorsPanel,
-    drawing: Drawing,
+    volumes: volumes::VolumesPanel,
+    layout_state: layout::LayoutState,
+    icons: icon::WindowIcons,
     palette: Palette,
     dpi: u16,
     font_scale_pct: u16,
@@ -236,7 +212,6 @@ struct App {
     font: HFONT,
     connection: Option<Connection>,
     connected_policy: Option<ConnectedPolicy>,
-    qr: Option<QrState>,
     folder: Option<FolderWindow>,
     toolbar: Option<FolderToolbar>,
     selection_anchor: Option<u32>,
@@ -244,21 +219,17 @@ struct App {
     focus: Option<FocusTarget>,
     list_focused: bool,
     requested: bool,
+    inspect_generation: u64,
+    inspected_cache: HashMap<String, entry_details::CachedRowDetails>,
+    in_flight_inspect: HashSet<String>,
+    thumbnails: thumbnails::WinThumbnailStore,
+    tz_offset_secs: i32,
     transition: Option<(Instant, Vec<String>)>,
     uia: UiaBridge,
 }
 
 impl App {
     fn new(root: HWND) -> Result<Self> {
-        let button = |title, id| {
-            control(
-                root,
-                w!("BUTTON"),
-                title,
-                id,
-                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
-            )
-        };
         let list_class = HSTRING::from(LIST_CLASS);
         let list = control(
             root,
@@ -267,65 +238,47 @@ impl App {
             LIST,
             WS_TABSTOP | WS_VSCROLL,
         )?;
-        let qr_class = HSTRING::from(QR_VIEW_CLASS);
-        let qr_view = control(
+        let editors = editors::EditorsPanel::new(root)?;
+        let palette = if editors.saved_dark_theme().unwrap_or(false) {
+            Palette::DARK
+        } else {
+            Palette::LIGHT
+        };
+        Ok(Self {
             root,
-            PCWSTR(qr_class.as_ptr()),
-            w!("QR pairing code. Scan this code on your phone to confirm pairing."),
-            QR_VIEW,
-            WINDOW_STYLE::default(),
-        )?;
-        let uia = UiaBridge::new(list, 96);
-        let app = Self {
-            root,
-            address: Field::new(
+            pairing: pairing::PairingPanel::new(root)?,
+            pc_status_btn: create_owner_button(
                 root,
-                ADDRESS_INPUT,
-                w!("Phone address (https://host:port or http://host:port)"),
-                false,
+                w!("PC access: connected. Open settings"),
+                PC_STATUS,
             )?,
-            transport: control(
-                root,
-                w!("STATIC"),
-                w!("Transport: enter https://host:port or http://host:port"),
-                TRANSPORT_LABEL,
-                WINDOW_STYLE::default(),
-            )?,
-            fingerprint: Field::new(
-                root,
-                FINGERPRINT_INPUT,
-                w!("Certificate fingerprint (SHA-256)"),
-                false,
-            )?,
-            code: Field::new(root, CODE_INPUT, w!("One-time code"), true)?,
-            pair: button(w!("Connect"), PAIR)?,
-            pair_qr: button(w!("Show QR code"), PAIR_QR)?,
-            qr_view,
-            back: button(w!("Up"), BACK)?,
-            settings_btn: button(w!("Settings"), editors::SETTINGS_OPEN)?,
-            disconnect: button(w!("Disconnect"), EXIT)?,
+            settings_btn: create_owner_button(root, w!("Settings"), editors::SETTINGS_OPEN)?,
+            disconnect: create_owner_button(root, w!("Disconnect"), EXIT)?,
             status: control(
                 root,
                 w!("STATIC"),
                 w!(
-                    "Enter the address from PC access on your phone, then use a one-time code or QR challenge."
+                    "Enter the phone address from PC access, or search the local network for automatic QR pairing."
                 ),
                 STATUS_LABEL,
                 WINDOW_STYLE::default(),
             )?,
             list,
             tabs: navigation::TabBar::new(root)?,
+            toolbar_bar: toolbar::ToolbarBar::new(root)?,
             ops: operations::OpsPanel::new(root)?,
-            editors: editors::EditorsPanel::new(root)?,
-            drawing: Drawing::new()?,
-            palette: Palette::LIGHT,
+            clipboard: clipboard::ClipboardPanel::new(root)?,
+            editors,
+            volumes: volumes::VolumesPanel::new(root)?,
+            layout_state: layout::LayoutState::new(),
+            icons: icon::WindowIcons::new(),
+            palette,
             dpi: 96,
             font_scale_pct: read_font_scale_pct(),
             reduced_motion: read_reduced_motion(),
             font: HFONT::default(),
             connection: None,
             connected_policy: None,
-            qr: None,
             folder: None,
             toolbar: None,
             selection_anchor: None,
@@ -333,46 +286,47 @@ impl App {
             focus: None,
             list_focused: false,
             requested: false,
+            inspect_generation: 0,
+            inspected_cache: HashMap::new(),
+            in_flight_inspect: HashSet::new(),
+            thumbnails: thumbnails::WinThumbnailStore::default(),
+            tz_offset_secs: read_local_tz_offset_secs(),
             transition: None,
-            uia,
-        };
-        Ok(app)
+            uia: UiaBridge::new(list, 96),
+        })
     }
 
     fn scale(&self, n: i32) -> i32 {
-        n * i32::from(self.dpi) / 96
+        layout::scale_px(n, self.dpi)
     }
 
-    fn sync_transport_mode(&self) {
-        let mode = TransportMode::detect(&read(self.address.input));
-        text(self.transport, mode.label());
-        let need_fingerprint = mode != TransportMode::TrustedHttp;
-        unsafe {
-            let _ = EnableWindow(self.fingerprint.input, need_fingerprint);
-        }
-        invalidate(self.transport);
-        invalidate(self.fingerprint.input);
+    fn sync_chrome(&self) -> theme::ChromeDelta {
+        theme::sync_volumes_chrome(&self.volumes.items, self.volumes.open);
+        let (primary_icons, danger_icon) = self.toolbar_bar.icon_slots();
+        theme::sync_toolbar_chrome(&primary_icons, danger_icon);
+        let tabs_count = self.tabs.data.as_ref().map_or(0, |nav| nav.tabs.len());
+        let pc_is_http = self
+            .connected_policy
+            .as_ref()
+            .is_some_and(|policy| policy.transport == TransportMode::TrustedHttp);
+        theme::sync_chrome(theme::ChromeState {
+            palette: self.palette,
+            dpi: self.dpi,
+            font_scale_pct: self.font_scale_pct,
+            connected: self.folder.is_some(),
+            current_crumb: self.tabs.current_crumb_id(),
+            current_tile: self.tabs.current_tile_slot(),
+            tabs_count,
+            tabs_open: self.tabs.open,
+            pc_is_http,
+        })
     }
 
-    fn paint_qr(&mut self, hwnd: HWND) {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
-        let rect = bounds(hwnd);
-        if let Some(qr) = self.qr.as_ref()
-            && self
-                .drawing
-                .render_qr(hdc, &rect, self.dpi, self.palette, &qr.code)
-                .is_err()
-            && let Ok(rebuilt) = Drawing::new()
-        {
-            self.drawing = rebuilt;
-            let _ = self
-                .drawing
-                .render_qr(hdc, &rect, self.dpi, self.palette, &qr.code);
-        }
-        unsafe {
-            let _ = EndPaint(hwnd, &raw const ps);
-        }
+    fn repaint_all_visible(&self) {
+        let address_input = self.pairing.address_input();
+        self.layout_state.repaint_visible(self.root, |hwnd| {
+            hwnd == address_input || self.ops.needs_theme_erase(hwnd)
+        });
     }
 
     fn resize(&mut self) {
@@ -380,6 +334,7 @@ impl App {
             self.dpi = u16::try_from(GetDpiForWindow(self.root))
                 .unwrap_or(96)
                 .max(1);
+            self.icons.apply(self.root, self.dpi);
             let font_size = i32::from(ROW_STYLE.text)
                 * i32::from(self.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT))
                 / 100;
@@ -400,269 +355,18 @@ impl App {
                 w!("Segoe UI"),
             );
             let previous = std::mem::replace(&mut self.font, font);
+            let _ = self.sync_chrome();
             self.editors.apply_theme(self.palette, self.font_scale_pct);
             self.refresh_settings_copy();
             self.layout();
+            self.layout_state.sync_hidden_fonts(self.font);
             if !previous.is_invalid() {
                 let _ = DeleteObject(previous.into());
             }
             self.sync_scrollbar();
             self.sync_uia();
-            invalidate(self.list);
-            invalidate(self.qr_view);
-            invalidate(self.editors.image_view);
+            self.repaint_all_visible();
         }
-    }
-
-    fn place(&self, item: HWND, x: i32, y: i32, w: i32, height: i32, visible: bool) {
-        unsafe {
-            send(item, WM_SETFONT, self.font.0 as usize, 1);
-            let _ = SetWindowPos(
-                item,
-                None,
-                x,
-                y,
-                w.max(1),
-                height.max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            show(item, visible);
-            if visible {
-                invalidate(item);
-            }
-        }
-    }
-
-    fn layout_pairing(&self, rect: RECT, pad: i32, width: i32, h: i32) {
-        let showing_qr = self.qr.is_some();
-        let showing_form = !showing_qr;
-        let form = width.min(self.scale(580));
-        let left = (rect.right - form) / 2;
-        let mut y = h + pad * 2;
-        self.place(self.address.label, left, y, form, h, showing_form);
-        self.place(
-            self.address.input,
-            left,
-            y + h - pad / 2,
-            form,
-            h,
-            showing_form,
-        );
-        y += h * 2;
-        if showing_form {
-            self.place(self.transport, left, y, form, h, true);
-        }
-        y += h + pad / 2;
-        self.place(self.fingerprint.label, left, y, form, h, showing_form);
-        self.place(
-            self.fingerprint.input,
-            left,
-            y + h - pad / 2,
-            form,
-            h,
-            showing_form,
-        );
-        y += h * 2 + pad / 2;
-        self.place(self.code.label, left, y, form, h, showing_form);
-        self.place(
-            self.code.input,
-            left,
-            y + h - pad / 2,
-            form,
-            h,
-            showing_form,
-        );
-        y += h * 2 + pad;
-
-        let pair_btn = self.scale(172).min((form - pad) / 2).max(self.scale(116));
-        if showing_qr {
-            let qr_top = h + pad * 2;
-            self.place(self.transport, left, qr_top, form, h, true);
-            let reserved = qr_top + h * 4 + pad * 4;
-            let qr_side = (rect.bottom - reserved)
-                .min(form)
-                .min(self.scale(280))
-                .max(self.scale(160));
-            let qr_y = qr_top + h + pad;
-            let qr_x = left + (form - qr_side) / 2;
-            self.place(self.qr_view, qr_x, qr_y, qr_side, qr_side, true);
-            let btn_y = qr_y + qr_side + pad;
-            self.place(self.pair, left, btn_y, pair_btn, h, true);
-            self.place(
-                self.pair_qr,
-                left + pair_btn + pad,
-                btn_y,
-                pair_btn,
-                h,
-                true,
-            );
-            self.place(self.status, left, btn_y + h + pad, form, h * 2, true);
-        } else {
-            self.place(self.qr_view, 0, 0, 1, 1, false);
-            self.place(self.pair, left, y, pair_btn, h, true);
-            self.place(self.pair_qr, left + pair_btn + pad, y, pair_btn, h, true);
-            self.place(self.status, left, y + h + pad, form, h * 2, true);
-        }
-    }
-
-    fn hide_pairing_controls(&self) {
-        for hidden in [
-            self.address.label,
-            self.address.input,
-            self.transport,
-            self.fingerprint.label,
-            self.fingerprint.input,
-            self.code.label,
-            self.code.input,
-            self.pair,
-            self.pair_qr,
-            self.qr_view,
-        ] {
-            self.place(hidden, 0, 0, 1, 1, false);
-        }
-    }
-
-    fn layout_editor_overlay(&self, rect: RECT, area: [i32; 4], connected: bool) {
-        let [pad, width, h, button] = area;
-        for hidden in [
-            self.settings_btn,
-            self.disconnect,
-            self.back,
-            self.status,
-            self.list,
-        ] {
-            self.place(hidden, 0, 0, 1, 1, false);
-        }
-        self.hide_pairing_controls();
-        self.tabs.place(area, |item, _, _, _, _, _| {
-            self.place(item, 0, 0, 1, 1, false);
-        });
-        self.ops.place(
-            false,
-            false,
-            None,
-            [pad, width, h, button, h + 2 * pad],
-            |item, x, y, w, height, vis| self.place(item, x, y, w, height, vis),
-        );
-        self.editors.place(
-            rect,
-            area,
-            self.dpi,
-            self.font_scale_pct,
-            connected,
-            &|item, x, y, w, height, vis| {
-                self.place(item, x, y, w, height, vis);
-            },
-        );
-        self.sync_scrollbar();
-        self.sync_uia();
-    }
-
-    fn layout(&self) {
-        let rect = bounds(self.root);
-        let pad = self.scale(i32::from(ROW_STYLE.gutter));
-        let width = rect.right - pad * 2;
-        let button = self.scale(124).min((width - pad) / 5).max(self.scale(76));
-        let h = editors::scaled_control_height(self.dpi, self.font_scale_pct);
-        let icon_btn = self.scale(40).max(h);
-        let gap = pad / 2;
-        let connected = self.folder.is_some();
-        let area = [pad, width, h, button];
-
-        if self.editors.overlay_active() {
-            self.layout_editor_overlay(rect, area, connected);
-            return;
-        }
-
-        self.editors.place(
-            rect,
-            area,
-            self.dpi,
-            self.font_scale_pct,
-            connected,
-            &|item, x, y, w, height, vis| {
-                self.place(item, x, y, w, height, vis);
-            },
-        );
-
-        if connected {
-            self.place(
-                self.disconnect,
-                rect.right - pad - icon_btn,
-                pad,
-                icon_btn,
-                h,
-                true,
-            );
-            self.place(
-                self.settings_btn,
-                rect.right - pad - icon_btn * 2 - gap,
-                pad,
-                icon_btn,
-                h,
-                true,
-            );
-            self.hide_pairing_controls();
-        } else {
-            self.place(
-                self.settings_btn,
-                rect.right - pad - icon_btn,
-                pad,
-                icon_btn,
-                h,
-                true,
-            );
-            self.place(self.disconnect, 0, 0, 1, 1, false);
-            self.layout_pairing(rect, pad, width, h);
-        }
-
-        let overlay = self.ops.overlay_active();
-        let top = h + 2 * pad;
-        self.tabs
-            .place([pad, width, h, button], |item, x, y, w, height, vis| {
-                self.place(item, x, y, w, height, vis);
-            });
-        self.place(
-            self.back,
-            pad + button + gap,
-            pad,
-            icon_btn,
-            h,
-            connected && !self.tabs.open && !overlay,
-        );
-        self.ops.place(
-            connected,
-            self.tabs.open,
-            self.toolbar.as_ref(),
-            [pad, width, h, button, top],
-            |item, x, y, w, height, vis| self.place(item, x, y, w, height, vis),
-        );
-        let has_banner = connected
-            && !self.tabs.open
-            && !overlay
-            && self.ops.banner_visible(self.toolbar.as_ref());
-        let status_y = if has_banner { top + 2 * h } else { top + h };
-        let list_y = status_y + h;
-        if connected {
-            self.place(
-                self.status,
-                pad,
-                status_y,
-                width,
-                h,
-                !self.tabs.open && !overlay,
-            );
-        }
-        self.place(
-            self.list,
-            0,
-            list_y,
-            rect.right,
-            rect.bottom - list_y,
-            connected && !self.tabs.open && !overlay,
-        );
-        self.sync_scrollbar();
-        self.sync_uia();
     }
 
     fn submit(&self, action: SessionAction) {
@@ -673,66 +377,24 @@ impl App {
         }
     }
 
-    fn connect_with(&mut self, pair: Pairing) {
-        let is_qr = matches!(pair.method, crate::connection::PairingMethod::Qr);
-        match Connection::start(pair) {
-            Ok(c) => {
-                self.uia.set_sender(Some(c.input.clone()));
-                self.connection = Some(c);
-                text(
-                    self.status,
-                    if is_qr {
-                        "Requesting QR pairing challenge from phone…"
-                    } else {
-                        "Connecting to phone…"
-                    },
-                );
-                text(self.pair, "Cancel");
-                text(
-                    self.pair_qr,
-                    if is_qr { "New QR code" } else { "Show QR code" },
-                );
-                invalidate(self.pair);
-                invalidate(self.pair_qr);
-            }
-            Err(_) => text(self.status, "Cannot start connection. Try again."),
-        }
-    }
-
-    fn show_qr(&mut self, display: &QrDisplay) {
-        let Some(code) = QrCode::encode(display.payload.as_bytes()) else {
-            self.end("Cannot render QR pairing payload from phone.");
-            return;
-        };
-        let remaining = display.expires_at_unix_secs.saturating_sub(now_unix_secs());
-        text(self.transport, display.transport.label());
-        text(
-            self.status,
-            &format!("Scan this QR code on your phone to confirm pairing · {remaining}s left"),
-        );
-        text(self.pair, "Cancel");
-        text(self.pair_qr, "New QR code");
-        self.qr = Some(QrState {
-            code,
-            expires_at_unix_secs: display.expires_at_unix_secs,
-            transport: display.transport,
-            last_remaining: remaining,
-        });
-        self.layout();
-        self.background();
-        invalidate(self.qr_view);
-    }
-
-    fn end(&mut self, reason: &str) {
+    fn close_connection(&mut self) {
         self.uia.set_sender(None);
         if let Some(connection) = self.connection.take() {
             connection.close();
         }
-        self.qr = None;
+    }
+
+    fn end(&mut self, reason: &str) {
+        self.close_connection();
+        self.pairing.reset_for_disconnect();
         self.connected_policy = None;
         self.tabs.reset();
+        self.toolbar_bar.reset();
         self.ops.reset();
+        self.clipboard.reset();
+        self.volumes.reset();
         self.editors.reset_connected_views();
+        crate::file_open_store::cleanup_temp_open_dir();
         self.refresh_settings_copy();
         self.folder = None;
         self.toolbar = None;
@@ -742,143 +404,195 @@ impl App {
         self.list_focused = false;
         self.transition = None;
         self.requested = false;
+        self.inspect_generation = self.inspect_generation.saturating_add(1);
+        self.inspected_cache.clear();
+        self.in_flight_inspect.clear();
+        self.thumbnails.clear_all();
         self.sync_scrollbar();
         self.sync_uia();
         self.uia.raise_structure_changed();
-        text(self.status, reason);
-        text(self.pair, "Connect");
-        text(self.pair_qr, "Show QR code");
-        self.sync_transport_mode();
-        self.layout();
-        self.background();
-        unsafe {
-            let _ = SetFocus(Some(self.code.input));
-        }
-    }
-
-    fn start_qr_pairing(&mut self) {
-        if let Some(connection) = self.connection.take() {
-            self.uia.set_sender(None);
-            connection.close();
-        }
-        self.qr = None;
-        let pair = Pairing::with_qr(read(self.address.input), read(self.fingerprint.input));
-        self.connect_with(pair);
+        let _ = self.sync_chrome();
+        self.enter_manual_form(Some(reason));
     }
 
     fn click(&mut self, id: usize) {
+        if self.pairing_click(id) {
+            return;
+        }
         match id {
-            PAIR if self.connection.is_none() => {
-                let pair = Pairing::with_code(
-                    read(self.address.input),
-                    read(self.fingerprint.input),
-                    read(self.code.input),
-                );
-                text(self.code.input, "");
-                self.connect_with(pair);
-            }
-            PAIR_QR => self.start_qr_pairing(),
             PAIR | EXIT => {
                 if self.editors.has_unsaved_text() {
                     self.request_close_text_editor(editors::CloseTarget::Disconnect);
                 } else {
-                    self.end("Disconnected. Pair again with a new code or QR challenge.");
+                    self.end("Disconnected. Pair again to reconnect.");
                 }
             }
-            BACK => self.submit(FolderWindow::back()),
+            PC_STATUS => self.toggle_settings(!self.editors.settings_open()),
             _ => {
-                if !self.editors_click(id) && !self.ops_click(id) {
+                if !self.editors_click(id)
+                    && !self.volumes_click(id)
+                    && !self.toolbar_click(id)
+                    && !self.clipboard_click(id)
+                    && !self.ops_click(id)
+                {
                     self.tab_click(id);
                 }
             }
         }
     }
 
-    fn update_qr_countdown(&mut self) {
-        if let Some(qr) = self.qr.as_mut() {
-            let remaining = qr.expires_at_unix_secs.saturating_sub(now_unix_secs());
-            if remaining != qr.last_remaining {
-                qr.last_remaining = remaining;
-                let message = if remaining == 0 {
-                    "QR pairing challenge expired. Request a new QR code.".to_owned()
-                } else {
-                    format!(
-                        "{} · Scan on your phone to confirm pairing ({remaining}s left)",
-                        qr.transport.label()
-                    )
+    fn apply_update(&mut self, update: Update) {
+        match update {
+            Update::QrChallenge(display) => self.show_qr(&display),
+            Update::ManualPending(display) => self.show_manual_pending(&display),
+            Update::Connected(policy) => {
+                let pc_label = match policy.transport {
+                    TransportMode::TrustedHttp => "PC access: Trusted HTTP. Open settings",
+                    TransportMode::Https | TransportMode::Invalid => {
+                        "PC access: HTTPS. Open settings"
+                    }
                 };
-                text(self.status, &message);
+                text(self.pc_status_btn, pc_label);
+                self.connected_policy = Some(policy);
+                self.refresh_settings_copy();
+                let _ = self.sync_chrome();
+                invalidate(self.pc_status_btn);
             }
+            Update::Folder(folder) => {
+                self.pairing.clear_pending_on_folder();
+                self.display(*folder);
+            }
+            Update::Navigation(navigation) => {
+                let switched = self.tabs.update(*navigation);
+                self.sync_active_tab_view(switched);
+                self.layout();
+            }
+            Update::EntryDetails {
+                generation,
+                revision,
+                entries,
+            } => self.apply_entry_details(generation, &revision, &entries),
+            Update::ThumbnailLoaded {
+                generation,
+                revision,
+                path,
+                width,
+                height,
+                is_video,
+                rgba_bytes,
+            } => self.apply_thumbnail_loaded(thumbnails::ThumbnailLoadedPayload {
+                generation,
+                revision: &revision,
+                path: &path,
+                width,
+                height,
+                is_video,
+                rgba_bytes: &rgba_bytes,
+            }),
+            Update::ThumbnailFailed {
+                generation,
+                revision,
+                path,
+            } => self.apply_thumbnail_failed(generation, &revision, &path),
+            Update::Volumes(items) => {
+                if self.volumes.update(items) {
+                    self.layout();
+                }
+            }
+            Update::Trash(items) => self.show_trash(items),
+            Update::Conflict(view) => self.show_conflict(view),
+            Update::UndoAvailable { message, item_ids } => {
+                self.ops.undo = Some(operations::UndoBanner { message, item_ids });
+                self.layout();
+            }
+            Update::TransferProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => self.show_transfer_progress(&label, done_bytes, total_bytes),
+            Update::TransferFinished(message) => self.finish_transfer(&message),
+            Update::ExternalOpenReady {
+                local_path,
+                file_name,
+                choose_app,
+            } => self.handle_external_open_ready(&local_path, &file_name, choose_app),
+            Update::TextOpened(_)
+            | Update::TextWindow(_)
+            | Update::TextSynced(_)
+            | Update::TextRestored(_)
+            | Update::TextSaved { .. }
+            | Update::TextConflict { .. }
+            | Update::TextError { .. }
+            | Update::ImageLoaded(_)
+            | Update::ImageBoundary { .. }
+            | Update::ImageError { .. } => self.apply_editor_update(update),
+            Update::Notice(message) => text(self.status, &message),
+            Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
+            Update::Ended(reason) => self.end(&reason),
+        }
+    }
+
+    fn apply_editor_update(&mut self, update: Update) {
+        match update {
+            Update::TextOpened(opened) => self.handle_text_opened(*opened),
+            Update::TextWindow(window) => self.handle_text_window(&window),
+            Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),
+            Update::TextRestored(snapshot) => self.handle_text_updated(&snapshot, true),
+            Update::TextSaved {
+                snapshot,
+                close_after,
+            } => self.handle_text_saved(&snapshot, close_after),
+            Update::TextConflict {
+                document_id,
+                deleted,
+                close_after,
+            } => self.handle_text_conflict(document_id, deleted, close_after),
+            Update::TextError { file_name, message } => {
+                self.handle_text_error(&file_name, &message);
+            }
+            Update::ImageLoaded(view) => self.handle_image_loaded(*view),
+            Update::ImageBoundary {
+                request_id,
+                direction,
+                siblings,
+            } => self.handle_image_boundary(request_id, direction, siblings),
+            Update::ImageError {
+                request_id,
+                file_name,
+                message,
+            } => {
+                self.handle_image_error(request_id, &file_name, &message);
+            }
+            _ => {}
         }
     }
 
     fn tick(&mut self) {
+        self.poll_lan_discovery();
+        self.poll_app_updates();
         while let Some(update) = self
             .connection
             .as_ref()
             .and_then(|c| c.updates.try_recv().ok())
         {
-            match update {
-                Update::QrChallenge(display) => self.show_qr(&display),
-                Update::Connected(policy) => {
-                    self.connected_policy = Some(policy);
-                    self.refresh_settings_copy();
-                }
-                Update::Folder(folder) => {
-                    self.qr = None;
-                    self.display(*folder);
-                }
-                Update::Trash(items) => self.show_trash(items),
-                Update::Conflict(view) => self.show_conflict(view),
-                Update::UndoAvailable { message, item_ids } => {
-                    self.ops.undo = Some(operations::UndoBanner { message, item_ids });
-                    self.layout();
-                    self.background();
-                }
-                Update::TransferProgress {
-                    label,
-                    done_bytes,
-                    total_bytes,
-                } => self.show_transfer_progress(&label, done_bytes, total_bytes),
-                Update::TransferFinished(message) => self.finish_transfer(&message),
-                Update::TextOpened(opened) => self.handle_text_opened(*opened),
-                Update::TextWindow(window) => self.handle_text_window(&window),
-                Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),
-                Update::TextRestored(snapshot) => self.handle_text_updated(&snapshot, true),
-                Update::TextSaved {
-                    snapshot,
-                    close_after,
-                } => self.handle_text_saved(&snapshot, close_after),
-                Update::TextConflict {
-                    document_id,
-                    deleted,
-                    close_after,
-                } => self.handle_text_conflict(document_id, deleted, close_after),
-                Update::TextError { file_name, message } => {
-                    self.handle_text_error(&file_name, &message);
-                }
-                Update::ImageLoaded(view) => self.handle_image_loaded(*view),
-                Update::ImageError { file_name, message } => {
-                    self.handle_image_error(&file_name, &message);
-                }
-                Update::Notice(message) => text(self.status, &message),
-                Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
-                Update::Ended(reason) => self.end(&reason),
-            }
+            self.apply_update(update);
         }
         self.flush_pending_text_sync(false);
-        self.update_qr_countdown();
+        self.pairing.update_countdown(self.status);
         self.animate_tabs();
+        self.tick_image_animation();
         self.refresh();
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.persist_workspace_before_exit();
         self.uia.set_sender(None);
         if let Some(c) = self.connection.take() {
             c.close();
         }
+        crate::file_open_store::cleanup_temp_open_dir();
         unsafe {
             let _ = DeleteObject(self.font.into());
         }
@@ -892,12 +606,19 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         return LRESULT(0);
     }
+    if let Some(handled) = theme::handle_chrome_message(hwnd, msg, w, l) {
+        return handled;
+    }
     let result = APP.with(|state| {
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
         match msg {
             WM_CLOSE if app.editors.has_unsaved_text() => {
                 app.request_close_text_editor(editors::CloseTarget::CloseWindow);
+            }
+            WM_CLOSE => {
+                app.persist_workspace_before_exit();
+                return None;
             }
             WM_DPICHANGED if l.0 != 0 => unsafe {
                 let r = *(l.0 as *const RECT);
@@ -916,16 +637,26 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 app.refresh_accessibility_settings();
                 app.resize();
             }
-            WM_SIZE => app.layout(),
+            WM_SIZE => {
+                let rect = bounds(hwnd);
+                if layout::should_layout_for_size(w.0, rect) {
+                    app.layout();
+                    invalidate(hwnd);
+                }
+            }
             WM_TIMER => app.tick(),
             WM_DROPFILES
                 if app.folder.is_some()
                     && !app.tabs.open
+                    && !app.volumes.open
+                    && !app.clipboard.open
                     && !app.ops.overlay_active()
                     && !app.editors.overlay_active() =>
             {
                 let paths = shell::read_dropped_paths(HDROP(w.0 as *mut _));
-                if !paths.is_empty() {
+                if app.folder.as_ref().is_some_and(|w| w.readonly) {
+                    text(app.status, "Read-only folder — cannot upload here.");
+                } else if !paths.is_empty() {
                     app.send_input(Input::UploadPaths(paths));
                 }
             }
@@ -936,7 +667,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     app.click(id);
                 } else if notify == usize::try_from(EN_CHANGE).unwrap_or(0x0300) {
                     if id == ADDRESS_INPUT {
-                        app.sync_transport_mode();
+                        app.pairing.sync_transport_mode();
                     } else if id == editors::TEXT_INPUT {
                         app.on_text_input_changed();
                     } else {
@@ -946,11 +677,23 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     return None;
                 }
             }
-            _ => return app.chrome(hwnd, msg, w, l),
+            _ => return None,
         }
         Some(LRESULT(0))
     });
     result.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
+}
+
+struct ThreadStateGuard;
+
+impl Drop for ThreadStateGuard {
+    fn drop(&mut self) {
+        APP.with(RefCell::take);
+        theme::clear_thread_resources();
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -960,36 +703,55 @@ struct TestWindowHandle {
     uia: UiaBridge,
 }
 
-fn run_window(
-    initial_pair: Option<Pairing>,
-    #[cfg(test)] ready: Option<std::sync::mpsc::Sender<TestWindowHandle>>,
-    activate: bool,
-) -> Result<()> {
+fn register_root_class(instance: HINSTANCE) -> Result<()> {
+    let (h_icon, h_icon_sm) = icon::load_class_icons(instance);
+    let class = WNDCLASSEXW {
+        cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(80),
+        lpfnWndProc: Some(procedure),
+        hInstance: instance,
+        hIcon: h_icon,
+        hIconSm: h_icon_sm,
+        lpszClassName: w!("ZeExFolder"),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        hbrBackground: HBRUSH::default(),
+        ..Default::default()
+    };
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-        editors::init_richedit();
-        register_list_class(instance)?;
-        register_qr_class(instance)?;
-        editors::register_image_class(instance)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(procedure),
-            hInstance: instance,
-            lpszClassName: w!("ZeExFolder"),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-            ..Default::default()
-        };
-        if RegisterClassW(&raw const class) == 0 {
+        if RegisterClassExW(&raw const class) == 0 {
             let err = Error::from_thread();
             if err.code().0 != -2_147_023_486_i32 {
                 return Err(err);
             }
         }
+    }
+    Ok(())
+}
+
+fn run_window(
+    initial_pair: Option<Pairing>,
+    auto_discover: bool,
+    #[cfg(test)] ready: Option<std::sync::mpsc::Sender<TestWindowHandle>>,
+    activate: bool,
+) -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _guard = ThreadStateGuard;
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = theme::sync_chrome(theme::ChromeState {
+            font_scale_pct: read_font_scale_pct(),
+            ..theme::ChromeState::INITIAL
+        });
+        theme::init_renderer()?;
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        editors::init_richedit();
+        register_list_class(instance)?;
+        pairing::register_qr_class(instance)?;
+        pairing::register_sas_class(instance)?;
+        editors::register_image_class(instance)?;
+        register_root_class(instance)?;
         let root = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            class.lpszClassName,
+            w!("ZeExFolder"),
             w!("ZeEx"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
@@ -1014,7 +776,7 @@ fn run_window(
                 &raw mut info,
             )
             .as_bool();
-            let (win_w, win_h) = initial_window_size_for_monitor(app.dpi, ok, &info);
+            let (win_w, win_h) = layout::initial_window_size_for_monitor(app.dpi, ok, &info);
             let _ = SetWindowPos(
                 root,
                 None,
@@ -1032,17 +794,14 @@ fn run_window(
             list: app.list.0 as isize,
             uia: app.uia.clone(),
         };
-        let first = app.address.input;
-        if let Some(pair) = initial_pair {
-            text(app.address.input, &pair.url);
-            text(app.fingerprint.input, &pair.fingerprint);
-            app.sync_transport_mode();
-            app.connect_with(pair);
-        }
+        let first = app.pairing.address_input();
+        app.start_initial_pairing(initial_pair, auto_discover);
         APP.with(|state| state.replace(Some(app)));
         if activate {
             show(root, true);
-            let _ = SetFocus(Some(first));
+            if !auto_discover {
+                let _ = SetFocus(Some(first));
+            }
         } else {
             let _ = ShowWindow(root, SW_SHOWNOACTIVATE);
         }
@@ -1061,20 +820,19 @@ fn run_window(
                 DispatchMessageW(&raw const msg);
             }
         }
-        APP.with(RefCell::take);
-        CoUninitialize();
         Ok(())
     }
 }
 
 pub(super) fn run() -> Result<()> {
+    crate::updater::cleanup_current_exe_artifacts();
     #[cfg(test)]
     {
-        run_window(None, None, true)
+        run_window(None, true, None, true)
     }
     #[cfg(not(test))]
     {
-        run_window(None, true)
+        run_window(None, true, true)
     }
 }
 
@@ -1083,52 +841,15 @@ fn run_for_test(
     pair: Option<Pairing>,
     ready: std::sync::mpsc::Sender<TestWindowHandle>,
 ) -> Result<()> {
-    run_window(pair, Some(ready), false)
+    run_window(pair, false, Some(ready), false)
 }
 
 fn handle_window_shortcut(msg: &MSG) -> bool {
-    matches!(
-        msg.message,
-        windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-            | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
-    ) && APP.with(|state| {
-        state
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|app| app.shortcut(msg))
-    })
-}
-
-fn initial_window_size_for_monitor(dpi: u16, has_monitor: bool, info: &MONITORINFO) -> (i32, i32) {
-    let (work_w, work_h) = if has_monitor {
-        (
-            info.rcWork.right - info.rcWork.left,
-            info.rcWork.bottom - info.rcWork.top,
-        )
-    } else {
-        (1920, 1040)
-    };
-    initial_window_size(dpi, work_w, work_h)
-}
-
-fn initial_window_size(dpi: u16, work_w: i32, work_h: i32) -> (i32, i32) {
-    let dpi_i = i32::from(dpi.max(96));
-    let desired_w = 840 * dpi_i / 96;
-    let desired_h = 650 * dpi_i / 96;
-    let max_w = (work_w - 40).max(456);
-    let max_h = (work_h - 40).max(512);
-    (desired_w.min(max_w), desired_h.min(max_h))
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::initial_window_size;
-
-    #[test]
-    fn initial_window_size_scales_with_dpi_and_clamps_to_work_area() {
-        assert_eq!(initial_window_size(96, 1920, 1040), (840, 650));
-        assert_eq!(initial_window_size(144, 1920, 1040), (1260, 975));
-        assert_eq!(initial_window_size(144, 1024, 728), (984, 688));
-        assert_eq!(initial_window_size(192, 1280, 800), (1240, 760));
-    }
+    matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+        && APP.with(|state| {
+            state
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|app| app.shortcut(msg))
+        })
 }

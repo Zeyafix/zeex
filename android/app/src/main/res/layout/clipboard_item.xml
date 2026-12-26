@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:minHeight="@dimen/target"
+    android:orientation="horizontal"
+    android:paddingHorizontal="@dimen/gap"
+    android:paddingVertical="@dimen/gap">
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:paddingEnd="@dimen/gap">
+        <TextView
+            android:id="@+id/clipboard_item_name"
+            style="@style/Label"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="middle"
+            android:singleLine="true" />
+        <TextView
+            android:id="@+id/clipboard_item_location"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="middle"
+            android:singleLine="true"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+    </LinearLayout>
+    <Button
+        android:id="@+id/clipboard_item_remove"
+        style="@style/Action"
+        android:layout_width="@dimen/target"
+        android:layout_height="@dimen/target"
+        android:text="@string/close_symbol"
+        android:textColor="@color/muted" />
+</LinearLayout>

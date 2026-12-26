@@ -561,6 +561,7 @@ fn scoped_update(id: &SessionId, event: &SessionEvent) -> SessionUpdate {
             tab_id,
             previous_path,
             current_path,
+            ..
         } => {
             if previous_path.len() + current_path.len() > MAX_WS_FRAME_BYTES {
                 return SessionUpdate::ResyncRequired;
@@ -571,6 +572,9 @@ fn scoped_update(id: &SessionId, event: &SessionEvent) -> SessionUpdate {
                 current_path: current_path.clone(),
             }
         }
+        SessionEvent::VolumesChanged { volumes } => SessionUpdate::VolumesChanged {
+            volumes: volumes.clone(),
+        },
     }
 }
 
@@ -638,6 +642,7 @@ mod tests {
             let event = SessionEvent::FsChanged(FsChangeEvent {
                 sequence: 1,
                 origin_session_id: SessionId::new("actor")?,
+                volume_id: None,
                 kind: FsChangeKind::Created,
                 affected_paths: vec![path],
                 parent_directories: vec![],

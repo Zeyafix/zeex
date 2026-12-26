@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::SessionId;
+use crate::fs::VolumeId;
 use crate::trash::{
     ConflictOperation, RestoreEntryOutcome, TransferEntryOutcome, TransferItem, TrashItemId,
 };
@@ -10,6 +11,10 @@ use crate::trash::{
 pub(crate) struct PendingTransferBatch {
     pub(crate) operation: ConflictOperation,
     pub(crate) clear_clipboard_on_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_volume_id: Option<VolumeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) destination_volume_id: Option<VolumeId>,
     pub(crate) completed: Vec<TransferEntryOutcome>,
     pub(crate) remaining: Vec<TransferItem>,
 }
@@ -60,5 +65,17 @@ impl PendingConflict {
             PendingConflictKind::Restore(batch) => batch.remaining_item_ids.len(),
         };
         u64::try_from(len).unwrap_or(u64::MAX)
+    }
+
+    #[must_use]
+    pub(crate) fn references_volume(&self, primary_id: &VolumeId, volume_id: &VolumeId) -> bool {
+        match &self.kind {
+            PendingConflictKind::Transfer(batch) => {
+                let src = batch.source_volume_id.as_ref().unwrap_or(primary_id);
+                let dst = batch.destination_volume_id.as_ref().unwrap_or(primary_id);
+                src == volume_id || dst == volume_id
+            }
+            PendingConflictKind::Restore(_) => false,
+        }
     }
 }

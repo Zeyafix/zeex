@@ -15,10 +15,10 @@ use png::{
 };
 
 use zeex_core::ZeexError;
-use zeex_core::fs::{INTERNAL_TEMP_DIR_NAME, StorageRoot};
+use zeex_core::fs::{INTERNAL_TEMP_DIR_NAME, StorageRoot, VolumeId};
 use zeex_core::image::{
-    ExifOrientation, ImageEngine, ImageFormat, ImagePreview, ImagePreviewCache, JpegRotationMode,
-    PreviewCacheKey, PreviewRequest, RotationDirection,
+    ExifOrientation, ImageEngine, ImageEngineConfig, ImageFormat, ImagePreview, ImagePreviewCache,
+    JpegRotationMode, PreviewCacheKey, PreviewRequest, RotationDirection,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -957,11 +957,18 @@ fn rejects_unsupported_formats_corrupt_files_and_oversized_png_rotation() -> Tes
         Err(ZeexError::UnsupportedImageFormat { .. })
     ));
 
-    let webp_path = root.resolve_non_root("image.webp")?;
-    root.atomic_write_bytes(&webp_path, b"RIFF\x00\x00\x00\x00WEBP")?;
+    let bmp_path = root.resolve_non_root("image.bmp")?;
+    root.atomic_write_bytes(&bmp_path, b"BM\x00\x00\x00\x00")?;
     assert!(matches!(
-        engine.decode_preview(&root, "image.webp", PreviewRequest::new(64, 64)),
+        engine.decode_preview(&root, "image.bmp", PreviewRequest::new(64, 64)),
         Err(ZeexError::UnsupportedImageFormat { .. })
+    ));
+
+    let truncated_webp_path = root.resolve_non_root("truncated.webp")?;
+    root.atomic_write_bytes(&truncated_webp_path, b"RIFF\x00\x00\x00\x00WEBP")?;
+    assert!(matches!(
+        engine.decode_preview(&root, "truncated.webp", PreviewRequest::new(64, 64)),
+        Err(ZeexError::InvalidImageData { .. })
     ));
 
     assert!(matches!(
@@ -1115,6 +1122,248 @@ fn image_inspect_preview_and_rotate_reject_symlink_and_junction_escapes() -> Tes
 
     assert_eq!(fs::read(outside_dir.join("photo.png"))?, outside_png);
     assert_eq!(fs::read(outside_dir.join("photo.jpg"))?, outside_jpeg);
+    assert_internal_temp_is_empty(&root)?;
+    Ok(())
+}
+
+#[test]
+fn inspects_and_previews_read_only_image_while_rejecting_rotation() -> TestResult {
+    let temp_dir = TempTestDir::create("readonly-image")?;
+    let root = StorageRoot::new(temp_dir.path())?;
+    let engine = ImageEngine::new();
+
+    let png_pixels = make_pattern_rgba(24, 12)?;
+    let png_bytes = encode_png_bytes(24, 12, PngColorType::Rgba, &png_pixels)?;
+    let jpeg_pixels = make_pattern_rgb(32, 16)?;
+    let jpeg_bytes = encode_jpeg_with_options(32, 16, &jpeg_pixels, &JpegEncodeOptions::default())?;
+    fs::create_dir_all(root.internal_temp_dir())?;
+    fs::write(root.internal_temp_dir().join("sample.png"), &png_bytes)?;
+    fs::write(root.internal_temp_dir().join("sample.jpg"), &jpeg_bytes)?;
+
+    let meta = engine.inspect_image(&root, ".zeex-temp/sample.png")?;
+    assert!(meta.readonly);
+    assert_eq!(meta.protection, zeex_core::PathProtection::InternalReadOnly);
+    let preview =
+        engine.decode_preview(&root, ".zeex-temp/sample.png", PreviewRequest::new(24, 24))?;
+    assert_eq!((preview.width, preview.height), (24, 12));
+    assert!(matches!(
+        engine.rotate_image(&root, ".zeex-temp/sample.png", RotationDirection::Right90),
+        Err(ZeexError::ReadOnlyPath { .. })
+    ));
+    assert_eq!(
+        fs::read(root.internal_temp_dir().join("sample.png"))?,
+        png_bytes
+    );
+
+    let jpg_meta = engine.inspect_image(&root, ".zeex-temp/sample.jpg")?;
+    assert!(jpg_meta.readonly);
+    assert_eq!(
+        jpg_meta.protection,
+        zeex_core::PathProtection::InternalReadOnly
+    );
+    let jpg_preview =
+        engine.decode_preview(&root, ".zeex-temp/sample.jpg", PreviewRequest::new(32, 32))?;
+    assert_eq!((jpg_preview.width, jpg_preview.height), (32, 16));
+    assert!(matches!(
+        engine.rotate_image(&root, ".zeex-temp/sample.jpg", RotationDirection::Right90),
+        Err(ZeexError::ReadOnlyPath { .. })
+    ));
+    assert_eq!(
+        fs::read(root.internal_temp_dir().join("sample.jpg"))?,
+        jpeg_bytes
+    );
+
+    let locked_target = root.resolve_non_root("locked.jpg")?;
+    root.atomic_write_bytes(&locked_target, &jpeg_bytes)?;
+    let orig_perms = fs::metadata(locked_target.resolved_path())?.permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(locked_target.resolved_path(), ro_perms)?;
+
+    let locked_result = (|| -> TestResult {
+        let locked_meta = engine.inspect_image(&root, "locked.jpg")?;
+        assert!(locked_meta.readonly);
+        assert_eq!(
+            locked_meta.protection,
+            zeex_core::PathProtection::SystemReadOnly
+        );
+        let locked_preview =
+            engine.decode_preview(&root, "locked.jpg", PreviewRequest::new(32, 32))?;
+        assert_eq!((locked_preview.width, locked_preview.height), (32, 16));
+        assert!(matches!(
+            engine.rotate_image(&root, "locked.jpg", RotationDirection::Left90),
+            Err(ZeexError::ReadOnlyPath { .. })
+        ));
+        assert_eq!(fs::read(locked_target.resolved_path())?, jpeg_bytes);
+        Ok(())
+    })();
+
+    let _ = fs::set_permissions(locked_target.resolved_path(), orig_perms);
+    locked_result
+}
+
+fn write_volume_album_jpeg(
+    dir: &Path,
+    width: u16,
+    height: u16,
+    pixels: &[u8],
+) -> Result<(StorageRoot, Vec<u8>), Box<dyn Error>> {
+    fs::create_dir_all(dir)?;
+    let root = StorageRoot::new(dir)?;
+    root.create_directory("album")?;
+    let bytes = encode_jpeg_with_options(
+        width,
+        height,
+        pixels,
+        &JpegEncodeOptions {
+            sampling: SamplingFactor::F_1_1,
+            ..JpegEncodeOptions::default()
+        },
+    )?;
+    let target = root.resolve_non_root("album/photo.jpg")?;
+    root.atomic_write_bytes(&target, &bytes)?;
+    Ok((root, bytes))
+}
+
+#[test]
+fn previews_and_invalidation_stay_isolated_across_volumes_for_identical_paths() -> TestResult {
+    let temp_dir = TempTestDir::create("volume-image-isolation")?;
+    let primary_rgb = make_quadrant_rgb(64, 32)?;
+    let sd_rgb = make_pattern_rgb(32, 48)?;
+    let (primary_root, _) =
+        write_volume_album_jpeg(&temp_dir.path().join("primary"), 64, 32, &primary_rgb)?;
+    let (sd_root, sd_jpg) = write_volume_album_jpeg(&temp_dir.path().join("sd"), 32, 48, &sd_rgb)?;
+    let sd_target = sd_root.resolve_non_root("album/photo.jpg")?;
+
+    let primary_vol = VolumeId::primary();
+    let sd_vol = VolumeId::new("sd-card")?;
+    let engine = ImageEngine::new();
+    let req = PreviewRequest::new(64, 64);
+
+    let p_meta = engine.inspect_image_in_volume(&primary_vol, &primary_root, "album/photo.jpg")?;
+    let s_meta = engine.inspect_image_in_volume(&sd_vol, &sd_root, "album/photo.jpg")?;
+    assert_eq!((p_meta.display_width, p_meta.display_height), (64, 32));
+    assert_eq!((s_meta.display_width, s_meta.display_height), (32, 48));
+
+    let (p_preview, p_hit0) = engine.decode_preview_with_cache_status_for_volume(
+        &primary_vol,
+        &primary_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    let (s_preview, s_hit0) = engine.decode_preview_with_cache_status_for_volume(
+        &sd_vol,
+        &sd_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    assert!(!p_hit0 && !s_hit0);
+    assert_ne!(p_preview.rgba_bytes, s_preview.rgba_bytes);
+    assert_eq!(engine.cache_stats()?.entries, 2);
+
+    let (p_cached, p_hit1) = engine.decode_preview_with_cache_status_for_volume(
+        &primary_vol,
+        &primary_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    let (s_cached, s_hit1) = engine.decode_preview_with_cache_status_for_volume(
+        &sd_vol,
+        &sd_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    assert!(p_hit1 && s_hit1);
+    assert_eq!((p_cached, s_cached), (p_preview, s_preview.clone()));
+
+    let rot = engine.rotate_image_for_volume(
+        &primary_vol,
+        &primary_root,
+        "album/photo.jpg",
+        RotationDirection::Right90,
+    )?;
+    assert_eq!(rot.invalidated_cache_entries, 1);
+    assert_eq!((rot.width, rot.height), (32, 64));
+    assert_eq!(engine.cache_stats()?.entries, 1);
+
+    let (s_still_cached, s_hit2) = engine.decode_preview_with_cache_status_for_volume(
+        &sd_vol,
+        &sd_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    assert!(s_hit2 && s_still_cached == s_preview);
+    assert_eq!(fs::read(sd_target.resolved_path())?, sd_jpg);
+
+    let (p_rotated, p_hit2) = engine.decode_preview_with_cache_status_for_volume(
+        &primary_vol,
+        &primary_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    assert!(!p_hit2);
+    assert_eq!((p_rotated.width, p_rotated.height), (32, 64));
+
+    assert_eq!(
+        engine.invalidate_path_or_prefix_in_volume(&sd_vol, "album")?,
+        1
+    );
+    let (_, p_hit3) = engine.decode_preview_with_cache_status_for_volume(
+        &primary_vol,
+        &primary_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    let (_, s_hit3) = engine.decode_preview_with_cache_status_for_volume(
+        &sd_vol,
+        &sd_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    assert!(p_hit3 && !s_hit3);
+
+    assert_eq!(engine.invalidate_volume(&primary_vol)?, 1);
+    let (_, s_hit4) = engine.decode_preview_with_cache_status_for_volume(
+        &sd_vol,
+        &sd_root,
+        "album/photo.jpg",
+        req,
+    )?;
+    assert!(s_hit4);
+    Ok(())
+}
+
+#[test]
+fn tight_dct_memory_budget_falls_back_to_reversible_exif_orientation() -> TestResult {
+    let temp_dir = TempTestDir::create("dct-budget-fallback")?;
+    let root = StorageRoot::new(temp_dir.path())?;
+    let engine = ImageEngine::with_config(ImageEngineConfig {
+        max_jpeg_dct_rotation_memory_bytes: 128,
+        ..ImageEngineConfig::default()
+    });
+
+    let rgb = make_pattern_rgb(64, 48)?;
+    let initial = encode_jpeg_with_options(64, 48, &rgb, &JpegEncodeOptions::default())?;
+    let target = root.resolve_non_root("budget.jpg")?;
+    root.atomic_write_bytes(&target, &initial)?;
+
+    let orig_sos = find_jpeg_sos_offset(&initial).ok_or("missing SOS")?;
+    let orig_scan = initial.get(orig_sos..).ok_or("missing scan slice")?;
+
+    let mut last_orient = ExifOrientation::Normal;
+    for _ in 0..4 {
+        let rep = engine.rotate_image(&root, "budget.jpg", RotationDirection::Right90)?;
+        assert_eq!(
+            rep.jpeg_rotation_mode,
+            Some(JpegRotationMode::LosslessExifOrientation)
+        );
+        last_orient = rep.orientation;
+    }
+    assert_eq!(last_orient, ExifOrientation::Normal);
+
+    let after = fs::read(target.resolved_path())?;
+    let after_sos = find_jpeg_sos_offset(&after).ok_or("missing SOS after fallback")?;
+    assert_eq!(after.get(after_sos..), Some(orig_scan));
     assert_internal_temp_is_empty(&root)?;
     Ok(())
 }

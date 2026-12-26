@@ -207,6 +207,12 @@ impl StorageRoot {
         let to = self.resolve_non_root(to_relative)?;
         let from_segments = parse_non_root_segments(from.relative_path())?;
         let to_segments = parse_non_root_segments(to.relative_path())?;
+        if kind == TransferKind::Move {
+            self.ensure_writable_existing_entry(&from_segments, from.relative_path(), "move")?;
+            self.ensure_writable_target(&to_segments, to.relative_path(), "move")?;
+        } else {
+            self.ensure_writable_target(&to_segments, to.relative_path(), "copy")?;
+        }
 
         let (from_parent, from_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, from.relative_path())?;

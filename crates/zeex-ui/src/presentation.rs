@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
-use zeex_core::{SessionAction, SessionContextActions, StorageEntryKind};
+use zeex_core::{
+    ClipboardMode, DirectoryEntryDetails, PathProtection, SessionAction, SessionContextActions,
+    StorageEntryKind, VolumeId,
+};
 
-use crate::{FolderPage, FolderView};
+use crate::{FolderPage, FolderView, format_file_metadata_subtitle, format_folder_counts_subtitle};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +32,7 @@ pub enum ColorRole {
 pub enum IconKind {
     Folder,
     File,
+    Video,
     Check,
 }
 
@@ -97,11 +101,13 @@ pub struct RowStyle {
     pub dark: Palette,
     pub folder: Stroke,
     pub file: Stroke,
+    pub video: Stroke,
     pub check: Stroke,
     pub icon: u8,
     pub gutter: u8,
     pub target: u8,
     pub text: u8,
+    pub secondary_text: u8,
     pub dot: u8,
     pub transition_ms: u16,
 }
@@ -112,6 +118,7 @@ impl RowStyle {
         match icon {
             IconKind::Folder => self.folder,
             IconKind::File => self.file,
+            IconKind::Video => self.video,
             IconKind::Check => self.check,
         }
     }
@@ -148,11 +155,27 @@ pub const ROW_STYLE: RowStyle = RowStyle {
         (14, 7),
         (19, 7),
     ],
+    video: &[
+        (16, 10),
+        (21, 7),
+        (21, 17),
+        (16, 14),
+        (16, 17),
+        (14, 19),
+        (5, 19),
+        (3, 17),
+        (3, 7),
+        (5, 5),
+        (14, 5),
+        (16, 7),
+        (16, 14),
+    ],
     check: &[(4, 12), (10, 18), (21, 6)],
     icon: 24,
     gutter: 16,
     target: 48,
     text: 16,
+    secondary_text: 12,
     dot: 3,
     transition_ms: 140,
 };
@@ -219,12 +242,35 @@ pub struct RowSemantics {
     pub toggle: SessionAction,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Row {
     pub path: String,
     pub name: String,
     pub folder: bool,
     pub selected: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub protected: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_unix_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_state: Option<ClipboardMode>,
 }
 
 impl Row {
@@ -254,9 +300,83 @@ impl Row {
     }
 
     #[must_use]
+    pub fn image_dimensions(&self) -> Option<(u32, u32)> {
+        let width = self.image_width?;
+        let height = self.image_height?;
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    pub fn refresh_file_subtitle(&mut self, tz_offset_secs: i32) {
+        if !self.folder {
+            self.subtitle = Some(format_file_metadata_subtitle(
+                self.size_bytes,
+                self.modified_unix_secs,
+                self.image_dimensions(),
+                tz_offset_secs,
+            ));
+        }
+    }
+
+    pub fn apply_image_dimensions(
+        &mut self,
+        dimensions: Option<(u32, u32)>,
+        tz_offset_secs: i32,
+    ) -> bool {
+        if self.folder {
+            return false;
+        }
+        let next_w = dimensions.map(|(w, _)| w);
+        let next_h = dimensions.map(|(_, h)| h);
+        let prev_sub = self.subtitle.clone();
+        let dims_changed = self.image_width != next_w || self.image_height != next_h;
+        self.image_width = next_w;
+        self.image_height = next_h;
+        self.refresh_file_subtitle(tz_offset_secs);
+        dims_changed || self.subtitle != prev_sub
+    }
+
+    #[must_use]
+    pub fn folder_counts(&self) -> Option<(u64, u64)> {
+        if !self.folder {
+            return None;
+        }
+        Some((self.folder_count?, self.file_count?))
+    }
+
+    pub fn apply_folder_counts(&mut self, counts: Option<(u64, u64)>) -> bool {
+        if !self.folder {
+            return false;
+        }
+        let next_folders = counts.map(|(folders, _)| folders);
+        let next_files = counts.map(|(_, files)| files);
+        let next_sub = counts.map(|(folders, files)| format_folder_counts_subtitle(folders, files));
+        let changed = self.folder_count != next_folders
+            || self.file_count != next_files
+            || self.subtitle != next_sub;
+        self.folder_count = next_folders;
+        self.file_count = next_files;
+        self.subtitle = next_sub;
+        changed
+    }
+
+    #[must_use]
     pub fn label(&self) -> String {
         let kind = if self.folder { "Folder" } else { "File" };
-        format!("{kind}, {}", self.name)
+        let mut out = format!("{kind}, {}", self.name);
+        if let Some(sub) = self.subtitle.as_deref().filter(|text| !text.is_empty()) {
+            let spoken = sub.replace(" · ", ", ").replace('×', " by ");
+            out.push_str(", ");
+            out.push_str(&spoken);
+        }
+        match self.clipboard_state {
+            Some(ClipboardMode::Cut) => out.push_str(", cut to clipboard"),
+            Some(ClipboardMode::Copy) => out.push_str(", copied to clipboard"),
+            None => {}
+        }
+        if self.readonly {
+            out.push_str(", read-only");
+        }
+        out
     }
 
     #[must_use]
@@ -279,6 +399,7 @@ impl Row {
 pub struct FolderWindow {
     pub path: String,
     pub selected: usize,
+    pub readonly: bool,
     pub actions: SessionContextActions,
     pub revision: String,
     pub offset: u32,
@@ -333,25 +454,98 @@ impl FolderWindow {
         let end = first.saturating_add(count.max(1)).min(self.total);
         first >= self.offset && end <= self.end_offset()
     }
+
+    pub fn apply_tz_offset(&mut self, tz_offset_secs: i32) {
+        for row in &mut self.rows {
+            row.refresh_file_subtitle(tz_offset_secs);
+        }
+    }
+
+    pub fn apply_entry_details(
+        &mut self,
+        details: &[DirectoryEntryDetails],
+        tz_offset_secs: i32,
+    ) -> bool {
+        let mut changed = false;
+        for detail in details {
+            if let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|row| row.path == detail.relative_path)
+            {
+                if row.folder {
+                    let counts = detail.folder_counts.map(|c| (c.folder_count, c.file_count));
+                    if row.apply_folder_counts(counts) {
+                        changed = true;
+                    }
+                } else {
+                    let dims = detail.image_dimensions.map(|d| (d.width, d.height));
+                    if row.apply_image_dimensions(dims, tz_offset_secs) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
 }
 
 impl FolderPage<'_> {
     #[must_use]
     pub fn present(self) -> FolderWindow {
+        self.present_with_tz(0)
+    }
+
+    #[must_use]
+    pub fn present_with_tz(self, tz_offset_secs: i32) -> FolderWindow {
+        let primary_volume = VolumeId::primary();
+        let active_volume = &self.view.active_tab().volume_id;
+        let active_clipboard = self.view.session().clipboard.as_ref().filter(|clip| {
+            !clip.is_empty() && &clip.effective_volume_id(&primary_volume) == active_volume
+        });
         FolderWindow {
             path: self.view.current_path().to_owned(),
             selected: self.view.selection().len(),
+            readonly: self.view.active_tab().readonly,
             actions: self.view.available_actions().clone(),
             revision: self.data.revision.clone(),
             offset: self.data.offset,
             total: self.total(),
             rows: self
                 .rows()
-                .map(|row| Row {
-                    path: row.entry.relative_path.clone(),
-                    name: row.entry.name.clone(),
-                    folder: row.entry.kind == StorageEntryKind::Directory,
-                    selected: row.selected(),
+                .map(|row| {
+                    let folder = row.entry.kind == StorageEntryKind::Directory;
+                    let subtitle = (!folder).then(|| {
+                        format_file_metadata_subtitle(
+                            row.entry.size_bytes,
+                            row.entry.modified_unix_secs,
+                            None,
+                            tz_offset_secs,
+                        )
+                    });
+                    let clipboard_state = active_clipboard.and_then(|clip| {
+                        clip.entries
+                            .iter()
+                            .any(|path| path == &row.entry.relative_path)
+                            .then_some(clip.mode)
+                    });
+                    Row {
+                        path: row.entry.relative_path.clone(),
+                        name: row.entry.name.clone(),
+                        folder,
+                        selected: row.selected(),
+                        readonly: row.entry.readonly,
+                        protected: row.entry.protection != PathProtection::None,
+                        hidden: row.entry.hidden,
+                        size_bytes: row.entry.size_bytes,
+                        modified_unix_secs: row.entry.modified_unix_secs,
+                        image_width: None,
+                        image_height: None,
+                        folder_count: None,
+                        file_count: None,
+                        subtitle,
+                        clipboard_state,
+                    }
                 })
                 .collect(),
         }

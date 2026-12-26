@@ -1,22 +1,35 @@
 #![forbid(unsafe_code)]
 
+pub mod discovery;
+pub mod pairing;
 mod schema;
 
 use std::fmt;
 
 use schemars::JsonSchema;
 
+pub use discovery::{
+    DEFAULT_DISCOVERY_TTL_SECS, DiscoveredPhoneEndpoint, DiscoveryAdvertisement, MDNS_MULTICAST_V4,
+    MDNS_PORT, ZEEX_DISCOVERY_MULTICAST_V4, ZEEX_DISCOVERY_PORT, ZEEX_DISCOVERY_VERSION,
+    ZEEX_SERVICE_TYPE,
+};
+pub use pairing::{
+    PairingFormatError, QrPairingPayload, compute_sas_client_commit, compute_sas_client_commit_hex,
+    derive_sas_verification_code, encode_hex_lower, format_cert_sha256_colon,
+    format_cert_sha256_hex, parse_cert_sha256, parse_hex_fixed, parse_nonce_128,
+};
 pub use schema::render_protocol_schemas;
 use serde::{Deserialize, Serialize};
 use zeex_core::{
-    ContractVersion, FsChangeKind, PcAccessTransportSettings, PcSessionInfo, SessionId, TabId,
+    ContractVersion, FsChangeKind, PcAccessTransportSettings, PcSessionInfo, SessionId,
+    StorageVolumeInfo, TabId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PairingMode {
     LocalOnly,
-    LanPin,
+    LanApproval,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -30,7 +43,7 @@ impl AuthPolicy {
     #[must_use]
     pub const fn secure_default() -> Self {
         Self {
-            pairing_mode: PairingMode::LanPin,
+            pairing_mode: PairingMode::LanApproval,
             require_token: true,
         }
     }
@@ -118,34 +131,123 @@ impl fmt::Debug for IssuedPcSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingChallengeKind {
+    Qr,
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePairingChallengeRequest {
+    pub kind: PairingChallengeKind,
+    #[serde(default)]
+    pub client_label: Option<String>,
+    #[serde(default)]
+    pub client_commit: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct QrChallengeCreated {
+pub struct PairingChallengeCreated {
     pub challenge_id: String,
     pub claim_secret: String,
-    pub qr_payload: String,
+    #[serde(default)]
+    pub verification_nonce: Option<String>,
+    #[serde(default)]
+    pub server_nonce: Option<String>,
     pub expires_at_unix_secs: u64,
 }
 
-impl fmt::Debug for QrChallengeCreated {
+impl fmt::Debug for PairingChallengeCreated {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("QrChallengeCreated")
+            .debug_struct("PairingChallengeCreated")
             .field("challenge_id", &self.challenge_id)
             .field("claim_secret", &"[REDACTED]")
-            .field("qr_payload", &"[REDACTED]")
+            .field(
+                "verification_nonce",
+                &self.verification_nonce.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "server_nonce",
+                &self.server_nonce.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expires_at_unix_secs", &self.expires_at_unix_secs)
             .finish()
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevealPairingChallengeRequest {
+    pub challenge_id: String,
+    pub claim_secret: String,
+    pub client_nonce: String,
+}
+
+impl fmt::Debug for RevealPairingChallengeRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RevealPairingChallengeRequest")
+            .field("challenge_id", &self.challenge_id)
+            .field("claim_secret", &"[REDACTED]")
+            .field("client_nonce", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingChallengeRevealed {
+    pub challenge_id: String,
+    pub expires_at_unix_secs: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimPairingChallengeRequest {
+    pub challenge_id: String,
+    pub claim_secret: String,
+}
+
+impl fmt::Debug for ClaimPairingChallengeRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClaimPairingChallengeRequest")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum QrClaimOutcome {
+pub enum PairingClaimOutcome {
     Pending,
     Rejected,
     Expired,
     Approved(IssuedPcSession),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelPairingChallengeRequest {
+    pub challenge_id: String,
+    pub claim_secret: String,
+}
+
+impl fmt::Debug for CancelPairingChallengeRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CancelPairingChallengeRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCancelOutcome {
+    pub cancelled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -171,26 +273,6 @@ impl fmt::Debug for IssuedDownloadToken {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateQrChallengeRequest {
-    pub client_label: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaimQrChallengeRequest {
-    pub challenge_id: String,
-    pub claim_secret: String,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ExchangePairingCodeRequest {
-    pub code: String,
-    pub client_label: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueDownloadTokenRequest {
@@ -199,20 +281,10 @@ pub struct IssueDownloadTokenRequest {
     pub is_directory: bool,
 }
 
-impl fmt::Debug for ClaimQrChallengeRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClaimQrChallengeRequest")
-            .finish_non_exhaustive()
-    }
-}
-
-impl fmt::Debug for ExchangePairingCodeRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExchangePairingCodeRequest")
-            .finish_non_exhaustive()
-    }
-}
-
+pub const PAIRING_CHALLENGE_PATH: &str = "/api/auth/pairing/challenge";
+pub const PAIRING_REVEAL_PATH: &str = "/api/auth/pairing/reveal";
+pub const PAIRING_CLAIM_PATH: &str = "/api/auth/pairing/claim";
+pub const PAIRING_CANCEL_PATH: &str = "/api/auth/pairing/cancel";
 pub const WS_BINDING_HEADER_NAME: &str = "x-zeex-ws-binding";
 pub const OTHER_SESSION_ORIGIN: &str = "other";
 pub const DOWNLOAD_TOKEN_HEADER_NAME: &str = "x-zeex-download-token";
@@ -279,6 +351,9 @@ pub enum SessionUpdate {
         tab_id: TabId,
         previous_path: String,
         current_path: String,
+    },
+    VolumesChanged {
+        volumes: Vec<StorageVolumeInfo>,
     },
     ResyncRequired,
 }

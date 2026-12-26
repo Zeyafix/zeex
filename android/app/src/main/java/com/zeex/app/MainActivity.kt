@@ -9,6 +9,7 @@ import android.os.Environment
 import android.view.View
 import android.view.WindowInsets
 import android.widget.FrameLayout
+import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 
 private data class RetainedState(
@@ -27,19 +28,44 @@ private class FileOverlays(
     onTogglePcAccess: () -> Unit,
     private val onVisibility: (Boolean, Boolean) -> Unit,
 ) {
-    private val textEditor = TextEditorPanel(activity, ::onChanged)
-    private val imageViewer = ImageViewerPanel(activity, ::onChanged)
+    internal lateinit var coordinator: TabViewCoordinator
+    private val textEditor =
+        TextEditorPanel(
+            activity = activity,
+            onVisibilityChanged = ::onChanged,
+            onTabsRequested = { coordinator.toggleOverview() },
+            onNavigationUpdated = { coordinator.syncNavigation(it) },
+            onTabSwipe = { coordinator.handleHeaderSwipe(it) },
+        )
+    private val imageViewer =
+        ImageViewerPanel(
+            activity = activity,
+            onVisibilityChanged = ::onChanged,
+            onTabsRequested = { coordinator.toggleOverview() },
+            onNavigationUpdated = { coordinator.syncNavigation(it) },
+            onTabSwipe = { coordinator.handleHeaderSwipe(it) },
+        )
     private lateinit var settings: SettingsPanel
     private lateinit var qrScanner: QrScannerPanel
+    internal val fileOpen =
+        FileOpenCoordinator(
+            activity = activity,
+            onOpenTextEditor = textEditor::open,
+            onAssociationsChanged = {
+                if (::settings.isInitialized) settings.refreshAssociations()
+            },
+        )
     private var pendingText: OpenTextState? = retained?.openText
     private var pendingImage: String? = retained?.openImagePath
     private var pendingSettings: Boolean = retained?.settingsOpen == true
     private var pendingQrScanner: Boolean = retained?.qrScannerOpen == true
 
     init {
+        coordinator = TabViewCoordinator(activity, textEditor, imageViewer, ::onChanged)
         settings =
             SettingsPanel(
                 activity = activity,
+                fileOpen = fileOpen,
                 onTogglePcAccess = onTogglePcAccess,
                 onOpenQrScanner = { qrScanner.open() },
                 onVisibilityChanged = { onChanged(isOpen, false) },
@@ -49,7 +75,6 @@ private class FileOverlays(
                 activity = activity,
                 onRequestCameraPermission = permissions::camera,
                 onOpenAppSettings = permissions::settings,
-                onUseOneTimeCode = { settings.triggerOneTimeCode() },
                 onPairingChanged = { settings.refreshAfterPairing() },
                 onVisibilityChanged = { onChanged(isOpen, false) },
             )
@@ -57,6 +82,13 @@ private class FileOverlays(
 
     val isOpen: Boolean
         get() = textEditor.isOpen || imageViewer.isOpen || settings.isOpen || qrScanner.isOpen
+
+    val isQrScannerOpen: Boolean
+        get() = qrScanner.isOpen
+
+    fun bindLocation(target: FolderLocation) {
+        coordinator.bind(target)
+    }
 
     fun applyStyle(style: RowStyle) {
         textEditor.applyStyle(style)
@@ -91,8 +123,8 @@ private class FileOverlays(
         }
     }
 
-    fun openSettings() {
-        settings.open()
+    fun openSettings(focusPcAccess: Boolean = false) {
+        settings.open(focusPcAccess = focusPcAccess)
     }
 
     fun renderAccess(
@@ -104,13 +136,14 @@ private class FileOverlays(
         settings.renderAccess(allowed, access, transportSettings)
     }
 
-    fun onResume() {
-        qrScanner.onResume()
-    }
-
-    fun onPause() {
-        qrScanner.onPause()
-        settings.onPause()
+    fun setLifecycleActive(active: Boolean) {
+        if (active) {
+            qrScanner.onResume()
+            settings.onResume()
+        } else {
+            qrScanner.onPause()
+        }
+        imageViewer.setLifecycleActive(active)
     }
 
     fun onCameraPermissionResult(granted: Boolean) {
@@ -123,13 +156,15 @@ private class FileOverlays(
     fun capture(folder: FolderPosition?): RetainedState =
         RetainedState(
             folder = folder,
-            openText = textEditor.captureState(),
-            openImagePath = imageViewer.capturePath(),
+            openText = textEditor.retainedState,
+            openImagePath = imageViewer.activePath,
             settingsOpen = settings.isOpen,
             qrScannerOpen = qrScanner.isOpen,
         )
 
     fun release(closeNativeDocument: Boolean) {
+        fileOpen.dismiss()
+        coordinator.tabCache.clear()
         qrScanner.release()
         settings.release()
         textEditor.release(closeNativeDocument)
@@ -147,20 +182,138 @@ private class FileOverlays(
     }
 }
 
+private class PendingPairingPrompter(
+    private val activity: Activity,
+    private val onChanged: () -> Unit,
+) {
+    private var dialog: AlertDialog? = null
+    private var activeChallengeId: String? = null
+    private val dismissedChallenges = HashSet<String>()
+    private var resumed = false
+
+    fun onResume() {
+        resumed = true
+    }
+
+    fun onPause() {
+        resumed = false
+        dismiss()
+    }
+
+    fun release() {
+        resumed = false
+        dismissedChallenges.clear()
+        dismiss()
+    }
+
+    fun sync(
+        allowed: Boolean,
+        access: Access?,
+        suppressed: Boolean,
+    ) {
+        val pending = if (allowed) access?.pendingPairings.orEmpty() else emptyList()
+        val liveIds = pending.mapTo(HashSet()) { it.challengeId }
+        dismissedChallenges.retainAll(liveIds)
+        val activeAccess = allowed && access != null
+        if (!resumed || !activeAccess || suppressed) {
+            dismiss()
+            return
+        }
+        val currentId = activeChallengeId
+        if (currentId != null && !liveIds.contains(currentId)) {
+            dismiss()
+        }
+        if (dialog == null) {
+            val next = pending.firstOrNull { !dismissedChallenges.contains(it.challengeId) }
+            if (next != null) {
+                showPrompt(next)
+            }
+        }
+    }
+
+    private fun showPrompt(item: PendingPairing) {
+        dismiss()
+        val clientLabel = item.clientLabel.ifBlank { activity.getString(R.string.qr_unknown_pc) }
+        val transportLabel =
+            activity.getString(if (item.isHttp) R.string.transport_trusted_http else R.string.transport_tls)
+        val message =
+            if (item.isHttp) {
+                activity.getString(R.string.pairing_confirm_body_http, clientLabel, transportLabel)
+            } else {
+                activity.getString(
+                    R.string.pairing_confirm_body_tls,
+                    clientLabel,
+                    transportLabel,
+                    item.verificationCode.orEmpty(),
+                )
+            }
+        var decided = false
+        activeChallengeId = item.challengeId
+        dialog =
+            AlertDialog
+                .Builder(activity)
+                .setTitle(R.string.qr_confirm_title)
+                .setMessage(message)
+                .setPositiveButton(R.string.qr_approve_action) { _, _ ->
+                    decided = true
+                    submitDecision(item.challengeId, approve = true)
+                }.setNegativeButton(R.string.qr_reject_action) { _, _ ->
+                    decided = true
+                    submitDecision(item.challengeId, approve = false)
+                }.setOnDismissListener {
+                    dialog = null
+                    activeChallengeId = null
+                    if (!decided) {
+                        dismissedChallenges.add(item.challengeId)
+                    }
+                }.show()
+    }
+
+    private fun submitDecision(
+        challengeId: String,
+        approve: Boolean,
+    ) {
+        val op = if (approve) "approve_pc_pairing" else "reject_pc_pairing"
+        val payload = command(op) { put("challengeId", challengeId) }
+        activity.phone.submitRaw(payload) { response ->
+            val ok = response != null && !response.has("error")
+            val toastRes =
+                when {
+                    ok && approve -> R.string.qr_pairing_approved
+                    ok -> R.string.qr_pairing_rejected
+                    else -> R.string.action_failed
+                }
+            Toast.makeText(activity, toastRes, Toast.LENGTH_SHORT).show()
+            onChanged()
+        }
+    }
+
+    private fun dismiss() {
+        dialog?.setOnDismissListener(null)
+        dialog?.dismiss()
+        dialog = null
+        activeChallengeId = null
+    }
+}
+
 class MainActivity : Activity() {
     private val permissions = Permissions(this)
     private lateinit var browser: FolderBrowser
     private lateinit var overlays: FileOverlays
+    private lateinit var pairingPrompter: PendingPairingPrompter
     private val service by lazy { Intent(this, PcAccessService::class.java) }
-    private val header by lazy { findViewById<View>(R.id.header) }
+    private val topBar by lazy { findViewById<View>(R.id.top_bar) }
     private val settingsSlot by lazy { findViewById<FrameLayout>(R.id.settings_slot) }
+    private val mediaReceiver by lazy {
+        StorageMediaReceiver { browser.volumesPanel.sync(browser.activeVolume, browser::load) }
+    }
     private var styleApplied = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main)
         val minRightPad = resources.getDimensionPixelSize(R.dimen.edge_safe)
-        header.setOnApplyWindowInsetsListener { view, insets ->
+        topBar.setOnApplyWindowInsetsListener { view, insets ->
             val gestureRight = insets.getInsets(WindowInsets.Type.systemGestures()).right
             val safeEnd = maxOf(minRightPad, gestureRight)
             if (view.paddingEnd != safeEnd) {
@@ -169,6 +322,7 @@ class MainActivity : Activity() {
             insets
         }
         val retained = lastNonConfigurationInstance as? RetainedState
+        pairingPrompter = PendingPairingPrompter(this) { phone.refreshStatus() }
         overlays =
             FileOverlays(
                 activity = this,
@@ -186,33 +340,51 @@ class MainActivity : Activity() {
             FolderBrowser(
                 activity = this,
                 restore = retained?.folder,
-                onTogglePcAccess = ::toggleAccess,
+                onOpenPcAccessSettings = { overlays.openSettings(focusPcAccess = true) },
                 onOpenFile = overlays::open,
+                onOpenUnknownFile = overlays.fileOpen::openUnknownFile,
                 onStyleReady = ::applyStyle,
             )
+        overlays.bindLocation(browser.location)
+        browser.savedFolderScrollFor = overlays.coordinator.tabCache::getFolderScroll
+        browser.onFolderScrollSettled = { tabId, first, top ->
+            overlays.coordinator.tabCache.saveFolderScroll(tabId, first, top)
+            persistCacheToBridge(this, overlays.coordinator.tabCache)
+        }
+        browser.onInitialNavigation = overlays.coordinator::restoreInitialActiveView
+        if (Environment.isExternalStorageManager()) {
+            phone.submitRaw(request("load_ui_state")) { raw ->
+                applyDecodedUiState(overlays.coordinator.tabCache, raw)
+            }
+        }
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
-            if (!overlays.handleBack() && !browser.back()) moveTaskToBack(true)
+            if (!browser.location.dismiss() && !overlays.handleBack() && !browser.back()) moveTaskToBack(true)
         }
     }
 
     override fun onRetainNonConfigurationInstance(): Any = overlays.capture(browser.position)
 
     override fun onDestroy() {
-        overlays.release(closeNativeDocument = !isChangingConfigurations)
+        pairingPrompter.release()
+        overlays.release(closeNativeDocument = false)
         super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
+        pairingPrompter.onResume()
         phone.observer = ::renderAccess
         if (Environment.isExternalStorageManager()) {
+            mediaReceiver.register(this)
             phone.refreshStatus()
             if (!overlays.isOpen) {
                 browser.load()
+                browser.volumesPanel.sync(browser.activeVolume, browser::load)
             } else {
-                overlays.onResume()
+                overlays.setLifecycleActive(true)
             }
         } else {
+            mediaReceiver.unregister(this)
             overlays.release(closeNativeDocument = true)
             stopService(service)
             phone.submit(request("close"))
@@ -223,10 +395,22 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        mediaReceiver.unregister(this)
         phone.observer = null
-        overlays.onPause()
+        pairingPrompter.onPause()
+        if (Environment.isExternalStorageManager()) {
+            overlays.coordinator.persistLifecycleSnapshot(browser.position)
+        }
+        overlays.setLifecycleActive(false)
         browser.stop()
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (Environment.isExternalStorageManager()) {
+            overlays.coordinator.persistLifecycleSnapshot(browser.position)
+        }
+        super.onStop()
     }
 
     private fun ensureHeaderStyle() {
@@ -248,7 +432,7 @@ class MainActivity : Activity() {
                 strokes = style.actionIcons["settings"].orEmpty(),
                 tintColor = style.ink,
                 label = getString(R.string.settings_title),
-                onPress = overlays::openSettings,
+                onPress = { overlays.openSettings() },
             ),
         )
         overlays.applyStyle(style)
@@ -259,6 +443,7 @@ class MainActivity : Activity() {
         val allowed = Environment.isExternalStorageManager()
         browser.toolbar.renderPcAccess(allowed, value)
         overlays.renderAccess(allowed, value, phone.transportSettings)
+        pairingPrompter.sync(allowed, value, overlays.isQrScannerOpen)
         browser.observe(allowed && value != null && !overlays.isOpen)
     }
 

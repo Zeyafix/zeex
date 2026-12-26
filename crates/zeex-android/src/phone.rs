@@ -1,21 +1,24 @@
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS, OpenedTextDocument,
-    PcAccessTransportSettings, RotationDirection, SessionId, SessionSnapshot,
-    TransportSecurityMode, ZeexError,
+    ClientKind, ConflictActualState, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS,
+    MountedVolumeSpec, OpenedTextDocument, PcAccessTransportSettings, SessionId, SessionSnapshot,
+    TransportSecurityMode, VolumeId, ZeexError,
 };
-use zeex_server::auth::{AuthError, QrChallengeStatus, QrPairingPayload};
-use zeex_server::server::{PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error};
+use zeex_server::auth::{AuthError, PairingChallengeStatus, QrPairingPayload};
+use zeex_server::server::{
+    DiscoveryConfig, PcAccessCoordinator, PcAccessServer, server_error_to_zeex_error,
+};
 use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
-    AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, ImageViewerMetaView,
-    LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, TextEditorMetaView, TrashEntryView,
-    VirtualFolder, file_viewer_kind, format_byte_size, inspect_image_command,
-    load_image_preview_command, open_text_command, read_text_window_command, rotate_image_command,
-    stable_node_id, viewer_preview_request, virtual_node_id,
+    AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, LayoutConfig, PendingRequest,
+    RecoveryAction, RowFocusPart, StorageVolumeView, TextEditorMetaView, TrashEntryView,
+    VirtualFolder, WorkspaceUiState, file_viewer_kind, format_byte_size, get_text_document_command,
+    inspect_entries_command, is_inspectable_image_name, is_video_file_name,
+    load_entry_thumbnail_command, open_text_command, read_text_window_command, stable_node_id,
+    virtual_node_id,
 };
 
 use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
@@ -29,6 +32,7 @@ pub(crate) struct FolderQuery {
     pub(crate) font_scale_pct: Option<u16>,
     pub(crate) reduced_motion: Option<bool>,
     pub(crate) force_reload: bool,
+    pub(crate) tz_offset_secs: i32,
 }
 
 impl FolderQuery {
@@ -43,6 +47,7 @@ impl FolderQuery {
             font_scale_pct: None,
             reduced_motion: None,
             force_reload: false,
+            tz_offset_secs: 0,
         }
     }
 }
@@ -50,6 +55,7 @@ impl FolderQuery {
 pub(crate) struct Phone {
     pub(crate) server: PcAccessServer,
     pub(crate) session: SessionId,
+    state_dir: PathBuf,
     network: Option<NetworkIdentity>,
     folder: VirtualFolder,
     pending_qr: Option<QrPairingPayload>,
@@ -63,20 +69,102 @@ pub(crate) fn internal(error: &str) -> ZeexError {
 
 impl Phone {
     pub(crate) fn open(state: &Path, storage: &Path) -> Result<Self, ZeexError> {
-        let mut runtime = CoreRuntime::open(storage)?;
+        Self::open_volumes(state, vec![MountedVolumeSpec::primary(storage)])
+    }
+
+    pub(crate) fn open_volumes(
+        state: &Path,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<Self, ZeexError> {
+        let mut runtime = CoreRuntime::open_volumes_with_state_dir(specs, state)?;
+        let _ = runtime.set_video_thumbnail_provider(crate::jni_video::current_provider());
+        let _ = runtime.load_persisted_state_or_recover()?;
         let session = SessionId::new("android-main")?;
-        runtime
-            .sessions_mut()
-            .create_session(session.clone(), ClientKind::Android)?;
+        if runtime.sessions().session_snapshot(&session).is_err() {
+            runtime
+                .sessions_mut()
+                .create_session(session.clone(), ClientKind::Android)?;
+        }
+        let _ = runtime.persist_if_configured();
         let coordinator = PcAccessCoordinator::with_state_dir(state)
             .map_err(|e| server_error_to_zeex_error(e.into()))?;
         Ok(Self {
             server: PcAccessServer::new(coordinator, runtime),
             session,
+            state_dir: state.to_path_buf(),
             network: None,
             folder: VirtualFolder::new(),
             pending_qr: None,
         })
+    }
+
+    pub(crate) async fn persist_state(&self) -> Result<Value, ZeexError> {
+        self.server.persist_runtime_state().await?;
+        Ok(json!({ "ok": true }))
+    }
+
+    pub(crate) fn load_ui_state(&self) -> Result<Value, ZeexError> {
+        let path = self.state_dir.join("workspace-ui-state.txt");
+        let state = std::fs::read(&path).map_or_else(
+            |_| WorkspaceUiState::default(),
+            |bytes| WorkspaceUiState::decode(&bytes),
+        );
+        serde_json::to_value(state).map_err(|e| internal(&e.to_string()))
+    }
+
+    pub(crate) fn save_ui_state(&self, state: &WorkspaceUiState) -> Result<Value, ZeexError> {
+        let encoded = state.encode().map_err(|e| internal(&e))?;
+        let _ = std::fs::create_dir_all(&self.state_dir);
+        let final_path = self.state_dir.join("workspace-ui-state.txt");
+        let tmp_path = self.state_dir.join("workspace-ui-state.tmp");
+        std::fs::write(&tmp_path, encoded).map_err(|e| internal(&e.to_string()))?;
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(internal(&err.to_string()));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    pub(crate) async fn sync_volumes(
+        &self,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<Value, ZeexError> {
+        let diff = self.server.sync_volumes(specs).await?;
+        let (volumes, active_volume_id) = self.volume_views().await?;
+        Ok(json!({
+            "volumes": volumes,
+            "activeVolumeId": active_volume_id,
+            "removedIds": diff.removed_ids,
+            "changed": diff.changed,
+        }))
+    }
+
+    pub(crate) async fn volumes(&self) -> Result<Value, ZeexError> {
+        let (volumes, active_volume_id) = self.volume_views().await?;
+        Ok(json!({
+            "volumes": volumes,
+            "activeVolumeId": active_volume_id,
+        }))
+    }
+
+    async fn volume_views(&self) -> Result<(Vec<StorageVolumeView>, VolumeId), ZeexError> {
+        let event = self
+            .execute(CoreCommand::ListVolumes {
+                session_id: self.session.clone(),
+            })
+            .await?;
+        let CoreEvent::VolumesListed {
+            volumes,
+            active_volume_id,
+            ..
+        } = event
+        else {
+            return Err(internal("unexpected volumes listing response"));
+        };
+        Ok((
+            StorageVolumeView::from_list(&volumes, &active_volume_id),
+            active_volume_id,
+        ))
     }
 
     pub(crate) async fn execute(&self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
@@ -85,10 +173,8 @@ impl Phone {
                 path: "session".into(),
             });
         }
-        if matches!(
-            command,
-            CoreCommand::IssuePcPairingCode { .. } | CoreCommand::ApprovePcQrPairing { .. }
-        ) && !self.server.is_enabled().await
+        if matches!(command, CoreCommand::ApprovePcPairing { .. })
+            && !self.server.is_enabled().await
         {
             return Err(ZeexError::PermissionDenied {
                 path: "pc_access".into(),
@@ -164,13 +250,23 @@ impl Phone {
     ) -> Result<Value, ZeexError> {
         self.folder.remember_position(first);
         self.execute(action.command(&self.session)).await?;
-        Ok(json!({}))
+        let navigation = self.navigation_snapshot().await?;
+        Ok(json!({ "navigation": navigation }))
+    }
+
+    pub(crate) async fn navigation_snapshot(&self) -> Result<zeex_ui::Navigation, ZeexError> {
+        let snapshot = self
+            .server
+            .with_runtime(|core| core.sessions().session_snapshot(&self.session))
+            .await?;
+        zeex_ui::Navigation::from_session(&snapshot).ok_or_else(|| internal("missing active tab"))
     }
 
     fn serialize_folder_response(
         &self,
         snapshot: &SessionSnapshot,
         navigation: &zeex_ui::Navigation,
+        volumes: &[StorageVolumeView],
         metrics: zeex_ui::RowMetrics,
         geometry: zeex_ui::RowGeometry,
         scroll_to: Option<u32>,
@@ -194,6 +290,8 @@ impl Phone {
                 json!({
                     "entry": row,
                     "viewer": (!row.folder).then(|| file_viewer_kind(&row.name)).flatten(),
+                    "inspectableImage": !row.folder && is_inspectable_image_name(&row.name),
+                    "inspectableVideo": !row.folder && is_video_file_name(&row.name),
                     "actions": row.semantics(),
                     "rowId": {
                         "stableId": stable_node_id(&row.path, RowFocusPart::Row),
@@ -210,9 +308,12 @@ impl Phone {
             .collect::<Vec<_>>();
         Ok(json!({
             "navigation": navigation,
+            "volumes": volumes,
+            "activeVolumeId": navigation.volume_id,
             "toolbar": toolbar,
             "first": self.folder.first_visible(),
             "path": window.path,
+            "readonly": window.readonly,
             "revision": window.revision,
             "total": window.total,
             "offset": window.offset,
@@ -235,7 +336,18 @@ impl Phone {
         let CoreEvent::TrashListed { items, .. } = event else {
             return Err(internal("unexpected trash listing response"));
         };
-        let views: Vec<TrashEntryView> = items.iter().map(TrashEntryView::from_metadata).collect();
+        let views: Vec<TrashEntryView> = self
+            .server
+            .with_runtime(|core| {
+                items
+                    .iter()
+                    .map(|item| {
+                        let label = core.volumes().label_for(&item.volume_id);
+                        TrashEntryView::from_metadata_with_volume_label(item, Some(&label))
+                    })
+                    .collect()
+            })
+            .await;
         Ok(json!({ "items": views }))
     }
 
@@ -246,6 +358,7 @@ impl Phone {
         let CoreEvent::TextDocumentOpened { outcome, .. } = event else {
             return Err(internal("unexpected open text response"));
         };
+        let navigation = self.navigation_snapshot().await?;
         match outcome {
             OpenedTextDocument::Editable {
                 document_id,
@@ -257,6 +370,7 @@ impl Phone {
                     "documentId": document_id,
                     "snapshot": snapshot,
                     "meta": meta,
+                    "navigation": navigation,
                 }))
             }
             OpenedTextDocument::ReadOnlyTooLarge {
@@ -269,9 +383,53 @@ impl Phone {
                     "document": document,
                     "window": initial_window,
                     "meta": meta,
+                    "navigation": navigation,
+                }))
+            }
+            OpenedTextDocument::ReadOnlyProtected {
+                document,
+                initial_window,
+            } => {
+                let meta = TextEditorMetaView::from_read_only_protected(&document, &initial_window);
+                Ok(json!({
+                    "mode": "read_only_protected",
+                    "document": document,
+                    "window": initial_window,
+                    "meta": meta,
+                    "navigation": navigation,
                 }))
             }
         }
+    }
+
+    pub(crate) async fn get_text(&self, document_id: String) -> Result<Value, ZeexError> {
+        let event = self
+            .execute(get_text_document_command(&self.session, &document_id))
+            .await?;
+        let CoreEvent::TextDocumentUpdated {
+            document_id,
+            snapshot,
+            external_conflict,
+            ..
+        } = event
+        else {
+            return Err(internal("unexpected get text response"));
+        };
+        let meta = TextEditorMetaView::from_editable(&snapshot);
+        let navigation = self.navigation_snapshot().await?;
+        let conflict_json = external_conflict.map(|actual| {
+            json!({
+                "deleted": matches!(actual, ConflictActualState::Deleted),
+            })
+        });
+        Ok(json!({
+            "mode": "editable",
+            "documentId": document_id,
+            "snapshot": snapshot,
+            "meta": meta,
+            "navigation": navigation,
+            "externalConflict": conflict_json,
+        }))
     }
 
     pub(crate) async fn text_window(
@@ -303,67 +461,117 @@ impl Phone {
         }))
     }
 
-    pub(crate) async fn image_preview(
-        &self,
-        path: String,
-        max_width: u32,
-        max_height: u32,
-    ) -> Result<(Value, Vec<u8>), ZeexError> {
-        let inspect = self
-            .execute(inspect_image_command(&self.session, &path))
-            .await?;
-        let CoreEvent::ImageInspected { metadata, .. } = inspect else {
-            return Err(internal("unexpected image inspection response"));
+    pub(crate) async fn inspect_entries(
+        &mut self,
+        paths: Vec<String>,
+        tz_offset_secs: i32,
+    ) -> Result<Value, ZeexError> {
+        self.folder.set_tz_offset_secs(tz_offset_secs);
+        let tab_id = if let Some(tab) = self.folder.active_tab().cloned() {
+            tab
+        } else {
+            self.server
+                .with_runtime(|core| {
+                    core.sessions()
+                        .session_snapshot(&self.session)
+                        .map(|snap| snap.active_tab_id)
+                })
+                .await?
         };
-        let request = viewer_preview_request(max_width, max_height);
-        let loaded = self
-            .execute(load_image_preview_command(&self.session, &path, request))
+        if paths.is_empty() {
+            let revision = self
+                .folder
+                .window()
+                .map(|window| window.revision.clone())
+                .unwrap_or_default();
+            return Ok(json!({ "revision": revision, "entries": [] }));
+        }
+        let event = self
+            .execute(inspect_entries_command(&self.session, &tab_id, paths))
             .await?;
-        let CoreEvent::ImagePreviewLoaded {
-            preview, cache_hit, ..
-        } = loaded
-        else {
-            return Err(internal("unexpected image preview response"));
+        let CoreEvent::DirectoryEntriesInspected { entries, .. } = event else {
+            return Err(internal("unexpected entry inspection response"));
         };
-        let meta = ImageViewerMetaView::from_metadata(&metadata);
-        let header = json!({
-            "meta": meta,
-            "width": preview.width,
-            "height": preview.height,
-            "sourceWidth": preview.source_width,
-            "sourceHeight": preview.source_height,
-            "format": preview.format,
-            "fileSizeBytes": metadata.file_size_bytes,
-            "revision": preview.revision,
-            "cacheHit": cache_hit,
-        });
-        Ok((header, preview.rgba_bytes))
+        let _ = self.folder.apply_entry_details(&entries);
+        let revision = self
+            .folder
+            .window()
+            .map(|window| window.revision.clone())
+            .unwrap_or_default();
+        let rows: Vec<Value> = entries
+            .into_iter()
+            .map(|detail| {
+                let row = self
+                    .folder
+                    .window()
+                    .and_then(|window| window.rows.iter().find(|r| r.path == detail.relative_path));
+                json!({
+                    "path": detail.relative_path,
+                    "imageWidth": detail.image_dimensions.map(|d| d.width),
+                    "imageHeight": detail.image_dimensions.map(|d| d.height),
+                    "folderCount": detail.folder_counts.map(|c| c.folder_count),
+                    "fileCount": detail.folder_counts.map(|c| c.file_count),
+                    "subtitle": row.and_then(|r| r.subtitle.clone()),
+                    "label": row.map(zeex_ui::Row::label),
+                })
+            })
+            .collect();
+        Ok(json!({ "revision": revision, "entries": rows }))
     }
 
-    pub(crate) async fn rotate_image(
+    pub(crate) async fn entry_thumbnail(
         &self,
         path: String,
-        direction: RotationDirection,
-        max_width: u32,
-        max_height: u32,
+        max_size: u32,
     ) -> Result<(Value, Vec<u8>), ZeexError> {
-        let rotated = self
-            .execute(rotate_image_command(&self.session, &path, direction))
-            .await?;
-        let CoreEvent::ImageRotated { report, .. } = rotated else {
-            return Err(internal("unexpected image rotation response"));
+        let tab_id = if let Some(tab) = self.folder.active_tab().cloned() {
+            tab
+        } else {
+            self.server
+                .with_runtime(|core| {
+                    core.sessions()
+                        .session_snapshot(&self.session)
+                        .map(|snap| snap.active_tab_id)
+                })
+                .await?
         };
-        let (mut header, rgba) = self.image_preview(path, max_width, max_height).await?;
-        if let Some(map) = header.as_object_mut() {
-            map.insert("rotationReport".into(), json!(report));
-        }
-        Ok((header, rgba))
+        let event = self
+            .execute(load_entry_thumbnail_command(
+                &self.session,
+                &tab_id,
+                path,
+                max_size,
+            ))
+            .await?;
+        let CoreEvent::EntryThumbnailLoaded {
+            thumbnail,
+            cache_hit,
+            ..
+        } = event
+        else {
+            return Err(internal("unexpected entry thumbnail response"));
+        };
+        let header = json!({
+            "path": thumbnail.relative_path,
+            "mediaKind": thumbnail.media_kind,
+            "width": thumbnail.width,
+            "height": thumbnail.height,
+            "revision": thumbnail.revision,
+            "cacheHit": cache_hit,
+        });
+        Ok((header, thumbnail.rgba_bytes))
     }
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
-        let snapshot = self
+        self.folder.set_tz_offset_secs(query.tz_offset_secs);
+        let (snapshot, volumes, active_volume_id) = self
             .server
-            .with_runtime(|core| core.sessions().session_snapshot(&self.session))
+            .with_runtime(|core| {
+                let snap = core.sessions().session_snapshot(&self.session)?;
+                let active_vol = core.sessions().active_volume_id(&self.session)?;
+                let vols = StorageVolumeView::from_list(&core.volumes().list_infos(), &active_vol);
+                Ok::<_, ZeexError>((snap, vols, active_vol))
+            })
             .await?;
         let navigation = zeex_ui::Navigation::from_session(&snapshot)
             .ok_or_else(|| internal("missing active tab"))?;
@@ -391,6 +599,8 @@ impl Phone {
                     return Ok(json!({
                         "error": error,
                         "navigation": navigation,
+                        "volumes": volumes,
+                        "activeVolumeId": active_volume_id,
                         "toolbar": FolderToolbar::from_session(&snapshot, 0),
                         "path": tab.current_path,
                         "selected": tab.selection.len(),
@@ -400,7 +610,14 @@ impl Phone {
         } else {
             None
         };
-        self.serialize_folder_response(&snapshot, &navigation, metrics, geometry, scroll_to)
+        self.serialize_folder_response(
+            &snapshot,
+            &navigation,
+            &volumes,
+            metrics,
+            geometry,
+            scroll_to,
+        )
     }
 
     fn plan_folder_request(
@@ -411,9 +628,10 @@ impl Phone {
     ) -> Option<PendingRequest> {
         let same_location = self.folder.active_tab() == Some(&snapshot.active_tab_id)
             && self.folder.window().is_some_and(|window| {
-                snapshot
-                    .active_tab()
-                    .is_some_and(|tab| tab.current_path == window.path)
+                snapshot.active_tab().is_some_and(|tab| {
+                    tab.current_path == window.path
+                        && self.folder.active_volume() == Some(&tab.volume_id)
+                })
             });
         let revision_matches = query
             .revision
@@ -506,13 +724,13 @@ impl Phone {
             .local_addr()
             .await
             .map(|addr| format!("{scheme}://{addr}"));
-        let (count, pairing_code_active) = self
+        let (count, pending_pairings) = self
             .server
             .with_auth(|auth| {
                 let now = PcAccessServer::now_unix_secs();
                 (
                     auth.list_active_sessions(now).len(),
-                    auth.has_active_pairing_code(now),
+                    auth.list_pending_manual_pairings(now),
                 )
             })
             .await;
@@ -520,7 +738,8 @@ impl Phone {
             "enabled": self.server.is_enabled().await,
             "url": url,
             "sessions": count,
-            "pairingCodeActive": pairing_code_active,
+            "pendingPairings": pending_pairings,
+            "discoveryInstanceId": self.server.discovery_instance_id(),
             "settings": settings,
             "fingerprint": if tls { self.server.leaf_sha256_fingerprint().await } else { None },
         })
@@ -549,15 +768,22 @@ impl Phone {
             return json!({ "status": "invalid_qr" });
         };
         let now = PcAccessServer::now_unix_secs();
+        let active_leaf = self.server.leaf_sha256_bytes().await;
         let inspected = self
             .server
             .with_auth(|auth| {
-                auth.inspect_qr_challenge(&payload.challenge_id, &payload.verification_nonce, now)
+                auth.inspect_qr_challenge(
+                    &payload.challenge_id,
+                    &payload.verification_nonce,
+                    payload.cert_sha256.as_deref(),
+                    active_leaf,
+                    now,
+                )
             })
             .await;
         match inspected {
             Ok(details) => {
-                if details.status != QrChallengeStatus::Pending {
+                if details.status != PairingChallengeStatus::PendingApproval {
                     return json!({ "status": "challenge_already_finalized" });
                 }
                 self.pending_qr = Some(payload);
@@ -568,6 +794,10 @@ impl Phone {
                     "transportMode": details.transport_mode,
                     "expiresAtUnixSecs": details.expires_at_unix_secs,
                 })
+            }
+            Err(AuthError::CertificateMismatch) => {
+                self.pending_qr = None;
+                json!({ "status": "certificate_mismatch" })
             }
             Err(AuthError::ChallengeExpired) => json!({ "status": "challenge_expired" }),
             Err(AuthError::ChallengeNotFound) => json!({ "status": "challenge_not_found" }),
@@ -588,14 +818,15 @@ impl Phone {
             let Some(payload) = pending.filter(|item| item.challenge_id == challenge_id) else {
                 return Err(ZeexError::NotFound { path: challenge_id });
             };
-            CoreCommand::ApprovePcQrPairing {
+            CoreCommand::ApprovePcPairing {
                 session_id: self.session.clone(),
                 challenge_id: payload.challenge_id,
-                verification_nonce: payload.verification_nonce,
+                verification_nonce: Some(payload.verification_nonce),
+                observed_cert_sha256: payload.cert_sha256,
                 client_label: None,
             }
         } else {
-            CoreCommand::RejectPcQrPairing {
+            CoreCommand::RejectPcPairing {
                 session_id: self.session.clone(),
                 challenge_id,
             }
@@ -614,7 +845,11 @@ impl Phone {
         &mut self,
         key: String,
         mut ips: Vec<IpAddr>,
+        device_name: Option<String>,
     ) -> Result<(), ZeexError> {
+        if let Some(name) = device_name {
+            self.server.set_device_name(name).await;
+        }
         ips.sort_unstable();
         ips.dedup();
         let result = self.apply_network(key, ips).await;
@@ -650,6 +885,11 @@ impl Phone {
                 .map_err(server_error_to_zeex_error)?;
         }
         if self.network.is_none() {
+            if cfg!(target_os = "android") {
+                self.server
+                    .set_discovery_config(DiscoveryConfig::LanDefault)
+                    .await;
+            }
             self.server
                 .enable(network.clone())
                 .await

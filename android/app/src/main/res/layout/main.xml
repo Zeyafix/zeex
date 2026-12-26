@@ -11,45 +11,28 @@
         android:layout_height="match_parent"
         android:orientation="vertical">
     <LinearLayout
-        android:id="@+id/header"
+        android:id="@+id/top_bar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
-        android:paddingStart="@dimen/gap"
+        android:paddingStart="4dp"
         android:paddingEnd="@dimen/edge_safe"
+        android:paddingVertical="2dp"
         android:orientation="horizontal">
-        <TextView
-            android:id="@+id/title"
-            style="@style/Label"
-            android:layout_width="0dp"
+        <FrameLayout
+            android:id="@+id/storage_trigger_slot"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/app_name"
-            android:layout_weight="1"
-            android:paddingStart="@dimen/gap"
-            android:textSize="20sp"
-            android:textStyle="bold" />
-        <FrameLayout
-            android:id="@+id/settings_slot"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content" />
-    </LinearLayout>
-    <LinearLayout
-        android:id="@+id/location"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:paddingHorizontal="@dimen/gap"
-        android:orientation="horizontal">
-        <FrameLayout
-            android:id="@+id/up_slot"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content" />
+            android:visibility="gone" />
         <HorizontalScrollView
             android:id="@+id/trail"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:scrollbars="none">
+            android:fadingEdgeLength="16dp"
+            android:requiresFadingEdge="horizontal"
+            android:scrollbars="none"
+            android:visibility="invisible">
             <LinearLayout
                 android:id="@+id/crumbs"
                 android:layout_width="wrap_content"
@@ -57,12 +40,21 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal" />
         </HorizontalScrollView>
-        <Button
-            android:id="@+id/tabs"
-            style="@style/Action"
+        <FrameLayout
+            android:id="@+id/tabs_slot"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
+        <FrameLayout
+            android:id="@+id/settings_slot"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content" />
     </LinearLayout>
+    <View
+        android:id="@+id/top_bar_divider"
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/divider" />
     <com.zeex.app.TabSurface
         android:id="@+id/surface"
         android:layout_width="match_parent"
@@ -78,39 +70,62 @@
                 android:layout_height="0dp"
                 android:layout_weight="1"
                 android:orientation="horizontal">
-                <FrameLayout
+                <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="1">
-                    <ListView
-                        android:id="@+id/files"
-                        android:layout_width="match_parent"
-                        android:layout_height="match_parent"
-                        android:divider="@null" />
-                    <LinearLayout
-                        android:id="@+id/message"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+                    <TextView
+                        android:id="@+id/readonly_banner"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_gravity="center"
-                        android:orientation="vertical"
-                        android:gravity="center"
-                        android:padding="@dimen/gutter">
-                        <TextView
-                            android:id="@+id/info"
-                            style="@style/Label"
-                            android:layout_width="wrap_content"
+                        android:background="@color/selected"
+                        android:paddingHorizontal="@dimen/gutter"
+                        android:paddingVertical="6dp"
+                        android:text="@string/readonly_folder_banner"
+                        android:textColor="@color/muted"
+                        android:textSize="13sp"
+                        android:visibility="gone" />
+                    <View
+                        android:id="@+id/readonly_banner_divider"
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/divider"
+                        android:visibility="gone" />
+                    <FrameLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="0dp"
+                        android:layout_weight="1">
+                        <ListView
+                            android:id="@+id/files"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:divider="@null" />
+                        <LinearLayout
+                            android:id="@+id/message"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:orientation="vertical"
                             android:gravity="center"
-                            android:textColor="@color/muted" />
-                        <Button
-                            android:id="@+id/resolve"
-                            style="@style/Action"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/allow"
-                            android:layout_marginTop="@dimen/gap" />
-                    </LinearLayout>
-                </FrameLayout>
+                            android:padding="@dimen/gutter">
+                            <TextView
+                                android:id="@+id/info"
+                                style="@style/Label"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:gravity="center"
+                                android:textColor="@color/muted" />
+                            <Button
+                                android:id="@+id/resolve"
+                                style="@style/Action"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/allow"
+                                android:layout_marginTop="@dimen/gap" />
+                        </LinearLayout>
+                    </FrameLayout>
+                </LinearLayout>
                 <View
                     android:id="@+id/toolbar_divider"
                     android:layout_width="1dp"
@@ -138,23 +153,26 @@
                         android:layout_marginVertical="@dimen/gap"
                         android:background="@color/divider" />
                     <ScrollView
+                        android:id="@+id/toolbar_scroll"
                         android:layout_width="wrap_content"
                         android:layout_height="0dp"
                         android:layout_weight="1"
-                        android:fillViewport="false"
+                        android:fillViewport="true"
                         android:scrollbars="none">
                         <LinearLayout
                             android:id="@+id/toolbar_primary"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:gravity="center_horizontal"
-                            android:orientation="vertical" />
+                            android:gravity="bottom|center_horizontal"
+                            android:orientation="vertical"
+                            android:paddingBottom="@dimen/gutter" />
                     </ScrollView>
                     <View
                         android:id="@+id/toolbar_separator"
-                        android:layout_width="32dp"
+                        android:layout_width="36dp"
                         android:layout_height="1dp"
-                        android:layout_marginVertical="@dimen/gap"
+                        android:layout_marginTop="4dp"
+                        android:layout_marginBottom="12dp"
                         android:background="@color/divider" />
                     <LinearLayout
                         android:id="@+id/toolbar_bottom"
@@ -163,6 +181,50 @@
                         android:gravity="center_horizontal"
                         android:orientation="vertical" />
                 </LinearLayout>
+            </LinearLayout>
+            <View
+                android:id="@+id/clipboard_banner_divider"
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/divider"
+                android:visibility="gone" />
+            <LinearLayout
+                android:id="@+id/clipboard_banner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@color/selected"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="4dp"
+                android:paddingEnd="@dimen/gap"
+                android:paddingVertical="2dp"
+                android:visibility="gone">
+                <FrameLayout
+                    android:id="@+id/clipboard_mode_icon_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <TextView
+                    android:id="@+id/clipboard_summary"
+                    style="@style/Label"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:minHeight="@dimen/target"
+                    android:paddingHorizontal="4dp"
+                    android:singleLine="true"
+                    android:textSize="14sp" />
+                <FrameLayout
+                    android:id="@+id/clipboard_paste_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <FrameLayout
+                    android:id="@+id/clipboard_clear_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
             </LinearLayout>
             <LinearLayout
                 android:id="@+id/undo_banner"
@@ -252,7 +314,7 @@
             </FrameLayout>
         </LinearLayout>
         <LinearLayout
-            android:id="@+id/overview"
+            android:id="@+id/clipboard_panel"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:background="@color/surface"
@@ -264,29 +326,82 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
-                <Button
-                    android:id="@+id/new_tab"
-                    style="@style/Action"
+                <FrameLayout
+                    android:id="@+id/clipboard_back_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <TextView
+                    android:id="@+id/clipboard_panel_title"
+                    style="@style/Label"
                     android:layout_width="0dp"
-                    android:layout_weight="1"
                     android:layout_height="wrap_content"
-                    android:text="@string/new_tab" />
+                    android:layout_weight="1"
+                    android:paddingStart="@dimen/gap"
+                    android:textStyle="bold" />
                 <Button
-                    android:id="@+id/restore_tab"
+                    android:id="@+id/clipboard_panel_paste"
                     style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/restore_tab" />
+                    android:text="@string/clipboard_paste_here" />
+                <Button
+                    android:id="@+id/clipboard_panel_clear"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/clipboard_clear_action"
+                    android:textColor="@color/muted" />
             </LinearLayout>
-            <GridView
-                android:id="@+id/tiles"
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/divider" />
+            <ListView
+                android:id="@+id/clipboard_list"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:columnWidth="172sp"
-                android:numColumns="auto_fit"
-                android:horizontalSpacing="@dimen/gap"
-                android:verticalSpacing="@dimen/gap" />
+                android:divider="@color/divider"
+                android:dividerHeight="1dp" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/volumes_panel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/surface"
+            android:orientation="vertical"
+            android:visibility="gone">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="@dimen/gap"
+                android:paddingVertical="4dp">
+                <FrameLayout
+                    android:id="@+id/volumes_back_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <TextView
+                    android:id="@+id/volumes_title"
+                    style="@style/Label"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingStart="@dimen/gap"
+                    android:text="@string/storage_title"
+                    android:textStyle="bold" />
+            </LinearLayout>
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/divider" />
+            <ListView
+                android:id="@+id/volumes_list"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:divider="@color/divider"
+                android:dividerHeight="1dp" />
         </LinearLayout>
     </com.zeex.app.TabSurface>
     </LinearLayout>
@@ -356,6 +471,10 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal" />
+            <FrameLayout
+                android:id="@+id/editor_tabs_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
         </LinearLayout>
         <View
             android:layout_width="match_parent"
@@ -372,10 +491,11 @@
             android:textSize="13sp"
             android:visibility="gone" />
         <FrameLayout
+            android:id="@+id/editor_stage"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1">
-            <EditText
+            <com.zeex.app.InertialEditText
                 android:id="@+id/editor_input"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
@@ -386,12 +506,21 @@
                 android:imeOptions="flagNoExtractUi"
                 android:inputType="textMultiLine|textCapSentences"
                 android:lineSpacingMultiplier="1.3"
-                android:padding="@dimen/gutter"
+                android:paddingStart="@dimen/gutter"
+                android:paddingTop="@dimen/gutter"
+                android:paddingEnd="28dp"
+                android:paddingBottom="@dimen/gutter"
                 android:saveEnabled="false"
-                android:scrollbars="vertical"
+                android:scrollbars="none"
                 android:textColor="@color/ink"
                 android:textColorHint="@color/muted"
                 android:textSize="15sp" />
+            <com.zeex.app.EditorScrollbarView
+                android:id="@+id/editor_scrollbar"
+                android:layout_width="@dimen/target"
+                android:layout_height="match_parent"
+                android:layout_gravity="end"
+                android:visibility="gone" />
             <LinearLayout
                 android:id="@+id/editor_error_container"
                 android:layout_width="match_parent"
@@ -506,6 +635,10 @@
                     android:textColor="@color/muted"
                     android:textSize="12sp" />
             </LinearLayout>
+            <FrameLayout
+                android:id="@+id/viewer_tabs_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
         </LinearLayout>
         <View
             android:layout_width="match_parent"
@@ -589,6 +722,60 @@
         </LinearLayout>
     </LinearLayout>
     <LinearLayout
+        android:id="@+id/overview"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/surface"
+        android:orientation="vertical"
+        android:paddingHorizontal="@dimen/gap"
+        android:visibility="gone">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingVertical="4dp">
+            <FrameLayout
+                android:id="@+id/overview_back_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+            <TextView
+                style="@style/Label"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:paddingStart="@dimen/gap"
+                android:text="@string/tabs_title"
+                android:textStyle="bold" />
+            <Button
+                android:id="@+id/new_tab"
+                style="@style/Action"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/new_tab" />
+            <Button
+                android:id="@+id/restore_tab"
+                style="@style/Action"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/restore_tab" />
+        </LinearLayout>
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/divider" />
+        <GridView
+            android:id="@+id/tiles"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:columnWidth="172sp"
+            android:numColumns="auto_fit"
+            android:horizontalSpacing="@dimen/gap"
+            android:verticalSpacing="@dimen/gap"
+            android:paddingTop="@dimen/gap" />
+    </LinearLayout>
+    <LinearLayout
         android:id="@+id/settings_panel"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
@@ -662,6 +849,146 @@
                     android:layout_height="wrap_content"
                     android:paddingTop="@dimen/gap"
                     android:paddingBottom="4dp"
+                    android:text="@string/settings_updates_section"
+                    android:textColor="@color/folder"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+                    <TextView
+                        android:id="@+id/settings_version_label"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:textColor="@color/ink"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+                    <Button
+                        android:id="@+id/settings_check_updates"
+                        style="@style/Action"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/check_for_updates" />
+                </LinearLayout>
+                <TextView
+                    android:id="@+id/settings_update_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingBottom="@dimen/gap"
+                    android:text="@string/update_idle_status"
+                    android:textColor="@color/muted"
+                    android:textSize="13sp" />
+                <LinearLayout
+                    android:id="@+id/settings_update_card"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="@dimen/gap"
+                    android:background="@color/selected"
+                    android:orientation="vertical"
+                    android:padding="@dimen/gutter"
+                    android:visibility="gone">
+                    <TextView
+                        android:id="@+id/settings_update_meta"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/ink"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                    <LinearLayout
+                        android:id="@+id/settings_update_changelog"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingVertical="@dimen/gap" />
+                    <ProgressBar
+                        android:id="@+id/settings_update_progress"
+                        style="?android:attr/progressBarStyleHorizontal"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:max="100"
+                        android:visibility="gone" />
+                    <TextView
+                        android:id="@+id/settings_update_progress_label"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:paddingBottom="@dimen/gap"
+                        android:textColor="@color/muted"
+                        android:textSize="12sp"
+                        android:visibility="gone" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="end"
+                        android:orientation="horizontal">
+                        <Button
+                            android:id="@+id/settings_update_secondary"
+                            style="@style/Action"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/update_later_action" />
+                        <Button
+                            android:id="@+id/settings_update_primary"
+                            style="@style/Action"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/update_download_install" />
+                    </LinearLayout>
+                </LinearLayout>
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="@dimen/gap"
+                    android:background="@color/divider" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+                    <TextView
+                        android:id="@+id/settings_associations_header"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/settings_file_associations"
+                        android:textColor="@color/folder"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                    <Button
+                        android:id="@+id/settings_associations_reset_all"
+                        style="@style/Action"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/reset_all_associations"
+                        android:textColor="@color/danger"
+                        android:visibility="gone" />
+                </LinearLayout>
+                <LinearLayout
+                    android:id="@+id/settings_associations_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+                <TextView
+                    android:id="@+id/settings_associations_empty"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingVertical="@dimen/gap"
+                    android:text="@string/no_saved_file_associations"
+                    android:textColor="@color/muted"
+                    android:textSize="14sp" />
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="@dimen/gap"
+                    android:background="@color/divider" />
+                <TextView
+                    android:id="@+id/settings_pc_section"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="@dimen/gap"
+                    android:paddingBottom="4dp"
                     android:text="@string/settings_pc_section"
                     android:textColor="@color/folder"
                     android:textSize="12sp"
@@ -704,6 +1031,14 @@
                         android:textColor="@color/ink"
                         android:textIsSelectable="true"
                         android:textSize="14sp" />
+                    <TextView
+                        android:id="@+id/settings_pc_discoverable"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:paddingBottom="@dimen/gap"
+                        android:text="@string/pc_access_discoverable"
+                        android:textColor="@color/muted"
+                        android:textSize="12sp" />
                     <LinearLayout
                         android:id="@+id/settings_fingerprint_group"
                         android:layout_width="match_parent"
@@ -727,24 +1062,38 @@
                             android:textIsSelectable="true"
                             android:textSize="12sp" />
                     </LinearLayout>
-                    <LinearLayout
+                    <Button
+                        android:id="@+id/settings_scan_qr"
+                        style="@style/Action"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal">
-                        <Button
-                            android:id="@+id/settings_issue_code"
-                            style="@style/Action"
-                            android:layout_width="0dp"
+                        android:text="@string/scan_qr_code" />
+                    <LinearLayout
+                        android:id="@+id/settings_pending_section"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingTop="@dimen/gap"
+                        android:visibility="gone">
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginBottom="@dimen/gap"
+                            android:background="@color/divider" />
+                        <TextView
+                            android:id="@+id/settings_pending_header"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="@string/issue_one_time_code" />
-                        <Button
-                            android:id="@+id/settings_scan_qr"
-                            style="@style/Action"
-                            android:layout_width="0dp"
+                            android:paddingBottom="4dp"
+                            android:text="@string/settings_pending_pairings"
+                            android:textColor="@color/folder"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                        <LinearLayout
+                            android:id="@+id/settings_pending_list"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="@string/scan_qr_code" />
+                            android:orientation="vertical" />
                     </LinearLayout>
                 </LinearLayout>
                 <View
@@ -932,11 +1281,11 @@
                         android:layout_height="wrap_content"
                         android:text="@string/qr_allow_camera" />
                     <Button
-                        android:id="@+id/qr_fallback_code"
+                        android:id="@+id/qr_fallback_back"
                         style="@style/Action"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="@string/issue_one_time_code" />
+                        android:text="@string/qr_scanner_back" />
                 </LinearLayout>
             </LinearLayout>
         </FrameLayout>
@@ -955,9 +1304,8 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="@dimen/gutter"
-                android:paddingEnd="@dimen/gap"
-                android:paddingVertical="4dp">
+                android:paddingHorizontal="@dimen/gutter"
+                android:paddingVertical="@dimen/gap">
                 <TextView
                     android:id="@+id/qr_status_text"
                     style="@style/Label"
@@ -967,12 +1315,6 @@
                     android:text="@string/qr_status_point"
                     android:textColor="@color/muted"
                     android:textSize="13sp" />
-                <Button
-                    android:id="@+id/qr_use_code"
-                    style="@style/Action"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/issue_one_time_code" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

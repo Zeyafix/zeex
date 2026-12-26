@@ -259,7 +259,13 @@ async fn handle(
     else {
         return Failure::Invalid.response();
     };
-    let root = state.runtime.read().await.root().clone();
+    let root = {
+        let runtime = state.runtime.read().await;
+        match runtime.sessions().active_root(&session) {
+            Ok(root) => root.clone(),
+            Err(error) => return Failure::Core(error).response(),
+        }
+    };
     let (upload, policy) = tokio::select! {
         biased;
         () = state.ws_hub.session_closed(&session) => return auth_error_response(&AuthError::UnauthorizedSession),

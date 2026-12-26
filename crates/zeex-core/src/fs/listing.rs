@@ -10,10 +10,9 @@ use super::error::map_io_error;
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 use super::metadata::visible_name;
 use super::metadata::{build_entry_metadata_from_cap, child_path};
-#[cfg(any(target_os = "android", target_os = "linux"))]
-use super::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 use crate::{
-    DirectoryPage, DirectoryRange, SessionId, StorageEntryKind, StorageRoot, TabId, ZeexError,
+    DirectoryPage, DirectoryRange, SessionId, StorageEntryKind, StorageRoot, TabId, VolumeId,
+    ZeexError,
 };
 
 pub const MAX_DIRECTORY_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -73,6 +72,7 @@ struct UnicodeSortRow {
 struct Location {
     session: SessionId,
     tab: TabId,
+    volume_id: VolumeId,
     path: String,
 }
 
@@ -168,12 +168,23 @@ impl IndexBuilder {
                     .capacity()
                     .saturating_mul(size_of::<IndexedName>()),
             );
-        let Location { session, tab, path } = location.as_ref();
+        let Location {
+            session,
+            tab,
+            volume_id,
+            path,
+        } = location.as_ref();
         Ok(Index {
             modified,
             revision: format!(
                 "{:016x}",
-                RandomState::new().hash_one((session, tab, path.as_str(), modified))
+                RandomState::new().hash_one((
+                    session,
+                    tab,
+                    volume_id.as_str(),
+                    path.as_str(),
+                    modified
+                ))
             ),
             location,
             arena: self.arena,
@@ -369,13 +380,6 @@ fn invalid(range: &DirectoryRange) -> ZeexError {
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-fn is_hidden_entry(path: &str, name: &str) -> bool {
-    path.is_empty()
-        && (name.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
-            || name.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME))
-}
-
-#[cfg(any(target_os = "android", target_os = "linux"))]
 fn scan_entries(
     dir: &Dir,
     path: &str,
@@ -417,9 +421,6 @@ fn scan_entries(
                     path: path.to_owned(),
                     reason: String::from("directory contains an entry with a non-UTF-8 name"),
                 })?;
-                if is_hidden_entry(path, name) {
-                    continue;
-                }
                 let directory = match entry.file_type() {
                     FileType::Directory => true,
                     FileType::Unknown => match dir.symlink_metadata(name) {
@@ -484,10 +485,16 @@ impl Index {
         timings: &mut DirectoryReadTimings,
     ) -> Result<Self, ZeexError> {
         let started = Instant::now();
-        let Location { session, tab, path } = location.as_ref();
+        let Location {
+            session,
+            tab,
+            volume_id,
+            path,
+        } = location.as_ref();
         let path = path.as_str();
         let modified = modified(dir, path)?;
-        let location_bytes = path.len() + session.as_str().len() + tab.as_str().len();
+        let location_bytes =
+            path.len() + session.as_str().len() + tab.as_str().len() + volume_id.as_str().len();
         let mut builder = IndexBuilder::new(location_bytes);
         scan_entries(dir, path, check, &mut builder)?;
         check()?;
@@ -628,8 +635,21 @@ impl DirectoryCache {
         });
     }
 
-    pub(crate) fn invalidate(&mut self, paths: &[String], parents: &[String]) {
+    pub(crate) fn forget_volume(&mut self, volume_id: &VolumeId) {
+        self.slots
+            .retain(|slot| slot.location.volume_id != *volume_id);
+    }
+
+    pub(crate) fn invalidate(
+        &mut self,
+        volume_id: &VolumeId,
+        paths: &[String],
+        parents: &[String],
+    ) {
         self.slots.retain(|slot| {
+            if slot.location.volume_id != *volume_id {
+                return true;
+            }
             let path = &slot.location.path;
             !parents.contains(path)
                 && !paths.iter().any(|p| {
@@ -644,6 +664,7 @@ impl DirectoryCache {
     pub(crate) fn begin(
         &mut self,
         root: &StorageRoot,
+        volume_id: VolumeId,
         session: SessionId,
         tab: TabId,
         path: String,
@@ -659,6 +680,7 @@ impl DirectoryCache {
                 .position(|slot| {
                     slot.location.session == session
                         && slot.location.tab == tab
+                        && slot.location.volume_id == volume_id
                         && slot.location.path == path
                         && slot.index.as_ref().is_some_and(|i| i.revision == *revision)
                 })
@@ -672,7 +694,12 @@ impl DirectoryCache {
                 self.slots.pop_front();
             }
             Slot {
-                location: Arc::new(Location { session, tab, path }),
+                location: Arc::new(Location {
+                    session,
+                    tab,
+                    volume_id,
+                    path,
+                }),
                 current: Arc::new(()),
                 index: None,
             }
@@ -744,7 +771,7 @@ impl DirectoryCache {
 mod tests {
     use super::{DirectoryReadTimings, IndexBuilder, Location};
     use crate::fs::metadata::cmp_case_insensitive_then_exact;
-    use crate::{SessionId, TabId};
+    use crate::{SessionId, TabId, VolumeId};
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
@@ -772,6 +799,7 @@ mod tests {
             Arc::new(Location {
                 session,
                 tab,
+                volume_id: VolumeId::primary(),
                 path: String::new(),
             }),
             UNIX_EPOCH,

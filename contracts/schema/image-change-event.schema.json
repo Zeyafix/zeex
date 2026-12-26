@@ -43,7 +43,12 @@
       "type": "string",
       "enum": [
         "png",
-        "jpeg"
+        "jpeg",
+        "webp",
+        "avif",
+        "heif",
+        "gif",
+        "svg"
       ]
     }
   }

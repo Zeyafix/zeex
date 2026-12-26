@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImageAnimation",
+  "type": "object",
+  "properties": {
+    "format": {
+      "$ref": "#/$defs/ImageFormat"
+    },
+    "frames": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ImageAnimationFrame"
+      }
+    },
+    "height": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "loopCount": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "sourceHeight": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "sourceWidth": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "staticFallback": {
+      "type": "boolean"
+    },
+    "totalFrameCount": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "width": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "width",
+    "height",
+    "sourceWidth",
+    "sourceHeight",
+    "format",
+    "revision",
+    "totalFrameCount",
+    "truncated",
+    "staticFallback",
+    "frames"
+  ],
+  "$defs": {
+    "ImageAnimationFrame": {
+      "type": "object",
+      "properties": {
+        "delayMs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "rgbaBytes": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rgbaBytes",
+        "delayMs"
+      ]
+    },
+    "ImageFormat": {
+      "type": "string",
+      "enum": [
+        "png",
+        "jpeg",
+        "webp",
+        "avif",
+        "heif",
+        "gif",
+        "svg"
+      ]
+    }
+  }
+}

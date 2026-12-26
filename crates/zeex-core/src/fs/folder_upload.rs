@@ -27,6 +27,7 @@ impl StorageRoot {
     pub fn stage_folder_upload(&self, destination: &str) -> Result<StagedFolder, ZeexError> {
         self.resolve_non_root(destination)?;
         let segments = parse_non_root_segments(destination)?;
+        self.ensure_writable_target(&segments, destination, "upload folder")?;
         let (_, parent_segments) = segments
             .split_last()
             .ok_or_else(|| ZeexError::InvalidPath {

@@ -1,5 +1,6 @@
 package com.zeex.app
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
@@ -12,10 +13,12 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
@@ -45,6 +48,31 @@ private class CanvasTransform {
         userMatrix.reset()
         zoomFactor = 1f
         recomputeBase(bitmap)
+    }
+
+    fun captureUserTransform(): Triple<Float, Float, Float> {
+        userMatrix.getValues(matrixValues)
+        return Triple(
+            zoomFactor,
+            matrixValues[Matrix.MTRANS_X],
+            matrixValues[Matrix.MTRANS_Y],
+        )
+    }
+
+    fun restoreUserTransform(
+        zoom: Float,
+        transX: Float,
+        transY: Float,
+        bitmap: Bitmap?,
+    ) {
+        userMatrix.reset()
+        val clamped = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        if (clamped > MIN_ZOOM) {
+            userMatrix.postScale(clamped, clamped)
+            userMatrix.postTranslate(transX, transY)
+        }
+        zoomFactor = clamped
+        clampAndCompose(bitmap)
     }
 
     fun scale(
@@ -128,6 +156,8 @@ class ImageCanvasView(
     attrs: AttributeSet,
 ) : View(context, attrs) {
     internal var onZoomChanged: ((Int) -> Unit)? = null
+    internal var onEdgeTap: ((String) -> Unit)? = null
+    internal var gestureInsets: Pair<Int, Int> = 0 to 0
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val transform = CanvasTransform()
@@ -153,6 +183,27 @@ class ImageCanvasView(
         GestureDetector(
             context,
             object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+                    val direction =
+                        classifyEdgeTap(
+                            query =
+                                EdgeTapQuery(
+                                    x = event.x,
+                                    width = width,
+                                    leftInset = gestureInsets.first,
+                                    rightInset = gestureInsets.second,
+                                    minZonePx = resources.getDimensionPixelSize(R.dimen.target).toFloat(),
+                                ),
+                            zoomFactor = transform.zoomFactor,
+                            isDragging = dragging || scaleDetector.isInProgress,
+                        )
+                    if (direction != null) {
+                        onEdgeTap?.invoke(direction)
+                        return true
+                    }
+                    return false
+                }
+
                 override fun onDoubleTap(event: MotionEvent): Boolean {
                     if (transform.zoomFactor > ZOOM_EPSILON) {
                         resetZoom()
@@ -187,11 +238,30 @@ class ImageCanvasView(
         invalidate()
     }
 
+    internal fun updateBitmapPixels(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+    ) {
+        val current = bitmap ?: return
+        if (current.isRecycled) return
+        current.copyPixelsFromBuffer(ByteBuffer.wrap(bytes, offset, length))
+        invalidate()
+    }
+
     internal fun resetZoom() {
         transform.reset(bitmap)
         notifyZoom()
         invalidate()
     }
+
+    internal var userTransform: Triple<Float, Float, Float>
+        get() = transform.captureUserTransform()
+        set(value) {
+            transform.restoreUserTransform(value.first, value.second, value.third, bitmap)
+            notifyZoom()
+            invalidate()
+        }
 
     override fun onSizeChanged(
         w: Int,
@@ -272,11 +342,13 @@ class ImageCanvasView(
 private class ImageViewerChrome(
     private val activity: Activity,
     private val onBack: () -> Unit,
-    private val onRotateLeft: () -> Unit,
+    private val onTabs: () -> Unit,
+    private val onStep: (String) -> Unit,
+    private val onRotate: (String) -> Unit,
     private val onResetZoom: () -> Unit,
-    private val onRotateRight: () -> Unit,
 ) {
     val panel: View = activity.findViewById(R.id.image_viewer_panel)
+    val bar: View = activity.findViewById(R.id.viewer_bar)
     val title: TextView = activity.findViewById(R.id.viewer_title)
     val subtitle: TextView = activity.findViewById(R.id.viewer_subtitle)
     val canvas: ImageCanvasView = activity.findViewById(R.id.viewer_canvas)
@@ -286,14 +358,31 @@ private class ImageViewerChrome(
     val errorMessage: TextView = activity.findViewById(R.id.viewer_error_message)
     val status: TextView = activity.findViewById(R.id.viewer_status)
 
+    private val stage: View = activity.findViewById(R.id.viewer_stage)
     private val backSlot: FrameLayout = activity.findViewById(R.id.viewer_back_slot)
+    private val tabsSlot: FrameLayout = activity.findViewById(R.id.viewer_tabs_slot)
     private val actions: LinearLayout = activity.findViewById(R.id.viewer_actions)
+    private var tabsButton: TabsIconButton? = null
+    private var lastTabCount = 1
+    private var prevBtn: ActionIconButton? = null
+    private var nextBtn: ActionIconButton? = null
     private var rotateLeftBtn: ActionIconButton? = null
     private var resetZoomBtn: ActionIconButton? = null
     private var rotateRightBtn: ActionIconButton? = null
+    private var actionGapPx = 0
 
     init {
         activity.findViewById<Button>(R.id.viewer_error_back).setOnClickListener { onBack() }
+        stage.setOnApplyWindowInsetsListener { _, insets ->
+            val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
+            canvas.gestureInsets = gestures.left to gestures.right
+            insets
+        }
+    }
+
+    fun updateTabCount(count: Int) {
+        lastTabCount = count
+        tabsButton?.updateCount(count)
     }
 
     fun applyStyle(style: RowStyle) {
@@ -308,104 +397,207 @@ private class ImageViewerChrome(
                 onPress = onBack,
             ),
         )
+        tabsSlot.removeAllViews()
+        val tabs =
+            TabsIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons["tabs"].orEmpty(),
+                onPress = onTabs,
+            ).apply {
+                updateCount(lastTabCount)
+            }
+        tabsButton = tabs
+        tabsSlot.addView(tabs)
+        buildActionButtons(style)
+    }
+
+    private fun makeActionButton(
+        style: RowStyle,
+        iconKey: String,
+        tintColor: Int,
+        label: String,
+        onPress: () -> Unit,
+    ): ActionIconButton =
+        ActionIconButton(
+            context = activity,
+            style = style,
+            strokes = style.actionIcons[iconKey].orEmpty(),
+            tintColor = tintColor,
+            label = label,
+            onPress = onPress,
+        )
+
+    private fun buildActionButtons(style: RowStyle) {
         actions.removeAllViews()
         val gap = (ACTION_GAP_DP * style.density).roundToInt()
-        val left =
-            ActionIconButton(
-                context = activity,
+        actionGapPx = gap
+        val params: (Int) -> LinearLayout.LayoutParams = { end ->
+            LinearLayout.LayoutParams(style.target, style.target).apply { marginEnd = end }
+        }
+        val prev =
+            makeActionButton(
                 style = style,
-                strokes = style.actionIcons["rotate_ccw"].orEmpty(),
+                iconKey = "chevron_left",
+                tintColor = style.ink,
+                label = activity.getString(R.string.previous_image_action),
+                onPress = { onStep("previous") },
+            ).apply { layoutParams = params(gap) }
+        val left =
+            makeActionButton(
+                style = style,
+                iconKey = "rotate_ccw",
                 tintColor = style.action,
                 label = activity.getString(R.string.rotate_left_action),
-                onPress = onRotateLeft,
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(style.target, style.target).apply { marginEnd = gap }
-            }
+                onPress = { onRotate("left90") },
+            ).apply { layoutParams = params(gap) }
         val reset =
-            ActionIconButton(
-                context = activity,
+            makeActionButton(
                 style = style,
-                strokes = style.actionIcons["zoom_reset"].orEmpty(),
+                iconKey = "zoom_reset",
                 tintColor = style.folderColor,
                 label = activity.getString(R.string.reset_zoom_action),
                 onPress = onResetZoom,
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(style.target, style.target).apply { marginEnd = gap }
-            }
+            ).apply { layoutParams = params(gap) }
         val right =
-            ActionIconButton(
-                context = activity,
+            makeActionButton(
                 style = style,
-                strokes = style.actionIcons["rotate_cw"].orEmpty(),
+                iconKey = "rotate_cw",
                 tintColor = style.action,
                 label = activity.getString(R.string.rotate_right_action),
-                onPress = onRotateRight,
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(style.target, style.target)
-            }
+                onPress = { onRotate("right90") },
+            ).apply { layoutParams = params(gap) }
+        val next =
+            makeActionButton(
+                style = style,
+                iconKey = "chevron_right",
+                tintColor = style.ink,
+                label = activity.getString(R.string.next_image_action),
+                onPress = { onStep("next") },
+            ).apply { layoutParams = params(0) }
+        prevBtn = prev
         rotateLeftBtn = left
         resetZoomBtn = reset
         rotateRightBtn = right
+        nextBtn = next
+        actions.addView(prev)
         actions.addView(left)
         actions.addView(reset)
         actions.addView(right)
+        actions.addView(next)
+    }
+
+    fun updateSiblings(
+        siblings: ImageSiblingState?,
+        enabled: Boolean,
+    ) {
+        prevBtn?.apply {
+            contentDescription = formatNavLabel(activity, "previous", siblings)
+            setActionEnabled(enabled && siblings?.previousPath != null)
+        }
+        nextBtn?.apply {
+            contentDescription = formatNavLabel(activity, "next", siblings)
+            setActionEnabled(enabled && siblings?.nextPath != null)
+        }
     }
 
     fun setControlsEnabled(
         canRotate: Boolean,
         canResetZoom: Boolean,
+        showRotate: Boolean = true,
     ) {
-        rotateLeftBtn?.setActionEnabled(canRotate)
-        rotateRightBtn?.setActionEnabled(canRotate)
-        resetZoomBtn?.setActionEnabled(canResetZoom)
+        rotateLeftBtn?.show(showRotate)
+        rotateRightBtn?.show(showRotate)
+        rotateLeftBtn?.setActionEnabled(canRotate && showRotate)
+        rotateRightBtn?.setActionEnabled(canRotate && showRotate)
+        resetZoomBtn?.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+                if (params.marginEnd != actionGapPx) {
+                    params.marginEnd = actionGapPx
+                    layoutParams = params
+                }
+            }
+            setActionEnabled(canResetZoom)
+        }
     }
 
     private companion object {
-        const val ACTION_GAP_DP = 24f
+        const val ACTION_GAP_DP = 12f
     }
 }
 
 internal class ImageViewerPanel(
     private val activity: Activity,
     private val onVisibilityChanged: (Boolean, Boolean) -> Unit,
+    onTabsRequested: () -> Unit,
+    private val onNavigationUpdated: (JSONObject) -> Unit,
+    onTabSwipe: (String) -> Unit,
 ) {
     private val chrome: ImageViewerChrome =
         ImageViewerChrome(
             activity = activity,
             onBack = { handleBack() },
-            onRotateLeft = { rotate("left90") },
+            onTabs = onTabsRequested,
+            onStep = { direction -> step(direction) },
+            onRotate = { direction -> rotate(direction) },
             onResetZoom = { chrome.canvas.resetZoom() },
-            onRotateRight = { rotate("right90") },
         )
 
     private var currentPath: String? = null
+    private var optimisticPath: String? = null
+    private var siblings: ImageSiblingState? = null
     private var baseSubtitle: String = ""
+    private var readOnly = false
+    private var canRotateFormat = false
     private var busy = false
     private var rotatedOnDisk = false
     private var generation = 0
     private var zoomPercent = DEFAULT_ZOOM_PERCENT
+    private var playback: AnimationPlayback? = null
+    private var pendingRestore: SavedImageViewport? = null
+    var tabCount: Int = 1
+        set(value) {
+            field = value
+            chrome.updateTabCount(value)
+        }
 
     val isOpen: Boolean
         get() = chrome.panel.visibility == View.VISIBLE
 
+    val activePath: String?
+        get() = if (isOpen) currentPath else null
+
     init {
+        attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
+        chrome.canvas.onEdgeTap = { direction -> step(direction) }
         chrome.canvas.onZoomChanged = { percent ->
             zoomPercent = percent
             updateSubtitleAndDescription()
             chrome.setControlsEnabled(
-                canRotate = !busy && baseSubtitle.isNotEmpty(),
+                canRotate = !busy && canRotateFormat && !readOnly && baseSubtitle.isNotEmpty(),
                 canResetZoom = percent > DEFAULT_ZOOM_PERCENT,
+                showRotate = canRotateFormat && !readOnly,
             )
         }
     }
 
     fun applyStyle(style: RowStyle) = chrome.applyStyle(style)
 
-    fun open(path: String) {
+    fun open(
+        path: String,
+        saved: SavedImageViewport? = null,
+    ) {
+        playback?.stop()
+        playback = null
         val current = ++generation
         currentPath = path
+        optimisticPath = path
+        siblings = null
+        pendingRestore = saved?.takeIf { it.path == path }
         baseSubtitle = ""
-        rotatedOnDisk = false
+        readOnly = false
+        canRotateFormat = false
+        rotatedOnDisk = saved?.rotatedOnDisk == true
         zoomPercent = DEFAULT_ZOOM_PERCENT
         busy = true
         chrome.panel.show(true)
@@ -417,52 +609,177 @@ internal class ImageViewerPanel(
         chrome.canvas.setBitmap(null)
         chrome.canvas.show(true)
         chrome.progress.show(true)
-        chrome.setControlsEnabled(canRotate = false, canResetZoom = false)
-        val (maxW, maxH) = previewBoundsPx()
+        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = false)
+        chrome.updateSiblings(null, enabled = false)
+        val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
+        val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
         val payload =
             request("image_preview")
                 .put("path", path)
                 .put("maxWidth", maxW)
                 .put("maxHeight", maxH)
+                .put("reducedMotion", reducedMotion)
         activity.phone.submitBinary(payload) { response ->
             if (current != generation || !isOpen) return@submitBinary
             busy = false
             chrome.progress.show(false)
-            applyPreviewResponse(path, response, statusRes = null)
+            response?.json?.optJSONObject("navigation")?.let(onNavigationUpdated)
+            applyPreviewResponse(path, response, statusRes = null, reducedMotion = reducedMotion)
         }
     }
 
-    fun capturePath(): String? = if (isOpen) currentPath else null
+    private fun step(direction: String) {
+        val origin = optimisticPath ?: currentPath ?: return
+        val nextOptimistic =
+            if (direction == "previous") siblings?.previousPath else siblings?.nextPath
+        if (nextOptimistic != null) {
+            optimisticPath = nextOptimistic
+        }
+        val current = ++generation
+        pendingRestore = null
+        busy = true
+        val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
+        val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
+        val payload =
+            request("step_image")
+                .put("path", origin)
+                .put("direction", direction)
+                .put("maxWidth", maxW)
+                .put("maxHeight", maxH)
+                .put("reducedMotion", reducedMotion)
+        activity.phone.submitBinary(payload) { response ->
+            if (current != generation || !isOpen) return@submitBinary
+            busy = false
+            chrome.progress.show(false)
+            val json = response?.json
+            if (json != null && json.optBoolean("boundary", false)) {
+                val latest = ImageSiblingState.from(json.optJSONObject("siblings"))
+                siblings = latest
+                optimisticPath = latest?.currentPath ?: currentPath
+                chrome.updateSiblings(latest, enabled = true)
+                if (latest != null) {
+                    chrome.status.text = formatBoundaryMessage(activity, direction, latest)
+                    chrome.status.show(true)
+                }
+                return@submitBinary
+            }
+            json?.optJSONObject("navigation")?.let(onNavigationUpdated)
+            val loadedPath =
+                json
+                    ?.optJSONObject("meta")
+                    ?.optString("relativePath", "")
+                    .orEmpty()
+                    .ifEmpty { origin }
+            currentPath = loadedPath
+            optimisticPath = loadedPath
+            applyPreviewResponse(loadedPath, response, statusRes = null, reducedMotion = reducedMotion)
+        }
+    }
+
+    val currentViewport: SavedImageViewport?
+        get() {
+            val path = currentPath
+            return if (!isOpen || path == null) {
+                null
+            } else {
+                val (zoom, tx, ty) = chrome.canvas.userTransform
+                SavedImageViewport(
+                    path = path,
+                    zoomFactor = zoom,
+                    transX = tx,
+                    transY = ty,
+                    rotatedOnDisk = rotatedOnDisk,
+                )
+            }
+        }
+
+    fun detachForTabSwitch(): SavedImageViewport? {
+        if (!isOpen) return null
+        val path = currentPath
+        val (zoom, tx, ty) = chrome.canvas.userTransform
+        val saved =
+            path?.let {
+                SavedImageViewport(
+                    path = it,
+                    zoomFactor = zoom,
+                    transX = tx,
+                    transY = ty,
+                    rotatedOnDisk = rotatedOnDisk,
+                )
+            }
+        playback?.stop()
+        playback = null
+        generation++
+        busy = false
+        currentPath = null
+        optimisticPath = null
+        siblings = null
+        pendingRestore = null
+        baseSubtitle = ""
+        readOnly = false
+        canRotateFormat = false
+        rotatedOnDisk = false
+        chrome.canvas.setBitmap(null)
+        chrome.panel.show(false)
+        return saved
+    }
+
+    fun setLifecycleActive(active: Boolean) {
+        if (active) {
+            if (isOpen && ValueAnimator.areAnimatorsEnabled()) {
+                playback?.start()
+            }
+        } else {
+            playback?.pause()
+        }
+    }
 
     fun handleBack(): Boolean {
         if (!isOpen) return false
         val refresh = rotatedOnDisk
+        playback?.stop()
+        playback = null
         generation++
         busy = false
         currentPath = null
+        optimisticPath = null
+        siblings = null
+        pendingRestore = null
         baseSubtitle = ""
+        readOnly = false
+        canRotateFormat = false
         rotatedOnDisk = false
         chrome.canvas.setBitmap(null)
         chrome.panel.show(false)
-        onVisibilityChanged(false, refresh)
+        val returnReq = request("navigate").put("action", JSONObject().put("type", "return_to_folder")).put("first", 0)
+        activity.phone.submitRaw(returnReq) { response ->
+            response?.optJSONObject("navigation")?.let(onNavigationUpdated)
+            onVisibilityChanged(false, refresh)
+        }
         return true
     }
 
     fun release() {
+        playback?.stop()
+        playback = null
         generation++
         busy = false
         currentPath = null
+        optimisticPath = null
+        siblings = null
         chrome.canvas.setBitmap(null)
     }
 
     private fun rotate(direction: String) {
         val path = currentPath ?: return
-        if (busy) return
+        if (busy || readOnly || !canRotateFormat) return
+        playback?.stop()
+        playback = null
         val current = ++generation
         busy = true
         chrome.progress.show(true)
-        chrome.setControlsEnabled(canRotate = false, canResetZoom = false)
-        val (maxW, maxH) = previewBoundsPx()
+        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = true)
+        val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
         val payload =
             request("rotate_image")
                 .put("path", path)
@@ -485,12 +802,13 @@ internal class ImageViewerPanel(
                 chrome.status.text = detail
                 chrome.status.show(true)
                 chrome.setControlsEnabled(
-                    canRotate = baseSubtitle.isNotEmpty(),
+                    canRotate = canRotateFormat && !readOnly && baseSubtitle.isNotEmpty(),
                     canResetZoom = zoomPercent > DEFAULT_ZOOM_PERCENT,
+                    showRotate = canRotateFormat && !readOnly,
                 )
             } else {
                 rotatedOnDisk = true
-                applyPreviewResponse(path, response, statusRes = statusRes)
+                applyPreviewResponse(path, response, statusRes = statusRes, reducedMotion = false)
             }
         }
     }
@@ -499,9 +817,13 @@ internal class ImageViewerPanel(
         path: String,
         response: NativeBinaryResponse?,
         statusRes: Int?,
+        reducedMotion: Boolean,
     ) {
+        playback?.stop()
+        playback = null
         val fileName = path.substringAfterLast('/')
-        if (response == null || response.json.has("error") || response.bytes == null) {
+        val decoded = response?.takeIf { !it.json.has("error") }?.let(::decodePreviewBitmap)
+        if (response == null || decoded == null) {
             val detail =
                 response
                     ?.json
@@ -511,36 +833,48 @@ internal class ImageViewerPanel(
             showError(fileName, detail)
             return
         }
-        val width = response.json.optInt("width", 0)
-        val height = response.json.optInt("height", 0)
-        val expectedBytes = width * height * RGBA_BYTES_PER_PIXEL
-        if (width <= 0 || height <= 0 || response.length < expectedBytes) {
-            showError(fileName, activity.getString(R.string.image_load_failed))
-            return
-        }
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(response.bytes, response.offset, expectedBytes))
+        val (bitmap, expectedBytes) = decoded
         val meta = response.json.getJSONObject("meta")
+        val nextSiblings = ImageSiblingState.from(response.json.optJSONObject("siblings"))
+        siblings = nextSiblings
+        optimisticPath = path
         chrome.title.text = meta.getString("fileName")
-        baseSubtitle = meta.getString("subtitle")
+        baseSubtitle = formatImageSubtitle(activity, nextSiblings, meta.getString("subtitle"))
+        readOnly = meta.optBoolean("readonly", false)
+        canRotateFormat = meta.optBoolean("supportsLosslessRotation", !readOnly)
+        val allowRotate = meta.optBoolean("canRotate", canRotateFormat && !readOnly)
         chrome.errorContainer.show(false)
         chrome.canvas.show(true)
         chrome.canvas.setBitmap(bitmap)
-        if (statusRes != null) {
-            chrome.status.setText(statusRes)
-            chrome.status.show(true)
-        } else {
-            chrome.status.show(false)
+        val restore = pendingRestore
+        pendingRestore = null
+        if (restore != null && restore.path == path && restore.zoomFactor > 1f) {
+            chrome.canvas.post {
+                if (currentPath == path && isOpen) {
+                    chrome.canvas.userTransform = Triple(restore.zoomFactor, restore.transX, restore.transY)
+                }
+            }
         }
+        playback =
+            createAnimationPlayback(response, expectedBytes, reducedMotion) { buf, off, len ->
+                chrome.canvas.updateBitmapPixels(buf, off, len)
+            }?.also { it.start() }
+        val message = formatImageStatusBanner(activity, response, meta, statusRes, reducedMotion)
+        chrome.status.text = message
+        chrome.status.show(message.isNotEmpty())
         updateSubtitleAndDescription()
-        chrome.setControlsEnabled(canRotate = true, canResetZoom = false)
+        chrome.updateSiblings(nextSiblings, enabled = true)
+        chrome.setControlsEnabled(canRotate = allowRotate, canResetZoom = false, showRotate = allowRotate)
     }
 
     private fun showError(
         fileName: String,
         detail: String,
     ) {
+        playback?.stop()
+        playback = null
         baseSubtitle = ""
+        canRotateFormat = false
         chrome.canvas.setBitmap(null)
         chrome.canvas.show(false)
         chrome.status.show(false)
@@ -548,7 +882,7 @@ internal class ImageViewerPanel(
         chrome.errorTitle.text = activity.getString(R.string.cannot_open_image, fileName)
         chrome.errorMessage.text = detail
         chrome.errorContainer.show(true)
-        chrome.setControlsEnabled(canRotate = false, canResetZoom = false)
+        chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = false)
     }
 
     private fun updateSubtitleAndDescription() {
@@ -561,17 +895,7 @@ internal class ImageViewerPanel(
             activity.getString(R.string.image_canvas_description, fileName, zoomPercent)
     }
 
-    private fun previewBoundsPx(): Pair<Int, Int> {
-        val metrics = activity.resources.displayMetrics
-        val w = if (chrome.canvas.width > 0) chrome.canvas.width else metrics.widthPixels
-        val h = if (chrome.canvas.height > 0) chrome.canvas.height else metrics.heightPixels
-        return w.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX) to h.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX)
-    }
-
     private companion object {
         const val DEFAULT_ZOOM_PERCENT = 100
-        const val RGBA_BYTES_PER_PIXEL = 4
-        const val MIN_PREVIEW_PX = 256
-        const val MAX_PREVIEW_PX = 1600
     }
 }

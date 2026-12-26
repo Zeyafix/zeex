@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{SessionId, TabId, ZeexError};
+use crate::fs::{PathProtection, VolumeId, VolumeRegistry};
 use crate::session::types::{
     BreadcrumbSegment, ClientKind, ClosedTabRecord, SelectionState, SessionClipboard, SessionEvent,
-    TabSnapshot,
+    TabActiveView, TabSnapshot,
 };
 use crate::session::{MAX_CLOSED_TABS, MAX_QUEUED_EVENTS};
 
@@ -13,8 +14,12 @@ use crate::session::{MAX_CLOSED_TABS, MAX_QUEUED_EVENTS};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PersistedTabState {
     pub(crate) tab_id: TabId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) volume_id: Option<VolumeId>,
     pub(crate) current_path: String,
     pub(crate) selected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "TabActiveView::is_folder")]
+    pub(crate) active_view: TabActiveView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,16 +45,20 @@ pub(crate) struct PersistedSessionManagerState {
 #[derive(Debug, Clone)]
 pub(crate) struct TabState {
     pub(crate) tab_id: TabId,
+    pub(crate) volume_id: VolumeId,
     pub(crate) current_path: String,
     pub(crate) selected_paths: BTreeSet<String>,
+    pub(crate) active_view: TabActiveView,
 }
 
 impl TabState {
-    pub(crate) fn new(tab_id: TabId, current_path: String) -> Self {
+    pub(crate) fn new(tab_id: TabId, volume_id: VolumeId, current_path: String) -> Self {
         Self {
             tab_id,
+            volume_id,
             current_path,
             selected_paths: BTreeSet::new(),
+            active_view: TabActiveView::Folder,
         }
     }
 
@@ -59,12 +68,21 @@ impl TabState {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> TabSnapshot {
+    pub(crate) fn snapshot(&self, volumes: &VolumeRegistry) -> TabSnapshot {
+        let root = volumes
+            .require_root(&self.volume_id)
+            .unwrap_or_else(|_| volumes.primary_root());
+        let protection = root.path_protection(&self.current_path);
         TabSnapshot {
             tab_id: self.tab_id.clone(),
+            volume_id: self.volume_id.clone(),
+            volume_label: volumes.label_for(&self.volume_id),
             current_path: self.current_path.clone(),
             breadcrumbs: build_breadcrumbs(&self.current_path),
             selection: self.selection_state(),
+            readonly: protection != PathProtection::None,
+            protection,
+            active_view: self.active_view.clone(),
         }
     }
 }

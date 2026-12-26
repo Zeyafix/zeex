@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use crate::{Credentials, REMOTE_IO_TIMEOUT, RemoteError, RemoteFailure};
@@ -23,7 +23,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use zeex_protocol::{MAX_INFLIGHT_RESPONSE_BYTES, WS_BINDING_HEADER_NAME};
+use zeex_core::TransportSecurityMode;
+use zeex_protocol::{
+    MAX_INFLIGHT_RESPONSE_BYTES, WS_BINDING_HEADER_NAME, format_cert_sha256_colon,
+    parse_cert_sha256,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServerScheme {
@@ -35,9 +39,12 @@ pub(crate) enum ServerScheme {
 pub struct Endpoint {
     pub(crate) scheme: ServerScheme,
     tls: Option<(ServerName<'static>, Arc<ClientConfig>)>,
+    pinned_sha256: Option<[u8; 32]>,
     pub(crate) host_header: String,
     connect_addr: String,
 }
+
+pub(crate) type ObservedCertSlot = Arc<Mutex<Option<[u8; 32]>>>;
 
 pub(crate) enum RemoteIo {
     Tls(Box<TlsStream<TcpStream>>),
@@ -155,6 +162,73 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
     }
 }
 
+#[derive(Debug)]
+struct CapturingCertVerifier {
+    expected_sha256: Option<[u8; 32]>,
+    observed: ObservedCertSlot,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for CapturingCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let digest: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        if let Some(expected) = self.expected_sha256
+            && digest != expected
+        {
+            return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+                OtherError(Arc::new(FingerprintMismatchError)),
+            )));
+        }
+        let mut slot = self
+            .observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(digest);
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 pub(crate) fn authorization(token: &str) -> Result<HeaderValue, RemoteError> {
     let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| RemoteError::new("invalid_bearer_token", "invalid session credential"))?;
@@ -162,64 +236,86 @@ pub(crate) fn authorization(token: &str) -> Result<HeaderValue, RemoteError> {
     Ok(value)
 }
 
+struct ParsedUrl {
+    scheme: ServerScheme,
+    host: String,
+    authority: String,
+    connect_addr: String,
+}
+
+fn parse_endpoint_url(raw_url: &str) -> Result<ParsedUrl, RemoteError> {
+    let trimmed = raw_url.trim();
+    let (scheme, rest, default_port) = if let Some(after) = trimmed.strip_prefix("https://") {
+        (ServerScheme::Https, after, 443_u16)
+    } else if let Some(after) = trimmed.strip_prefix("http://") {
+        (ServerScheme::Http, after, 80_u16)
+    } else {
+        return Err(RemoteError::new(
+            "invalid_server_url",
+            String::from("server URL must start with https:// or http://"),
+        ));
+    };
+
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|ch| ch.is_ascii_whitespace() || ch.is_control() || ch == '?' || ch == '#')
+    {
+        return Err(RemoteError::new(
+            "invalid_server_url",
+            String::from("server URL contains unsupported whitespace, query, or fragment"),
+        ));
+    }
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => {
+            let authority_part = rest.get(..idx).unwrap_or("");
+            let path_part = rest.get(idx..).unwrap_or("");
+            (authority_part, path_part)
+        }
+        None => (rest, ""),
+    };
+    if !path.is_empty() && path != "/" {
+        return Err(RemoteError::new(
+            "invalid_server_url",
+            String::from("server URL must point to the server base origin without a sub-path"),
+        ));
+    }
+    if authority.is_empty() || authority.contains('@') {
+        return Err(RemoteError::new(
+            "invalid_server_url",
+            String::from("server URL authority must contain only host and optional port"),
+        ));
+    }
+
+    let (host, explicit_port) = parse_authority(authority)?;
+    let port = explicit_port.unwrap_or(default_port);
+    let is_ipv6 = host.contains(':');
+    let connect_addr = if is_ipv6 {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    Ok(ParsedUrl {
+        scheme,
+        host,
+        authority: authority.to_owned(),
+        connect_addr,
+    })
+}
+
 impl Endpoint {
     pub fn new(raw_url: &str, fingerprint: Option<&str>) -> Result<Self, RemoteError> {
-        let trimmed = raw_url.trim();
-        let (scheme, rest, default_port) = if let Some(after) = trimmed.strip_prefix("https://") {
-            (ServerScheme::Https, after, 443_u16)
-        } else if let Some(after) = trimmed.strip_prefix("http://") {
-            (ServerScheme::Http, after, 80_u16)
-        } else {
-            return Err(RemoteError::new(
-                "invalid_server_url",
-                String::from("server URL must start with https:// or http://"),
-            ));
-        };
-
-        if rest.is_empty()
-            || rest
-                .chars()
-                .any(|ch| ch.is_ascii_whitespace() || ch.is_control() || ch == '?' || ch == '#')
-        {
-            return Err(RemoteError::new(
-                "invalid_server_url",
-                String::from("server URL contains unsupported whitespace, query, or fragment"),
-            ));
-        }
-
-        let (authority, path) = match rest.find('/') {
-            Some(idx) => {
-                let authority_part = rest.get(..idx).unwrap_or("");
-                let path_part = rest.get(idx..).unwrap_or("");
-                (authority_part, path_part)
-            }
-            None => (rest, ""),
-        };
-        if !path.is_empty() && path != "/" {
-            return Err(RemoteError::new(
-                "invalid_server_url",
-                String::from("server URL must point to the server base origin without a sub-path"),
-            ));
-        }
-        if authority.is_empty() || authority.contains('@') {
-            return Err(RemoteError::new(
-                "invalid_server_url",
-                String::from("server URL authority must contain only host and optional port"),
-            ));
-        }
-
-        let (host, explicit_port) = parse_authority(authority)?;
-        let port = explicit_port.unwrap_or(default_port);
-        let is_ipv6 = host.contains(':');
-        let connect_addr = if is_ipv6 {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-
-        let tls = match (scheme, fingerprint) {
+        let parsed = parse_endpoint_url(raw_url)?;
+        let (tls, pinned_sha256) = match (parsed.scheme, fingerprint) {
             (ServerScheme::Https, Some(pin)) => {
-                Some((build_server_name(&host)?, build_pinned_tls_config(pin)?))
+                let expected = parse_sha256_fingerprint(pin)?;
+                let tls_config = build_pinned_tls_config(expected)?;
+                (
+                    Some((build_server_name(&parsed.host)?, tls_config)),
+                    Some(expected),
+                )
             }
             (ServerScheme::Https, None) => {
                 return Err(RemoteError::new(
@@ -233,14 +329,106 @@ impl Endpoint {
                     "TLS fingerprint cannot be used with plain HTTP",
                 ));
             }
-            (ServerScheme::Http, None) => None,
+            (ServerScheme::Http, None) => (None, None),
         };
         Ok(Self {
-            scheme,
+            scheme: parsed.scheme,
             tls,
-            host_header: authority.to_owned(),
-            connect_addr,
+            pinned_sha256,
+            host_header: parsed.authority,
+            connect_addr: parsed.connect_addr,
         })
+    }
+
+    pub(crate) fn from_pinned_sha256(raw_url: &str, sha256: [u8; 32]) -> Result<Self, RemoteError> {
+        let parsed = parse_endpoint_url(raw_url)?;
+        if parsed.scheme != ServerScheme::Https {
+            return Err(RemoteError::new(
+                "invalid_tls_config",
+                "TLS fingerprint cannot be used with plain HTTP",
+            ));
+        }
+        let tls_config = build_pinned_tls_config(sha256)?;
+        Ok(Self {
+            scheme: ServerScheme::Https,
+            tls: Some((build_server_name(&parsed.host)?, tls_config)),
+            pinned_sha256: Some(sha256),
+            host_header: parsed.authority,
+            connect_addr: parsed.connect_addr,
+        })
+    }
+
+    pub fn validate_url(raw_url: &str) -> Result<TransportSecurityMode, RemoteError> {
+        let parsed = parse_endpoint_url(raw_url)?;
+        if parsed.scheme == ServerScheme::Https {
+            let _ = build_server_name(&parsed.host)?;
+            Ok(TransportSecurityMode::Tls)
+        } else {
+            Ok(TransportSecurityMode::HttpTrustedNetwork)
+        }
+    }
+
+    pub(crate) fn for_pairing_probe(
+        raw_url: &str,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<(Self, Option<ObservedCertSlot>), RemoteError> {
+        let parsed = parse_endpoint_url(raw_url)?;
+        match (parsed.scheme, expected_fingerprint) {
+            (ServerScheme::Https, expected_raw) => {
+                let expected = expected_raw.map(parse_sha256_fingerprint).transpose()?;
+                let observed: ObservedCertSlot = Arc::new(Mutex::new(None));
+                let tls_config = build_capturing_tls_config(expected, Arc::clone(&observed))?;
+                let endpoint = Self {
+                    scheme: ServerScheme::Https,
+                    tls: Some((build_server_name(&parsed.host)?, tls_config)),
+                    pinned_sha256: expected,
+                    host_header: parsed.authority,
+                    connect_addr: parsed.connect_addr,
+                };
+                Ok((endpoint, Some(observed)))
+            }
+            (ServerScheme::Http, Some(_)) => Err(RemoteError::new(
+                "invalid_tls_config",
+                "TLS fingerprint cannot be used with plain HTTP",
+            )),
+            (ServerScheme::Http, None) => Ok((
+                Self {
+                    scheme: ServerScheme::Http,
+                    tls: None,
+                    pinned_sha256: None,
+                    host_header: parsed.authority,
+                    connect_addr: parsed.connect_addr,
+                },
+                None,
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn transport_mode(&self) -> TransportSecurityMode {
+        match self.scheme {
+            ServerScheme::Https => TransportSecurityMode::Tls,
+            ServerScheme::Http => TransportSecurityMode::HttpTrustedNetwork,
+        }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> String {
+        let scheme = match self.scheme {
+            ServerScheme::Https => "https",
+            ServerScheme::Http => "http",
+        };
+        format!("{scheme}://{}", self.host_header)
+    }
+
+    #[must_use]
+    pub const fn pinned_sha256_bytes(&self) -> Option<[u8; 32]> {
+        self.pinned_sha256
+    }
+
+    #[must_use]
+    pub fn pinned_fingerprint(&self) -> Option<String> {
+        self.pinned_sha256.as_ref().map(format_cert_sha256_colon)
     }
 }
 
@@ -304,54 +492,38 @@ fn parse_port(raw: &str) -> Result<u16, RemoteError> {
 }
 
 fn parse_sha256_fingerprint(raw: &str) -> Result<[u8; 32], RemoteError> {
-    let mut hex_digits = String::with_capacity(64);
-    for ch in raw.trim().chars() {
-        if ch == ':' || ch == '-' {
-            continue;
-        }
-        if !ch.is_ascii_hexdigit() {
-            return Err(RemoteError::new(
-                "invalid_tls_fingerprint",
-                String::from(
-                    "TLS SHA-256 fingerprint must contain only hexadecimal digits and optional ':' separators",
-                ),
-            ));
-        }
-        hex_digits.push(ch);
-    }
-    if hex_digits.len() != 64 {
-        return Err(RemoteError::new(
-            "invalid_tls_fingerprint",
-            String::from(
-                "TLS SHA-256 fingerprint must decode to exactly 32 bytes (64 hex characters)",
-            ),
-        ));
-    }
-
-    let mut out = [0_u8; 32];
-    let (pairs, _) = hex_digits.as_bytes().as_chunks::<2>();
-    for (slot, pair) in out.iter_mut().zip(pairs) {
-        let pair_str = std::str::from_utf8(pair).map_err(|_| {
-            RemoteError::new(
-                "invalid_tls_fingerprint",
-                String::from("failed to decode TLS fingerprint hex pair"),
-            )
-        })?;
-        *slot = u8::from_str_radix(pair_str, 16).map_err(|_| {
-            RemoteError::new(
-                "invalid_tls_fingerprint",
-                String::from("failed to parse TLS fingerprint byte"),
-            )
-        })?;
-    }
-    Ok(out)
+    parse_cert_sha256(raw)
+        .map_err(|error| RemoteError::new("invalid_tls_fingerprint", error.reason))
 }
 
-fn build_pinned_tls_config(fingerprint_raw: &str) -> Result<Arc<ClientConfig>, RemoteError> {
-    let expected_sha256 = parse_sha256_fingerprint(fingerprint_raw)?;
+fn build_pinned_tls_config(expected_sha256: [u8; 32]) -> Result<Arc<ClientConfig>, RemoteError> {
     let provider = Arc::new(rustls_rustcrypto::provider());
     let verifier = Arc::new(PinnedFingerprintVerifier {
         expected_sha256,
+        provider: Arc::clone(&provider),
+    });
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13, &TLS12])
+        .map_err(|error| {
+            RemoteError::new(
+                "tls_config_failed",
+                format!("failed to configure TLS client: {error}"),
+            )
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+fn build_capturing_tls_config(
+    expected_sha256: Option<[u8; 32]>,
+    observed: ObservedCertSlot,
+) -> Result<Arc<ClientConfig>, RemoteError> {
+    let provider = Arc::new(rustls_rustcrypto::provider());
+    let verifier = Arc::new(CapturingCertVerifier {
+        expected_sha256,
+        observed,
         provider: Arc::clone(&provider),
     });
     let config = ClientConfig::builder_with_provider(provider)

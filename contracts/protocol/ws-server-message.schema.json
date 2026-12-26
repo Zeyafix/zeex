@@ -162,6 +162,25 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "volumes_changed"
+            },
+            "volumes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/StorageVolumeInfo"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "volumes"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "resync_required"
             }
           },
@@ -171,7 +190,55 @@
         }
       ]
     },
+    "StorageVolumeInfo": {
+      "type": "object",
+      "properties": {
+        "freeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "isPrimary": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "readonly": {
+          "type": "boolean"
+        },
+        "removable": {
+          "type": "boolean"
+        },
+        "totalBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usedBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId"
+        }
+      },
+      "required": [
+        "volumeId",
+        "label",
+        "isPrimary",
+        "removable",
+        "readonly",
+        "totalBytes",
+        "usedBytes",
+        "freeBytes"
+      ]
+    },
     "TabId": {
+      "type": "string"
+    },
+    "VolumeId": {
       "type": "string"
     },
     "WsConnectionId": {

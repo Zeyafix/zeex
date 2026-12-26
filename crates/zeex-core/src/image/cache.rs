@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fs::VolumeId;
 use crate::image::{DEFAULT_PREVIEW_CACHE_MAX_BYTES, ImagePreview};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PreviewCacheKey {
+    pub volume_id: VolumeId,
     pub relative_path: String,
     pub max_width: u32,
     pub max_height: u32,
@@ -20,7 +22,25 @@ impl PreviewCacheKey {
         max_height: u32,
         revision: u64,
     ) -> Self {
+        Self::for_volume(
+            VolumeId::primary(),
+            relative_path,
+            max_width,
+            max_height,
+            revision,
+        )
+    }
+
+    #[must_use]
+    pub fn for_volume(
+        volume_id: VolumeId,
+        relative_path: impl Into<String>,
+        max_width: u32,
+        max_height: u32,
+        revision: u64,
+    ) -> Self {
         Self {
+            volume_id,
             relative_path: relative_path.into(),
             max_width,
             max_height,
@@ -168,10 +188,18 @@ impl ImagePreviewCache {
     }
 
     pub fn invalidate_path(&mut self, relative_path: &str) -> usize {
+        self.invalidate_path_in_volume(&VolumeId::primary(), relative_path)
+    }
+
+    pub fn invalidate_path_in_volume(
+        &mut self,
+        volume_id: &VolumeId,
+        relative_path: &str,
+    ) -> usize {
         let matching_keys: Vec<PreviewCacheKey> = self
             .entries
             .keys()
-            .filter(|key| key.relative_path == relative_path)
+            .filter(|key| key.volume_id == *volume_id && key.relative_path == relative_path)
             .cloned()
             .collect();
 
@@ -186,18 +214,44 @@ impl ImagePreviewCache {
     }
 
     pub fn invalidate_path_or_prefix(&mut self, relative_path: &str) -> usize {
+        self.invalidate_path_or_prefix_in_volume(&VolumeId::primary(), relative_path)
+    }
+
+    pub fn invalidate_path_or_prefix_in_volume(
+        &mut self,
+        volume_id: &VolumeId,
+        relative_path: &str,
+    ) -> usize {
         if relative_path.is_empty() {
-            let removed = self.entries.len();
-            self.clear();
-            return removed;
+            return self.invalidate_volume(volume_id);
         }
         let prefix = format!("{relative_path}/");
         let matching_keys: Vec<PreviewCacheKey> = self
             .entries
             .keys()
             .filter(|key| {
-                key.relative_path == relative_path || key.relative_path.starts_with(&prefix)
+                key.volume_id == *volume_id
+                    && (key.relative_path == relative_path
+                        || key.relative_path.starts_with(&prefix))
             })
+            .cloned()
+            .collect();
+
+        let removed_count = matching_keys.len();
+        for key in matching_keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.usage_by_tick.remove(&removed.last_used_tick);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.byte_size);
+            }
+        }
+        removed_count
+    }
+
+    pub fn invalidate_volume(&mut self, volume_id: &VolumeId) -> usize {
+        let matching_keys: Vec<PreviewCacheKey> = self
+            .entries
+            .keys()
+            .filter(|key| key.volume_id == *volume_id)
             .cloned()
             .collect();
 

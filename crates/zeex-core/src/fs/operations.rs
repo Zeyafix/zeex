@@ -135,6 +135,7 @@ impl StorageRoot {
     pub fn create_file(&self, relative_path: &str) -> Result<StorageEntryMetadata, ZeexError> {
         let segments = parse_non_root_segments(relative_path)?;
         let canonical_relative = segments.join("/");
+        self.ensure_writable_target(&segments, &canonical_relative, "create file")?;
         let (parent_dir, leaf) =
             open_parent_for_segments(self.root_dir(), &segments, &canonical_relative)?;
 
@@ -153,6 +154,7 @@ impl StorageRoot {
     pub fn create_directory(&self, relative_path: &str) -> Result<StorageEntryMetadata, ZeexError> {
         let segments = parse_non_root_segments(relative_path)?;
         let canonical_relative = segments.join("/");
+        self.ensure_writable_target(&segments, &canonical_relative, "create directory")?;
         let (parent_dir, leaf) =
             open_parent_for_segments(self.root_dir(), &segments, &canonical_relative)?;
 
@@ -174,6 +176,8 @@ impl StorageRoot {
         let to_segments = parse_non_root_segments(to_relative)?;
         let from_canonical_rel = from_segments.join("/");
         let to_canonical_rel = to_segments.join("/");
+        self.ensure_writable_existing_entry(&from_segments, &from_canonical_rel, "rename")?;
+        self.ensure_writable_target(&to_segments, &to_canonical_rel, "rename")?;
 
         let (from_parent, from_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, &from_canonical_rel)?;
@@ -237,6 +241,8 @@ impl StorageRoot {
         let to = self.resolve_non_root(to_relative)?;
         let from_segments = parse_non_root_segments(from.relative_path())?;
         let to_segments = parse_non_root_segments(to.relative_path())?;
+        self.ensure_writable_existing_entry(&from_segments, from.relative_path(), "move")?;
+        self.ensure_writable_target(&to_segments, to.relative_path(), "move")?;
 
         let (from_parent, from_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, from.relative_path())?;
@@ -315,6 +321,7 @@ impl StorageRoot {
         let fresh_to = self.ensure_owned_non_root(to)?;
         let from_segments = parse_non_root_segments(fresh_from.relative_path())?;
         let to_segments = parse_non_root_segments(fresh_to.relative_path())?;
+        self.ensure_writable_target(&to_segments, fresh_to.relative_path(), "copy")?;
 
         let (from_parent, from_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, fresh_from.relative_path())?;
@@ -426,8 +433,16 @@ impl StorageRoot {
 
         {
             let stage_root = stage_guard.open_dir()?;
+            let skip_dir = stage_guard.dir_name().to_owned();
+            let skip_lock = stage_guard.lock_file_name().to_owned();
             while let Some(item) = progress.work_stack.pop() {
-                self.copy_directory_children_into_stage(&stage_root, &item, &mut progress)?;
+                self.copy_directory_children_into_stage(
+                    &stage_root,
+                    &item,
+                    &skip_dir,
+                    &skip_lock,
+                    &mut progress,
+                )?;
             }
             sync_dir_handle(&stage_root, dest_relative)?;
         }
@@ -523,10 +538,25 @@ impl StorageRoot {
         Ok(written)
     }
 
+    fn is_active_stage_entry(
+        source_segments: &[String],
+        entry_name: &str,
+        active_stage_dir: &str,
+        active_stage_lock: &str,
+    ) -> bool {
+        source_segments.len() == 1
+            && source_segments
+                .first()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME))
+            && (entry_name == active_stage_dir || entry_name == active_stage_lock)
+    }
+
     fn copy_directory_children_into_stage(
         &self,
         stage_root: &Dir,
         item: &CopyWorkItem,
+        active_stage_dir: &str,
+        active_stage_lock: &str,
         progress: &mut CopyDirectoryProgress<'_>,
     ) -> Result<(), ZeexError> {
         let source_dir = open_confined_dir_owned(
@@ -557,6 +587,14 @@ impl StorageRoot {
                         reason: String::from("directory contains an entry with a non-UTF-8 name"),
                     })?;
             validate_entry_name(&entry_name)?;
+            if Self::is_active_stage_entry(
+                &item.source_segments,
+                &entry_name,
+                active_stage_dir,
+                active_stage_lock,
+            ) {
+                continue;
+            }
 
             let child_source_relative = format!("{}/{entry_name}", item.source_relative);
             let child_dest_relative = format!("{}/{entry_name}", item.dest_relative);
@@ -638,6 +676,8 @@ impl StorageRoot {
         let fresh_to = self.ensure_owned_non_root(to)?;
         let from_segments = parse_non_root_segments(fresh_from.relative_path())?;
         let to_segments = parse_non_root_segments(fresh_to.relative_path())?;
+        self.ensure_writable_existing_entry(&from_segments, fresh_from.relative_path(), "move")?;
+        self.ensure_writable_target(&to_segments, fresh_to.relative_path(), "move")?;
 
         let (from_parent, from_leaf) =
             open_parent_for_segments(self.root_dir(), &from_segments, fresh_from.relative_path())?;

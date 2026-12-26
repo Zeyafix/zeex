@@ -13,8 +13,14 @@ use crate::fs::confined::{
     open_root_dir,
 };
 use crate::fs::error::map_io_error;
+use crate::fs::metadata::PathProtection;
 use crate::fs::{INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME};
 use crate::trash::TrashStoreCoordinator;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
 
 const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -229,24 +235,68 @@ pub(crate) fn parse_relative_segments(relative_path: &str) -> Result<Vec<&str>, 
     }
 
     let mut segments = Vec::new();
-    for (index, segment) in relative_path.split('/').enumerate() {
+    for segment in relative_path.split('/') {
         validate_segment_for_path(segment, relative_path)?;
-        if index == 0 && segment.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME) {
-            return Err(ZeexError::InvalidPath {
-                path: relative_path.to_owned(),
-                reason: String::from("access to internal service temp directory is reserved"),
-            });
-        }
-        if index == 0 && segment.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME) {
-            return Err(ZeexError::InvalidPath {
-                path: relative_path.to_owned(),
-                reason: String::from("access to internal trash directory is reserved"),
-            });
-        }
         segments.push(segment);
     }
 
     Ok(segments)
+}
+
+#[must_use]
+pub fn is_protected_internal_path(relative_path: &str) -> bool {
+    let trimmed = relative_path.trim_matches('/');
+    let Some(first) = trimmed.split('/').next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
+        || first.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME)
+}
+
+pub(crate) fn is_protected_internal_segments(segments: &[&str]) -> bool {
+    segments.first().is_some_and(|first| {
+        first.eq_ignore_ascii_case(INTERNAL_TEMP_DIR_NAME)
+            || first.eq_ignore_ascii_case(INTERNAL_TRASH_DIR_NAME)
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn is_os_readonly_or_system(metadata: &CapMetadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    let attrs = metadata.file_attributes();
+    if (attrs & FILE_ATTRIBUTE_SYSTEM) != 0 {
+        return true;
+    }
+    !metadata.is_dir() && metadata.permissions().readonly()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_os_readonly_or_system(metadata: &CapMetadata) -> bool {
+    metadata.permissions().readonly()
+}
+
+#[cfg(windows)]
+pub(crate) fn is_hidden_entry_metadata(name: &str, metadata: &CapMetadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    name.starts_with('.') || (metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_hidden_entry_metadata(name: &str, _metadata: &CapMetadata) -> bool {
+    name.starts_with('.')
+}
+
+pub(crate) fn classify_path_protection(
+    relative_path: &str,
+    metadata: &CapMetadata,
+) -> PathProtection {
+    if is_protected_internal_path(relative_path) {
+        PathProtection::InternalReadOnly
+    } else if is_os_readonly_or_system(metadata) {
+        PathProtection::SystemReadOnly
+    } else {
+        PathProtection::None
+    }
 }
 
 pub fn validate_non_root_path(relative_path: &str) -> Result<(), ZeexError> {
@@ -474,6 +524,126 @@ impl StorageRoot {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(map_io_error(&canonical_relative, &error)),
         }
+    }
+
+    pub fn path_protection(&self, relative_path: &str) -> PathProtection {
+        if is_protected_internal_path(relative_path) {
+            return PathProtection::InternalReadOnly;
+        }
+        let Ok(segments) = parse_relative_segments(relative_path) else {
+            return PathProtection::None;
+        };
+        if segments.is_empty() {
+            return self
+                .root_dir
+                .dir_metadata()
+                .ok()
+                .filter(is_os_readonly_or_system)
+                .map_or(PathProtection::None, |_| PathProtection::SystemReadOnly);
+        }
+        let Ok(mut current) = clone_dir(&self.root_dir, relative_path) else {
+            return PathProtection::None;
+        };
+        if current
+            .dir_metadata()
+            .is_ok_and(|meta| is_os_readonly_or_system(&meta))
+        {
+            return PathProtection::SystemReadOnly;
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            let Ok(meta) = current.symlink_metadata(segment) else {
+                break;
+            };
+            if is_symlink_or_reparse_point(&meta) {
+                break;
+            }
+            if is_os_readonly_or_system(&meta) {
+                return PathProtection::SystemReadOnly;
+            }
+            if index + 1 < segments.len() {
+                if !meta.is_dir() {
+                    break;
+                }
+                let Ok(next) = open_regular_subdir(
+                    &current,
+                    segment,
+                    relative_path,
+                    "parent path component is not a directory",
+                ) else {
+                    break;
+                };
+                current = next;
+            }
+        }
+        PathProtection::None
+    }
+
+    #[must_use]
+    pub fn is_path_read_only(&self, relative_path: &str) -> bool {
+        self.path_protection(relative_path) != PathProtection::None
+    }
+
+    pub(crate) fn ensure_writable_target(
+        &self,
+        segments: &[&str],
+        reported_path: &str,
+        action: &str,
+    ) -> Result<(), ZeexError> {
+        if is_protected_internal_segments(segments) {
+            return Err(ZeexError::ReadOnlyPath {
+                path: reported_path.to_owned(),
+                reason: format!("cannot {action} in protected internal directory"),
+            });
+        }
+        let mut current = clone_dir(&self.root_dir, reported_path)?;
+        if current
+            .dir_metadata()
+            .is_ok_and(|meta| is_os_readonly_or_system(&meta))
+        {
+            return Err(ZeexError::ReadOnlyPath {
+                path: reported_path.to_owned(),
+                reason: format!("cannot {action} in read-only storage root"),
+            });
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            let is_last = index + 1 == segments.len();
+            match current.symlink_metadata(segment) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Ok(());
+                    }
+                    if is_os_readonly_or_system(&meta) {
+                        return Err(ZeexError::ReadOnlyPath {
+                            path: reported_path.to_owned(),
+                            reason: format!("cannot {action} on read-only path"),
+                        });
+                    }
+                    if !is_last {
+                        if !meta.is_dir() {
+                            return Ok(());
+                        }
+                        current = open_regular_subdir(
+                            &current,
+                            segment,
+                            reported_path,
+                            "parent path component is not a directory",
+                        )?;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_writable_existing_entry(
+        &self,
+        segments: &[&str],
+        reported_path: &str,
+        action: &str,
+    ) -> Result<(), ZeexError> {
+        self.ensure_writable_target(segments, reported_path, action)
     }
 
     pub(crate) fn ensure_owned_non_root(

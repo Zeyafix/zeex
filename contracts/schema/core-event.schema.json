@@ -21,6 +21,33 @@
     {
       "type": "object",
       "properties": {
+        "activeVolumeId": {
+          "$ref": "#/$defs/VolumeId"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "volumes_listed"
+        },
+        "volumes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageVolumeInfo"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "volumes",
+        "activeVolumeId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "path": {
           "type": "string"
         },
@@ -444,6 +471,30 @@
     {
       "type": "object",
       "properties": {
+        "animation": {
+          "$ref": "#/$defs/ImageAnimation"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "image_animation_loaded"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "relativePath",
+        "animation"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "report": {
           "$ref": "#/$defs/ImageRotationReport"
         },
@@ -459,6 +510,52 @@
         "type",
         "sessionId",
         "report"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "siblings": {
+          "$ref": "#/$defs/ImageSiblings"
+        },
+        "type": {
+          "type": "string",
+          "const": "image_siblings_resolved"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "siblings"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "siblings": {
+          "$ref": "#/$defs/ImageSiblings"
+        },
+        "targetPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "image_sibling_stepped"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "siblings"
       ]
     },
     {
@@ -506,6 +603,16 @@
       "properties": {
         "documentId": {
           "type": "string"
+        },
+        "externalConflict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictActualState"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sessionId": {
           "$ref": "#/$defs/SessionId"
@@ -654,21 +761,24 @@
     {
       "type": "object",
       "properties": {
-        "pairingCode": {
-          "$ref": "#/$defs/PcPairingCodeSnapshot"
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingPcPairingInfo"
+          }
         },
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
         "type": {
           "type": "string",
-          "const": "pc_pairing_code_issued"
+          "const": "pending_pc_pairings_listed"
         }
       },
       "required": [
         "type",
         "sessionId",
-        "pairingCode"
+        "requests"
       ]
     },
     {
@@ -688,7 +798,7 @@
         },
         "type": {
           "type": "string",
-          "const": "pc_qr_pairing_approved"
+          "const": "pc_pairing_approved"
         }
       },
       "required": [
@@ -710,7 +820,7 @@
         },
         "type": {
           "type": "string",
-          "const": "pc_qr_pairing_rejected"
+          "const": "pc_pairing_rejected"
         }
       },
       "required": [
@@ -895,6 +1005,61 @@
         "path",
         "page"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DirectoryEntryDetails"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "directory_entries_inspected"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "entries"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "cacheHit": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "thumbnail": {
+          "$ref": "#/$defs/EntryThumbnail"
+        },
+        "type": {
+          "type": "string",
+          "const": "entry_thumbnail_loaded"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "thumbnail",
+        "cacheHit"
+      ]
     }
   ],
   "$defs": {
@@ -980,6 +1145,16 @@
         },
         "relativePath": {
           "type": "string"
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1185,6 +1360,56 @@
         "bytesCopied"
       ]
     },
+    "DirectoryChildCounts": {
+      "type": "object",
+      "properties": {
+        "fileCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "folderCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "folderCount",
+        "fileCount"
+      ]
+    },
+    "DirectoryEntryDetails": {
+      "type": "object",
+      "properties": {
+        "folderCounts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectoryChildCounts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "imageDimensions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageDimensions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relativePath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "relativePath"
+      ]
+    },
     "DirectoryPage": {
       "type": "object",
       "properties": {
@@ -1222,6 +1447,43 @@
         "total",
         "revision",
         "entries"
+      ]
+    },
+    "EntryThumbnail": {
+      "type": "object",
+      "properties": {
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "mediaKind": {
+          "$ref": "#/$defs/ThumbnailMediaKind"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rgbaBytes": {
+          "type": "string"
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "relativePath",
+        "mediaKind",
+        "width",
+        "height",
+        "revision",
+        "rgbaBytes"
       ]
     },
     "ExifOrientation": {
@@ -1271,6 +1533,16 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1293,11 +1565,122 @@
         "restored_from_trash"
       ]
     },
+    "ImageAnimation": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ImageFormat"
+        },
+        "frames": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ImageAnimationFrame"
+          }
+        },
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "loopCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sourceHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sourceWidth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "staticFallback": {
+          "type": "boolean"
+        },
+        "totalFrameCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "width",
+        "height",
+        "sourceWidth",
+        "sourceHeight",
+        "format",
+        "revision",
+        "totalFrameCount",
+        "truncated",
+        "staticFallback",
+        "frames"
+      ]
+    },
+    "ImageAnimationFrame": {
+      "type": "object",
+      "properties": {
+        "delayMs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "rgbaBytes": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rgbaBytes",
+        "delayMs"
+      ]
+    },
+    "ImageDimensions": {
+      "type": "object",
+      "properties": {
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "width",
+        "height"
+      ]
+    },
     "ImageFormat": {
       "type": "string",
       "enum": [
         "png",
-        "jpeg"
+        "jpeg",
+        "webp",
+        "avif",
+        "heif",
+        "gif",
+        "svg"
       ]
     },
     "ImageMetadata": {
@@ -1321,8 +1704,30 @@
         "format": {
           "$ref": "#/$defs/ImageFormat"
         },
+        "frameCount": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "isAnimated": {
+          "type": "boolean",
+          "default": false
+        },
+        "isVector": {
+          "type": "boolean",
+          "default": false
+        },
         "orientation": {
           "$ref": "#/$defs/ExifOrientation"
+        },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
+        },
+        "readonly": {
+          "type": "boolean",
+          "default": false
         },
         "relativePath": {
           "type": "string"
@@ -1341,6 +1746,10 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "supportsLosslessRotation": {
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [
@@ -1461,6 +1870,45 @@
         "fileSizeBytes",
         "revision",
         "invalidatedCacheEntries"
+      ]
+    },
+    "ImageSiblings": {
+      "type": "object",
+      "properties": {
+        "currentPath": {
+          "type": "string"
+        },
+        "nextPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentDirectory": {
+          "type": "string"
+        },
+        "position": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "previousPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "currentPath",
+        "parentDirectory",
+        "position",
+        "total"
       ]
     },
     "JpegRotationMode": {
@@ -1588,7 +2036,35 @@
             "document",
             "initialWindow"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "document": {
+              "$ref": "#/$defs/ReadOnlyTextDocument"
+            },
+            "initialWindow": {
+              "$ref": "#/$defs/TextWindow"
+            },
+            "mode": {
+              "type": "string",
+              "const": "read_only_protected"
+            }
+          },
+          "required": [
+            "mode",
+            "document",
+            "initialWindow"
+          ]
         }
+      ]
+    },
+    "PathProtection": {
+      "type": "string",
+      "enum": [
+        "none",
+        "internal_read_only",
+        "system_read_only"
       ]
     },
     "PcAccessTransportSettings": {
@@ -1623,29 +2099,6 @@
         "allowHttpOverrideAcknowledged",
         "autoResetHttpToTlsOnDisable",
         "autoResetHttpToTlsOnNetworkChange"
-      ]
-    },
-    "PcPairingCodeSnapshot": {
-      "type": "object",
-      "properties": {
-        "code": {
-          "type": "string"
-        },
-        "createdAtUnixSecs": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "expiresAtUnixSecs": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "code",
-        "createdAtUnixSecs",
-        "expiresAtUnixSecs"
       ]
     },
     "PcSessionInfo": {
@@ -1683,6 +2136,43 @@
         "wsConnected"
       ]
     },
+    "PendingPcPairingInfo": {
+      "type": "object",
+      "properties": {
+        "challengeId": {
+          "type": "string"
+        },
+        "clientLabel": {
+          "type": "string"
+        },
+        "createdAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "expiresAtUnixSecs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "transportMode": {
+          "$ref": "#/$defs/TransportSecurityMode"
+        },
+        "verificationCode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "challengeId",
+        "clientLabel",
+        "transportMode",
+        "createdAtUnixSecs",
+        "expiresAtUnixSecs"
+      ]
+    },
     "ReadOnlyTextDocument": {
       "type": "object",
       "properties": {
@@ -1712,6 +2202,10 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
         },
         "readonly": {
           "type": "boolean"
@@ -1814,6 +2308,7 @@
         "rename",
         "delete",
         "edit_text",
+        "view_text",
         "edit_image"
       ]
     },
@@ -1842,6 +2337,16 @@
         },
         "mode": {
           "$ref": "#/$defs/ClipboardMode"
+        },
+        "volumeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VolumeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1891,8 +2396,28 @@
             "currentPath": {
               "type": "string"
             },
+            "currentVolumeId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VolumeId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "previousPath": {
               "type": "string"
+            },
+            "previousVolumeId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VolumeId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "tabId": {
               "$ref": "#/$defs/TabId"
@@ -1907,6 +2432,25 @@
             "tabId",
             "previousPath",
             "currentPath"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "volumes_changed"
+            },
+            "volumes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/StorageVolumeInfo"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "volumes"
           ]
         }
       ]
@@ -1978,6 +2522,10 @@
     "StorageEntryMetadata": {
       "type": "object",
       "properties": {
+        "hidden": {
+          "type": "boolean",
+          "default": false
+        },
         "kind": {
           "$ref": "#/$defs/StorageEntryKind"
         },
@@ -1991,6 +2539,10 @@
         },
         "name": {
           "type": "string"
+        },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
         },
         "readonly": {
           "type": "boolean"
@@ -2012,12 +2564,131 @@
         "readonly"
       ]
     },
+    "StorageVolumeInfo": {
+      "type": "object",
+      "properties": {
+        "freeBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "isPrimary": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "readonly": {
+          "type": "boolean"
+        },
+        "removable": {
+          "type": "boolean"
+        },
+        "totalBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usedBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId"
+        }
+      },
+      "required": [
+        "volumeId",
+        "label",
+        "isPrimary",
+        "removable",
+        "readonly",
+        "totalBytes",
+        "usedBytes",
+        "freeBytes"
+      ]
+    },
+    "TabActiveView": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "folder"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "documentId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "isDirty": {
+              "type": "boolean",
+              "default": false
+            },
+            "kind": {
+              "type": "string",
+              "const": "text_editor"
+            },
+            "path": {
+              "type": "string"
+            },
+            "readOnly": {
+              "type": "boolean",
+              "default": false
+            },
+            "windowOffsetBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "default": 0,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "image_viewer"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        }
+      ]
+    },
     "TabId": {
       "type": "string"
     },
     "TabSnapshot": {
       "type": "object",
       "properties": {
+        "activeView": {
+          "$ref": "#/$defs/TabActiveView",
+          "default": {
+            "kind": "folder"
+          }
+        },
         "breadcrumbs": {
           "type": "array",
           "items": {
@@ -2027,11 +2698,27 @@
         "currentPath": {
           "type": "string"
         },
+        "protection": {
+          "$ref": "#/$defs/PathProtection",
+          "default": "none"
+        },
+        "readonly": {
+          "type": "boolean",
+          "default": false
+        },
         "selection": {
           "$ref": "#/$defs/SelectionState"
         },
         "tabId": {
           "$ref": "#/$defs/TabId"
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId",
+          "default": "primary"
+        },
+        "volumeLabel": {
+          "type": "string",
+          "default": "Internal storage"
         }
       },
       "required": [
@@ -2205,6 +2892,13 @@
         "lineEnding"
       ]
     },
+    "ThumbnailMediaKind": {
+      "type": "string",
+      "enum": [
+        "image",
+        "video"
+      ]
+    },
     "TransferEntryOutcome": {
       "oneOf": [
         {
@@ -2338,6 +3032,10 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "volumeId": {
+          "$ref": "#/$defs/VolumeId",
+          "default": "primary"
         }
       },
       "required": [
@@ -2358,6 +3056,9 @@
         "overwritten_by_move",
         "overwritten_by_restore"
       ]
+    },
+    "VolumeId": {
+      "type": "string"
     },
     "ZeexError": {
       "oneOf": [
@@ -2447,6 +3148,26 @@
           "required": [
             "code",
             "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "read_only_path"
+            },
+            "path": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "path",
+            "reason"
           ]
         },
         {

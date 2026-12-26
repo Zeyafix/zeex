@@ -97,6 +97,7 @@ struct ActiveLeafCertificate {
     cert_pem: String,
     cert_der: CertificateDer<'static>,
     fingerprint_sha256: String,
+    fingerprint_bytes: [u8; 32],
     covered_ips: Vec<IpAddr>,
     not_after: OffsetDateTime,
     server_config: Arc<ServerConfig>,
@@ -689,6 +690,11 @@ impl TlsCertificateManager {
     }
 
     #[must_use]
+    pub fn leaf_sha256_bytes(&self) -> Option<[u8; 32]> {
+        self.active_leaf.as_ref().map(|leaf| leaf.fingerprint_bytes)
+    }
+
+    #[must_use]
     pub fn active_leaf_cert_pem(&self) -> Option<&str> {
         self.active_leaf.as_ref().map(|leaf| leaf.cert_pem.as_str())
     }
@@ -789,6 +795,7 @@ impl TlsCertificateManager {
 
         let cert_pem = leaf_cert.pem();
         let cert_der = leaf_cert.der().clone();
+        let fingerprint_bytes: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
         let fingerprint_sha256 = sha256_fingerprint(cert_der.as_ref());
         let leaf_key_der = leaf_key.to_private_key_der()?;
         let server_config = build_server_config(cert_der.clone(), leaf_key_der)?;
@@ -805,6 +812,7 @@ impl TlsCertificateManager {
             cert_pem,
             cert_der,
             fingerprint_sha256,
+            fingerprint_bytes,
             covered_ips,
             not_after,
             server_config,

@@ -1,5 +1,5 @@
 use crate::contracts::ZeexError;
-use crate::image::{ExifOrientation, PreviewRequest};
+use crate::image::{ExifOrientation, MAX_ANIMATION_PREVIEW_DIMENSION, PreviewRequest};
 
 pub(crate) fn compute_preview_dimensions(
     display_width: u32,
@@ -19,7 +19,7 @@ pub(crate) fn compute_preview_dimensions(
     let req_w = u64::from(clamped.max_width);
     let req_h = u64::from(clamped.max_height);
 
-    let (mut dst_w, mut dst_h) = if src_w <= req_w && src_h <= req_h {
+    let (dst_w, dst_h) = if src_w <= req_w && src_h <= req_h {
         (src_w, src_h)
     } else if src_w.saturating_mul(req_h) >= req_w.saturating_mul(src_h) {
         let scaled_h = src_h.saturating_mul(req_w).saturating_add(src_w / 2) / src_w;
@@ -29,6 +29,65 @@ pub(crate) fn compute_preview_dimensions(
         (scaled_w.clamp(1, req_w), req_h)
     };
 
+    shrink_dimensions_to_rgba_budget(dst_w, dst_h, max_rgba_bytes)
+}
+
+pub(crate) fn compute_vector_preview_dimensions(
+    intrinsic_width: u32,
+    intrinsic_height: u32,
+    request: PreviewRequest,
+    max_rgba_bytes: usize,
+) -> Result<(u32, u32), ZeexError> {
+    if intrinsic_width == 0 || intrinsic_height == 0 {
+        return Err(ZeexError::Internal {
+            detail: String::from("SVG dimensions must be greater than zero"),
+        });
+    }
+
+    let clamped = request.clamped();
+    let src_w = u64::from(intrinsic_width);
+    let src_h = u64::from(intrinsic_height);
+    let req_w = u64::from(clamped.max_width);
+    let req_h = u64::from(clamped.max_height);
+
+    let (dst_w, dst_h) = if src_w.saturating_mul(req_h) >= req_w.saturating_mul(src_h) {
+        let scaled_h = src_h.saturating_mul(req_w).saturating_add(src_w / 2) / src_w;
+        (req_w, scaled_h.clamp(1, req_h))
+    } else {
+        let scaled_w = src_w.saturating_mul(req_h).saturating_add(src_h / 2) / src_h;
+        (scaled_w.clamp(1, req_w), req_h)
+    };
+
+    shrink_dimensions_to_rgba_budget(dst_w, dst_h, max_rgba_bytes)
+}
+
+pub(crate) fn compute_animation_dimensions(
+    display_width: u32,
+    display_height: u32,
+    request: PreviewRequest,
+    target_frame_count: u32,
+    max_total_rgba_bytes: usize,
+) -> Result<(u32, u32), ZeexError> {
+    let clamped = request.clamped();
+    let bounded_request = PreviewRequest::new(
+        clamped.max_width.min(MAX_ANIMATION_PREVIEW_DIMENSION),
+        clamped.max_height.min(MAX_ANIMATION_PREVIEW_DIMENSION),
+    );
+    let frame_count = usize::try_from(target_frame_count.max(1)).unwrap_or(1);
+    let per_frame_budget = (max_total_rgba_bytes / frame_count).max(4);
+    compute_preview_dimensions(
+        display_width,
+        display_height,
+        bounded_request,
+        per_frame_budget,
+    )
+}
+
+fn shrink_dimensions_to_rgba_budget(
+    mut dst_w: u64,
+    mut dst_h: u64,
+    max_rgba_bytes: usize,
+) -> Result<(u32, u32), ZeexError> {
     let max_pixels = u64::try_from(max_rgba_bytes / 4).unwrap_or(u64::MAX).max(1);
     while dst_w.saturating_mul(dst_h) > max_pixels && (dst_w > 1 || dst_h > 1) {
         let current_pixels = dst_w.saturating_mul(dst_h);

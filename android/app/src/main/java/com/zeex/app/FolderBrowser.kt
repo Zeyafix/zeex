@@ -42,6 +42,7 @@ private class FolderKeyboard(
     private val onMoveResult: (RowFocus?, Int?) -> Unit,
     private val onNavigate: (JSONObject) -> Unit,
     private val onOpenFile: (String, String) -> Unit,
+    private val onOpenUnknownFile: (String, String) -> Unit,
     private val onBack: () -> Boolean,
 ) : View.OnKeyListener {
     override fun onKey(
@@ -125,46 +126,121 @@ private class FolderKeyboard(
                     null
                 }
             val focusedPath = result?.optJSONObject("focus")?.optString("path", "").orEmpty()
+            val action = result?.optJSONObject(field)
+            val isFolderAction = action?.optString("type") == "navigate_to"
             if (viewer != null && focusedPath.isNotEmpty()) {
                 onOpenFile(focusedPath, viewer)
-            } else {
-                val action = result?.optJSONObject(field)
-                if (action != null) onNavigate(action)
+            } else if (field == "activateAction" && focusedPath.isNotEmpty() && !isFolderAction) {
+                onOpenUnknownFile(focusedPath, focusedPath.substringAfterLast('/'))
+            } else if (action != null) {
+                onNavigate(action)
             }
         }
     }
 }
 
+private data class EnrichmentWindow(
+    val entries: Entries?,
+    val revision: String,
+    val first: Int,
+    val visibleCount: Int,
+)
+
+private fun applyListScrollSelection(
+    files: ListView,
+    window: JSONObject,
+    saved: FolderPosition?,
+    persistedScroll: Pair<Int, Int>?,
+    locationChanged: Boolean,
+) {
+    val current = window.getString("path")
+    val rev = window.getString("revision")
+    val scrollTo = if (window.isNull("scrollTo")) null else window.optInt("scrollTo", -1).takeIf { it >= 0 }
+    when {
+        saved != null && saved.path == current && saved.revision == rev -> {
+            files.setSelectionFromTop(saved.first, saved.top)
+        }
+        persistedScroll != null -> {
+            val total = window.getInt("total")
+            val clampedFirst = persistedScroll.first.coerceIn(0, (total - 1).coerceAtLeast(0))
+            files.setSelectionFromTop(clampedFirst, persistedScroll.second)
+        }
+        locationChanged -> files.setSelection(window.getInt("first"))
+        scrollTo != null -> files.setSelection(scrollTo)
+    }
+}
+
+private fun scheduleEnrichment(
+    inspector: RowMetadataInspector,
+    thumbnails: RowThumbnailLoader,
+    window: EnrichmentWindow,
+    currentRevision: () -> String?,
+) {
+    inspector.schedule(
+        entries = window.entries,
+        revision = window.revision,
+        first = window.first,
+        visibleCount = window.visibleCount,
+        currentRevision = currentRevision,
+    )
+    thumbnails.schedule(
+        entries = window.entries,
+        revision = window.revision,
+        first = window.first,
+        visibleCount = window.visibleCount,
+    )
+}
+
 internal class FolderBrowser(
     private val activity: Activity,
     private var restore: FolderPosition?,
-    onTogglePcAccess: () -> Unit,
+    onOpenPcAccessSettings: () -> Unit,
     private val onOpenFile: (String, String) -> Unit,
+    private val onOpenUnknownFile: (String?, String, String) -> Unit,
     private val onStyleReady: (RowStyle) -> Unit,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
-    private val location = FolderLocation(activity, ::back, ::navigate)
+    internal val location = FolderLocation(activity, ::navigate)
     internal val toolbar =
         RightToolbar(
             activity = activity,
-            onTogglePcAccess = onTogglePcAccess,
+            onOpenPcAccessSettings = onOpenPcAccessSettings,
         ) { actionId ->
             val state = currentToolbar
             if (state != null) {
                 operations.dispatch(actionId, folder.orEmpty(), state.selectedPaths, ::navigate)
             }
         }
-    private val operations =
+    private val operations: FolderOperations =
         FolderOperations(
             activity = activity,
             onRefreshFolder = { fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true) },
             onOpenFile = onOpenFile,
             onOpenStateChanged = { trashOpen ->
-                if (trashOpen) location.dismiss()
-                location.setSwipeBlocked(trashOpen)
+                if (trashOpen) {
+                    location.dismiss()
+                    volumesPanel.close()
+                }
+                location.swipeBlocked = trashOpen || volumesPanel.isOpen
+            },
+        )
+    internal val volumesPanel: VolumesPanel =
+        VolumesPanel(
+            activity = activity,
+            onSwitchVolume = { volumeId ->
+                navigate(JSONObject().put("type", "switch_volume").put("id", volumeId))
+            },
+            onOpenStateChanged = { open ->
+                if (open) {
+                    location.dismiss()
+                    operations.closeOverlays()
+                }
+                location.swipeBlocked = open || operations.isOverlayOpen
             },
         )
     private val main = Handler(Looper.getMainLooper())
+    private val metadataInspector = RowMetadataInspector(activity)
+    private val thumbnailLoader = RowThumbnailLoader(activity)
     private var generation = 0
     private var observing = false
     private var loading = false
@@ -172,10 +248,15 @@ internal class FolderBrowser(
     private var entries: Entries? = null
     private var folder: String? = null
     private var activeTab: String? = null
+    internal var activeVolume: String? = null
+        private set
     private var lastLocationSignature: String? = null
     private var currentToolbar: ToolbarState? = null
     private var rowHeight = 1
     private var lastViewportDp: Pair<Int, Int>? = null
+    internal var onInitialNavigation: ((JSONObject) -> Unit)? = null
+    internal var onFolderScrollSettled: ((String, Int, Int) -> Unit)? = null
+    internal var savedFolderScrollFor: ((String) -> Pair<Int, Int>?)? = null
 
     init {
         files.itemsCanFocus = false
@@ -195,6 +276,7 @@ internal class FolderBrowser(
                 },
                 onNavigate = ::navigate,
                 onOpenFile = onOpenFile,
+                onOpenUnknownFile = { path, name -> onOpenUnknownFile(activeVolume, path, name) },
                 onBack = ::back,
             ),
         )
@@ -222,7 +304,8 @@ internal class FolderBrowser(
 
     fun back(): Boolean =
         when {
-            operations.closeTrash() -> true
+            volumesPanel.close() -> true
+            operations.closeOverlays() -> true
             location.dismiss() -> true
             else -> {
                 if (location.canBack) navigate(JSONObject().put("type", "back"))
@@ -232,6 +315,7 @@ internal class FolderBrowser(
 
     fun stop() {
         generation++
+        metadataInspector.cancelInFlight()
         loading = false
         operations.dismissDialogs()
         observe(false)
@@ -256,10 +340,15 @@ internal class FolderBrowser(
     }
 
     private fun navigate(action: JSONObject) {
-        if (operations.isTrashOpen) {
-            operations.closeTrash()
+        if (volumesPanel.isOpen) {
+            volumesPanel.close()
+        }
+        if (operations.isOverlayOpen) {
+            operations.closeOverlays()
         }
         val current = ++generation
+        metadataInspector.cancelInFlight()
+        thumbnailLoader.cancelInFlight()
         loading = true
         val kind = action.getString("type")
         val first = files.firstVisiblePosition.coerceAtLeast(0)
@@ -301,16 +390,21 @@ internal class FolderBrowser(
                         location.applyStyle(style)
                         toolbar.applyStyle(style)
                         operations.applyStyle(style)
+                        volumesPanel.applyStyle(style)
                         rowHeight = style.target
+                        thumbnailLoader.setOnUpdated { entries?.notifyDataSetChanged() }
                         entries =
                             Entries(
                                 style = style,
+                                thumbnailFor = thumbnailLoader::get,
                                 onAction = { item, part, action ->
                                     activity.phone.submit(request("focus").put("path", item.path).put("part", part)) {
                                         entries?.updateFocus(RowFocus.from(it?.optJSONObject("focus")))
                                     }
                                     if (part == RowGeometry.PART_ROW && item.viewerKind != null) {
                                         onOpenFile(item.path, item.viewerKind)
+                                    } else if (part == RowGeometry.PART_ROW && !item.folder) {
+                                        onOpenUnknownFile(activeVolume, item.path, item.name)
                                     } else {
                                         navigate(action)
                                     }
@@ -338,6 +432,13 @@ internal class FolderBrowser(
         forceReload: Boolean,
     ) {
         val current = ++generation
+        if (forceReload) {
+            metadataInspector.reset()
+            thumbnailLoader.reset()
+        } else {
+            metadataInspector.cancelInFlight()
+            thumbnailLoader.cancelInFlight()
+        }
         loading = true
         val (widthDp, heightDp) = viewportDp(activity, files)
         val visible = maxOf(files.height / rowHeight.coerceAtLeast(1) + 2, MIN_ROWS)
@@ -353,6 +454,7 @@ internal class FolderBrowser(
                 .put("fontScalePct", fontScalePct)
                 .put("reducedMotion", reduced)
                 .put("forceReload", forceReload)
+                .put("tzOffsetSecs", localTzOffsetSecs())
         activity.phone.submit(query) { result ->
             if (current == generation) {
                 loading = false
@@ -372,37 +474,47 @@ internal class FolderBrowser(
         val current = window.getString("path")
         val nav = window.getJSONObject("navigation")
         val tab = nav.getString("active")
+        val volumeId = nav.optString("volumeId", "primary")
         val selected = window.getInt("selected")
-        val locationSig = "$current|$selected|$nav"
+        val locationSig = "$volumeId|$current|$selected|$nav"
         if (locationSig != lastLocationSignature) {
             lastLocationSignature = locationSig
             location.render(window)
         }
+        volumesPanel.render(window.optJSONArray("volumes"))
         val nextToolbar = window.optJSONObject("toolbar")?.let(ToolbarState::from)
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
-        revision = window.getString("revision")
-        entries?.update(window, reduced)
+        operations.renderClipboard(current, nextToolbar)
+        val nextRevision = window.getString("revision")
+        val locationChanged = folder != current || activeTab != tab || activeVolume != volumeId
+        if (nextRevision != revision || locationChanged) {
+            metadataInspector.reset()
+            thumbnailLoader.reset()
+        }
+        revision = nextRevision
+        entries?.update(window, reduced, metadataInspector, nextRevision)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
         val saved = restore
         restore = null
-        val scrollTo = if (window.isNull("scrollTo")) null else window.optInt("scrollTo", -1).takeIf { it >= 0 }
-        when {
-            saved != null && saved.path == current && saved.revision == revision -> {
-                files.setSelectionFromTop(saved.first, saved.top)
-            }
-            folder != current || activeTab != tab -> {
-                files.setSelection(window.getInt("first"))
-            }
-            scrollTo != null -> {
-                files.setSelection(scrollTo)
-            }
-        }
+        val persistedScroll = if (locationChanged) savedFolderScrollFor?.invoke(tab) else null
+        applyListScrollSelection(files, window, saved, persistedScroll, locationChanged)
         folder = current
         activeTab = tab
+        activeVolume = volumeId
+        onInitialNavigation?.invoke(nav)
+        val isReadOnly = window.optBoolean("readonly", false)
+        activity.findViewById<View>(R.id.readonly_banner).show(isReadOnly)
+        activity.findViewById<View>(R.id.readonly_banner_divider).show(isReadOnly)
         activity.findViewById<View>(R.id.message).show(window.getInt("total") == 0)
         activity.findViewById<TextView>(R.id.info).setText(R.string.empty)
         activity.findViewById<View>(R.id.resolve).show(false)
+        val visibleCount = maxOf(files.height / rowHeight.coerceAtLeast(1) + 2, MIN_ROWS)
+        scheduleEnrichment(
+            metadataInspector,
+            thumbnailLoader,
+            EnrichmentWindow(entries, nextRevision, files.firstVisiblePosition.coerceAtLeast(0), visibleCount),
+        ) { revision }
     }
 
     override fun onScroll(
@@ -412,15 +524,27 @@ internal class FolderBrowser(
         total: Int,
     ) {
         val expected = revision ?: return
-        if (!loading && visible > 0 && entries?.covers(first, visible + visible / 2) == false) {
-            fetch(first, expected, forceReload = false)
+        if (!loading && visible > 0) {
+            if (entries?.covers(first, visible + visible / 2) == false) {
+                fetch(first, expected, forceReload = false)
+            } else {
+                metadataInspector.schedule(entries, expected, first, visible) { revision }
+                thumbnailLoader.schedule(entries, expected, first, visible)
+            }
         }
     }
 
     override fun onScrollStateChanged(
         view: AbsListView,
         state: Int,
-    ) = Unit
+    ) {
+        if (state == AbsListView.OnScrollListener.SCROLL_STATE_IDLE) {
+            val tabId = activeTab ?: return
+            val first = files.firstVisiblePosition.coerceAtLeast(0)
+            val top = files.getChildAt(0)?.top ?: 0
+            onFolderScrollSettled?.invoke(tabId, first, top)
+        }
+    }
 
     fun message(
         label: Int,
@@ -430,13 +554,19 @@ internal class FolderBrowser(
     ) {
         lastLocationSignature = null
         location.render(window)
+        volumesPanel.render(window?.optJSONArray("volumes"))
         val nextToolbar = window?.optJSONObject("toolbar")?.let(ToolbarState::from)
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
+        operations.renderClipboard("", nextToolbar)
         revision = null
+        metadataInspector.reset()
+        thumbnailLoader.reset()
         restore = null
         entries = null
         files.adapter = null
+        activity.findViewById<View>(R.id.readonly_banner).show(false)
+        activity.findViewById<View>(R.id.readonly_banner_divider).show(false)
         activity.findViewById<View>(R.id.message).show(true)
         activity.findViewById<TextView>(R.id.info).setText(label)
         activity.findViewById<Button>(R.id.resolve).apply {
@@ -450,7 +580,18 @@ internal class FolderBrowser(
         const val REFRESH_INTERVAL = 1000L
         const val MIN_ROWS = 16
         const val SCALE_PERCENT = 100f
-        val NAVIGATION = setOf("new", "switch", "close", "restore", "next", "previous", "breadcrumb")
+        val NAVIGATION =
+            setOf(
+                "new",
+                "switch",
+                "switch_volume",
+                "close",
+                "restore",
+                "next",
+                "previous",
+                "breadcrumb",
+                "return_to_folder",
+            )
         val SELECTION_ACTIONS =
             setOf("toggle_selection", "select_only", "select_many", "select_all", "clear_selection")
     }

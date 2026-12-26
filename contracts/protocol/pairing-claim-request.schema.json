@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ClaimPairingChallengeRequest",
+  "type": "object",
+  "properties": {
+    "challengeId": {
+      "type": "string"
+    },
+    "claimSecret": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "challengeId",
+    "claimSecret"
+  ]
+}

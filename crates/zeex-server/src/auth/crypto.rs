@@ -6,14 +6,10 @@ use sha2::{Digest, Sha256};
 use super::AuthError;
 
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
-const PAIRING_CODE_MODULUS: u32 = 100_000_000;
-const PAIRING_CODE_REJECTION_LIMIT: u32 = 4_200_000_000;
-const MAX_REJECTION_ATTEMPTS: usize = 64;
 
 const DOMAIN_BEARER_TOKEN: &[u8] = b"zeex-pc-bearer-v1";
-const DOMAIN_QR_CLAIM_SECRET: &[u8] = b"zeex-qr-claim-v1";
-const DOMAIN_QR_VERIFICATION_NONCE: &[u8] = b"zeex-qr-nonce-v1";
-const DOMAIN_PAIRING_CODE: &[u8] = b"zeex-pairing-code-v1";
+const DOMAIN_PAIRING_CLAIM_SECRET: &[u8] = b"zeex-pairing-claim-v2";
+const DOMAIN_QR_VERIFICATION_NONCE: &[u8] = b"zeex-qr-nonce-v2";
 const DOMAIN_DOWNLOAD_TOKEN: &[u8] = b"zeex-download-token-v1";
 const DOMAIN_WS_BINDING_TOKEN: &[u8] = b"zeex-ws-binding-v1";
 
@@ -70,29 +66,10 @@ pub(crate) fn generate_random_hex(byte_len: usize) -> Result<String, AuthError> 
     Ok(encode_hex(&bytes))
 }
 
-pub(crate) fn generate_eight_digit_code() -> Result<String, AuthError> {
-    for _ in 0..MAX_REJECTION_ATTEMPTS {
-        let mut bytes = [0u8; 4];
-        fill_random_bytes(&mut bytes)?;
-        let candidate = u32::from_be_bytes(bytes);
-        if candidate < PAIRING_CODE_REJECTION_LIMIT {
-            return Ok(format!("{:08}", candidate % PAIRING_CODE_MODULUS));
-        }
-    }
-    Err(AuthError::EntropyUnavailable {
-        detail: String::from("exceeded CSPRNG rejection sampling attempts"),
-    })
-}
-
 #[derive(Clone, Copy, Eq)]
 pub(crate) struct TokenDigest([u8; 32]);
 
 impl TokenDigest {
-    #[must_use]
-    pub(crate) const fn zero() -> Self {
-        Self([0u8; 32])
-    }
-
     #[must_use]
     pub(crate) fn hash_domain(domain: &[u8], secret: &[u8]) -> Self {
         let mut hasher = Sha256::new();
@@ -128,17 +105,12 @@ pub(crate) fn digest_bearer_token(token: &str) -> TokenDigest {
 
 #[must_use]
 pub(crate) fn digest_claim_secret(secret: &str) -> TokenDigest {
-    TokenDigest::hash_domain(DOMAIN_QR_CLAIM_SECRET, secret.as_bytes())
+    TokenDigest::hash_domain(DOMAIN_PAIRING_CLAIM_SECRET, secret.as_bytes())
 }
 
 #[must_use]
 pub(crate) fn digest_verification_nonce(nonce: &str) -> TokenDigest {
     TokenDigest::hash_domain(DOMAIN_QR_VERIFICATION_NONCE, nonce.as_bytes())
-}
-
-#[must_use]
-pub(crate) fn digest_pairing_code(code: &str) -> TokenDigest {
-    TokenDigest::hash_domain(DOMAIN_PAIRING_CODE, code.as_bytes())
 }
 
 #[must_use]

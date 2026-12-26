@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod discovery;
 mod download;
 mod socket;
 mod transport;
+pub mod update;
 mod upload;
 
+pub use discovery::{default_discovery_targets, discover_lan_phones, discover_lan_phones_at};
 pub use upload::{BatchUploadOutcome, UploadProgress};
 
 use std::fmt;
@@ -16,13 +19,19 @@ use http::StatusCode;
 pub use socket::{MAX_PENDING_UPDATES, SessionUpdates};
 use tokio::sync::broadcast;
 pub use transport::Endpoint;
-use zeex_core::{ContractVersion, CoreCommand, CoreEvent, SessionId, ZeexError};
-use zeex_core::{SessionAction, TabId};
+use zeex_core::{
+    ContractVersion, CoreCommand, CoreEvent, SessionAction, SessionId, TabId,
+    TransportSecurityMode, ZeexError,
+};
 pub use zeex_protocol::SessionUpdate;
+pub use zeex_protocol::discovery::DiscoveredPhoneEndpoint;
 use zeex_protocol::{
-    ApiEnvelope, ApiErrorResponse, ClaimQrChallengeRequest, CreateQrChallengeRequest,
-    ExchangePairingCodeRequest, IssuedPcSession, MAX_COMMANDS_BODY_BYTES, PcSessionSummary,
-    QrChallengeCreated, QrClaimOutcome,
+    ApiEnvelope, ApiErrorResponse, CancelPairingChallengeRequest, ClaimPairingChallengeRequest,
+    CreatePairingChallengeRequest, IssuedPcSession, MAX_COMMANDS_BODY_BYTES, PAIRING_CANCEL_PATH,
+    PAIRING_CHALLENGE_PATH, PAIRING_CLAIM_PATH, PAIRING_REVEAL_PATH, PairingCancelOutcome,
+    PairingChallengeCreated, PairingChallengeKind, PairingChallengeRevealed, PairingClaimOutcome,
+    PcSessionSummary, QrPairingPayload, RevealPairingChallengeRequest,
+    compute_sas_client_commit_hex, derive_sas_verification_code, encode_hex_lower, parse_nonce_128,
 };
 
 const REMOTE_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,7 +43,7 @@ pub struct RemoteError {
 }
 
 impl RemoteError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -85,6 +94,131 @@ impl std::error::Error for RemoteError {}
 struct Credentials {
     bearer_token: String,
     ws_binding_token: String,
+}
+
+pub struct PendingQrPairing {
+    endpoint: Endpoint,
+    challenge_id: String,
+    claim_secret: String,
+    qr_payload: String,
+    expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for PendingQrPairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingQrPairing")
+            .field("challenge_id", &self.challenge_id)
+            .field("transport_mode", &self.endpoint.transport_mode())
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingQrPairing {
+    #[must_use]
+    pub fn challenge_id(&self) -> &str {
+        &self.challenge_id
+    }
+
+    #[must_use]
+    pub fn qr_payload(&self) -> &str {
+        &self.qr_payload
+    }
+
+    #[must_use]
+    pub const fn expires_at_unix_secs(&self) -> u64 {
+        self.expires_at_unix_secs
+    }
+
+    #[must_use]
+    pub const fn transport_mode(&self) -> TransportSecurityMode {
+        self.endpoint.transport_mode()
+    }
+
+    #[must_use]
+    pub fn pinned_fingerprint(&self) -> Option<String> {
+        self.endpoint.pinned_fingerprint()
+    }
+
+    #[must_use]
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    pub async fn claim(&self) -> Result<Option<Client>, RemoteFailure> {
+        self.endpoint
+            .claim_pairing_challenge(&self.challenge_id, &self.claim_secret)
+            .await
+    }
+
+    pub async fn cancel(&self) -> Result<bool, RemoteFailure> {
+        self.endpoint
+            .cancel_pairing_challenge(&self.challenge_id, &self.claim_secret)
+            .await
+    }
+}
+
+pub struct PendingManualPairing {
+    endpoint: Endpoint,
+    challenge_id: String,
+    claim_secret: String,
+    verification_code: Option<String>,
+    expires_at_unix_secs: u64,
+}
+
+impl fmt::Debug for PendingManualPairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingManualPairing")
+            .field("challenge_id", &self.challenge_id)
+            .field("transport_mode", &self.endpoint.transport_mode())
+            .field("verification_code", &self.verification_code)
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingManualPairing {
+    #[must_use]
+    pub fn challenge_id(&self) -> &str {
+        &self.challenge_id
+    }
+
+    #[must_use]
+    pub fn verification_code(&self) -> Option<&str> {
+        self.verification_code.as_deref()
+    }
+
+    #[must_use]
+    pub const fn expires_at_unix_secs(&self) -> u64 {
+        self.expires_at_unix_secs
+    }
+
+    #[must_use]
+    pub const fn transport_mode(&self) -> TransportSecurityMode {
+        self.endpoint.transport_mode()
+    }
+
+    #[must_use]
+    pub fn pinned_fingerprint(&self) -> Option<String> {
+        self.endpoint.pinned_fingerprint()
+    }
+
+    #[must_use]
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    pub async fn claim(&self) -> Result<Option<Client>, RemoteFailure> {
+        self.endpoint
+            .claim_pairing_challenge(&self.challenge_id, &self.claim_secret)
+            .await
+    }
+
+    pub async fn cancel(&self) -> Result<bool, RemoteFailure> {
+        self.endpoint
+            .cancel_pairing_challenge(&self.challenge_id, &self.claim_secret)
+            .await
+    }
 }
 
 pub struct Client {
@@ -182,56 +316,191 @@ impl Endpoint {
         Ok(())
     }
 
-    pub async fn create_challenge(
-        &self,
-        client_label: Option<String>,
-    ) -> Result<QrChallengeCreated, RemoteFailure> {
-        self.check_compatibility().await?;
-        self.exchange(
-            None,
-            "/api/auth/qr/challenge",
-            Some(encode(&CreateQrChallengeRequest { client_label })?),
-        )
-        .await
-    }
-
-    pub async fn claim_challenge(
-        &self,
-        challenge: &QrChallengeCreated,
-    ) -> Result<Option<Client>, RemoteFailure> {
-        let request = ClaimQrChallengeRequest {
-            challenge_id: challenge.challenge_id.clone(),
-            claim_secret: challenge.claim_secret.clone(),
-        };
-        match self
-            .exchange(None, "/api/auth/qr/claim", Some(encode(&request)?))
-            .await?
-        {
-            QrClaimOutcome::Pending => Ok(None),
-            QrClaimOutcome::Rejected => {
-                Err(RemoteError::new("pairing_rejected", "phone rejected pairing").into())
-            }
-            QrClaimOutcome::Expired => {
-                Err(RemoteError::new("pairing_expired", "pairing challenge expired").into())
-            }
-            QrClaimOutcome::Approved(issued) => self.bind_issued(issued).await.map(Some),
+    async fn probe_and_pin(
+        raw_url: &str,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<(Self, Option<[u8; 32]>), RemoteFailure> {
+        let (probe, cert_slot) = Self::for_pairing_probe(raw_url, expected_fingerprint)?;
+        probe.check_compatibility().await?;
+        if let Some(slot) = cert_slot {
+            let captured = *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(cert_sha256) = captured else {
+                return Err(RemoteError::new(
+                    "tls_verification_failed",
+                    "TLS handshake did not expose a server leaf certificate",
+                )
+                .into());
+            };
+            let pinned = Self::from_pinned_sha256(raw_url, cert_sha256)?;
+            Ok((pinned, Some(cert_sha256)))
+        } else {
+            Ok((probe, None))
         }
     }
 
-    pub async fn pair_with_code(
-        &self,
-        code: String,
+    pub async fn start_qr_pairing(
+        raw_url: &str,
+        expected_fingerprint: Option<&str>,
         client_label: Option<String>,
-    ) -> Result<Client, RemoteFailure> {
-        self.check_compatibility().await?;
-        let issued = self
+    ) -> Result<PendingQrPairing, RemoteFailure> {
+        let (endpoint, observed_cert) = Self::probe_and_pin(raw_url, expected_fingerprint).await?;
+        let created: PairingChallengeCreated = endpoint
             .exchange(
                 None,
-                "/api/auth/code/exchange",
-                Some(encode(&ExchangePairingCodeRequest { code, client_label })?),
+                PAIRING_CHALLENGE_PATH,
+                Some(encode(&CreatePairingChallengeRequest {
+                    kind: PairingChallengeKind::Qr,
+                    client_label,
+                    client_commit: None,
+                })?),
             )
             .await?;
-        self.bind_issued(issued).await
+        let Some(verification_nonce) = created.verification_nonce else {
+            return Err(RemoteError::new(
+                "invalid_server_response",
+                "server omitted QR verification nonce",
+            )
+            .into());
+        };
+        let qr_payload = QrPairingPayload::new(
+            created.challenge_id.clone(),
+            verification_nonce,
+            observed_cert,
+        )
+        .encode();
+        Ok(PendingQrPairing {
+            endpoint,
+            challenge_id: created.challenge_id,
+            claim_secret: created.claim_secret,
+            qr_payload,
+            expires_at_unix_secs: created.expires_at_unix_secs,
+        })
+    }
+
+    pub async fn start_manual_pairing(
+        raw_url: &str,
+        expected_fingerprint: Option<&str>,
+        client_label: Option<String>,
+    ) -> Result<PendingManualPairing, RemoteFailure> {
+        let (endpoint, observed_cert) = Self::probe_and_pin(raw_url, expected_fingerprint).await?;
+        if let Some(cert_sha256) = observed_cert {
+            let mut client_nonce = [0_u8; 16];
+            getrandom::fill(&mut client_nonce).map_err(|error| {
+                RemoteError::new(
+                    "entropy_unavailable",
+                    format!("failed to generate pairing nonce: {error}"),
+                )
+            })?;
+            let client_commit = compute_sas_client_commit_hex(&client_nonce, &cert_sha256);
+            let created: PairingChallengeCreated = endpoint
+                .exchange(
+                    None,
+                    PAIRING_CHALLENGE_PATH,
+                    Some(encode(&CreatePairingChallengeRequest {
+                        kind: PairingChallengeKind::Manual,
+                        client_label,
+                        client_commit: Some(client_commit),
+                    })?),
+                )
+                .await?;
+            let Some(server_nonce_hex) = created.server_nonce else {
+                return Err(RemoteError::new(
+                    "invalid_server_response",
+                    "server omitted pairing verification nonce",
+                )
+                .into());
+            };
+            let server_nonce = parse_nonce_128("serverNonce", &server_nonce_hex).map_err(|_| {
+                RemoteError::new(
+                    "invalid_server_response",
+                    "server returned malformed verification nonce",
+                )
+            })?;
+            let revealed: PairingChallengeRevealed = endpoint
+                .exchange(
+                    None,
+                    PAIRING_REVEAL_PATH,
+                    Some(encode(&RevealPairingChallengeRequest {
+                        challenge_id: created.challenge_id.clone(),
+                        claim_secret: created.claim_secret.clone(),
+                        client_nonce: encode_hex_lower(&client_nonce),
+                    })?),
+                )
+                .await?;
+            let verification_code = derive_sas_verification_code(
+                &created.challenge_id,
+                &client_nonce,
+                &server_nonce,
+                &cert_sha256,
+            );
+            Ok(PendingManualPairing {
+                endpoint,
+                challenge_id: created.challenge_id,
+                claim_secret: created.claim_secret,
+                verification_code: Some(verification_code),
+                expires_at_unix_secs: revealed.expires_at_unix_secs,
+            })
+        } else {
+            let created: PairingChallengeCreated = endpoint
+                .exchange(
+                    None,
+                    PAIRING_CHALLENGE_PATH,
+                    Some(encode(&CreatePairingChallengeRequest {
+                        kind: PairingChallengeKind::Manual,
+                        client_label,
+                        client_commit: None,
+                    })?),
+                )
+                .await?;
+            Ok(PendingManualPairing {
+                endpoint,
+                challenge_id: created.challenge_id,
+                claim_secret: created.claim_secret,
+                verification_code: None,
+                expires_at_unix_secs: created.expires_at_unix_secs,
+            })
+        }
+    }
+
+    async fn claim_pairing_challenge(
+        &self,
+        challenge_id: &str,
+        claim_secret: &str,
+    ) -> Result<Option<Client>, RemoteFailure> {
+        let request = ClaimPairingChallengeRequest {
+            challenge_id: challenge_id.to_owned(),
+            claim_secret: claim_secret.to_owned(),
+        };
+        match self
+            .exchange(None, PAIRING_CLAIM_PATH, Some(encode(&request)?))
+            .await?
+        {
+            PairingClaimOutcome::Pending => Ok(None),
+            PairingClaimOutcome::Rejected => {
+                Err(RemoteError::new("pairing_rejected", "phone rejected pairing").into())
+            }
+            PairingClaimOutcome::Expired => {
+                Err(RemoteError::new("pairing_expired", "pairing challenge expired").into())
+            }
+            PairingClaimOutcome::Approved(issued) => self.bind_issued(issued).await.map(Some),
+        }
+    }
+
+    async fn cancel_pairing_challenge(
+        &self,
+        challenge_id: &str,
+        claim_secret: &str,
+    ) -> Result<bool, RemoteFailure> {
+        let request = CancelPairingChallengeRequest {
+            challenge_id: challenge_id.to_owned(),
+            claim_secret: claim_secret.to_owned(),
+        };
+        let outcome: PairingCancelOutcome = self
+            .exchange(None, PAIRING_CANCEL_PATH, Some(encode(&request)?))
+            .await?;
+        Ok(outcome.cancelled)
     }
 
     async fn bind_issued(&self, issued: IssuedPcSession) -> Result<Client, RemoteFailure> {
@@ -321,8 +590,11 @@ fn validate_reply(
         | CoreEvent::NavigateUpHandled { snapshot, .. } => &snapshot.session_id,
         CoreEvent::TabOpened { session_id, .. }
         | CoreEvent::TabClosed { session_id, .. }
+        | CoreEvent::VolumesListed { session_id, .. }
         | CoreEvent::DirectoryListed { session_id, .. }
         | CoreEvent::DirectoryRangeListed { session_id, .. }
+        | CoreEvent::DirectoryEntriesInspected { session_id, .. }
+        | CoreEvent::EntryThumbnailLoaded { session_id, .. }
         | CoreEvent::SessionEvents { session_id, .. }
         | CoreEvent::EntryCreated { session_id, .. }
         | CoreEvent::EntryRenamed { session_id, .. }
@@ -337,7 +609,10 @@ fn validate_reply(
         | CoreEvent::ConflictCancelled { session_id, .. }
         | CoreEvent::ImageInspected { session_id, .. }
         | CoreEvent::ImagePreviewLoaded { session_id, .. }
+        | CoreEvent::ImageAnimationLoaded { session_id, .. }
         | CoreEvent::ImageRotated { session_id, .. }
+        | CoreEvent::ImageSiblingsResolved { session_id, .. }
+        | CoreEvent::ImageSiblingStepped { session_id, .. }
         | CoreEvent::TextDocumentOpened { session_id, .. }
         | CoreEvent::TextWindowRead { session_id, .. }
         | CoreEvent::TextDocumentUpdated { session_id, .. }
@@ -385,6 +660,11 @@ impl Client {
         &self.session_id
     }
 
+    #[must_use]
+    pub fn pinned_fingerprint(&self) -> Option<String> {
+        self.endpoint.pinned_fingerprint()
+    }
+
     pub fn subscribe(&self) -> Result<SessionUpdates<'_>, RemoteError> {
         self.binding
             .as_ref()
@@ -415,6 +695,10 @@ impl Client {
                     let _ = cancellations.send(Some(tab_id.clone()));
                     Some((tab_id, cancellations.subscribe()))
                 }
+                CoreCommand::InspectDirectoryEntries { tab_id, .. }
+                | CoreCommand::LoadEntryThumbnail { tab_id, .. } => {
+                    Some((tab_id, cancellations.subscribe()))
+                }
                 CoreCommand::CloseTab { tab_id, .. } => {
                     let _ = cancellations.send(Some(tab_id.clone()));
                     None
@@ -424,7 +708,8 @@ impl Client {
                         SessionAction::NavigateTo { .. }
                         | SessionAction::NavigateToBreadcrumb { .. }
                         | SessionAction::NavigateUp
-                        | SessionAction::Back,
+                        | SessionAction::Back
+                        | SessionAction::SwitchVolume { .. },
                     ..
                 } => {
                     let _ = cancellations.send(None);
@@ -462,7 +747,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_foreign_replies_and_phone_credentials_even_on_success() -> Result<(), ZeexError> {
+    fn rejects_foreign_replies_and_phone_management_events_even_on_success() -> Result<(), ZeexError>
+    {
         let session = SessionId::new("pc-current")?;
         let command = CoreCommand::ListTrash {
             session_id: session.clone(),
@@ -474,13 +760,9 @@ mod tests {
         assert!(
             matches!(validate_reply(&session, &command, &event), Err(err) if err.code == "session_mismatch")
         );
-        event = CoreEvent::PcPairingCodeIssued {
+        event = CoreEvent::PendingPcPairingsListed {
             session_id: session.clone(),
-            pairing_code: zeex_core::PcPairingCodeSnapshot {
-                code: "never-return-this".into(),
-                created_at_unix_secs: 1,
-                expires_at_unix_secs: 2,
-            },
+            requests: vec![],
         };
         assert!(
             matches!(validate_reply(&session, &command, &event), Err(err) if err.code == "invalid_server_response")

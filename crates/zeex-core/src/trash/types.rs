@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{ConflictPolicy, ConflictResolution, StorageEntryKind, ZeexError};
-use crate::fs::{CopyReport, MoveReport};
+use crate::fs::{CopyReport, MoveReport, VolumeId};
 
 const MAX_TRASH_ITEM_ID_LEN: usize = 128;
 
@@ -77,6 +77,8 @@ pub enum TrashReason {
 #[serde(rename_all = "camelCase")]
 pub struct TrashItemMetadata {
     pub id: TrashItemId,
+    #[serde(default = "VolumeId::primary")]
+    pub volume_id: VolumeId,
     pub original_relative_path: String,
     pub original_name: String,
     pub kind: StorageEntryKind,

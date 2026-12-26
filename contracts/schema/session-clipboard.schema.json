@@ -11,6 +11,16 @@
     },
     "mode": {
       "$ref": "#/$defs/ClipboardMode"
+    },
+    "volumeId": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VolumeId"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -24,6 +34,9 @@
         "copy",
         "cut"
       ]
+    },
+    "VolumeId": {
+      "type": "string"
     }
   }
 }

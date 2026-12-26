@@ -3,7 +3,7 @@ use windows::Win32::{
     Graphics::Gdi::ClientToScreen,
     UI::{
         Controls::EM_SETLIMITTEXT,
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
             BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOHSCROLL, WINDOW_STYLE,
             WS_BORDER, WS_TABSTOP,
@@ -24,7 +24,7 @@ use super::shell::{
     MenuEntry, confirm_destructive, pick_download_destination, pick_upload_files,
     pick_upload_folder, show_context_menu,
 };
-use super::{App, Input, bounds, control, invalidate, read, send, text};
+use super::{App, Input, bounds, control, read, send, set_enabled, text};
 
 pub(super) const TRASH_OPEN: usize = 200;
 pub(super) const TRASH_BACK: usize = 201;
@@ -197,28 +197,28 @@ impl OpsPanel {
         connected: bool,
         tabs_open: bool,
         toolbar: Option<&FolderToolbar>,
-        area: [i32; 5],
+        inspect_btn: HWND,
+        area: [i32; 6],
         place: impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let [pad, width, h, button, top] = area;
-        let icon_btn = (h + 4).max(36);
-        let gap = pad / 2;
-        let show_trash_btn = connected && self.prompt.is_none() && self.conflict.is_none();
-        place(
-            self.trash_btn,
-            pad + width - icon_btn * 3 - gap * 2,
-            pad,
-            icon_btn,
-            h,
-            show_trash_btn,
-        );
+        let [pad, width, h, button, overlay_top, banner_y] = area;
 
         let show_banner =
             connected && !tabs_open && !self.overlay_active() && self.banner_visible(toolbar);
         if show_banner {
-            self.place_banner(toolbar, pad, width, top + h, h, button, &place);
+            self.place_banner(
+                toolbar,
+                inspect_btn,
+                pad,
+                width,
+                banner_y,
+                h,
+                button,
+                &place,
+            );
         } else {
             place(self.banner_text, 0, 0, 1, 1, false);
+            place(inspect_btn, 0, 0, 1, 1, false);
             place(self.banner_primary, 0, 0, 1, 1, false);
             place(self.banner_secondary, 0, 0, 1, 1, false);
         }
@@ -227,7 +227,7 @@ impl OpsPanel {
             connected && self.prompt.is_some(),
             pad,
             width,
-            top + h,
+            overlay_top,
             h,
             button,
             &place,
@@ -236,7 +236,7 @@ impl OpsPanel {
             connected && self.conflict.is_some(),
             pad,
             width,
-            top + h,
+            overlay_top,
             h,
             button,
             &place,
@@ -249,7 +249,7 @@ impl OpsPanel {
                 && self.conflict.is_none(),
             pad,
             width,
-            top + h,
+            overlay_top,
             h,
             button,
             &place,
@@ -260,6 +260,7 @@ impl OpsPanel {
     fn place_banner(
         &self,
         toolbar: Option<&FolderToolbar>,
+        inspect_btn: HWND,
         pad: i32,
         width: i32,
         y: i32,
@@ -271,6 +272,8 @@ impl OpsPanel {
         if let Some(progress) = &self.transfer_text {
             text(self.banner_text, progress);
             text(self.banner_primary, "Cancel transfer");
+            set_enabled(self.banner_primary, true);
+            place(inspect_btn, 0, 0, 1, 1, false);
             place(self.banner_text, pad, y, width - btn_w - pad, h, true);
             place(self.banner_primary, pad + width - btn_w, y, btn_w, h, true);
             place(self.banner_secondary, 0, 0, 1, 1, false);
@@ -278,7 +281,9 @@ impl OpsPanel {
             let dismiss_w = (h + 4).max(36);
             text(self.banner_text, &undo.message);
             text(self.banner_primary, "Undo");
+            set_enabled(self.banner_primary, true);
             text(self.banner_secondary, "Dismiss");
+            place(inspect_btn, 0, 0, 1, 1, false);
             place(
                 self.banner_text,
                 pad,
@@ -304,41 +309,48 @@ impl OpsPanel {
                 true,
             );
         } else if let Some(bar) = toolbar.filter(|b| b.clipboard_count > 0) {
-            let verb = match bar.clipboard_mode {
-                Some(ClipboardMode::Cut) => "ready to move",
-                Some(ClipboardMode::Copy) | None => "copied",
+            let summary = bar.clipboard.as_ref().map_or_else(
+                || {
+                    let verb = match bar.clipboard_mode {
+                        Some(ClipboardMode::Cut) => "ready to move",
+                        Some(ClipboardMode::Copy) | None => "copied",
+                    };
+                    format!("Clipboard: {} item(s) {verb}", bar.clipboard_count)
+                },
+                |clip| clip.summary.clone(),
+            );
+            let label = if bar.readonly {
+                format!("{summary} · folder is read-only")
+            } else {
+                summary
             };
-            text(
-                self.banner_text,
-                &format!("Clipboard: {} item(s) {verb}", bar.clipboard_count),
-            );
+            text(self.banner_text, &label);
+            text(inspect_btn, "View items");
             text(self.banner_primary, "Paste");
+            set_enabled(self.banner_primary, !bar.readonly);
             text(self.banner_secondary, "Cancel clipboard");
-            let wide_btn = (btn_w * 5 / 4).min(width / 3);
-            place(
-                self.banner_text,
-                pad,
-                y,
-                width - btn_w - wide_btn - 2 * pad,
-                h,
-                true,
-            );
-            place(
-                self.banner_primary,
-                pad + width - btn_w - wide_btn - pad,
-                y,
-                btn_w,
-                h,
-                true,
-            );
-            place(
-                self.banner_secondary,
-                pad + width - wide_btn,
-                y,
-                wide_btn,
-                h,
-                true,
-            );
+            let gap = pad / 2;
+            let inspect_w = btn_w.min(width / 5);
+            let cancel_w = (btn_w * 5 / 4).min(width / 4);
+            let paste_w = if bar.readonly {
+                0
+            } else {
+                btn_w.min(width / 6)
+            };
+            let controls_w =
+                inspect_w + gap + cancel_w + if paste_w > 0 { paste_w + gap } else { 0 };
+            let text_w = (width - controls_w - pad).max(40);
+            let mut cursor_x = pad + width - controls_w;
+            place(self.banner_text, pad, y, text_w, h, true);
+            place(inspect_btn, cursor_x, y, inspect_w, h, true);
+            cursor_x += inspect_w + gap;
+            if bar.readonly {
+                place(self.banner_primary, 0, 0, 1, 1, false);
+            } else {
+                place(self.banner_primary, cursor_x, y, paste_w, h, true);
+                cursor_x += paste_w + gap;
+            }
+            place(self.banner_secondary, cursor_x, y, cancel_w, h, true);
         }
     }
 
@@ -438,9 +450,7 @@ impl OpsPanel {
             h,
             visible,
         );
-        unsafe {
-            let _ = EnableWindow(self.trash_empty, !self.trash_items.is_empty());
-        }
+        set_enabled(self.trash_empty, !self.trash_items.is_empty());
         let pager_y = y + h + pad / 2;
         let has_prev = visible && self.trash_page > 0;
         let has_next = visible && (self.trash_page + 1) * TRASH_PAGE < self.trash_items.len();
@@ -504,36 +514,8 @@ impl OpsPanel {
         }
     }
 
-    pub(super) fn invalidate_all(&self) {
-        for hwnd in [
-            self.trash_btn,
-            self.trash_back,
-            self.trash_title,
-            self.trash_empty,
-            self.trash_prev,
-            self.trash_next,
-            self.banner_text,
-            self.banner_primary,
-            self.banner_secondary,
-            self.prompt_title,
-            self.prompt_input,
-            self.prompt_ok,
-            self.prompt_cancel,
-            self.conflict_title,
-            self.conflict_body,
-            self.conflict_apply_all,
-            self.conflict_overwrite,
-            self.conflict_skip,
-            self.conflict_rename,
-            self.conflict_cancel,
-        ] {
-            invalidate(hwnd);
-        }
-        for &(l, r, d) in &self.trash_rows {
-            invalidate(l);
-            invalidate(r);
-            invalidate(d);
-        }
+    pub(super) fn needs_theme_erase(&self, hwnd: HWND) -> bool {
+        hwnd == self.prompt_input || hwnd == self.conflict_apply_all
     }
 }
 
@@ -549,6 +531,8 @@ impl App {
     pub(super) fn restore_list_focus(&mut self) {
         if self.folder.is_some()
             && !self.tabs.open
+            && !self.volumes.open
+            && !self.clipboard.open
             && !self.ops.overlay_active()
             && !self.editors.overlay_active()
         {
@@ -574,9 +558,10 @@ impl App {
         text(self.ops.prompt_ok, ok_label);
         self.ops.prompt = Some(kind);
         self.tabs.open = false;
+        self.volumes.open = false;
+        self.clipboard.open = false;
         self.list_focused = false;
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.ops.prompt_input));
         }
@@ -606,14 +591,12 @@ impl App {
             }
         }
         self.layout();
-        self.background();
         self.restore_list_focus();
     }
 
     pub(super) fn cancel_prompt(&mut self) {
         if self.ops.prompt.take().is_some() {
             self.layout();
-            self.background();
             self.restore_list_focus();
         }
     }
@@ -625,7 +608,6 @@ impl App {
         self.ops.conflict = Some(view);
         self.list_focused = false;
         self.layout();
-        self.background();
         unsafe {
             let _ = SetFocus(Some(self.ops.conflict_overwrite));
         }
@@ -641,7 +623,6 @@ impl App {
             apply_to_all,
         }));
         self.layout();
-        self.background();
         self.restore_list_focus();
     }
 
@@ -649,7 +630,6 @@ impl App {
         if self.ops.conflict.take().is_some() {
             self.send_input(Input::CancelConflict);
             self.layout();
-            self.background();
             self.restore_list_focus();
         }
     }
@@ -662,11 +642,12 @@ impl App {
         self.ops.trash_page = 0;
         if open {
             self.tabs.open = false;
+            self.volumes.open = false;
+            self.clipboard.open = false;
             self.list_focused = false;
             self.send_input(Input::ListTrash);
         }
         self.layout();
-        self.background();
         if open {
             unsafe {
                 let _ = SetFocus(Some(self.ops.trash_back));
@@ -683,7 +664,6 @@ impl App {
             .trash_page
             .min(self.ops.trash_items.len().saturating_sub(1) / TRASH_PAGE);
         self.layout();
-        self.background();
     }
 
     pub(super) fn show_transfer_progress(&mut self, label: &str, done: u64, total: u64) {
@@ -700,7 +680,6 @@ impl App {
         self.ops.transfer_text = Some(detail);
         if needs_layout {
             self.layout();
-            self.background();
         } else if let Some(msg) = &self.ops.transfer_text {
             text(self.ops.banner_text, msg);
         }
@@ -710,10 +689,13 @@ impl App {
         self.ops.transfer_text = None;
         text(self.status, message);
         self.layout();
-        self.background();
     }
 
     pub(super) fn start_upload_files(&mut self) {
+        if self.folder.as_ref().is_some_and(|w| w.readonly) {
+            text(self.status, "Read-only folder — cannot upload here.");
+            return;
+        }
         if let Some(paths) = pick_upload_files(self.root) {
             self.send_input(Input::UploadPaths(paths));
         }
@@ -721,6 +703,10 @@ impl App {
     }
 
     pub(super) fn start_upload_folder(&mut self) {
+        if self.folder.as_ref().is_some_and(|w| w.readonly) {
+            text(self.status, "Read-only folder — cannot upload here.");
+            return;
+        }
         if let Some(folder) = pick_upload_folder(self.root) {
             self.send_input(Input::UploadPaths(vec![folder]));
         }
@@ -750,95 +736,108 @@ impl App {
         self.restore_list_focus();
     }
 
+    fn build_selection_menu_entries(&self, folder: &zeex_ui::FolderWindow) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        let acts = &folder.actions.selection_actions;
+        if folder.selected == 1 && acts.contains(&SelectionContextAction::Open) {
+            entries.push(MenuEntry::Item {
+                id: MENU_OPEN,
+                label: "Open",
+            });
+        }
+        if folder.selected == 1
+            && let Some(path) = self
+                .toolbar
+                .as_ref()
+                .and_then(|bar| bar.selected_paths.first())
+        {
+            match file_viewer_kind(entry_name(path)) {
+                Some(FileViewerKind::Text) => entries.push(MenuEntry::Item {
+                    id: MENU_EDIT_TEXT,
+                    label: if acts.contains(&SelectionContextAction::ViewText) {
+                        "View text"
+                    } else {
+                        "Edit text"
+                    },
+                }),
+                Some(FileViewerKind::Image) => entries.push(MenuEntry::Item {
+                    id: MENU_VIEW_IMAGE,
+                    label: "View image",
+                }),
+                None => {}
+            }
+        }
+        if acts.contains(&SelectionContextAction::Copy) {
+            entries.push(MenuEntry::Item {
+                id: MENU_COPY,
+                label: "Copy",
+            });
+        }
+        if acts.contains(&SelectionContextAction::Cut) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CUT,
+                label: "Cut",
+            });
+        }
+        if folder.selected == 1 && acts.contains(&SelectionContextAction::Rename) {
+            entries.push(MenuEntry::Item {
+                id: MENU_RENAME,
+                label: "Rename",
+            });
+        }
+        if folder.selected == 1 {
+            entries.push(MenuEntry::Item {
+                id: MENU_DOWNLOAD,
+                label: "Download…",
+            });
+        }
+        if acts.contains(&SelectionContextAction::Delete) {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Item {
+                id: MENU_DELETE,
+                label: "Delete",
+            });
+        }
+        entries
+    }
+
     fn build_list_menu_entries(&self, on_item: bool) -> Vec<MenuEntry> {
         let Some(folder) = self.folder.as_ref() else {
             return Vec::new();
         };
-        let mut entries = Vec::new();
         if on_item && folder.selected > 0 {
-            let acts = &folder.actions.selection_actions;
-            if folder.selected == 1 && acts.contains(&SelectionContextAction::Open) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_OPEN,
-                    label: "Open",
-                });
-            }
-            if folder.selected == 1
-                && let Some(path) = self
-                    .toolbar
-                    .as_ref()
-                    .and_then(|bar| bar.selected_paths.first())
-            {
-                match file_viewer_kind(entry_name(path)) {
-                    Some(FileViewerKind::Text) => entries.push(MenuEntry::Item {
-                        id: MENU_EDIT_TEXT,
-                        label: "Edit text",
-                    }),
-                    Some(FileViewerKind::Image) => entries.push(MenuEntry::Item {
-                        id: MENU_VIEW_IMAGE,
-                        label: "View image",
-                    }),
-                    None => {}
-                }
-            }
-            if acts.contains(&SelectionContextAction::Copy) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_COPY,
-                    label: "Copy",
-                });
-            }
-            if acts.contains(&SelectionContextAction::Cut) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CUT,
-                    label: "Cut",
-                });
-            }
-            if folder.selected == 1 && acts.contains(&SelectionContextAction::Rename) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_RENAME,
-                    label: "Rename",
-                });
-            }
-            if folder.selected == 1 {
-                entries.push(MenuEntry::Item {
-                    id: MENU_DOWNLOAD,
-                    label: "Download…",
-                });
-            }
-            if acts.contains(&SelectionContextAction::Delete) {
+            return self.build_selection_menu_entries(folder);
+        }
+        let mut entries = Vec::new();
+        let acts = &folder.actions.folder_actions;
+        if acts.contains(&FolderContextAction::CreateFile) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CREATE_FILE,
+                label: "Create file…",
+            });
+        }
+        if acts.contains(&FolderContextAction::CreateDirectory) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CREATE_FOLDER,
+                label: "Create folder…",
+            });
+        }
+        if acts.contains(&FolderContextAction::Paste) {
+            entries.push(MenuEntry::Item {
+                id: MENU_PASTE,
+                label: "Paste",
+            });
+        }
+        if acts.contains(&FolderContextAction::CancelClipboard) {
+            entries.push(MenuEntry::Item {
+                id: MENU_CANCEL_CLIPBOARD,
+                label: "Cancel clipboard",
+            });
+        }
+        if !folder.readonly {
+            if !entries.is_empty() {
                 entries.push(MenuEntry::Separator);
-                entries.push(MenuEntry::Item {
-                    id: MENU_DELETE,
-                    label: "Delete",
-                });
             }
-        } else {
-            let acts = &folder.actions.folder_actions;
-            if acts.contains(&FolderContextAction::CreateFile) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CREATE_FILE,
-                    label: "Create file…",
-                });
-            }
-            if acts.contains(&FolderContextAction::CreateDirectory) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CREATE_FOLDER,
-                    label: "Create folder…",
-                });
-            }
-            if acts.contains(&FolderContextAction::Paste) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_PASTE,
-                    label: "Paste",
-                });
-            }
-            if acts.contains(&FolderContextAction::CancelClipboard) {
-                entries.push(MenuEntry::Item {
-                    id: MENU_CANCEL_CLIPBOARD,
-                    label: "Cancel clipboard",
-                });
-            }
-            entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Item {
                 id: MENU_UPLOAD_FILES,
                 label: "Upload files…",
@@ -943,7 +942,6 @@ impl App {
         if let Some(undo) = self.ops.undo.take() {
             self.send_input(Input::RestoreTrash(undo.item_ids));
             self.layout();
-            self.background();
         }
     }
 
@@ -966,13 +964,11 @@ impl App {
             TRASH_PREV => {
                 self.ops.trash_page = self.ops.trash_page.saturating_sub(1);
                 self.layout();
-                self.background();
             }
             TRASH_NEXT => {
                 if (self.ops.trash_page + 1) * TRASH_PAGE < self.ops.trash_items.len() {
                     self.ops.trash_page += 1;
                     self.layout();
-                    self.background();
                 }
             }
             UNDO_BTN => {
@@ -990,7 +986,6 @@ impl App {
                 if self.ops.undo.is_some() {
                     self.ops.undo = None;
                     self.layout();
-                    self.background();
                 } else {
                     self.send_input(Input::ClearClipboard);
                 }

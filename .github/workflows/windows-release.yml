@@ -26,7 +26,7 @@ jobs:
           components: clippy
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - name: Check Markdown policy, source comments, Impact, and clippy
+      - name: Check Markdown policy, source comments, file size, Impact, and clippy
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -93,11 +93,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Download portable EXE artifact
         uses: actions/download-artifact@v8
         with:
           name: zeex-windows-release-exe
           path: release-assets
+      - name: Generate structured release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cargo run --locked -p xtask -- release-notes "${TAG}" --output "${RUNNER_TEMP}/release-notes.md"
       - name: Publish GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -107,7 +119,7 @@ jobs:
           (cd release-assets && sha256sum -c ./*.sha256)
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
-          elif ! gh release create "${TAG}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"; then
+          elif ! gh release create "${TAG}" release-assets/* --notes-file "${RUNNER_TEMP}/release-notes.md" --repo "${GITHUB_REPOSITORY}"; then
             gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
             gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
           fi

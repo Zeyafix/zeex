@@ -72,7 +72,7 @@ class TabSurface(
 private fun action(type: String) = JSONObject().put("type", type)
 
 private class Tiles(
-    private val navigate: (JSONObject) -> Unit,
+    private val onAction: (JSONObject) -> Unit,
 ) : BaseAdapter() {
     var style: RowStyle? = null
     private var tabs = JSONArray()
@@ -82,6 +82,26 @@ private class Tiles(
         tabs = navigation.getJSONArray("tabs")
         active = navigation.getString("active")
         notifyDataSetChanged()
+    }
+
+    fun isTabDirty(id: String): Boolean {
+        for (i in 0 until tabs.length()) {
+            val item = tabs.getJSONObject(i)
+            if (item.getString("id") == id) {
+                return item.optBoolean("dirty", false)
+            }
+        }
+        return false
+    }
+
+    fun tabTitle(id: String): String {
+        for (i in 0 until tabs.length()) {
+            val item = tabs.getJSONObject(i)
+            if (item.getString("id") == id) {
+                return item.getString("title")
+            }
+        }
+        return ""
     }
 
     override fun getCount() = tabs.length()
@@ -100,163 +120,249 @@ private class Tiles(
         val item = getItem(position)
         val id = item.getString("id")
         val title = item.getString("title")
+        val viewKind = item.optString("viewKind", "folder")
+        val dirty = item.optBoolean("dirty", false)
         val count = item.getInt("selected")
         val current = id == active
-        val label = context.getString(R.string.tab_name, position + 1, title)
+        val baseLabel =
+            when {
+                viewKind == "text" && dirty -> context.getString(R.string.tab_text_unsaved_name, position + 1, title)
+                viewKind == "text" -> context.getString(R.string.tab_text_name, position + 1, title)
+                viewKind == "image" -> context.getString(R.string.tab_image_name, position + 1, title)
+                else -> context.getString(R.string.tab_name, position + 1, title)
+            }
         tile.findViewById<Button>(R.id.open_tab).apply {
-            val name = context.getString(R.string.tile_title, position + 1, title.substringAfterLast('/'))
-            val parentName = title.substringBeforeLast('/', "").substringAfterLast('/')
-            text = if (parentName.isEmpty()) name else "$name\n‹ $parentName"
-            contentDescription = if (count == 0) label else context.getString(R.string.tab_selection, label, count)
+            text = formatTileText(context, position + 1, item)
+            contentDescription =
+                if (count == 0 || viewKind != "folder") {
+                    baseLabel
+                } else {
+                    context.getString(R.string.tab_selection, baseLabel, count)
+                }
             isSelected = current
             setTypeface(null, if (current) Typeface.BOLD else Typeface.NORMAL)
-            setOnClickListener { navigate(action("switch").put("id", id)) }
+            setOnClickListener { onAction(action("switch").put("id", id)) }
         }
         tile.findViewById<Button>(R.id.close_tab).apply {
             contentDescription = context.getString(R.string.close_tab, position + 1, title)
-            setOnClickListener { navigate(action("close").put("id", id)) }
+            setOnClickListener { onAction(action("close").put("id", id)) }
         }
         style?.let { tile.setBackgroundColor(if (current) it.selected else it.surface) }
         return tile
+    }
+
+    private fun formatTileText(
+        context: Context,
+        number: Int,
+        item: JSONObject,
+    ): String {
+        val title = item.getString("title")
+        val subtitle = item.optString("subtitle", "")
+        val viewKind = item.optString("viewKind", "folder")
+        val dirty = item.optBoolean("dirty", false)
+        if (viewKind != "folder") {
+            val heading =
+                if (dirty) {
+                    context.getString(R.string.tile_title_unsaved, number, title)
+                } else {
+                    context.getString(R.string.tile_title, number, title)
+                }
+            return if (subtitle.isEmpty()) heading else "$heading\n$subtitle"
+        }
+        val name = context.getString(R.string.tile_title, number, title.substringAfterLast('/'))
+        val parentName = title.substringBeforeLast('/', "").substringAfterLast('/')
+        return if (parentName.isEmpty()) name else "$name\n‹ $parentName"
+    }
+}
+
+private fun revealView(
+    view: View,
+    duration: Long?,
+) {
+    view.animate().cancel()
+    view.alpha = 1f
+    if (duration != null && ValueAnimator.areAnimatorsEnabled()) {
+        view.alpha = 0f
+        view.animate().alpha(1f).setDuration(duration)
     }
 }
 
 internal class FolderLocation(
     private val activity: Activity,
-    private val onBack: () -> Boolean,
     private val navigate: (JSONObject) -> Unit,
 ) {
-    private val container = activity.findViewById<View>(R.id.location)
-    private val upSlot = activity.findViewById<FrameLayout>(R.id.up_slot)
     private val trail = activity.findViewById<HorizontalScrollView>(R.id.trail)
     private val crumbs = activity.findViewById<LinearLayout>(R.id.crumbs)
     private val surface = activity.findViewById<TabSurface>(R.id.surface)
-    private val content = activity.findViewById<View>(R.id.folder_content)
     private val overview = activity.findViewById<View>(R.id.overview)
-    private val tabs = activity.findViewById<Button>(R.id.tabs)
+    private val overviewBackSlot = activity.findViewById<FrameLayout>(R.id.overview_back_slot)
+    private val tabsSlot = activity.findViewById<FrameLayout>(R.id.tabs_slot)
     private val reopen = activity.findViewById<Button>(R.id.restore_tab)
     private val grid = activity.findViewById<GridView>(R.id.tiles)
-    private val tiles = Tiles(navigate)
-    private var currentStyle: RowStyle? = null
-    private var lastUpSelected = -1
+    private val tiles = Tiles(::dispatchTabAction)
+    private var tabsButton: TabsIconButton? = null
+    private var lastTabCount = 1
+    private var hasNavigation = false
     private var previous: String? = null
     private var currentPath: String? = null
-    private var swipeBlocked = false
+    private var currentVolumeId: String? = null
+    var swipeBlocked: Boolean = false
+        set(value) {
+            field = value
+            bindSwipe()
+        }
     var canBack = false
         private set
 
+    var onInterceptTabAction: ((JSONObject) -> Boolean)? = null
+    var onBeforeOpenOverview: ((() -> Unit) -> Unit)? = null
+    var onTabCountChanged: ((Int) -> Unit)? = null
+
+    val isOverviewOpen: Boolean
+        get() = overview.visibility == View.VISIBLE
+
+    val activeTabId: String?
+        get() = previous
+
+    val tabCount: Int
+        get() = lastTabCount
+
     init {
-        container.show(false)
+        trail.visibility = View.INVISIBLE
+        tabsSlot.show(false)
         grid.adapter = tiles
-        tabs.setOnClickListener { showTabs(overview.visibility != View.VISIBLE) }
-        reopen.setOnClickListener { navigate(action("restore")) }
-        activity.findViewById<Button>(R.id.new_tab).setOnClickListener { navigate(action("new")) }
-        trail.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scrollToEnd() }
+        reopen.setOnClickListener { dispatchTabAction(action("restore")) }
+        activity.findViewById<Button>(R.id.new_tab).setOnClickListener { dispatchTabAction(action("new")) }
+        trail.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            trail.post { trail.scrollTo(crumbs.width, 0) }
+        }
     }
 
+    private fun dispatchTabAction(payload: JSONObject) {
+        if (onInterceptTabAction?.invoke(payload) == true) return
+        navigate(payload)
+    }
+
+    fun tabInfo(id: String): Pair<String, Boolean> = tiles.tabTitle(id) to tiles.isTabDirty(id)
+
     fun applyStyle(style: RowStyle) {
-        currentStyle = style
         tiles.style = style
-        lastUpSelected = -1
-        renderUpButton(0)
+        val button =
+            TabsIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons["tabs"].orEmpty(),
+                onPress = { toggleOverview() },
+            ).apply {
+                updateCount(lastTabCount)
+                isSelected = isOverviewOpen
+            }
+        tabsButton = button
+        tabsSlot.removeAllViews()
+        tabsSlot.addView(button)
+        tabsSlot.show(hasNavigation)
+        overviewBackSlot.removeAllViews()
+        overviewBackSlot.addView(
+            ActionIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons["arrow_left"].orEmpty(),
+                tintColor = style.ink,
+                label = activity.getString(R.string.back_to_folder),
+                onPress = { showTabs(false) },
+            ),
+        )
+    }
+
+    fun toggleOverview() {
+        if (isOverviewOpen) {
+            showTabs(false)
+            return
+        }
+        val prepare = onBeforeOpenOverview
+        if (prepare != null) {
+            prepare { showTabs(true) }
+        } else {
+            showTabs(true)
+        }
     }
 
     fun dismiss(): Boolean {
-        val shown = overview.visibility == View.VISIBLE
+        val shown = isOverviewOpen
         if (shown) showTabs(false)
         return shown
-    }
-
-    fun setSwipeBlocked(blocked: Boolean) {
-        swipeBlocked = blocked
-        bindSwipe()
     }
 
     private fun showTabs(visible: Boolean) {
         if (visible) {
             activity.findViewById<View>(R.id.trash_panel).show(false)
+            activity.findViewById<View>(R.id.clipboard_panel).show(false)
+            activity.findViewById<View>(R.id.volumes_panel).show(false)
             swipeBlocked = false
         }
         overview.show(visible)
-        tabs.isSelected = visible
-        upSlot.show(canBack && !visible)
-        content.visibility = if (visible) View.INVISIBLE else View.VISIBLE
+        tabsButton?.isSelected = visible
         if (visible) {
             grid.setSelection((0 until tiles.count).firstOrNull { tiles.getItem(it).getString("id") == previous } ?: 0)
-            reveal(overview)
+            revealView(overview, tiles.style?.duration)
         }
         bindSwipe()
     }
 
     private fun bindSwipe() {
-        val visible = overview.visibility != View.VISIBLE && container.visibility == View.VISIBLE
+        val visible = !isOverviewOpen && hasNavigation
         surface.switchTab =
             if (!swipeBlocked && tiles.count > 1 && visible) {
-                { navigate(action(it)) }
+                { dispatchTabAction(action(it)) }
             } else {
                 null
             }
     }
 
-    private fun reveal(view: View) {
-        view.animate().cancel()
-        view.alpha = 1f
-        val duration = tiles.style?.duration ?: return
-        if (ValueAnimator.areAnimatorsEnabled()) {
-            view.alpha = 0f
-            view.animate().alpha(1f).setDuration(duration)
-        }
+    fun renderNavigationOnly(navigation: JSONObject) {
+        hasNavigation = true
+        previous = navigation.getString("active")
+        currentVolumeId = navigation.optString("volumeId", "primary")
+        tiles.update(navigation)
+        lastTabCount = tiles.count
+        tabsButton?.updateCount(lastTabCount)
+        onTabCountChanged?.invoke(lastTabCount)
+        reopen.show(navigation.getBoolean("canRestore"))
+        bindSwipe()
     }
 
     fun render(window: JSONObject?) {
         val navigation = window?.optJSONObject("navigation")
-        container.show(navigation != null)
+        hasNavigation = navigation != null
+        trail.visibility = if (hasNavigation) View.VISIBLE else View.INVISIBLE
+        tabsSlot.show(hasNavigation && tabsButton != null)
         canBack = false
         if (navigation == null) {
             dismiss()
             surface.switchTab = null
             previous = null
             currentPath = null
+            currentVolumeId = null
             return
         }
         val current = window.getString("path")
+        val volumeId = navigation.optString("volumeId", "primary")
         val selected = window.getInt("selected")
         canBack = current.isNotEmpty() || selected > 0
-        upSlot.show(canBack && overview.visibility != View.VISIBLE)
-        renderUpButton(selected)
         val active = navigation.getString("active")
-        if (previous != null && previous != active && overview.visibility != View.VISIBLE) reveal(surface)
-        if (current != currentPath || previous != active) renderTrail(navigation.getJSONArray("breadcrumbs"))
+        if (previous != null && previous != active && !isOverviewOpen) revealView(surface, tiles.style?.duration)
+        if (current != currentPath || previous != active || volumeId != currentVolumeId) {
+            renderTrail(navigation.getJSONArray("breadcrumbs"))
+        }
         previous = active
         currentPath = current
+        currentVolumeId = volumeId
         tiles.update(navigation)
-        tabs.text = activity.getString(R.string.tab_count, tiles.count)
+        lastTabCount = tiles.count
+        tabsButton?.updateCount(lastTabCount)
+        onTabCountChanged?.invoke(lastTabCount)
         reopen.show(navigation.getBoolean("canRestore"))
         bindSwipe()
-    }
-
-    private fun renderUpButton(selected: Int) {
-        val style = currentStyle ?: return
-        if (selected == lastUpSelected) return
-        lastUpSelected = selected
-        val iconName = if (selected > 0) "clear" else "arrow_up"
-        val label =
-            if (selected > 0) {
-                activity.getString(R.string.clear_selection, selected)
-            } else {
-                activity.getString(R.string.parent)
-            }
-        upSlot.removeAllViews()
-        upSlot.addView(
-            ActionIconButton(
-                context = activity,
-                style = style,
-                strokes = style.actionIcons[iconName].orEmpty(),
-                tintColor = style.action,
-                label = label,
-                onPress = { onBack() },
-            ),
-        )
     }
 
     private fun renderTrail(parts: JSONArray) {
@@ -269,13 +375,9 @@ internal class FolderLocation(
             part.text = parts.getString(index)
             part.isSelected = index == parts.length() - 1
             if (part.isSelected) part.setTextColor(activity.getColor(R.color.folder))
-            part.setOnClickListener { navigate(action("breadcrumb").put("index", index)) }
+            part.setOnClickListener { dispatchTabAction(action("breadcrumb").put("index", index)) }
             crumbs.addView(part)
         }
-        scrollToEnd()
-    }
-
-    private fun scrollToEnd() {
         trail.post { trail.scrollTo(crumbs.width, 0) }
     }
 }

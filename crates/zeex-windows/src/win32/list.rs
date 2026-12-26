@@ -8,9 +8,9 @@ use windows::Win32::{
         Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId},
         Controls::SetScrollInfo,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL,
-            VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_N, VK_NEXT,
-            VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X, VK_Z,
+            GetKeyState, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE,
+            VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_PRIOR,
+            VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X, VK_Z,
         },
         WindowsAndMessaging::{
             CS_DBLCLKS, DLGC_WANTALLKEYS, DLGC_WANTARROWS, DefWindowProcW, GetScrollInfo,
@@ -30,10 +30,25 @@ use zeex_ui::{
     reconcile_focus,
 };
 
+use super::theme;
 use super::uia::{WM_APP_UIA_FOCUS, WM_APP_UIA_OPEN_FILE};
-use super::{APP, App, Drawing, FolderUpdate, Input, bounds, invalidate, text};
+use super::{APP, App, FolderUpdate, Input, bounds, invalidate, text};
 
 pub(super) const LIST_CLASS: &str = "ZeExFolderList";
+
+pub(super) fn read_local_tz_offset_secs() -> i32 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+    let mut info = TIME_ZONE_INFORMATION::default();
+    let id = unsafe { GetTimeZoneInformation(&raw mut info) };
+    let bias_minutes = match id {
+        TIME_ZONE_ID_STANDARD => info.Bias.saturating_add(info.StandardBias),
+        TIME_ZONE_ID_DAYLIGHT => info.Bias.saturating_add(info.DaylightBias),
+        _ => info.Bias,
+    };
+    bias_minutes.saturating_neg().saturating_mul(60)
+}
 
 pub(super) fn read_reduced_motion() -> bool {
     let mut enabled = 1_i32;
@@ -109,6 +124,18 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         return LRESULT(0);
     }
+    if msg == WM_PAINT {
+        let painted = APP.with(|state| {
+            let state = state.try_borrow().ok()?;
+            let app = state.as_ref()?;
+            app.paint_list(hwnd);
+            Some(())
+        });
+        if painted.is_none() {
+            theme::paint_surface_fallback(hwnd);
+        }
+        return LRESULT(0);
+    }
     let handled = APP.with(|state| {
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
@@ -120,9 +147,6 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     return Some(unsafe { UiaReturnRawElementProvider(hwnd, w, l, &provider) });
                 }
                 return None;
-            }
-            WM_PAINT => {
-                app.paint_list(hwnd);
             }
             WM_SIZE => {
                 app.sync_scrollbar();
@@ -170,7 +194,7 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_APP_UIA_OPEN_FILE => {
                 if let Some(path) = app.uia.take_pending_open() {
                     let name = zeex_ui::entry_name(&path).to_owned();
-                    let _ = app.open_file_if_supported(&path, &name);
+                    let _ = app.open_file_or_chooser(&path, &name);
                 }
             }
             _ => return None,
@@ -219,7 +243,11 @@ impl App {
             .folder
             .as_ref()
             .filter(|_| {
-                !self.tabs.open && !self.ops.overlay_active() && !self.editors.overlay_active()
+                !self.tabs.open
+                    && !self.volumes.open
+                    && !self.clipboard.open
+                    && !self.ops.overlay_active()
+                    && !self.editors.overlay_active()
             })
             .map(|folder| {
                 FolderSemantics::from_window(
@@ -281,27 +309,6 @@ impl App {
         }
     }
 
-    pub(super) fn background(&self) {
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.root), None, true);
-        }
-        for control in [
-            self.list,
-            self.qr_view,
-            self.transport,
-            self.pair,
-            self.pair_qr,
-            self.settings_btn,
-            self.disconnect,
-            self.back,
-            self.status,
-        ] {
-            invalidate(control);
-        }
-        self.ops.invalidate_all();
-        self.editors.invalidate_all();
-    }
-
     fn ensure_index_visible(&mut self, index: u32) {
         let visible = self.layout_config().metrics().visible_rows.max(1);
         let end = self.first_visible.saturating_add(visible);
@@ -322,6 +329,8 @@ impl App {
             self.sync_scrollbar();
             self.sync_uia();
             self.request_viewport_if_needed();
+            self.schedule_visible_inspection();
+            self.schedule_visible_thumbnails();
             invalidate(self.list);
         }
     }
@@ -371,14 +380,23 @@ impl App {
         selection_deltas
     }
 
-    pub(super) fn display(&mut self, update: FolderUpdate) {
+    pub(super) fn display(&mut self, mut update: FolderUpdate) {
         let initial = self.folder.is_none();
-        let prev_clip = self.toolbar.as_ref().map_or(0, |bar| bar.clipboard_count);
-        let next_clip = update.toolbar.clipboard_count;
+        let prev_clipboard = self.toolbar.as_ref().and_then(|bar| bar.clipboard.clone());
+        let clipboard_changed = prev_clipboard != update.toolbar.clipboard;
         self.toolbar = Some(update.toolbar);
+        let toolbar_changed = self.toolbar_bar.sync(self.toolbar.as_ref());
+        let volumes_changed = self.volumes.update(update.volumes);
+        let prev_volume_id = self.tabs.data.as_ref().map(|nav| nav.volume_id.clone());
+        let volume_switched = prev_volume_id
+            .as_ref()
+            .is_some_and(|prev| *prev != update.navigation.volume_id);
         let changed = self.tabs.data.as_ref() != Some(&update.navigation)
-            || (prev_clip == 0) != (next_clip == 0);
-        let switched = self.tabs.update(update.navigation);
+            || clipboard_changed
+            || toolbar_changed
+            || volumes_changed;
+        let switched = self.tabs.update(update.navigation) || volume_switched;
+        self.sync_folder_inspection_cache(&mut update.window, update.revision_changed, switched);
         let previous = self.folder.replace(update.window);
         let old_focus = self.focus.clone();
         let Some(folder) = self.folder.as_ref() else {
@@ -394,11 +412,16 @@ impl App {
         } else if let Some(target) = update.scroll_to {
             self.first_visible = target;
         }
-        if folder.total == 0 {
+        let total_rows = folder.total;
+        self.sync_workspace_on_folder_display(initial, path_changed, update.first);
+        let Some(folder) = self.folder.as_ref() else {
+            return;
+        };
+        if total_rows == 0 {
             self.first_visible = 0;
-        } else if self.first_visible > folder.total.saturating_sub(1) {
+        } else if self.first_visible > total_rows.saturating_sub(1) {
             let visible = self.layout_config().metrics().visible_rows.max(1);
-            self.first_visible = folder.total.saturating_sub(visible);
+            self.first_visible = total_rows.saturating_sub(visible);
         }
         if let Some(target_index) =
             reconcile_focus(&mut self.focus, folder, path_changed, self.first_visible)
@@ -412,30 +435,27 @@ impl App {
             }
         }
 
-        let status = if folder.total == 0 {
+        let (total, selected, readonly) = (folder.total, folder.selected, folder.readonly);
+        let _ = self.sync_chrome();
+        self.sync_clipboard_open();
+        self.sync_active_tab_view(switched || initial);
+        let summary = if total == 0 {
             "Empty folder".to_owned()
-        } else if folder.selected > 0 {
-            format!("{} selected", folder.selected)
-        } else if folder.total == 1 {
+        } else if selected > 0 {
+            format!("{selected} selected")
+        } else if total == 1 {
             "1 item".to_owned()
         } else {
-            format!("{} items", folder.total)
+            format!("{total} items")
+        };
+        let status = if readonly {
+            format!("Read-only · {summary}")
+        } else {
+            summary
         };
         text(self.status, &status);
-        text(
-            self.back,
-            if folder.selected > 0 {
-                "Clear selection"
-            } else {
-                "Up"
-            },
-        );
-        unsafe {
-            let _ = EnableWindow(self.back, folder.selected > 0 || !folder.path.is_empty());
-        }
         if changed {
             self.layout();
-            self.background();
         }
         if initial {
             unsafe {
@@ -458,6 +478,8 @@ impl App {
             self.raise_current_focus();
         }
         self.request_viewport_if_needed();
+        self.schedule_visible_inspection();
+        self.schedule_visible_thumbnails();
         invalidate(self.list);
     }
 
@@ -472,7 +494,7 @@ impl App {
         self.request_viewport_if_needed();
     }
 
-    fn paint_list(&mut self, hwnd: HWND) {
+    fn paint_list(&self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
@@ -480,6 +502,7 @@ impl App {
         let metrics = config.metrics();
         let base_geom = config.row_geometry(0);
         let mut commands = Vec::new();
+        let mut thumbs = Vec::new();
 
         if let Some(folder) = self.folder.as_ref() {
             let count = metrics
@@ -491,6 +514,7 @@ impl App {
                     continue;
                 };
                 let y = i32::try_from(slot.saturating_mul(metrics.row_height)).unwrap_or(i32::MAX);
+                let row_geom = base_geom.at_y(y);
                 let focused_part = self
                     .focus
                     .as_ref()
@@ -508,21 +532,46 @@ impl App {
                     elapsed_ms,
                     self.reduced_motion,
                 );
-                commands.extend(base_geom.at_y(y).draw_commands(row, focused_part, progress));
+                let loaded_thumb = if row.folder {
+                    None
+                } else {
+                    self.thumbnails
+                        .get(&super::thumbnails::WinThumbKey::for_row(row))
+                };
+                if let Some(thumb) = loaded_thumb {
+                    commands.extend(
+                        row_geom
+                            .draw_commands(row, focused_part, progress)
+                            .into_iter()
+                            .filter(|cmd| {
+                                !matches!(
+                                    cmd,
+                                    zeex_ui::DrawCommand::StrokeIcon {
+                                        icon: zeex_ui::IconKind::File | zeex_ui::IconKind::Video,
+                                        ..
+                                    }
+                                )
+                            }),
+                    );
+                    thumbs.push(super::drawing::RowThumbnailDraw {
+                        rect: row_geom.icon_rect,
+                        width: thumb.width,
+                        height: thumb.height,
+                        bgra_bytes: &thumb.bgra_bytes,
+                        is_video: thumb.is_video,
+                        dimmed: row.clipboard_state == Some(zeex_core::ClipboardMode::Cut),
+                    });
+                } else {
+                    commands.extend(row_geom.draw_commands(row, focused_part, progress));
+                }
             }
         }
 
-        if self
-            .drawing
-            .render_frame(hdc, &rect, self.dpi, self.palette, &commands)
-            .is_err()
-            && let Ok(rebuilt) = Drawing::new()
-        {
-            self.drawing = rebuilt;
-            let _ = self
-                .drawing
-                .render_frame(hdc, &rect, self.dpi, self.palette, &commands);
-        }
+        let dpi = self.dpi;
+        let palette = self.palette;
+        theme::with_renderer(|drawing| {
+            drawing.render_frame_with_thumbnails(hdc, &rect, dpi, palette, &commands, &thumbs)
+        });
         unsafe {
             let _ = EndPaint(hwnd, &raw const ps);
         }
@@ -618,7 +667,7 @@ impl App {
                     if row.folder {
                         self.submit(row.activate());
                     } else {
-                        let _ = self.open_file_if_supported(&row.path, &row.name);
+                        let _ = self.open_file_or_chooser(&row.path, &row.name);
                     }
                 } else if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
                     let anchor = self.selection_anchor.unwrap_or(index);
@@ -652,13 +701,32 @@ impl App {
                 self.submit(row.select());
                 if let Some(window) = self.folder.as_mut() {
                     window.selected = 1;
-                    window.actions.selection_actions = vec![
-                        zeex_core::SelectionContextAction::Open,
-                        zeex_core::SelectionContextAction::Copy,
-                        zeex_core::SelectionContextAction::Cut,
-                        zeex_core::SelectionContextAction::Rename,
-                        zeex_core::SelectionContextAction::Delete,
-                    ];
+                    let is_readonly = row.readonly || window.readonly;
+                    let mut actions = Vec::new();
+                    if row.folder {
+                        actions.push(zeex_core::SelectionContextAction::Open);
+                    } else {
+                        match zeex_ui::file_viewer_kind(&row.name) {
+                            Some(zeex_ui::FileViewerKind::Text) => {
+                                actions.push(if is_readonly {
+                                    zeex_core::SelectionContextAction::ViewText
+                                } else {
+                                    zeex_core::SelectionContextAction::EditText
+                                });
+                            }
+                            Some(zeex_ui::FileViewerKind::Image) => {
+                                actions.push(zeex_core::SelectionContextAction::EditImage);
+                            }
+                            None => {}
+                        }
+                    }
+                    actions.push(zeex_core::SelectionContextAction::Copy);
+                    if !is_readonly {
+                        actions.push(zeex_core::SelectionContextAction::Cut);
+                        actions.push(zeex_core::SelectionContextAction::Rename);
+                        actions.push(zeex_core::SelectionContextAction::Delete);
+                    }
+                    window.actions.selection_actions = actions;
                 }
                 if let Some(bar) = self.toolbar.as_mut() {
                     bar.selected_paths = vec![row.path];
@@ -764,7 +832,7 @@ impl App {
                 if let Some((row, part)) = self.focused_row() {
                     match part {
                         RowFocusPart::Row => {
-                            if row.folder || !self.open_file_if_supported(&row.path, &row.name) {
+                            if row.folder || !self.open_file_or_chooser(&row.path, &row.name) {
                                 self.submit(row.activate());
                             }
                         }
@@ -772,41 +840,81 @@ impl App {
                     }
                 }
             }
-            VK_A if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.submit(FolderWindow::select_all());
-            }
-            VK_C if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.submit(zeex_core::SessionAction::CopySelected);
-            }
-            VK_X if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.submit(zeex_core::SessionAction::CutSelected);
-            }
-            VK_V if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.send_input(Input::Paste);
-            }
-            VK_Z if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                self.trigger_undo();
-            }
-            VK_N if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
-                let is_folder = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-                self.open_prompt(if is_folder {
-                    super::operations::PromptKind::CreateFolder
-                } else {
-                    super::operations::PromptKind::CreateFile
-                });
-            }
             VK_DELETE => {
-                self.send_input(Input::DeleteSelected);
+                let can_delete = self.folder.as_ref().is_some_and(|w| {
+                    w.actions
+                        .selection_actions
+                        .contains(&zeex_core::SelectionContextAction::Delete)
+                });
+                if can_delete {
+                    self.send_input(Input::DeleteSelected);
+                } else if self.folder.as_ref().is_some_and(|w| w.selected > 0) {
+                    text(self.status, "Cannot delete — selected item is read-only.");
+                }
             }
-            VK_F2 => {
-                if let Some(from_path) = self
-                    .toolbar
-                    .as_ref()
-                    .filter(|bar| bar.selected_paths.len() == 1)
-                    .and_then(|bar| bar.selected_paths.first())
-                    .cloned()
-                {
-                    self.open_prompt(super::operations::PromptKind::Rename { from_path });
+            VK_F2 => self.trigger_rename_shortcut(),
+            other if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                self.on_ctrl_key_down(other);
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_rename_shortcut(&mut self) {
+        let can_rename = self.folder.as_ref().is_some_and(|w| {
+            w.actions
+                .selection_actions
+                .contains(&zeex_core::SelectionContextAction::Rename)
+        });
+        if can_rename {
+            if let Some(from_path) = self
+                .toolbar
+                .as_ref()
+                .filter(|bar| bar.selected_paths.len() == 1)
+                .and_then(|bar| bar.selected_paths.first())
+                .cloned()
+            {
+                self.open_prompt(super::operations::PromptKind::Rename { from_path });
+            }
+        } else if self.folder.as_ref().is_some_and(|w| w.selected == 1) {
+            text(self.status, "Cannot rename — selected item is read-only.");
+        }
+    }
+
+    fn on_ctrl_key_down(&mut self, key: VIRTUAL_KEY) {
+        match key {
+            VK_A => self.submit(FolderWindow::select_all()),
+            VK_C => self.submit(zeex_core::SessionAction::CopySelected),
+            VK_X => {
+                let can_cut = self.folder.as_ref().is_some_and(|w| {
+                    w.actions
+                        .selection_actions
+                        .contains(&zeex_core::SelectionContextAction::Cut)
+                });
+                if can_cut {
+                    self.submit(zeex_core::SessionAction::CutSelected);
+                } else if self.folder.as_ref().is_some_and(|w| w.selected > 0) {
+                    text(self.status, "Cannot cut — selected item is read-only.");
+                }
+            }
+            VK_V => {
+                if self.folder.as_ref().is_some_and(|w| w.readonly) {
+                    text(self.status, "Read-only folder — cannot paste here.");
+                } else {
+                    self.send_input(Input::Paste);
+                }
+            }
+            VK_Z => self.trigger_undo(),
+            VK_N => {
+                if self.folder.as_ref().is_some_and(|w| w.readonly) {
+                    text(self.status, "Read-only folder — cannot create items here.");
+                } else {
+                    let is_folder = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+                    self.open_prompt(if is_folder {
+                        super::operations::PromptKind::CreateFolder
+                    } else {
+                        super::operations::PromptKind::CreateFile
+                    });
                 }
             }
             _ => {}
