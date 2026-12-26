@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::{
     Direct2D::{
@@ -47,8 +49,7 @@ pub(super) struct ButtonVisual<'a> {
 pub(super) struct Drawing {
     pub(super) dc: ID2D1DCRenderTarget,
     pub(super) write: IDWriteFactory,
-    font: IDWriteTextFormat,
-    font_size: u16,
+    fonts: BTreeMap<u16, IDWriteTextFormat>,
     pub(super) brush: ID2D1SolidColorBrush,
     round_stroke: ID2D1StrokeStyle,
 }
@@ -126,25 +127,26 @@ impl Drawing {
             )?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let font_size = u16::from(ROW_STYLE.text);
-            let font = create_font(&write, font_size)?;
+            let mut fonts = BTreeMap::new();
+            fonts.insert(font_size, create_font(&write, font_size)?);
             Ok(Self {
                 dc,
                 write,
-                font,
-                font_size,
+                fonts,
                 brush,
                 round_stroke,
             })
         }
     }
 
-    fn ensure_font(&mut self, size: u16) -> Result<()> {
+    fn ensure_font(&mut self, size: u16) -> Result<IDWriteTextFormat> {
         let size = size.max(8);
-        if self.font_size != size {
-            self.font = create_font(&self.write, size)?;
-            self.font_size = size;
+        if let Some(existing) = self.fonts.get(&size) {
+            return Ok(existing.clone());
         }
-        Ok(())
+        let created = create_font(&self.write, size)?;
+        self.fonts.insert(size, created.clone());
+        Ok(created)
     }
 
     pub(super) fn create_centered_format(
@@ -488,7 +490,7 @@ impl Drawing {
         palette: Palette,
         visual: &ButtonVisual<'_>,
     ) -> Result<()> {
-        self.ensure_font(visual.font_size)?;
+        let font = self.ensure_font(visual.font_size)?;
         let (view_w, view_h, radius) =
             self.begin_icon_button(hdc, bounds, dpi, palette.surface, visual.background)?;
         unsafe {
@@ -508,7 +510,7 @@ impl Drawing {
                     .DrawRoundedRectangle(&raw const border_rect, &self.brush, 1.0, None);
             }
         }
-        self.draw_button_content(view_w, view_h, visual)?;
+        self.draw_button_content(view_w, view_h, visual, &font)?;
         self.finish_icon_button(view_w, view_h, radius, visual.focus_color)
     }
 
@@ -517,6 +519,7 @@ impl Drawing {
         view_w: f32,
         view_h: f32,
         visual: &ButtonVisual<'_>,
+        font: &IDWriteTextFormat,
     ) -> Result<()> {
         let pad_x = 8.0_f32;
         let gap = 6.0_f32;
@@ -542,7 +545,7 @@ impl Drawing {
                 unsafe {
                     let layout = self
                         .write
-                        .CreateTextLayout(&wide, &self.font, avail_text, view_h)?;
+                        .CreateTextLayout(&wide, font, avail_text, view_h)?;
                     let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     let mut metrics = DWRITE_TEXT_METRICS::default();
                     let text_w = if layout.GetMetrics(&raw mut metrics).is_ok() {
@@ -581,9 +584,7 @@ impl Drawing {
                 let avail_w = (view_w - pad_x * 2.0).max(1.0);
                 let wide: Vec<u16> = caption.encode_utf16().collect();
                 unsafe {
-                    let layout = self
-                        .write
-                        .CreateTextLayout(&wide, &self.font, avail_w, view_h)?;
+                    let layout = self.write.CreateTextLayout(&wide, font, avail_w, view_h)?;
                     let alignment = if visual.align_left {
                         DWRITE_TEXT_ALIGNMENT_LEADING
                     } else {
@@ -677,14 +678,18 @@ impl Drawing {
                 DrawCommand::DrawText {
                     rect,
                     text,
+                    size,
                     color: role,
                     ..
                 } => {
+                    let Some(font) = self.fonts.get(&(*size).max(8)) else {
+                        return;
+                    };
                     self.brush.SetColor(&color(palette.resolve(*role)));
                     let wide: Vec<u16> = text.encode_utf16().collect();
                     self.dc.DrawText(
                         &wide,
-                        &self.font,
+                        font,
                         &to_d2d_rect(*rect),
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,

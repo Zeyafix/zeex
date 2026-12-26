@@ -13,7 +13,8 @@ use crate::contracts::{
 };
 use crate::contracts::{DirectoryPage, DirectoryRange, SessionAction};
 use crate::fs::{
-    CopyReport, MoveReport, PathProtection, StorageEntryMetadata, StorageVolumeInfo, VolumeId,
+    CopyReport, DirectoryEntryDetails, ImageDimensions, MoveReport, PathProtection,
+    StorageEntryMetadata, StorageVolumeInfo, VolumeId,
 };
 use crate::image::{
     ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent, ImageFormat,
@@ -99,6 +100,8 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<StorageEntryMetadata>("storage-entry-metadata.schema.json", &mut files)?;
     export_json_schema::<DirectoryRange>("directory-range.schema.json", &mut files)?;
     export_json_schema::<DirectoryPage>("directory-page.schema.json", &mut files)?;
+    export_json_schema::<ImageDimensions>("image-dimensions.schema.json", &mut files)?;
+    export_json_schema::<DirectoryEntryDetails>("directory-entry-details.schema.json", &mut files)?;
     export_json_schema::<CopyReport>("copy-report.schema.json", &mut files)?;
     export_json_schema::<MoveReport>("move-report.schema.json", &mut files)?;
     export_json_schema::<ClipboardMode>("clipboard-mode.schema.json", &mut files)?;

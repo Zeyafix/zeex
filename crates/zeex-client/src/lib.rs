@@ -592,6 +592,7 @@ fn validate_reply(
         | CoreEvent::VolumesListed { session_id, .. }
         | CoreEvent::DirectoryListed { session_id, .. }
         | CoreEvent::DirectoryRangeListed { session_id, .. }
+        | CoreEvent::DirectoryEntriesInspected { session_id, .. }
         | CoreEvent::SessionEvents { session_id, .. }
         | CoreEvent::EntryCreated { session_id, .. }
         | CoreEvent::EntryRenamed { session_id, .. }
@@ -688,6 +689,9 @@ impl Client {
             match command {
                 CoreCommand::ListDirectoryRange { tab_id, .. } => {
                     let _ = cancellations.send(Some(tab_id.clone()));
+                    Some((tab_id, cancellations.subscribe()))
+                }
+                CoreCommand::InspectDirectoryEntries { tab_id, .. } => {
                     Some((tab_id, cancellations.subscribe()))
                 }
                 CoreCommand::CloseTab { tab_id, .. } => {

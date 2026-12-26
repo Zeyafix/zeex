@@ -27,7 +27,7 @@ use windows::core::{Error, HSTRING, Result, w};
 use zeex_ui::{
     DEFAULT_FONT_SCALE_PCT, FocusKey, FocusTarget, FolderSemantics, FolderWindow, LayoutConfig,
     MAX_FONT_SCALE_PCT, MIN_FONT_SCALE_PCT, ROW_STYLE, RowFocusPart, SelectionTransition,
-    reconcile_focus,
+    is_inspectable_image_name, reconcile_focus,
 };
 
 use super::theme;
@@ -35,6 +35,20 @@ use super::uia::{WM_APP_UIA_FOCUS, WM_APP_UIA_OPEN_FILE};
 use super::{APP, App, FolderUpdate, Input, bounds, invalidate, text};
 
 pub(super) const LIST_CLASS: &str = "ZeExFolderList";
+
+pub(super) fn read_local_tz_offset_secs() -> i32 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+    let mut info = TIME_ZONE_INFORMATION::default();
+    let id = unsafe { GetTimeZoneInformation(&raw mut info) };
+    let bias_minutes = match id {
+        TIME_ZONE_ID_STANDARD => info.Bias.saturating_add(info.StandardBias),
+        TIME_ZONE_ID_DAYLIGHT => info.Bias.saturating_add(info.DaylightBias),
+        _ => info.Bias,
+    };
+    bias_minutes.saturating_neg().saturating_mul(60)
+}
 
 pub(super) fn read_reduced_motion() -> bool {
     let mut enabled = 1_i32;
@@ -314,6 +328,90 @@ impl App {
             self.sync_scrollbar();
             self.sync_uia();
             self.request_viewport_if_needed();
+            self.schedule_visible_inspection();
+            invalidate(self.list);
+        }
+    }
+
+    pub(super) fn schedule_visible_inspection(&mut self) {
+        const MAX_INSPECT_BATCH: usize = 32;
+        const LOOKAHEAD_ROWS: u32 = 8;
+        let (Some(folder), Some(connection)) = (&self.folder, &self.connection) else {
+            return;
+        };
+        if folder.total == 0 {
+            return;
+        }
+        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let end = self
+            .first_visible
+            .saturating_add(visible)
+            .saturating_add(LOOKAHEAD_ROWS)
+            .min(folder.total);
+        let mut paths = Vec::new();
+        for index in self.first_visible..end {
+            let Some(row) = folder.row_at(index) else {
+                continue;
+            };
+            if row.folder || row.image_width.is_some() || !is_inspectable_image_name(&row.name) {
+                continue;
+            }
+            if self.inspected_cache.contains_key(&row.path)
+                || self.in_flight_inspect.contains(&row.path)
+            {
+                continue;
+            }
+            paths.push(row.path.clone());
+            if paths.len() >= MAX_INSPECT_BATCH {
+                break;
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        for path in &paths {
+            self.in_flight_inspect.insert(path.clone());
+        }
+        self.inspect_generation = self.inspect_generation.saturating_add(1);
+        let request = Input::InspectEntries {
+            generation: self.inspect_generation,
+            revision: folder.revision.clone(),
+            paths: paths.clone(),
+        };
+        if connection.input.try_send(request).is_err() {
+            for path in &paths {
+                self.in_flight_inspect.remove(path);
+            }
+        }
+    }
+
+    pub(super) fn apply_entry_details(
+        &mut self,
+        _generation: u64,
+        revision: &str,
+        entries: &[zeex_core::DirectoryEntryDetails],
+    ) {
+        const MAX_CACHED_DETAILS: usize = 512;
+        for detail in entries {
+            self.in_flight_inspect.remove(&detail.relative_path);
+        }
+        let Some(folder) = self.folder.as_mut() else {
+            return;
+        };
+        if folder.revision != revision {
+            return;
+        }
+        if self.inspected_cache.len() > MAX_CACHED_DETAILS {
+            self.inspected_cache.clear();
+        }
+        for detail in entries {
+            self.inspected_cache.insert(
+                detail.relative_path.clone(),
+                detail.image_dimensions.map(|d| (d.width, d.height)),
+            );
+        }
+        if folder.apply_entry_details(entries, self.tz_offset_secs) {
+            self.sync_uia();
             invalidate(self.list);
         }
     }
@@ -363,7 +461,35 @@ impl App {
         selection_deltas
     }
 
-    pub(super) fn display(&mut self, update: FolderUpdate) {
+    fn sync_folder_inspection_cache(
+        &mut self,
+        window: &mut FolderWindow,
+        revision_changed: bool,
+        switched: bool,
+    ) {
+        window.apply_tz_offset(self.tz_offset_secs);
+        let revision_or_path_changed = switched
+            || revision_changed
+            || self
+                .folder
+                .as_ref()
+                .is_none_or(|old| old.path != window.path || old.revision != window.revision);
+        if revision_or_path_changed {
+            self.inspect_generation = self.inspect_generation.saturating_add(1);
+            self.inspected_cache.clear();
+            self.in_flight_inspect.clear();
+            return;
+        }
+        for row in &mut window.rows {
+            if row.image_width.is_none()
+                && let Some(&cached_dims) = self.inspected_cache.get(&row.path)
+            {
+                let _ = row.apply_image_dimensions(cached_dims, self.tz_offset_secs);
+            }
+        }
+    }
+
+    pub(super) fn display(&mut self, mut update: FolderUpdate) {
         let initial = self.folder.is_none();
         let prev_clip = self.toolbar.as_ref().map_or(0, |bar| bar.clipboard_count);
         let next_clip = update.toolbar.clipboard_count;
@@ -379,6 +505,7 @@ impl App {
             || toolbar_changed
             || volumes_changed;
         let switched = self.tabs.update(update.navigation) || volume_switched;
+        self.sync_folder_inspection_cache(&mut update.window, update.revision_changed, switched);
         let previous = self.folder.replace(update.window);
         let old_focus = self.focus.clone();
         let Some(folder) = self.folder.as_ref() else {
@@ -452,6 +579,7 @@ impl App {
             self.raise_current_focus();
         }
         self.request_viewport_if_needed();
+        self.schedule_visible_inspection();
         invalidate(self.list);
     }
 

@@ -187,9 +187,10 @@ fn verify_uia_toggle_roundtrip(uia: &IUIAutomation, list: &IUIAutomationElement)
     let file_toggle = wait_until("file_toggle", Duration::from_secs(5), || {
         find_by_automation_id(uia, list, "toggle:Заявка-000.txt")
     })?;
-    assert_eq!(
-        unsafe { file_row.CurrentName()? }.to_string(),
-        "File, Заявка-000.txt"
+    let file_row_name = unsafe { file_row.CurrentName()? }.to_string();
+    assert!(
+        file_row_name.starts_with("File, Заявка-000.txt, ") && file_row_name.contains(" B"),
+        "expected file row accessible name with size metadata, got: {file_row_name}"
     );
     assert_eq!(
         unsafe { file_toggle.CurrentName()? }.to_string(),
@@ -459,7 +460,11 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
             let inside = wait_until("inside_file", Duration::from_secs(5), || {
                 find_by_automation_id(&uia, &list, "row:Documents/inside.txt")
             })?;
-            assert_eq!(inside.CurrentName()?.to_string(), "File, inside.txt");
+            let inside_name = inside.CurrentName()?.to_string();
+            assert!(
+                inside_name.starts_with("File, inside.txt, 0 B"),
+                "unexpected file accessibility name: {inside_name}"
+            );
 
             verify_pc_status_toolbar_and_backspace(&uia, root_hwnd, list_hwnd, &list)?;
             verify_tab_controls(&uia, root_hwnd, &list)?;
@@ -1193,6 +1198,11 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
             let list = uia.ElementFromHandle(list_hwnd)?;
             let _ = wait_until("dark_folder_connected", Duration::from_secs(10), || {
                 find_by_automation_id(&uia, &list, "row:000-dark.txt")
+            })?;
+            wait_until("dark_image_dims_inspected", Duration::from_secs(10), || {
+                let row = find_by_automation_id(&uia, &list, "row:001-dark.png")?;
+                let name = row.CurrentName().ok()?.to_string();
+                name.contains("6 by 4").then_some(())
             })?;
             verify_connected_dark_screens_minimize_restore(&uia, root_hwnd, list_hwnd, &list)?;
 

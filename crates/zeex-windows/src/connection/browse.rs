@@ -9,8 +9,8 @@ use zeex_core::{
 use zeex_ui::{
     AcceptOutcome, FolderToolbar, Navigation, PendingRequest, RecoveryAction, StorageVolumeView,
     TrashEntryView, VirtualFolder, clear_clipboard_command, create_directory_command,
-    create_file_command, delete_trash_item_command, empty_trash_command, list_trash_command,
-    list_volumes_command, move_to_trash_command, paste_command, rename_command,
+    create_file_command, delete_trash_item_command, empty_trash_command, inspect_entries_command,
+    list_trash_command, list_volumes_command, move_to_trash_command, paste_command, rename_command,
     restore_from_trash_command,
 };
 
@@ -533,7 +533,46 @@ impl<'a> BrowseState<'a> {
                 .await;
                 self.apply_editor_refresh(refresh).await
             }
+            Input::InspectEntries {
+                generation,
+                revision,
+                paths,
+            } => {
+                self.handle_inspect_entries(generation, revision, paths)
+                    .await
+            }
         }
+    }
+
+    async fn handle_inspect_entries(
+        &mut self,
+        generation: u64,
+        revision: String,
+        paths: Vec<String>,
+    ) -> Result<(), String> {
+        let matches_revision = self
+            .folder
+            .window()
+            .is_some_and(|window| window.revision == revision);
+        let tab_id = self.snapshot.active_tab().map(|tab| tab.tab_id.clone());
+        if !matches_revision || paths.is_empty() {
+            return Ok(());
+        }
+        let Some(tab_id) = tab_id else {
+            return Ok(());
+        };
+        let cmd = inspect_entries_command(self.client.session_id(), &tab_id, paths);
+        if let Ok(CoreEvent::DirectoryEntriesInspected { entries, .. }) =
+            self.client.execute(&cmd).await
+        {
+            let _ = self.folder.apply_entry_details(&entries);
+            let _ = self.output.send(Update::EntryDetails {
+                generation,
+                revision,
+                entries,
+            });
+        }
+        Ok(())
     }
 }
 

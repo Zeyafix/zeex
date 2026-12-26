@@ -959,6 +959,33 @@
         "path",
         "range"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "inspect_directory_entries"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "paths"
+      ]
     }
   ],
   "$defs": {

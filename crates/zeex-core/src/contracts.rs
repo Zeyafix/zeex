@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::fs::{StorageEntryMetadata, StorageVolumeInfo, VolumeId};
+use crate::fs::{DirectoryEntryDetails, StorageEntryMetadata, StorageVolumeInfo, VolumeId};
 use crate::image::{
     ImageAnimation, ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest,
     RotationDirection,
@@ -646,6 +646,13 @@ pub enum CoreCommand {
         path: String,
         range: DirectoryRange,
     },
+
+    #[serde(rename_all = "camelCase")]
+    InspectDirectoryEntries {
+        session_id: SessionId,
+        tab_id: TabId,
+        paths: Vec<String>,
+    },
 }
 
 impl CoreCommand {
@@ -697,6 +704,7 @@ impl CoreCommand {
             | Self::CloseTab { session_id, .. }
             | Self::ListDirectory { session_id, .. }
             | Self::ListDirectoryRange { session_id, .. }
+            | Self::InspectDirectoryEntries { session_id, .. }
             | Self::CreateFile { session_id, .. }
             | Self::CreateDirectory { session_id, .. }
             | Self::RenameEntry { session_id, .. }
@@ -1029,6 +1037,13 @@ pub enum CoreEvent {
         path: String,
         page: DirectoryPage,
     },
+
+    #[serde(rename_all = "camelCase")]
+    DirectoryEntriesInspected {
+        session_id: SessionId,
+        tab_id: TabId,
+        entries: Vec<DirectoryEntryDetails>,
+    },
 }
 
 fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
@@ -1098,6 +1113,7 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::ListVolumes { .. }
         | CoreCommand::DrainSessionEvents { .. }
         | CoreCommand::ListDirectoryRange { .. }
+        | CoreCommand::InspectDirectoryEntries { .. }
         | CoreCommand::CreateFile { .. }
         | CoreCommand::CreateDirectory { .. }
         | CoreCommand::RenameEntry { .. }

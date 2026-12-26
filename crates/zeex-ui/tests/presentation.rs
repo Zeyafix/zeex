@@ -88,6 +88,11 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
         readonly: false,
         protected: false,
         hidden: false,
+        size_bytes: 0,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        subtitle: None,
     };
     let nodes = row.semantics();
     assert_eq!(nodes.label, "Folder, Работа");
@@ -120,12 +125,12 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
 #[test]
 fn row_geometry_keeps_safe_targets_non_overlapping_across_phone_desktop_and_scales() {
     let cases = [
-        (360_u32, 640_u32, 100_u16, 48_u32, 16_u16, 232_u32),
-        (360, 640, 150, 53, 24, 232),
-        (360, 640, 200, 64, 32, 232),
-        (840, 650, 100, 48, 16, 712),
-        (840, 650, 150, 53, 24, 712),
-        (840, 650, 200, 64, 32, 712),
+        (360_u32, 640_u32, 100_u16, 56_u32, 16_u16, 232_u32),
+        (360, 640, 150, 75, 24, 232),
+        (360, 640, 200, 94, 32, 232),
+        (840, 650, 100, 56, 16, 712),
+        (840, 650, 150, 75, 24, 712),
+        (840, 650, 200, 94, 32, 712),
     ];
     for (width, height, scale, expected_row_h, expected_text, expected_label_w) in cases {
         let config = LayoutConfig::new(width, height, scale, false);
@@ -184,6 +189,11 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
         readonly: false,
         protected: false,
         hidden: false,
+        size_bytes: 0,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        subtitle: None,
     };
     let geom = LayoutConfig::new(360, 640, 200, true).row_geometry(64);
     let commands = geom.draw_commands(&row, Some(RowFocusPart::Toggle), 1000);
@@ -244,6 +254,11 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
                 readonly: false,
                 protected: false,
                 hidden: false,
+                size_bytes: 0,
+                modified_unix_secs: None,
+                image_width: None,
+                image_height: None,
+                subtitle: None,
             },
             Row {
                 path: "Work/Заявка.txt".into(),
@@ -253,6 +268,11 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
                 readonly: false,
                 protected: false,
                 hidden: false,
+                size_bytes: 0,
+                modified_unix_secs: None,
+                image_width: None,
+                image_height: None,
+                subtitle: None,
             },
         ],
     };

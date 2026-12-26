@@ -6,7 +6,8 @@ use crate::{ActionIcon, ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition
 pub const MIN_FONT_SCALE_PCT: u16 = 50;
 pub const MAX_FONT_SCALE_PCT: u16 = 300;
 pub const DEFAULT_FONT_SCALE_PCT: u16 = 100;
-pub const ROW_VERTICAL_PADDING: u32 = 20;
+pub const ROW_VERTICAL_PADDING: u32 = 15;
+pub const ROW_LINE_GAP: u32 = 2;
 pub const ROW_LABEL_GAP: u32 = 8;
 pub const FOCUS_STROKE_WIDTH: u16 = 2;
 
@@ -138,9 +139,20 @@ impl LayoutConfig {
             .saturating_add(50)
             / 100;
         let text_size = u16::try_from(text_size_u32.max(8)).unwrap_or(u16::MAX);
+        let secondary_size_u32 = u32::from(ROW_STYLE.secondary_text)
+            .saturating_mul(scale)
+            .saturating_add(50)
+            / 100;
+        let secondary_text_size = u16::try_from(secondary_size_u32.max(8)).unwrap_or(u16::MAX);
         let line_height = u32::from(text_size).saturating_mul(135).div_ceil(100);
-        let row_height =
-            u32::from(ROW_STYLE.target).max(line_height.saturating_add(ROW_VERTICAL_PADDING));
+        let secondary_line_height = u32::from(secondary_text_size)
+            .saturating_mul(135)
+            .div_ceil(100);
+        let two_line_height = line_height
+            .saturating_add(ROW_LINE_GAP)
+            .saturating_add(secondary_line_height)
+            .saturating_add(ROW_VERTICAL_PADDING);
+        let row_height = u32::from(ROW_STYLE.target).max(two_line_height);
         let visible_rows = self
             .viewport_height
             .max(1)
@@ -148,7 +160,9 @@ impl LayoutConfig {
             .clamp(1, MAX_DIRECTORY_ROWS);
         RowMetrics {
             text_size,
+            secondary_text_size,
             line_height,
+            secondary_line_height,
             row_height,
             visible_rows,
             transition_ms: SelectionTransition::duration_ms(self.reduced_motion),
@@ -174,6 +188,17 @@ impl LayoutConfig {
         let icon_width = target.min(toggle_x.saturating_sub(icon_x));
         let label_x = icon_x.saturating_add(icon_width);
         let label_end = toggle_x.saturating_sub(ROW_LABEL_GAP).max(label_x);
+        let label_width = label_end.saturating_sub(label_x);
+        let label_x_i32 = i32::try_from(label_x).unwrap_or(i32::MAX);
+        let stack_height = metrics
+            .line_height
+            .saturating_add(ROW_LINE_GAP)
+            .saturating_add(metrics.secondary_line_height);
+        let top_offset = height.saturating_sub(stack_height) / 2;
+        let primary_y = y.saturating_add_unsigned(top_offset);
+        let secondary_y = primary_y
+            .saturating_add_unsigned(metrics.line_height)
+            .saturating_add_unsigned(ROW_LINE_GAP);
 
         RowGeometry {
             row_rect: Rect::new(0, y, width, height),
@@ -184,11 +209,13 @@ impl LayoutConfig {
                 icon_width,
                 height,
             ),
-            label_rect: Rect::new(
-                i32::try_from(label_x).unwrap_or(i32::MAX),
-                y,
-                label_end.saturating_sub(label_x),
-                height,
+            label_rect: Rect::new(label_x_i32, y, label_width, height),
+            primary_label_rect: Rect::new(label_x_i32, primary_y, label_width, metrics.line_height),
+            secondary_label_rect: Rect::new(
+                label_x_i32,
+                secondary_y,
+                label_width,
+                metrics.secondary_line_height,
             ),
             toggle_rect: Rect::new(
                 i32::try_from(toggle_x).unwrap_or(i32::MAX),
@@ -197,6 +224,7 @@ impl LayoutConfig {
                 height,
             ),
             text_size: metrics.text_size,
+            secondary_text_size: metrics.secondary_text_size,
             focus_stroke_width: FOCUS_STROKE_WIDTH,
         }
     }
@@ -206,7 +234,9 @@ impl LayoutConfig {
 #[serde(rename_all = "camelCase")]
 pub struct RowMetrics {
     pub text_size: u16,
+    pub secondary_text_size: u16,
     pub line_height: u32,
+    pub secondary_line_height: u32,
     pub row_height: u32,
     pub visible_rows: u32,
     pub transition_ms: u16,
@@ -219,8 +249,11 @@ pub struct RowGeometry {
     pub activate_rect: Rect,
     pub icon_rect: Rect,
     pub label_rect: Rect,
+    pub primary_label_rect: Rect,
+    pub secondary_label_rect: Rect,
     pub toggle_rect: Rect,
     pub text_size: u16,
+    pub secondary_text_size: u16,
     pub focus_stroke_width: u16,
 }
 
@@ -233,8 +266,11 @@ impl RowGeometry {
             activate_rect: self.activate_rect.translate_y(dy),
             icon_rect: self.icon_rect.translate_y(dy),
             label_rect: self.label_rect.translate_y(dy),
+            primary_label_rect: self.primary_label_rect.translate_y(dy),
+            secondary_label_rect: self.secondary_label_rect.translate_y(dy),
             toggle_rect: self.toggle_rect.translate_y(dy),
             text_size: self.text_size,
+            secondary_text_size: self.secondary_text_size,
             focus_stroke_width: self.focus_stroke_width,
         }
     }
@@ -284,36 +320,7 @@ impl RowGeometry {
             });
         }
         if self.label_rect.width > 0 {
-            let badge_space = if row.readonly && self.label_rect.width > 24 {
-                22
-            } else {
-                0
-            };
-            let text_rect = Rect::new(
-                self.label_rect.x,
-                self.label_rect.y,
-                self.label_rect.width.saturating_sub(badge_space),
-                self.label_rect.height,
-            );
-            commands.push(DrawCommand::DrawText {
-                rect: text_rect,
-                text: row.name.clone(),
-                size: self.text_size,
-                color: ColorRole::Ink,
-                ellipsis_middle: true,
-            });
-            if badge_space > 0 {
-                let badge_x = self.label_rect.right().saturating_sub(9);
-                commands.push(DrawCommand::StrokeActionIcon {
-                    icon: ActionIcon::Lock,
-                    center: Point {
-                        x: badge_x,
-                        y: self.label_rect.center().y,
-                    },
-                    size: 14,
-                    color: ColorRole::Muted,
-                });
-            }
+            self.push_label_commands(row, &mut commands);
         }
         let clamped = progress_permille.min(SelectionTransition::MAX_PROGRESS_PERMILLE);
         let toggle_center = self.toggle_rect.center();
@@ -351,6 +358,54 @@ impl RowGeometry {
             }
         }
         commands
+    }
+
+    fn push_label_commands(self, row: &Row, commands: &mut Vec<DrawCommand>) {
+        let subtitle = row.subtitle.as_deref().filter(|text| !text.is_empty());
+        let primary_box = if subtitle.is_some() {
+            self.primary_label_rect
+        } else {
+            self.label_rect
+        };
+        let badge_space = if row.readonly && primary_box.width > 24 {
+            22
+        } else {
+            0
+        };
+        let text_rect = Rect::new(
+            primary_box.x,
+            primary_box.y,
+            primary_box.width.saturating_sub(badge_space),
+            primary_box.height,
+        );
+        commands.push(DrawCommand::DrawText {
+            rect: text_rect,
+            text: row.name.clone(),
+            size: self.text_size,
+            color: ColorRole::Ink,
+            ellipsis_middle: true,
+        });
+        if badge_space > 0 {
+            let badge_x = primary_box.right().saturating_sub(9);
+            commands.push(DrawCommand::StrokeActionIcon {
+                icon: ActionIcon::Lock,
+                center: Point {
+                    x: badge_x,
+                    y: primary_box.center().y,
+                },
+                size: 14,
+                color: ColorRole::Muted,
+            });
+        }
+        if let Some(sub) = subtitle {
+            commands.push(DrawCommand::DrawText {
+                rect: self.secondary_label_rect,
+                text: sub.to_owned(),
+                size: self.secondary_text_size,
+                color: ColorRole::Muted,
+                ellipsis_middle: false,
+            });
+        }
     }
 }
 

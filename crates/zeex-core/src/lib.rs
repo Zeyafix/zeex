@@ -20,7 +20,9 @@ pub use fs::listing::{
     MAX_DIRECTORY_INDEX_BYTES,
 };
 pub use fs::{
-    CopyReport, DEFAULT_PRIMARY_VOLUME_LABEL, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME,
+    CopyReport, DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY, DEFAULT_PRIMARY_VOLUME_LABEL,
+    DirectoryEntryDetails, EntryInspectionJob, EntryInspectionResult, INTERNAL_TEMP_DIR_NAME,
+    INTERNAL_TRASH_DIR_NAME, ImageDimensions, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH,
     MountedVolumeSpec, MoveReport, PRIMARY_VOLUME_ID, PathProtection, STAGING_COORD_LOCK_FILE_NAME,
     STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, StorageVolumeInfo,
     TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath, VolumeCapacity, VolumeId, VolumeRegistry,

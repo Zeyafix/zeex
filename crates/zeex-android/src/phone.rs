@@ -16,9 +16,10 @@ use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, ImageViewerMetaView,
     LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, StorageVolumeView,
     TextEditorMetaView, TrashEntryView, VirtualFolder, file_viewer_kind, format_byte_size,
-    inspect_image_command, load_image_animation_command, load_image_preview_command,
-    open_text_command, read_text_window_command, rotate_image_command, stable_node_id,
-    viewer_preview_request, virtual_node_id,
+    inspect_entries_command, inspect_image_command, is_inspectable_image_name,
+    load_image_animation_command, load_image_preview_command, open_text_command,
+    read_text_window_command, rotate_image_command, stable_node_id, viewer_preview_request,
+    virtual_node_id,
 };
 
 use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
@@ -32,6 +33,7 @@ pub(crate) struct FolderQuery {
     pub(crate) font_scale_pct: Option<u16>,
     pub(crate) reduced_motion: Option<bool>,
     pub(crate) force_reload: bool,
+    pub(crate) tz_offset_secs: i32,
 }
 
 impl FolderQuery {
@@ -46,6 +48,7 @@ impl FolderQuery {
             font_scale_pct: None,
             reduced_motion: None,
             force_reload: false,
+            tz_offset_secs: 0,
         }
     }
 }
@@ -245,6 +248,7 @@ impl Phone {
                 json!({
                     "entry": row,
                     "viewer": (!row.folder).then(|| file_viewer_kind(&row.name)).flatten(),
+                    "inspectableImage": !row.folder && is_inspectable_image_name(&row.name),
                     "actions": row.semantics(),
                     "rowId": {
                         "stableId": stable_node_id(&row.path, RowFocusPart::Row),
@@ -490,7 +494,64 @@ impl Phone {
         Ok((header, rgba))
     }
 
+    pub(crate) async fn inspect_entries(
+        &mut self,
+        paths: Vec<String>,
+        tz_offset_secs: i32,
+    ) -> Result<Value, ZeexError> {
+        self.folder.set_tz_offset_secs(tz_offset_secs);
+        let tab_id = if let Some(tab) = self.folder.active_tab().cloned() {
+            tab
+        } else {
+            self.server
+                .with_runtime(|core| {
+                    core.sessions()
+                        .session_snapshot(&self.session)
+                        .map(|snap| snap.active_tab_id)
+                })
+                .await?
+        };
+        if paths.is_empty() {
+            let revision = self
+                .folder
+                .window()
+                .map(|window| window.revision.clone())
+                .unwrap_or_default();
+            return Ok(json!({ "revision": revision, "entries": [] }));
+        }
+        let event = self
+            .execute(inspect_entries_command(&self.session, &tab_id, paths))
+            .await?;
+        let CoreEvent::DirectoryEntriesInspected { entries, .. } = event else {
+            return Err(internal("unexpected entry inspection response"));
+        };
+        let _ = self.folder.apply_entry_details(&entries);
+        let revision = self
+            .folder
+            .window()
+            .map(|window| window.revision.clone())
+            .unwrap_or_default();
+        let rows: Vec<Value> = entries
+            .into_iter()
+            .map(|detail| {
+                let row = self
+                    .folder
+                    .window()
+                    .and_then(|window| window.rows.iter().find(|r| r.path == detail.relative_path));
+                json!({
+                    "path": detail.relative_path,
+                    "imageWidth": detail.image_dimensions.map(|d| d.width),
+                    "imageHeight": detail.image_dimensions.map(|d| d.height),
+                    "subtitle": row.and_then(|r| r.subtitle.clone()),
+                    "label": row.map(zeex_ui::Row::label),
+                })
+            })
+            .collect();
+        Ok(json!({ "revision": revision, "entries": rows }))
+    }
+
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
+        self.folder.set_tz_offset_secs(query.tz_offset_secs);
         let (snapshot, volumes, active_volume_id) = self
             .server
             .with_runtime(|core| {

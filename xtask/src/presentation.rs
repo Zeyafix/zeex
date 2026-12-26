@@ -47,6 +47,7 @@ struct LayoutCase {
 struct ExpectedLayout {
     row_height: u32,
     text_size: u16,
+    secondary_text_size: u16,
     visible_rows: u32,
     transition_ms: u16,
     label_width: u32,
@@ -156,9 +157,15 @@ fn verify_layout_fixture() -> Result {
         let expected = &case.expected;
         if metrics.row_height != expected.row_height
             || metrics.text_size != expected.text_size
+            || metrics.secondary_text_size != expected.secondary_text_size
             || metrics.visible_rows != expected.visible_rows
             || metrics.transition_ms != expected.transition_ms
             || geom.label_rect.width != expected.label_width
+            || geom
+                .primary_label_rect
+                .intersects(geom.secondary_label_rect)
+            || geom.primary_label_rect.y < geom.row_rect.y
+            || geom.secondary_label_rect.bottom() > geom.row_rect.bottom()
             || geom.toggle_rect.x != expected.toggle_x
             || geom.toggle_rect.width != expected.toggle_width
             || geom.row_rect.right() - geom.toggle_rect.right() != expected.safe_right_gutter

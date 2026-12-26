@@ -1,0 +1,84 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("zeex-cli-inspect-{prefix}-{nanos}-{seq}"));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn minimal_svg(width: u32, height: u32) -> Vec<u8> {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\"/>"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn cli_inspect_entries_reports_image_dimensions_and_omits_text_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("local")?;
+    fs::write(dir.0.join("diagram.svg"), minimal_svg(320, 240))?;
+    fs::write(dir.0.join("notes.txt"), b"hello world")?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zeex-cli"))
+        .args([
+            "--json",
+            "inspect-entries",
+            "--root",
+            &dir.0.to_string_lossy(),
+            "--path",
+            "diagram.svg",
+            "--path",
+            "notes.txt",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        parsed.pointer("/data/type"),
+        Some(&Value::String("directory_entries_inspected".into()))
+    );
+    let entries = parsed
+        .pointer("/data/entries")
+        .and_then(Value::as_array)
+        .ok_or("missing entries array")?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries
+            .first()
+            .and_then(|e| e.pointer("/imageDimensions/width")),
+        Some(&Value::from(320))
+    );
+    assert_eq!(
+        entries
+            .first()
+            .and_then(|e| e.pointer("/imageDimensions/height")),
+        Some(&Value::from(240))
+    );
+    assert_eq!(entries.get(1).and_then(|e| e.get("imageDimensions")), None);
+    Ok(())
+}

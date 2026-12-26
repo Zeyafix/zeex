@@ -16,6 +16,7 @@ mod uia_test;
 mod volumes;
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use windows::Win32::{
@@ -58,7 +59,10 @@ use zeex_ui::{
 use crate::connection::{
     ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, TransportMode, Update,
 };
-use list::{LIST_CLASS, read_font_scale_pct, read_reduced_motion, register_list_class};
+use list::{
+    LIST_CLASS, read_font_scale_pct, read_local_tz_offset_secs, read_reduced_motion,
+    register_list_class,
+};
 use pairing::{ADDRESS_INPUT, PAIR};
 use uia::UiaBridge;
 
@@ -198,6 +202,10 @@ struct App {
     focus: Option<FocusTarget>,
     list_focused: bool,
     requested: bool,
+    inspect_generation: u64,
+    inspected_cache: HashMap<String, Option<(u32, u32)>>,
+    in_flight_inspect: HashSet<String>,
+    tz_offset_secs: i32,
     transition: Option<(Instant, Vec<String>)>,
     uia: UiaBridge,
 }
@@ -253,6 +261,10 @@ impl App {
             focus: None,
             list_focused: false,
             requested: false,
+            inspect_generation: 0,
+            inspected_cache: HashMap::new(),
+            in_flight_inspect: HashSet::new(),
+            tz_offset_secs: read_local_tz_offset_secs(),
             transition: None,
             uia: UiaBridge::new(list, 96),
         })
@@ -364,6 +376,9 @@ impl App {
         self.list_focused = false;
         self.transition = None;
         self.requested = false;
+        self.inspect_generation = self.inspect_generation.saturating_add(1);
+        self.inspected_cache.clear();
+        self.in_flight_inspect.clear();
         self.sync_scrollbar();
         self.sync_uia();
         self.uia.raise_structure_changed();
@@ -423,6 +438,11 @@ impl App {
                     self.pairing.clear_pending_on_folder();
                     self.display(*folder);
                 }
+                Update::EntryDetails {
+                    generation,
+                    revision,
+                    entries,
+                } => self.apply_entry_details(generation, &revision, &entries),
                 Update::Volumes(items) => {
                     if self.volumes.update(items) {
                         self.layout();

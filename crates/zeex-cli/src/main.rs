@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod entries;
 mod pairing;
 mod remote;
 mod session;
@@ -80,7 +81,7 @@ impl From<CliRotationDirection> for RotationDirection {
         .required(true)
         .args(["root", "server_url"])
 ))]
-struct CommandTargetArgs {
+pub(crate) struct CommandTargetArgs {
     #[arg(long, alias = "local")]
     root: Option<PathBuf>,
     #[arg(
@@ -118,7 +119,7 @@ struct RemoteArgs {
     ws_binding_token: Option<String>,
 }
 
-enum ExecutionTarget {
+pub(crate) enum ExecutionTarget {
     Local { root: PathBuf, volumes: Vec<String> },
     Remote(RemoteConfig),
 }
@@ -147,7 +148,7 @@ impl RemoteArgs {
 }
 
 impl CommandTargetArgs {
-    fn into_target(self, json: bool) -> Result<ExecutionTarget, String> {
+    pub(crate) fn into_target(self, json: bool) -> Result<ExecutionTarget, String> {
         if let Some(root) = self.root {
             return Ok(ExecutionTarget::Local {
                 root,
@@ -334,6 +335,7 @@ enum CliCommand {
         #[arg(long)]
         volume_id: String,
     },
+    InspectEntries(Box<entries::InspectEntriesArgs>),
     Copy {
         #[arg(long, alias = "local")]
         root: PathBuf,
@@ -530,7 +532,7 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
-fn format_zeex_error(error: &ZeexError, json_mode: bool) -> String {
+pub(crate) fn format_zeex_error(error: &ZeexError, json_mode: bool) -> String {
     if json_mode {
         serde_json::to_string_pretty(&ApiEnvelope::new(error)).unwrap_or_else(|_| error.to_string())
     } else {
@@ -538,7 +540,10 @@ fn format_zeex_error(error: &ZeexError, json_mode: bool) -> String {
     }
 }
 
-fn emit_core_result(result: Result<CoreEvent, ZeexError>, json_mode: bool) -> Result<(), String> {
+pub(crate) fn emit_core_result(
+    result: Result<CoreEvent, ZeexError>,
+    json_mode: bool,
+) -> Result<(), String> {
     match result {
         Ok(event) => {
             if json_mode {
@@ -599,7 +604,7 @@ fn execute_local_command_with_volumes(
     emit_core_result(result, json_mode)
 }
 
-fn open_local_with_volumes(
+pub(crate) fn open_local_with_volumes(
     root: &Path,
     extra_volumes: &[String],
     json: bool,
@@ -621,12 +626,15 @@ fn open_local_with_volumes(
         })
 }
 
-fn execute_persisted(
+pub(crate) fn execute_persisted(
     runtime: &mut CoreRuntime,
     command: CoreCommand,
 ) -> Result<CoreEvent, ZeexError> {
     let event = runtime.execute(command)?;
-    if !matches!(event, CoreEvent::DirectoryRangeListed { .. }) {
+    if !matches!(
+        event,
+        CoreEvent::DirectoryRangeListed { .. } | CoreEvent::DirectoryEntriesInspected { .. }
+    ) {
         runtime.save_persisted_state()?;
     }
     Ok(event)
@@ -654,7 +662,7 @@ fn run_local_session(
     Ok(())
 }
 
-fn format_cli_error(code: &str, message: &str, json_mode: bool) -> String {
+pub(crate) fn format_cli_error(code: &str, message: &str, json_mode: bool) -> String {
     if !json_mode {
         return message.to_owned();
     }
@@ -665,7 +673,7 @@ fn format_cli_error(code: &str, message: &str, json_mode: bool) -> String {
     serde_json::to_string(&ApiEnvelope::new(error)).unwrap_or_else(|_| message.to_owned())
 }
 
-fn format_remote_failure(failure: &RemoteFailure, json_mode: bool) -> String {
+pub(crate) fn format_remote_failure(failure: &RemoteFailure, json_mode: bool) -> String {
     match failure {
         RemoteFailure::Core(error) => format_zeex_error(error, json_mode),
         RemoteFailure::Api { error, .. } if json_mode => {
@@ -748,7 +756,7 @@ fn run_schema(name: Option<String>, json_mode: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_session_id(raw: &str, json_mode: bool) -> Result<SessionId, String> {
+pub(crate) fn parse_session_id(raw: &str, json_mode: bool) -> Result<SessionId, String> {
     SessionId::new(raw).map_err(|error| format_zeex_error(&error, json_mode))
 }
 
@@ -911,6 +919,7 @@ fn run_local_storage_command(command: CliCommand, json_mode: bool) -> Result<(),
                 json_mode,
             )
         }
+        CliCommand::InspectEntries(args) => entries::run_inspect_entries(*args, json_mode),
         CliCommand::Copy {
             root,
             session_id,
@@ -1336,6 +1345,7 @@ fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Re
         | CliCommand::Dispatch { .. }
         | CliCommand::ListVolumes { .. }
         | CliCommand::SwitchVolume { .. }
+        | CliCommand::InspectEntries(_)
         | CliCommand::Copy { .. }
         | CliCommand::Move { .. }
         | CliCommand::Trash { .. }

@@ -717,6 +717,17 @@ impl PcAccessServer {
                     .sessions_mut()
                     .finish_directory_read(result)
             }
+            CoreCommand::InspectDirectoryEntries {
+                session_id,
+                tab_id,
+                paths,
+            } => {
+                let (result, _permit) = self
+                    .app_state()
+                    .run_entry_inspection(session_id, tab_id, paths)
+                    .await?;
+                self.runtime.write().await.finish_entry_inspection(result)
+            }
             other => {
                 self.with_runtime_mut(|runtime| runtime.execute(other))
                     .await
