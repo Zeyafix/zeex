@@ -662,6 +662,26 @@
     {
       "type": "object",
       "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "get_text_document"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "documentId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "content": {
           "type": "string"
         },
@@ -1404,6 +1424,34 @@
             "type": {
               "type": "string",
               "const": "cut_selected"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "open_image_view"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "return_to_folder"
             }
           },
           "required": [

@@ -451,6 +451,7 @@ fn verify_toolbar_and_icons_fixture() -> Result {
                 },
                 readonly: case.readonly,
                 protection: PathProtection::None,
+                active_view: zeex_core::TabActiveView::Folder,
             }],
             closed_tabs: Vec::new(),
             clipboard,

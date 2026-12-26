@@ -17,6 +17,8 @@ mod uia;
 #[cfg(test)]
 mod uia_clipboard_test;
 #[cfg(test)]
+mod uia_tab_views_test;
+#[cfg(test)]
 mod uia_test;
 mod volumes;
 
@@ -423,6 +425,102 @@ impl App {
         }
     }
 
+    fn apply_update(&mut self, update: Update) {
+        match update {
+            Update::QrChallenge(display) => self.show_qr(&display),
+            Update::ManualPending(display) => self.show_manual_pending(&display),
+            Update::Connected(policy) => {
+                let pc_label = match policy.transport {
+                    TransportMode::TrustedHttp => "PC access: Trusted HTTP. Open settings",
+                    TransportMode::Https | TransportMode::Invalid => {
+                        "PC access: HTTPS. Open settings"
+                    }
+                };
+                text(self.pc_status_btn, pc_label);
+                self.connected_policy = Some(policy);
+                self.refresh_settings_copy();
+                let _ = self.sync_chrome();
+                invalidate(self.pc_status_btn);
+            }
+            Update::Folder(folder) => {
+                self.pairing.clear_pending_on_folder();
+                self.display(*folder);
+            }
+            Update::Navigation(navigation) => {
+                let switched = self.tabs.update(*navigation);
+                self.sync_active_tab_view(switched);
+                self.layout();
+            }
+            Update::EntryDetails {
+                generation,
+                revision,
+                entries,
+            } => self.apply_entry_details(generation, &revision, &entries),
+            Update::ThumbnailLoaded {
+                generation,
+                revision,
+                path,
+                width,
+                height,
+                is_video,
+                rgba_bytes,
+            } => self.apply_thumbnail_loaded(thumbnails::ThumbnailLoadedPayload {
+                generation,
+                revision: &revision,
+                path: &path,
+                width,
+                height,
+                is_video,
+                rgba_bytes: &rgba_bytes,
+            }),
+            Update::ThumbnailFailed {
+                generation,
+                revision,
+                path,
+            } => self.apply_thumbnail_failed(generation, &revision, &path),
+            Update::Volumes(items) => {
+                if self.volumes.update(items) {
+                    self.layout();
+                }
+            }
+            Update::Trash(items) => self.show_trash(items),
+            Update::Conflict(view) => self.show_conflict(view),
+            Update::UndoAvailable { message, item_ids } => {
+                self.ops.undo = Some(operations::UndoBanner { message, item_ids });
+                self.layout();
+            }
+            Update::TransferProgress {
+                label,
+                done_bytes,
+                total_bytes,
+            } => self.show_transfer_progress(&label, done_bytes, total_bytes),
+            Update::TransferFinished(message) => self.finish_transfer(&message),
+            Update::TextOpened(opened) => self.handle_text_opened(*opened),
+            Update::TextWindow(window) => self.handle_text_window(&window),
+            Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),
+            Update::TextRestored(snapshot) => self.handle_text_updated(&snapshot, true),
+            Update::TextSaved {
+                snapshot,
+                close_after,
+            } => self.handle_text_saved(&snapshot, close_after),
+            Update::TextConflict {
+                document_id,
+                deleted,
+                close_after,
+            } => self.handle_text_conflict(document_id, deleted, close_after),
+            Update::TextError { file_name, message } => {
+                self.handle_text_error(&file_name, &message);
+            }
+            Update::ImageLoaded(view) => self.handle_image_loaded(*view),
+            Update::ImageError { file_name, message } => {
+                self.handle_image_error(&file_name, &message);
+            }
+            Update::Notice(message) => text(self.status, &message),
+            Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
+            Update::Ended(reason) => self.end(&reason),
+        }
+    }
+
     fn tick(&mut self) {
         self.poll_lan_discovery();
         while let Some(update) = self
@@ -430,94 +528,7 @@ impl App {
             .as_ref()
             .and_then(|c| c.updates.try_recv().ok())
         {
-            match update {
-                Update::QrChallenge(display) => self.show_qr(&display),
-                Update::ManualPending(display) => self.show_manual_pending(&display),
-                Update::Connected(policy) => {
-                    let pc_label = match policy.transport {
-                        TransportMode::TrustedHttp => "PC access: Trusted HTTP. Open settings",
-                        TransportMode::Https | TransportMode::Invalid => {
-                            "PC access: HTTPS. Open settings"
-                        }
-                    };
-                    text(self.pc_status_btn, pc_label);
-                    self.connected_policy = Some(policy);
-                    self.refresh_settings_copy();
-                    let _ = self.sync_chrome();
-                    invalidate(self.pc_status_btn);
-                }
-                Update::Folder(folder) => {
-                    self.pairing.clear_pending_on_folder();
-                    self.display(*folder);
-                }
-                Update::EntryDetails {
-                    generation,
-                    revision,
-                    entries,
-                } => self.apply_entry_details(generation, &revision, &entries),
-                Update::ThumbnailLoaded {
-                    generation,
-                    revision,
-                    path,
-                    width,
-                    height,
-                    is_video,
-                    rgba_bytes,
-                } => self.apply_thumbnail_loaded(thumbnails::ThumbnailLoadedPayload {
-                    generation,
-                    revision: &revision,
-                    path: &path,
-                    width,
-                    height,
-                    is_video,
-                    rgba_bytes: &rgba_bytes,
-                }),
-                Update::ThumbnailFailed {
-                    generation,
-                    revision,
-                    path,
-                } => self.apply_thumbnail_failed(generation, &revision, &path),
-                Update::Volumes(items) => {
-                    if self.volumes.update(items) {
-                        self.layout();
-                    }
-                }
-                Update::Trash(items) => self.show_trash(items),
-                Update::Conflict(view) => self.show_conflict(view),
-                Update::UndoAvailable { message, item_ids } => {
-                    self.ops.undo = Some(operations::UndoBanner { message, item_ids });
-                    self.layout();
-                }
-                Update::TransferProgress {
-                    label,
-                    done_bytes,
-                    total_bytes,
-                } => self.show_transfer_progress(&label, done_bytes, total_bytes),
-                Update::TransferFinished(message) => self.finish_transfer(&message),
-                Update::TextOpened(opened) => self.handle_text_opened(*opened),
-                Update::TextWindow(window) => self.handle_text_window(&window),
-                Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),
-                Update::TextRestored(snapshot) => self.handle_text_updated(&snapshot, true),
-                Update::TextSaved {
-                    snapshot,
-                    close_after,
-                } => self.handle_text_saved(&snapshot, close_after),
-                Update::TextConflict {
-                    document_id,
-                    deleted,
-                    close_after,
-                } => self.handle_text_conflict(document_id, deleted, close_after),
-                Update::TextError { file_name, message } => {
-                    self.handle_text_error(&file_name, &message);
-                }
-                Update::ImageLoaded(view) => self.handle_image_loaded(*view),
-                Update::ImageError { file_name, message } => {
-                    self.handle_image_error(&file_name, &message);
-                }
-                Update::Notice(message) => text(self.status, &message),
-                Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
-                Update::Ended(reason) => self.end(&reason),
-            }
+            self.apply_update(update);
         }
         self.flush_pending_text_sync(false);
         self.pairing.update_countdown(self.status);

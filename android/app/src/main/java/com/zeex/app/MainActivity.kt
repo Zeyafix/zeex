@@ -28,8 +28,23 @@ private class FileOverlays(
     onTogglePcAccess: () -> Unit,
     private val onVisibility: (Boolean, Boolean) -> Unit,
 ) {
-    private val textEditor = TextEditorPanel(activity, ::onChanged)
-    private val imageViewer = ImageViewerPanel(activity, ::onChanged)
+    private lateinit var coordinator: TabViewCoordinator
+    private val textEditor =
+        TextEditorPanel(
+            activity = activity,
+            onVisibilityChanged = ::onChanged,
+            onTabsRequested = { coordinator.toggleOverview() },
+            onNavigationUpdated = { coordinator.syncNavigation(it) },
+            onTabSwipe = { coordinator.handleHeaderSwipe(it) },
+        )
+    private val imageViewer =
+        ImageViewerPanel(
+            activity = activity,
+            onVisibilityChanged = ::onChanged,
+            onTabsRequested = { coordinator.toggleOverview() },
+            onNavigationUpdated = { coordinator.syncNavigation(it) },
+            onTabSwipe = { coordinator.handleHeaderSwipe(it) },
+        )
     private lateinit var settings: SettingsPanel
     private lateinit var qrScanner: QrScannerPanel
     private var pendingText: OpenTextState? = retained?.openText
@@ -38,6 +53,7 @@ private class FileOverlays(
     private var pendingQrScanner: Boolean = retained?.qrScannerOpen == true
 
     init {
+        coordinator = TabViewCoordinator(activity, textEditor, imageViewer, ::onChanged)
         settings =
             SettingsPanel(
                 activity = activity,
@@ -60,6 +76,10 @@ private class FileOverlays(
 
     val isQrScannerOpen: Boolean
         get() = qrScanner.isOpen
+
+    fun bindLocation(target: FolderLocation) {
+        coordinator.bind(target)
+    }
 
     fun applyStyle(style: RowStyle) {
         textEditor.applyStyle(style)
@@ -107,14 +127,9 @@ private class FileOverlays(
         settings.renderAccess(allowed, access, transportSettings)
     }
 
-    fun onResume() {
-        qrScanner.onResume()
-        imageViewer.onResume()
-    }
-
-    fun onPause() {
-        qrScanner.onPause()
-        imageViewer.onPause()
+    fun setLifecycleActive(active: Boolean) {
+        if (active) qrScanner.onResume() else qrScanner.onPause()
+        imageViewer.setLifecycleActive(active)
     }
 
     fun onCameraPermissionResult(granted: Boolean) {
@@ -127,13 +142,14 @@ private class FileOverlays(
     fun capture(folder: FolderPosition?): RetainedState =
         RetainedState(
             folder = folder,
-            openText = textEditor.captureState(),
-            openImagePath = imageViewer.capturePath(),
+            openText = textEditor.retainedState,
+            openImagePath = imageViewer.activePath,
             settingsOpen = settings.isOpen,
             qrScannerOpen = qrScanner.isOpen,
         )
 
     fun release(closeNativeDocument: Boolean) {
+        coordinator.clear()
         qrScanner.release()
         settings.release()
         textEditor.release(closeNativeDocument)
@@ -313,8 +329,9 @@ class MainActivity : Activity() {
                 onOpenFile = overlays::open,
                 onStyleReady = ::applyStyle,
             )
+        overlays.bindLocation(browser.location)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
-            if (!overlays.handleBack() && !browser.back()) moveTaskToBack(true)
+            if (!browser.location.dismiss() && !overlays.handleBack() && !browser.back()) moveTaskToBack(true)
         }
     }
 
@@ -337,7 +354,7 @@ class MainActivity : Activity() {
                 browser.load()
                 browser.volumesPanel.sync(browser.activeVolume, browser::load)
             } else {
-                overlays.onResume()
+                overlays.setLifecycleActive(true)
             }
         } else {
             mediaReceiver.unregister(this)
@@ -354,7 +371,7 @@ class MainActivity : Activity() {
         mediaReceiver.unregister(this)
         phone.observer = null
         pairingPrompter.onPause()
-        overlays.onPause()
+        overlays.setLifecycleActive(false)
         browser.stop()
         super.onPause()
     }

@@ -12,6 +12,7 @@ commands:
 - empty_trash
 - get_clipboard
 - get_contract_version
+- get_text_document
 - inspect_directory_entries
 - inspect_image
 - list_directory
@@ -110,8 +111,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: d153c5046e1b4d0cae5c577c6c584a8e6e180cff6491eddcffa10222dec380e0
-schemas: 95
+schema_sha256: 3df7cce17a067886c0ff2231dd3eceeeca9f64e5d9518dd8958a5ce13e1a169a
+schemas: 96
 version:
   major: 0
   minor: 4

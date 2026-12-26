@@ -54,7 +54,8 @@ pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
     FolderContextAction, FsChangeEvent, FsChangeKind, MAX_CLOSED_TABS, MAX_QUEUED_EVENTS,
     NavigateUpOutcome, SelectionContextAction, SelectionState, SessionClipboard,
-    SessionContextActions, SessionEvent, SessionManager, SessionSnapshot, TabSnapshot,
+    SessionContextActions, SessionEvent, SessionManager, SessionSnapshot, TabActiveView,
+    TabSnapshot,
 };
 pub use text::{
     BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,

@@ -52,6 +52,31 @@ private class CanvasTransform {
         recomputeBase(bitmap)
     }
 
+    fun captureUserTransform(): Triple<Float, Float, Float> {
+        userMatrix.getValues(matrixValues)
+        return Triple(
+            zoomFactor,
+            matrixValues[Matrix.MTRANS_X],
+            matrixValues[Matrix.MTRANS_Y],
+        )
+    }
+
+    fun restoreUserTransform(
+        zoom: Float,
+        transX: Float,
+        transY: Float,
+        bitmap: Bitmap?,
+    ) {
+        userMatrix.reset()
+        val clamped = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        if (clamped > MIN_ZOOM) {
+            userMatrix.postScale(clamped, clamped)
+            userMatrix.postTranslate(transX, transY)
+        }
+        zoomFactor = clamped
+        clampAndCompose(bitmap)
+    }
+
     fun scale(
         factor: Float,
         focusX: Float,
@@ -209,6 +234,14 @@ class ImageCanvasView(
         invalidate()
     }
 
+    internal var userTransform: Triple<Float, Float, Float>
+        get() = transform.captureUserTransform()
+        set(value) {
+            transform.restoreUserTransform(value.first, value.second, value.third, bitmap)
+            notifyZoom()
+            invalidate()
+        }
+
     override fun onSizeChanged(
         w: Int,
         h: Int,
@@ -288,11 +321,13 @@ class ImageCanvasView(
 private class ImageViewerChrome(
     private val activity: Activity,
     private val onBack: () -> Unit,
+    private val onTabs: () -> Unit,
     private val onRotateLeft: () -> Unit,
     private val onResetZoom: () -> Unit,
     private val onRotateRight: () -> Unit,
 ) {
     val panel: View = activity.findViewById(R.id.image_viewer_panel)
+    val bar: View = activity.findViewById(R.id.viewer_bar)
     val title: TextView = activity.findViewById(R.id.viewer_title)
     val subtitle: TextView = activity.findViewById(R.id.viewer_subtitle)
     val canvas: ImageCanvasView = activity.findViewById(R.id.viewer_canvas)
@@ -303,7 +338,10 @@ private class ImageViewerChrome(
     val status: TextView = activity.findViewById(R.id.viewer_status)
 
     private val backSlot: FrameLayout = activity.findViewById(R.id.viewer_back_slot)
+    private val tabsSlot: FrameLayout = activity.findViewById(R.id.viewer_tabs_slot)
     private val actions: LinearLayout = activity.findViewById(R.id.viewer_actions)
+    private var tabsButton: TabsIconButton? = null
+    private var lastTabCount = 1
     private var rotateLeftBtn: ActionIconButton? = null
     private var resetZoomBtn: ActionIconButton? = null
     private var rotateRightBtn: ActionIconButton? = null
@@ -311,6 +349,11 @@ private class ImageViewerChrome(
 
     init {
         activity.findViewById<Button>(R.id.viewer_error_back).setOnClickListener { onBack() }
+    }
+
+    fun updateTabCount(count: Int) {
+        lastTabCount = count
+        tabsButton?.updateCount(count)
     }
 
     fun applyStyle(style: RowStyle) {
@@ -325,6 +368,22 @@ private class ImageViewerChrome(
                 onPress = onBack,
             ),
         )
+        tabsSlot.removeAllViews()
+        val tabs =
+            TabsIconButton(
+                context = activity,
+                style = style,
+                strokes = style.actionIcons["tabs"].orEmpty(),
+                onPress = onTabs,
+            ).apply {
+                updateCount(lastTabCount)
+            }
+        tabsButton = tabs
+        tabsSlot.addView(tabs)
+        buildActionButtons(style)
+    }
+
+    private fun buildActionButtons(style: RowStyle) {
         actions.removeAllViews()
         val gap = (ACTION_GAP_DP * style.density).roundToInt()
         actionGapPx = gap
@@ -545,11 +604,15 @@ private fun previewBoundsPx(
 internal class ImageViewerPanel(
     private val activity: Activity,
     private val onVisibilityChanged: (Boolean, Boolean) -> Unit,
+    onTabsRequested: () -> Unit,
+    private val onNavigationUpdated: (JSONObject) -> Unit,
+    onTabSwipe: (String) -> Unit,
 ) {
     private val chrome: ImageViewerChrome =
         ImageViewerChrome(
             activity = activity,
             onBack = { handleBack() },
+            onTabs = onTabsRequested,
             onRotateLeft = { rotate("left90") },
             onResetZoom = { chrome.canvas.resetZoom() },
             onRotateRight = { rotate("right90") },
@@ -564,11 +627,21 @@ internal class ImageViewerPanel(
     private var generation = 0
     private var zoomPercent = DEFAULT_ZOOM_PERCENT
     private var playback: AnimationPlayback? = null
+    private var pendingRestore: SavedImageViewport? = null
+    var tabCount: Int = 1
+        set(value) {
+            field = value
+            chrome.updateTabCount(value)
+        }
 
     val isOpen: Boolean
         get() = chrome.panel.visibility == View.VISIBLE
 
+    val activePath: String?
+        get() = if (isOpen) currentPath else null
+
     init {
+        attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
         chrome.canvas.onZoomChanged = { percent ->
             zoomPercent = percent
             updateSubtitleAndDescription()
@@ -582,15 +655,19 @@ internal class ImageViewerPanel(
 
     fun applyStyle(style: RowStyle) = chrome.applyStyle(style)
 
-    fun open(path: String) {
+    fun open(
+        path: String,
+        saved: SavedImageViewport? = null,
+    ) {
         playback?.stop()
         playback = null
         val current = ++generation
         currentPath = path
+        pendingRestore = saved?.takeIf { it.path == path }
         baseSubtitle = ""
         readOnly = false
         canRotateFormat = false
-        rotatedOnDisk = false
+        rotatedOnDisk = saved?.rotatedOnDisk == true
         zoomPercent = DEFAULT_ZOOM_PERCENT
         busy = true
         chrome.panel.show(true)
@@ -615,21 +692,49 @@ internal class ImageViewerPanel(
             if (current != generation || !isOpen) return@submitBinary
             busy = false
             chrome.progress.show(false)
+            response?.json?.optJSONObject("navigation")?.let(onNavigationUpdated)
             applyPreviewResponse(path, response, statusRes = null, reducedMotion = reducedMotion)
         }
     }
 
-    fun onPause() {
-        playback?.pause()
+    fun detachForTabSwitch(): SavedImageViewport? {
+        if (!isOpen) return null
+        val path = currentPath
+        val (zoom, tx, ty) = chrome.canvas.userTransform
+        val saved =
+            path?.let {
+                SavedImageViewport(
+                    path = it,
+                    zoomFactor = zoom,
+                    transX = tx,
+                    transY = ty,
+                    rotatedOnDisk = rotatedOnDisk,
+                )
+            }
+        playback?.stop()
+        playback = null
+        generation++
+        busy = false
+        currentPath = null
+        pendingRestore = null
+        baseSubtitle = ""
+        readOnly = false
+        canRotateFormat = false
+        rotatedOnDisk = false
+        chrome.canvas.setBitmap(null)
+        chrome.panel.show(false)
+        return saved
     }
 
-    fun onResume() {
-        if (isOpen && ValueAnimator.areAnimatorsEnabled()) {
-            playback?.start()
+    fun setLifecycleActive(active: Boolean) {
+        if (active) {
+            if (isOpen && ValueAnimator.areAnimatorsEnabled()) {
+                playback?.start()
+            }
+        } else {
+            playback?.pause()
         }
     }
-
-    fun capturePath(): String? = if (isOpen) currentPath else null
 
     fun handleBack(): Boolean {
         if (!isOpen) return false
@@ -639,13 +744,18 @@ internal class ImageViewerPanel(
         generation++
         busy = false
         currentPath = null
+        pendingRestore = null
         baseSubtitle = ""
         readOnly = false
         canRotateFormat = false
         rotatedOnDisk = false
         chrome.canvas.setBitmap(null)
         chrome.panel.show(false)
-        onVisibilityChanged(false, refresh)
+        val returnReq = request("navigate").put("action", JSONObject().put("type", "return_to_folder")).put("first", 0)
+        activity.phone.submitRaw(returnReq) { response ->
+            response?.optJSONObject("navigation")?.let(onNavigationUpdated)
+            onVisibilityChanged(false, refresh)
+        }
         return true
     }
 
@@ -738,6 +848,15 @@ internal class ImageViewerPanel(
         chrome.errorContainer.show(false)
         chrome.canvas.show(true)
         chrome.canvas.setBitmap(bitmap)
+        val restore = pendingRestore
+        pendingRestore = null
+        if (restore != null && restore.path == path && restore.zoomFactor > 1f) {
+            chrome.canvas.post {
+                if (currentPath == path && isOpen) {
+                    chrome.canvas.userTransform = Triple(restore.zoomFactor, restore.transX, restore.transY)
+                }
+            }
+        }
 
         val player =
             createAnimationPlayback(response, expectedBytes, reducedMotion) { buf, off, len ->

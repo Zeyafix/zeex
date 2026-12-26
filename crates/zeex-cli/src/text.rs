@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use clap::Args;
 use zeex_core::{CoreCommand, TextDocumentSaveMode};
 
-use crate::{execute_local_command, parse_session_id};
+use crate::{
+    CommandTargetArgs, execute_local_command, execute_target_session_command, parse_session_id,
+};
 
 #[derive(Args)]
 pub(crate) struct TextOpenArgs {
@@ -65,6 +67,87 @@ pub(crate) struct TextSaveArgs {
     pub(crate) document_id: String,
     #[arg(long)]
     pub(crate) force: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct TextGetArgs {
+    #[command(flatten)]
+    pub(crate) target: CommandTargetArgs,
+    #[arg(long)]
+    pub(crate) session_id: Option<String>,
+    #[arg(long)]
+    pub(crate) document_id: String,
+}
+
+#[derive(Args)]
+pub(crate) struct OpenImageViewArgs {
+    #[command(flatten)]
+    pub(crate) target: CommandTargetArgs,
+    #[arg(long)]
+    pub(crate) session_id: Option<String>,
+    #[arg(long)]
+    pub(crate) path: String,
+}
+
+#[derive(Args)]
+pub(crate) struct ReturnToFolderArgs {
+    #[command(flatten)]
+    pub(crate) target: CommandTargetArgs,
+    #[arg(long)]
+    pub(crate) session_id: Option<String>,
+}
+
+pub(crate) fn run_text_get(args: TextGetArgs, json_mode: bool) -> Result<(), String> {
+    let TextGetArgs {
+        target,
+        session_id,
+        document_id,
+    } = args;
+    let execution_target = target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        session_id.as_deref(),
+        |session| CoreCommand::GetTextDocument {
+            session_id: session,
+            document_id,
+        },
+        json_mode,
+    )
+}
+
+pub(crate) fn run_open_image_view(args: OpenImageViewArgs, json_mode: bool) -> Result<(), String> {
+    let OpenImageViewArgs {
+        target,
+        session_id,
+        path,
+    } = args;
+    let execution_target = target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        session_id.as_deref(),
+        |session| CoreCommand::Session {
+            session_id: session,
+            action: zeex_core::SessionAction::OpenImageView { path },
+        },
+        json_mode,
+    )
+}
+
+pub(crate) fn run_return_to_folder(
+    args: ReturnToFolderArgs,
+    json_mode: bool,
+) -> Result<(), String> {
+    let ReturnToFolderArgs { target, session_id } = args;
+    let execution_target = target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        session_id.as_deref(),
+        |session| CoreCommand::Session {
+            session_id: session,
+            action: zeex_core::SessionAction::ReturnToFolder,
+        },
+        json_mode,
+    )
 }
 
 pub(crate) fn run_text_open(args: TextOpenArgs, json_mode: bool) -> Result<(), String> {

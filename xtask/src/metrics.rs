@@ -438,6 +438,7 @@ fn build_sample_toolbar(
             },
             readonly,
             protection: PathProtection::None,
+            active_view: zeex_core::TabActiveView::Folder,
         }],
         closed_tabs: Vec::new(),
         clipboard,

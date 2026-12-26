@@ -25,7 +25,7 @@ use crate::session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
     FolderContextAction, FsChangeEvent, FsChangeKind, NavigateUpOutcome, SelectionContextAction,
     SelectionState, SessionClipboard, SessionContextActions, SessionEvent, SessionSnapshot,
-    TabSnapshot,
+    TabActiveView, TabSnapshot,
 };
 use crate::text::{
     ConflictActualState, LineEndingStyle, OpenedTextDocument, ReadOnlyTextDocument,
@@ -117,6 +117,7 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     )?;
     export_json_schema::<SessionContextActions>("session-context-actions.schema.json", &mut files)?;
     export_json_schema::<ClosedTabRecord>("closed-tab-record.schema.json", &mut files)?;
+    export_json_schema::<TabActiveView>("tab-active-view.schema.json", &mut files)?;
     export_json_schema::<TabSnapshot>("tab-snapshot.schema.json", &mut files)?;
     export_json_schema::<SessionSnapshot>("session-snapshot.schema.json", &mut files)?;
     export_json_schema::<NavigateUpOutcome>("navigate-up-outcome.schema.json", &mut files)?;

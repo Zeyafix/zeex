@@ -62,6 +62,7 @@
     "storage-entry-kind.schema.json",
     "storage-entry-metadata.schema.json",
     "storage-volume-info.schema.json",
+    "tab-active-view.schema.json",
     "tab-id.schema.json",
     "tab-snapshot.schema.json",
     "text-document-save-mode.schema.json",

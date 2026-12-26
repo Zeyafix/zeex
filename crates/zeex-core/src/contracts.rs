@@ -374,6 +374,10 @@ pub enum SessionAction {
     ClearSelection,
     CopySelected,
     CutSelected,
+    OpenImageView {
+        path: String,
+    },
+    ReturnToFolder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -555,6 +559,12 @@ pub enum CoreCommand {
         path: String,
         offset_bytes: u64,
         max_bytes: Option<u64>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    GetTextDocument {
+        session_id: SessionId,
+        document_id: String,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -747,6 +757,7 @@ impl CoreCommand {
             | Self::LoadImageAnimation { session_id, .. }
             | Self::RotateImage { session_id, .. }
             | Self::OpenTextDocument { session_id, .. }
+            | Self::GetTextDocument { session_id, .. }
             | Self::ReadTextWindow { session_id, .. }
             | Self::UpdateTextDocument { session_id, .. }
             | Self::UndoTextDocument { session_id, .. }
@@ -1167,6 +1178,7 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::LoadImageAnimation { .. }
         | CoreCommand::RotateImage { .. }
         | CoreCommand::OpenTextDocument { .. }
+        | CoreCommand::GetTextDocument { .. }
         | CoreCommand::ReadTextWindow { .. }
         | CoreCommand::UpdateTextDocument { .. }
         | CoreCommand::UndoTextDocument { .. }

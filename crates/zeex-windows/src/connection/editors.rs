@@ -7,17 +7,49 @@ use zeex_core::{
 };
 use zeex_ui::{
     ImageViewerMetaView, TextEditorMetaView, close_text_command, entry_name, format_byte_size,
-    image_error_message, inspect_image_command, load_image_animation_command,
-    load_image_preview_command, open_text_command, operation_error_message,
-    read_text_window_command, redo_text_command, rotate_image_command, save_text_command,
-    text_error_message, undo_text_command, update_text_command, viewer_preview_request,
+    get_text_document_command, image_error_message, inspect_image_command,
+    load_image_animation_command, load_image_preview_command, open_image_view_command,
+    open_text_command, operation_error_message, read_text_window_command, redo_text_command,
+    rotate_image_command, save_text_command, text_error_message, undo_text_command,
+    update_text_command, viewer_preview_request,
 };
 
 use super::{ImageViewUpdate, Input, TextOpenUpdate, TextWindowUpdate, Update};
 
 pub(super) enum EditorRefresh {
     None,
+    Navigation,
     Folder,
+}
+
+async fn get_open_text_file(client: &Client, output: &mpsc::Sender<Update>, document_id: &str) {
+    let cmd = get_text_document_command(client.session_id(), document_id);
+    match client.execute(&cmd).await {
+        Ok(CoreEvent::TextDocumentUpdated {
+            document_id,
+            snapshot,
+            ..
+        }) => {
+            let meta = TextEditorMetaView::from_editable(&snapshot);
+            let _ = output.send(Update::TextOpened(Box::new(TextOpenUpdate::Editable {
+                document_id,
+                snapshot,
+                meta,
+            })));
+        }
+        Ok(_) => {
+            let _ = output.send(Update::TextError {
+                file_name: document_id.to_owned(),
+                message: "Unexpected response while restoring open text file.".into(),
+            });
+        }
+        Err(error) => {
+            let _ = output.send(Update::TextError {
+                file_name: document_id.to_owned(),
+                message: describe_editor_error(&error),
+            });
+        }
+    }
 }
 
 async fn open_text_file(client: &Client, output: &mpsc::Sender<Update>, path: &str) {
@@ -125,6 +157,10 @@ pub(super) async fn handle_text_editor(
     match value {
         Input::OpenText(path) => {
             open_text_file(client, output, &path).await;
+            EditorRefresh::Navigation
+        }
+        Input::GetOpenText(document_id) => {
+            get_open_text_file(client, output, &document_id).await;
             EditorRefresh::None
         }
         Input::ReadTextWindow { path, offset_bytes } => {
@@ -147,7 +183,7 @@ pub(super) async fn handle_text_editor(
                     let _ = output.send(Update::Notice(describe_editor_error(&error)));
                 }
             }
-            EditorRefresh::None
+            EditorRefresh::Navigation
         }
         Input::UpdateText {
             document_id,
@@ -163,7 +199,7 @@ pub(super) async fn handle_text_editor(
                     let _ = output.send(Update::Notice(describe_editor_error(&error)));
                 }
             }
-            EditorRefresh::None
+            EditorRefresh::Navigation
         }
         Input::UndoText(document_id) => {
             let cmd = undo_text_command(session_id, &document_id);
@@ -176,7 +212,7 @@ pub(super) async fn handle_text_editor(
                     let _ = output.send(Update::Notice(describe_editor_error(&error)));
                 }
             }
-            EditorRefresh::None
+            EditorRefresh::Navigation
         }
         Input::RedoText(document_id) => {
             let cmd = redo_text_command(session_id, &document_id);
@@ -189,7 +225,7 @@ pub(super) async fn handle_text_editor(
                     let _ = output.send(Update::Notice(describe_editor_error(&error)));
                 }
             }
-            EditorRefresh::None
+            EditorRefresh::Navigation
         }
         Input::SaveText {
             document_id,
@@ -199,9 +235,57 @@ pub(super) async fn handle_text_editor(
         Input::CloseText(document_id) => {
             let cmd = close_text_command(session_id, &document_id);
             let _ = client.execute(&cmd).await;
-            EditorRefresh::None
+            EditorRefresh::Navigation
         }
         _ => EditorRefresh::None,
+    }
+}
+
+async fn load_animated_image_preview(
+    client: &Client,
+    output: &mpsc::Sender<Update>,
+    path: String,
+    meta: ImageViewerMetaView,
+    request: zeex_core::PreviewRequest,
+    reduced_motion: bool,
+    notice: Option<String>,
+) {
+    let file_name = entry_name(&path).to_owned();
+    match client
+        .execute(&load_image_animation_command(
+            client.session_id(),
+            &path,
+            request,
+            reduced_motion,
+        ))
+        .await
+    {
+        Ok(CoreEvent::ImageAnimationLoaded { animation, .. }) => {
+            let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
+                path,
+                meta,
+                width: animation.width,
+                height: animation.height,
+                frames: animation.frames,
+                total_frame_count: animation.total_frame_count,
+                loop_count: animation.loop_count,
+                truncated: animation.truncated,
+                static_fallback: animation.static_fallback,
+                notice,
+            })));
+        }
+        Ok(_) => {
+            let _ = output.send(Update::ImageError {
+                file_name,
+                message: "Unexpected response while loading animated image.".into(),
+            });
+        }
+        Err(error) => {
+            let _ = output.send(Update::ImageError {
+                file_name,
+                message: describe_editor_error(&error),
+            });
+        }
     }
 }
 
@@ -236,45 +320,14 @@ pub(super) async fn load_image_preview(
             return;
         }
     };
+    let _ = client
+        .execute(&open_image_view_command(session_id, &path))
+        .await;
     let request = viewer_preview_request(max_width, max_height);
     let meta = ImageViewerMetaView::from_metadata(&metadata);
     if metadata.is_animated && metadata.format.supports_animation() {
-        match client
-            .execute(&load_image_animation_command(
-                session_id,
-                &path,
-                request,
-                reduced_motion,
-            ))
-            .await
-        {
-            Ok(CoreEvent::ImageAnimationLoaded { animation, .. }) => {
-                let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
-                    path,
-                    meta,
-                    width: animation.width,
-                    height: animation.height,
-                    frames: animation.frames,
-                    total_frame_count: animation.total_frame_count,
-                    loop_count: animation.loop_count,
-                    truncated: animation.truncated,
-                    static_fallback: animation.static_fallback,
-                    notice,
-                })));
-            }
-            Ok(_) => {
-                let _ = output.send(Update::ImageError {
-                    file_name,
-                    message: "Unexpected response while loading animated image.".into(),
-                });
-            }
-            Err(error) => {
-                let _ = output.send(Update::ImageError {
-                    file_name,
-                    message: describe_editor_error(&error),
-                });
-            }
-        }
+        load_animated_image_preview(client, output, path, meta, request, reduced_motion, notice)
+            .await;
         return;
     }
 

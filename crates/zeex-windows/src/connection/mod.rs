@@ -95,6 +95,7 @@ pub(super) enum Input {
         local_destination: PathBuf,
     },
     OpenText(String),
+    GetOpenText(String),
     ReadTextWindow {
         path: String,
         offset_bytes: u64,
@@ -151,6 +152,7 @@ pub(super) enum Update {
     ManualPending(ManualPendingDisplay),
     Connected(ConnectedPolicy),
     Folder(Box<FolderUpdate>),
+    Navigation(Box<Navigation>),
     EntryDetails {
         generation: u64,
         revision: String,

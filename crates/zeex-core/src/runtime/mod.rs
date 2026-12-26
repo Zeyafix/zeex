@@ -538,9 +538,7 @@ impl CoreRuntime {
         session_id: SessionId,
         tab_id: TabId,
     ) -> Result<CoreEvent, ZeexError> {
-        self.ensure_session(&session_id)?;
-        let _ = self.sessions.close_tab(&session_id, &tab_id)?;
-        Ok(CoreEvent::TabClosed { session_id, tab_id })
+        self.handle_close_tab_action(session_id, tab_id)
     }
 
     fn handle_list_directory(

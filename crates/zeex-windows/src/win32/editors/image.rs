@@ -18,6 +18,7 @@ use zeex_ui::{Palette, entry_name};
 
 use super::super::theme;
 use super::super::{APP, App, Input, bounds, control, invalidate, text};
+use super::tab_state::SavedImageViewport;
 use super::{editor_button, editor_header_label, editor_label, focus_control};
 use crate::connection::ImageViewUpdate;
 
@@ -198,6 +199,35 @@ impl ImageViewerState {
 
     pub(super) const fn is_active(&self) -> bool {
         self.mode.is_some()
+    }
+
+    pub(super) const fn view_handle(&self) -> HWND {
+        self.view
+    }
+
+    pub(super) fn matches_path(&self, target_path: &str) -> bool {
+        matches!(&self.mode, Some(ImageMode::Loaded { path, .. }) if path == target_path)
+    }
+
+    pub(super) fn capture_viewport(&self) -> Option<SavedImageViewport> {
+        let Some(ImageMode::Loaded { path, .. }) = &self.mode else {
+            return None;
+        };
+        Some(SavedImageViewport {
+            path: path.clone(),
+            zoom: self.zoom,
+            pan: self.pan,
+        })
+    }
+
+    pub(super) fn restore_viewport(&mut self, viewport: &SavedImageViewport) {
+        self.zoom = viewport.zoom.clamp(MIN_ZOOM_PCT, MAX_ZOOM_PCT);
+        self.pan = if self.zoom == MIN_ZOOM_PCT {
+            (0.0, 0.0)
+        } else {
+            viewport.pan
+        };
+        self.update_header();
     }
 
     pub(super) fn reset(&mut self) {
@@ -430,6 +460,7 @@ impl ImageViewerState {
     fn place_header(
         &self,
         area: [i32; 3],
+        left_inset: i32,
         visible: bool,
         show_controls: bool,
         show_rotate: bool,
@@ -445,12 +476,13 @@ impl ImageViewerState {
         } else {
             0
         };
-        place(self.back, pad, pad, icon_btn, h, visible);
+        let start_x = pad + left_inset;
+        place(self.back, start_x, pad, icon_btn, h, visible);
         place(
             self.title,
-            pad + icon_btn + pad,
+            start_x + icon_btn + pad,
             pad,
-            (width - icon_btn - pad - actions_w).max(60),
+            (width - left_inset - icon_btn - pad - actions_w).max(60),
             h,
             visible,
         );
@@ -501,11 +533,12 @@ impl ImageViewerState {
         &self,
         rect: RECT,
         area: [i32; 4],
-        settings_open: bool,
+        obscured: bool,
+        left_inset: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let [pad, width, h, button] = area;
-        let visible = self.mode.is_some() && !settings_open;
+        let visible = self.mode.is_some() && !obscured;
         let is_loaded = matches!(self.mode, Some(ImageMode::Loaded { .. }));
         let can_rotate = matches!(
             self.mode,
@@ -518,6 +551,7 @@ impl ImageViewerState {
         let show_controls = visible && is_loaded;
         self.place_header(
             [pad, width, h],
+            left_inset,
             visible,
             show_controls,
             show_controls && can_rotate,
@@ -560,10 +594,18 @@ impl App {
     }
 
     pub(in crate::win32) fn handle_image_loaded(&mut self, update: ImageViewUpdate) {
+        let path = update.path.clone();
         let view = self.editors.image.apply_loaded(update, self.reduced_motion);
+        if let Some(vp) = self.editors.tab_state.pending_image_restore.take()
+            && vp.path == path
+        {
+            self.editors.image.restore_viewport(&vp);
+        }
         self.layout();
         invalidate(view);
-        focus_control(view);
+        if !self.tabs.open && !self.editors.settings_open() {
+            focus_control(view);
+        }
     }
 
     pub(in crate::win32) fn tick_image_animation(&mut self) {
@@ -697,6 +739,7 @@ mod tests {
             rect,
             [20, 784, 36, 124],
             settings_open,
+            0,
             &|hwnd, _, _, _, _, vis| {
                 out.borrow_mut().insert(hwnd.0 as isize, vis);
             },

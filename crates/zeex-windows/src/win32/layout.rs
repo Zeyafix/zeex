@@ -312,7 +312,13 @@ impl App {
             place(hidden, 0, 0, 1, 1, false);
         }
         self.pairing.hide_controls(place);
-        self.tabs.hide_all(place);
+        let icon_btn = self.scale(40).max(h);
+        let show_editor_tabs = !self.editors.settings_open() && self.tabs.data.is_some();
+        if show_editor_tabs {
+            self.tabs.place_in_editor(area, icon_btn, place);
+        } else {
+            self.tabs.hide_all(place);
+        }
         self.toolbar_bar.hide_all(self.ops.trash_btn, place);
         self.volumes.hide_all(place);
         self.clipboard.hide_all(place);
@@ -325,8 +331,21 @@ impl App {
             [pad, width, h, button, overlay_top, overlay_top],
             place,
         );
-        self.editors
-            .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
+        let left_inset = if show_editor_tabs {
+            icon_btn + pad / 2
+        } else {
+            0
+        };
+        self.editors.place(
+            rect,
+            area,
+            self.dpi,
+            self.font_scale_pct,
+            connected,
+            show_editor_tabs && self.tabs.open,
+            left_inset,
+            place,
+        );
     }
 
     fn place_top_right_controls(
@@ -391,8 +410,16 @@ impl App {
         let [pad, width, h, button] = area;
         let icon_btn = self.scale(40).max(h);
         let gap = pad / 2;
-        self.editors
-            .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
+        self.editors.place(
+            rect,
+            area,
+            self.dpi,
+            self.font_scale_pct,
+            connected,
+            false,
+            0,
+            place,
+        );
         self.place_top_right_controls(rect, area, icon_btn, gap, connected, place);
 
         let overlay = self.ops.overlay_active() || self.volumes.open || self.clipboard.open;
