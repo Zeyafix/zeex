@@ -16,8 +16,9 @@ use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, ImageViewerMetaView,
     LayoutConfig, PendingRequest, RecoveryAction, RowFocusPart, StorageVolumeView,
     TextEditorMetaView, TrashEntryView, VirtualFolder, file_viewer_kind, format_byte_size,
-    inspect_entries_command, inspect_image_command, is_inspectable_image_name, is_video_file_name,
-    load_entry_thumbnail_command, load_image_animation_command, load_image_preview_command,
+    get_text_document_command, inspect_entries_command, inspect_image_command,
+    is_inspectable_image_name, is_video_file_name, load_entry_thumbnail_command,
+    load_image_animation_command, load_image_preview_command, open_image_view_command,
     open_text_command, read_text_window_command, rotate_image_command, stable_node_id,
     viewer_preview_request, virtual_node_id,
 };
@@ -218,7 +219,16 @@ impl Phone {
     ) -> Result<Value, ZeexError> {
         self.folder.remember_position(first);
         self.execute(action.command(&self.session)).await?;
-        Ok(json!({}))
+        let navigation = self.navigation_snapshot().await?;
+        Ok(json!({ "navigation": navigation }))
+    }
+
+    async fn navigation_snapshot(&self) -> Result<zeex_ui::Navigation, ZeexError> {
+        let snapshot = self
+            .server
+            .with_runtime(|core| core.sessions().session_snapshot(&self.session))
+            .await?;
+        zeex_ui::Navigation::from_session(&snapshot).ok_or_else(|| internal("missing active tab"))
     }
 
     fn serialize_folder_response(
@@ -317,6 +327,7 @@ impl Phone {
         let CoreEvent::TextDocumentOpened { outcome, .. } = event else {
             return Err(internal("unexpected open text response"));
         };
+        let navigation = self.navigation_snapshot().await?;
         match outcome {
             OpenedTextDocument::Editable {
                 document_id,
@@ -328,6 +339,7 @@ impl Phone {
                     "documentId": document_id,
                     "snapshot": snapshot,
                     "meta": meta,
+                    "navigation": navigation,
                 }))
             }
             OpenedTextDocument::ReadOnlyTooLarge {
@@ -340,6 +352,7 @@ impl Phone {
                     "document": document,
                     "window": initial_window,
                     "meta": meta,
+                    "navigation": navigation,
                 }))
             }
             OpenedTextDocument::ReadOnlyProtected {
@@ -352,9 +365,33 @@ impl Phone {
                     "document": document,
                     "window": initial_window,
                     "meta": meta,
+                    "navigation": navigation,
                 }))
             }
         }
+    }
+
+    pub(crate) async fn get_text(&self, document_id: String) -> Result<Value, ZeexError> {
+        let event = self
+            .execute(get_text_document_command(&self.session, &document_id))
+            .await?;
+        let CoreEvent::TextDocumentUpdated {
+            document_id,
+            snapshot,
+            ..
+        } = event
+        else {
+            return Err(internal("unexpected get text response"));
+        };
+        let meta = TextEditorMetaView::from_editable(&snapshot);
+        let navigation = self.navigation_snapshot().await?;
+        Ok(json!({
+            "mode": "editable",
+            "documentId": document_id,
+            "snapshot": snapshot,
+            "meta": meta,
+            "navigation": navigation,
+        }))
     }
 
     pub(crate) async fn text_window(
@@ -399,6 +436,10 @@ impl Phone {
         let CoreEvent::ImageInspected { metadata, .. } = inspect else {
             return Err(internal("unexpected image inspection response"));
         };
+        let _ = self
+            .execute(open_image_view_command(&self.session, &path))
+            .await?;
+        let navigation = self.navigation_snapshot().await?;
         let request = viewer_preview_request(max_width, max_height);
         let meta = ImageViewerMetaView::from_metadata(&metadata);
         if metadata.is_animated && metadata.format.supports_animation() {
@@ -430,6 +471,7 @@ impl Phone {
             }
             let header = json!({
                 "meta": meta,
+                "navigation": navigation,
                 "width": animation.width,
                 "height": animation.height,
                 "sourceWidth": animation.source_width,
@@ -459,6 +501,7 @@ impl Phone {
         };
         let header = json!({
             "meta": meta,
+            "navigation": navigation,
             "width": preview.width,
             "height": preview.height,
             "sourceWidth": preview.source_width,

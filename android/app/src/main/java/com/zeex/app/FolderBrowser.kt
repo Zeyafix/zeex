@@ -171,7 +171,7 @@ internal class FolderBrowser(
     private val onStyleReady: (RowStyle) -> Unit,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
-    private val location = FolderLocation(activity, ::navigate)
+    internal val location = FolderLocation(activity, ::navigate)
     internal val toolbar =
         RightToolbar(
             activity = activity,
@@ -192,7 +192,7 @@ internal class FolderBrowser(
                     location.dismiss()
                     volumesPanel.close()
                 }
-                location.setSwipeBlocked(trashOpen || volumesPanel.isOpen)
+                location.swipeBlocked = trashOpen || volumesPanel.isOpen
             },
         )
     internal val volumesPanel: VolumesPanel =
@@ -206,7 +206,7 @@ internal class FolderBrowser(
                     location.dismiss()
                     operations.closeOverlays()
                 }
-                location.setSwipeBlocked(open || operations.isOverlayOpen)
+                location.swipeBlocked = open || operations.isOverlayOpen
             },
         )
     private val main = Handler(Looper.getMainLooper())
@@ -548,7 +548,17 @@ internal class FolderBrowser(
         const val MIN_ROWS = 16
         const val SCALE_PERCENT = 100f
         val NAVIGATION =
-            setOf("new", "switch", "switch_volume", "close", "restore", "next", "previous", "breadcrumb")
+            setOf(
+                "new",
+                "switch",
+                "switch_volume",
+                "close",
+                "restore",
+                "next",
+                "previous",
+                "breadcrumb",
+                "return_to_folder",
+            )
         val SELECTION_ACTIONS =
             setOf("toggle_selection", "select_only", "select_many", "select_all", "clear_selection")
     }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::contracts::{CoreCommand, CoreEvent, SessionId, ZeexError};
 use crate::fs::{VolumeId, VolumeRegistry};
 use crate::runtime::{CoreRuntime, collect_parent_directories, count_as_u64};
-use crate::session::{FsChangeKind, ValidatedSessionManagerState};
+use crate::session::{FsChangeKind, TabActiveView, ValidatedSessionManagerState};
 use crate::text::{
     DEFAULT_MAX_EDITABLE_TEXT_BYTES, DEFAULT_TEXT_WINDOW_BYTES, MAX_EDITABLE_TEXT_BYTES_LIMIT,
     MAX_TEXT_WINDOW_BYTES, OpenedTextDocument, PersistedTextEditorBuffer, TextDocumentSaveMode,
@@ -219,6 +219,10 @@ impl CoreRuntime {
             } => {
                 self.handle_open_text_document(session_id, &path, max_editable_bytes, window_bytes)
             }
+            CoreCommand::GetTextDocument {
+                session_id,
+                document_id,
+            } => self.handle_get_text_document(session_id, document_id),
             CoreCommand::ReadTextWindow {
                 session_id,
                 path,
@@ -340,6 +344,12 @@ impl CoreRuntime {
             max_editable_bytes: effective_max_editable_bytes,
         };
 
+        if let Some(reused) =
+            self.reuse_open_editable_document(&session_id, &volume_id, &root, path)?
+        {
+            return Ok(reused);
+        }
+
         let outcome = match open_text_document_with_options(&root, path, options)
             .map_err(map_text_error)?
         {
@@ -377,24 +387,40 @@ impl CoreRuntime {
                         buffer,
                     },
                 );
+                self.sessions.set_active_tab_view(
+                    &session_id,
+                    TabActiveView::TextEditor {
+                        path: snapshot.relative_path.clone(),
+                        document_id: Some(document_id.clone()),
+                        read_only: false,
+                        window_offset_bytes: 0,
+                        is_dirty: snapshot.is_dirty,
+                    },
+                )?;
                 OpenedTextDocument::Editable {
                     document_id,
                     snapshot,
                 }
             }
             TextOpenOutcome::ReadOnlyTooLarge(document) => {
-                let initial_window =
-                    read_text_window(&root, &document.relative_path, 0, effective_window_bytes)
-                        .map_err(map_text_error)?;
+                let initial_window = self.open_read_only_text_window(
+                    &session_id,
+                    &root,
+                    &document.relative_path,
+                    effective_window_bytes,
+                )?;
                 OpenedTextDocument::ReadOnlyTooLarge {
                     document,
                     initial_window,
                 }
             }
             TextOpenOutcome::ReadOnlyProtected(document) => {
-                let initial_window =
-                    read_text_window(&root, &document.relative_path, 0, effective_window_bytes)
-                        .map_err(map_text_error)?;
+                let initial_window = self.open_read_only_text_window(
+                    &session_id,
+                    &root,
+                    &document.relative_path,
+                    effective_window_bytes,
+                )?;
                 OpenedTextDocument::ReadOnlyProtected {
                     document,
                     initial_window,
@@ -405,6 +431,101 @@ impl CoreRuntime {
         Ok(CoreEvent::TextDocumentOpened {
             session_id,
             outcome,
+        })
+    }
+
+    fn open_read_only_text_window(
+        &mut self,
+        session_id: &SessionId,
+        root: &crate::fs::StorageRoot,
+        relative_path: &str,
+        window_bytes: usize,
+    ) -> Result<crate::text::TextWindow, ZeexError> {
+        let initial_window =
+            read_text_window(root, relative_path, 0, window_bytes).map_err(map_text_error)?;
+        self.sessions.set_active_tab_view(
+            session_id,
+            TabActiveView::TextEditor {
+                path: relative_path.to_owned(),
+                document_id: None,
+                read_only: true,
+                window_offset_bytes: initial_window.byte_offset,
+                is_dirty: false,
+            },
+        )?;
+        Ok(initial_window)
+    }
+
+    fn reuse_open_editable_document(
+        &mut self,
+        session_id: &SessionId,
+        volume_id: &VolumeId,
+        root: &crate::fs::StorageRoot,
+        path: &str,
+    ) -> Result<Option<CoreEvent>, ZeexError> {
+        let Ok(validated) = root.resolve_non_root(path) else {
+            return Ok(None);
+        };
+        let normalized = validated.relative_path().to_owned();
+        let Some((existing_id, snapshot)) =
+            self.find_open_editable_document(session_id, volume_id, &normalized)
+        else {
+            return Ok(None);
+        };
+        if let Some(owner_tab) = self
+            .sessions
+            .find_tab_by_open_document(session_id, &existing_id)
+        {
+            let _ = self.sessions.switch_tab(session_id, &owner_tab)?;
+        } else {
+            self.sessions.set_active_tab_view(
+                session_id,
+                TabActiveView::TextEditor {
+                    path: snapshot.relative_path.clone(),
+                    document_id: Some(existing_id.clone()),
+                    read_only: false,
+                    window_offset_bytes: 0,
+                    is_dirty: snapshot.is_dirty,
+                },
+            )?;
+        }
+        Ok(Some(CoreEvent::TextDocumentOpened {
+            session_id: session_id.clone(),
+            outcome: OpenedTextDocument::Editable {
+                document_id: existing_id,
+                snapshot,
+            },
+        }))
+    }
+
+    fn find_open_editable_document(
+        &self,
+        session_id: &SessionId,
+        volume_id: &VolumeId,
+        relative_path: &str,
+    ) -> Option<(String, crate::text::TextEditorSnapshot)> {
+        self.open_text_documents
+            .iter()
+            .find(|(_, entry)| {
+                entry.session_id == *session_id
+                    && entry.volume_id == *volume_id
+                    && entry.buffer.relative_path() == relative_path
+            })
+            .map(|(id, entry)| (id.clone(), entry.buffer.snapshot()))
+    }
+
+    pub(super) fn handle_get_text_document(
+        &mut self,
+        session_id: SessionId,
+        document_id: String,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let entry = self.owned_text_document_mut(&session_id, &document_id)?;
+        let snapshot = entry.buffer.snapshot();
+        Ok(CoreEvent::TextDocumentUpdated {
+            session_id,
+            document_id,
+            snapshot,
         })
     }
 
@@ -420,6 +541,11 @@ impl CoreRuntime {
         let effective_max_bytes = resolve_window_bytes(path, max_bytes, "max_bytes")?;
         let window = read_text_window(&root, path, offset_bytes, effective_max_bytes)
             .map_err(map_text_error)?;
+        self.sessions.sync_text_window_offset(
+            &session_id,
+            &window.relative_path,
+            window.byte_offset,
+        );
         Ok(CoreEvent::TextWindowRead { session_id, window })
     }
 
@@ -459,6 +585,8 @@ impl CoreRuntime {
         let _ = entry.buffer.apply_edit(&normalized);
         entry.buffer.trim_history_to_total_budget(available_budget);
         let snapshot = entry.buffer.snapshot();
+        self.sessions
+            .sync_text_document_dirty(&session_id, &document_id, snapshot.is_dirty);
         Ok(CoreEvent::TextDocumentUpdated {
             session_id,
             document_id,
@@ -475,6 +603,8 @@ impl CoreRuntime {
         let entry = self.owned_text_document_mut(&session_id, &document_id)?;
         let _ = entry.buffer.undo();
         let snapshot = entry.buffer.snapshot();
+        self.sessions
+            .sync_text_document_dirty(&session_id, &document_id, snapshot.is_dirty);
         Ok(CoreEvent::TextDocumentUpdated {
             session_id,
             document_id,
@@ -491,6 +621,8 @@ impl CoreRuntime {
         let entry = self.owned_text_document_mut(&session_id, &document_id)?;
         let _ = entry.buffer.redo();
         let snapshot = entry.buffer.snapshot();
+        self.sessions
+            .sync_text_document_dirty(&session_id, &document_id, snapshot.is_dirty);
         Ok(CoreEvent::TextDocumentUpdated {
             session_id,
             document_id,
@@ -524,6 +656,11 @@ impl CoreRuntime {
                     entry.buffer.mark_saved(report.revision.clone());
                     entry.buffer.snapshot()
                 };
+                self.sessions.sync_text_document_dirty(
+                    &session_id,
+                    &document_id,
+                    snapshot.is_dirty,
+                );
                 self.invalidate_image_dimensions_for_paths_in_volume(&volume_id, &affected_paths);
                 self.sessions.publish_fs_change_in_volume(
                     &session_id,
@@ -561,6 +698,8 @@ impl CoreRuntime {
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
         let _ = self.take_owned_text_document(&session_id, &document_id)?;
+        self.sessions
+            .clear_text_document_view(&session_id, &document_id);
         Ok(CoreEvent::TextDocumentClosed {
             session_id,
             document_id,

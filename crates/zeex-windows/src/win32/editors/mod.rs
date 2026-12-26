@@ -1,6 +1,7 @@
 mod image;
 mod richedit;
 mod settings;
+mod tab_state;
 mod text;
 
 use windows::Win32::{
@@ -11,7 +12,9 @@ use windows::Win32::{
     },
 };
 use windows::core::{PCWSTR, Result};
-use zeex_ui::{DEFAULT_FONT_SCALE_PCT, FileViewerKind, Palette, ROW_STYLE, file_viewer_kind};
+use zeex_ui::{
+    DEFAULT_FONT_SCALE_PCT, FileViewerKind, NavigationAction, Palette, ROW_STYLE, file_viewer_kind,
+};
 
 use super::{App, Input, control, create_owner_button};
 
@@ -32,8 +35,8 @@ pub(super) use text::{
 };
 #[cfg(test)]
 pub(super) use text::{
-    TEXT_CONFIRM_CANCEL, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL, TEXT_NEXT_WINDOW,
-    TEXT_WINDOW_LABEL,
+    TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_SECONDARY, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL,
+    TEXT_NEXT_WINDOW, TEXT_WINDOW_LABEL,
 };
 
 const STATIC_HEADER_STYLE: u32 = 0x0200 | 0x4000;
@@ -87,6 +90,7 @@ pub(super) struct EditorsPanel {
     text: text::TextEditorState,
     image: image::ImageViewerState,
     settings: settings::SettingsState,
+    tab_state: tab_state::PerTabEditorState,
 }
 
 impl EditorsPanel {
@@ -95,6 +99,7 @@ impl EditorsPanel {
             text: text::TextEditorState::new(root)?,
             image: image::ImageViewerState::new(root)?,
             settings: settings::SettingsState::new(root)?,
+            tab_state: tab_state::PerTabEditorState::default(),
         })
     }
 
@@ -125,12 +130,24 @@ impl EditorsPanel {
     pub(super) fn reset_connected_views(&mut self) {
         self.text.reset();
         self.image.reset();
+        self.tab_state.clear();
+    }
+
+    pub(super) fn active_focus_handle(&self) -> Option<HWND> {
+        if self.text.is_active() {
+            Some(self.text.input_handle())
+        } else if self.image.is_active() {
+            Some(self.image.view_handle())
+        } else {
+            None
+        }
     }
 
     pub(super) fn apply_theme(&self, palette: Palette, font_scale_pct: u16) {
         self.text.apply_theme(palette, font_scale_pct);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place(
         &self,
         rect: RECT,
@@ -138,11 +155,13 @@ impl EditorsPanel {
         dpi: u16,
         font_scale_pct: u16,
         connected: bool,
+        tabs_open: bool,
+        left_inset: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let settings_open = self.settings.is_open();
-        self.text.place(rect, area, settings_open, place);
-        self.image.place(rect, area, settings_open, place);
+        let obscured = self.settings.is_open() || tabs_open;
+        self.text.place(rect, area, obscured, left_inset, place);
+        self.image.place(rect, area, obscured, left_inset, place);
         self.settings
             .place(rect, area, dpi, font_scale_pct, connected, place);
     }
@@ -213,7 +232,14 @@ impl App {
     }
 
     pub(super) fn close_image_viewer(&mut self) {
+        if let Some(tab_id) = self.active_tab_id() {
+            self.editors.tab_state.forget_image(&tab_id);
+        }
         self.editors.image.reset();
+        self.send_input(Input::Navigate(
+            NavigationAction::ReturnToFolder,
+            self.first_visible,
+        ));
         self.layout();
         self.restore_list_focus();
     }
@@ -225,19 +251,45 @@ impl App {
     }
 
     fn close_text_editor_immediately(&mut self, target: CloseTarget) {
-        self.close_active_text_remote();
+        let closed_doc = self.editors.text.active_document_id();
         self.editors.text.reset();
         match target {
             CloseTarget::BackToFiles => {
+                if let Some(tab_id) = self.active_tab_id() {
+                    self.editors.tab_state.forget_text(&tab_id);
+                }
+                if let Some(document_id) = closed_doc {
+                    self.send_input(Input::CloseText(document_id));
+                }
+                self.send_input(Input::Navigate(
+                    NavigationAction::ReturnToFolder,
+                    self.first_visible,
+                ));
                 self.layout();
                 self.restore_list_focus();
             }
+            CloseTarget::CloseTab(tab_id) => {
+                self.editors.tab_state.forget_tab(&tab_id);
+                self.send_input(Input::Navigate(
+                    NavigationAction::Close { id: tab_id },
+                    self.first_visible,
+                ));
+                self.layout();
+            }
             CloseTarget::Disconnect => {
+                if let Some(document_id) = closed_doc {
+                    self.send_input(Input::CloseText(document_id));
+                }
                 self.end("Disconnected. Pair again with a new code or QR challenge.");
             }
-            CloseTarget::CloseWindow => unsafe {
-                let _ = DestroyWindow(self.root);
-            },
+            CloseTarget::CloseWindow => {
+                if let Some(document_id) = closed_doc {
+                    self.send_input(Input::CloseText(document_id));
+                }
+                unsafe {
+                    let _ = DestroyWindow(self.root);
+                }
+            }
         }
     }
 

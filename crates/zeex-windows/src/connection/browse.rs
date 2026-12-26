@@ -195,6 +195,15 @@ impl BrowseState<'_> {
     async fn apply_editor_refresh(&mut self, refresh: EditorRefresh) -> Result<(), String> {
         match refresh {
             EditorRefresh::None => Ok(()),
+            EditorRefresh::Navigation => {
+                if let Ok(next) = session(self.client.as_ref(), SessionAction::GetSnapshot).await {
+                    self.snapshot = next;
+                    if let Some(navigation) = Navigation::from_session(&self.snapshot) {
+                        let _ = self.output.send(Update::Navigation(Box::new(navigation)));
+                    }
+                }
+                Ok(())
+            }
             EditorRefresh::Folder => self.refresh_folder(true).await,
         }
     }
@@ -547,6 +556,7 @@ impl BrowseState<'_> {
     async fn handle_editor_or_enrichment_input(&mut self, value: Input) -> Result<(), String> {
         match value {
             Input::OpenText(_)
+            | Input::GetOpenText(_)
             | Input::ReadTextWindow { .. }
             | Input::UpdateText { .. }
             | Input::UndoText(_)
@@ -573,7 +583,7 @@ impl BrowseState<'_> {
                     None,
                 )
                 .await;
-                Ok(())
+                self.apply_editor_refresh(EditorRefresh::Navigation).await
             }
             Input::RotateImage {
                 path,

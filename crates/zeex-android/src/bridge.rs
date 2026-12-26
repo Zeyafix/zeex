@@ -139,6 +139,10 @@ enum Request {
     OpenText {
         path: String,
     },
+    GetText {
+        #[serde(rename = "documentId")]
+        document_id: String,
+    },
     TextWindow {
         path: String,
         #[serde(rename = "offsetBytes")]
@@ -345,6 +349,9 @@ impl Process {
             Request::Volumes => phone.volumes().await.map(BridgePayload::Json),
             Request::Trash => phone.trash().await.map(BridgePayload::Json),
             Request::OpenText { path } => phone.open_text(path).await.map(BridgePayload::Json),
+            Request::GetText { document_id } => {
+                phone.get_text(document_id).await.map(BridgePayload::Json)
+            }
             Request::TextWindow {
                 path,
                 offset_bytes,

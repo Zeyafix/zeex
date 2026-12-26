@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use zeex_core::{
     CoreCommand, ImageFormat, ImageMetadata, LineEndingStyle, MAX_PREVIEW_DIMENSION,
-    PathProtection, PreviewRequest, ReadOnlyTextDocument, RotationDirection, SessionId,
-    TextDocumentSaveMode, TextEditorSnapshot, TextWindow, ZeexError, is_txt_file_name,
+    PathProtection, PreviewRequest, ReadOnlyTextDocument, RotationDirection, SessionAction,
+    SessionId, TextDocumentSaveMode, TextEditorSnapshot, TextWindow, ZeexError, is_txt_file_name,
 };
 
 use crate::{entry_name, format_byte_size};
@@ -329,6 +329,32 @@ pub fn open_text_command(
         path: path.to_owned(),
         max_editable_bytes,
         window_bytes,
+    }
+}
+
+#[must_use]
+pub fn get_text_document_command(session_id: &SessionId, document_id: &str) -> CoreCommand {
+    CoreCommand::GetTextDocument {
+        session_id: session_id.clone(),
+        document_id: document_id.to_owned(),
+    }
+}
+
+#[must_use]
+pub fn open_image_view_command(session_id: &SessionId, path: &str) -> CoreCommand {
+    CoreCommand::Session {
+        session_id: session_id.clone(),
+        action: SessionAction::OpenImageView {
+            path: path.to_owned(),
+        },
+    }
+}
+
+#[must_use]
+pub fn return_to_folder_command(session_id: &SessionId) -> CoreCommand {
+    CoreCommand::Session {
+        session_id: session_id.clone(),
+        action: SessionAction::ReturnToFolder,
     }
 }
 

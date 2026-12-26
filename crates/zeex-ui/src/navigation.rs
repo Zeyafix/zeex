@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use zeex_core::{CoreCommand, SessionAction, SessionId, SessionSnapshot, TabId, VolumeId};
+use zeex_core::{
+    CoreCommand, SessionAction, SessionId, SessionSnapshot, TabActiveView, TabId, VolumeId,
+};
+
+use crate::{entry_name, parent_dir};
 
 #[must_use]
 pub fn format_tab_badge(count: usize) -> String {
@@ -15,10 +19,19 @@ pub fn tabs_accessible_name(count: usize) -> String {
     format!("Tabs ({count})")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabViewKind {
+    Folder,
+    Text,
+    Image,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Navigation {
     pub active: TabId,
+    pub active_view: TabActiveView,
     pub volume_id: VolumeId,
     pub volume_label: String,
     pub breadcrumbs: Vec<String>,
@@ -33,7 +46,75 @@ pub struct TabTile {
     pub volume_id: VolumeId,
     pub volume_label: String,
     pub title: String,
+    pub subtitle: String,
+    pub view_kind: TabViewKind,
+    pub active_view: TabActiveView,
+    pub dirty: bool,
     pub selected: usize,
+}
+
+fn format_tab_location(volume_id: &VolumeId, volume_label: &str, relative_dir: &str) -> String {
+    if relative_dir.is_empty() {
+        volume_label.to_owned()
+    } else if volume_id.is_primary_id() {
+        relative_dir.to_owned()
+    } else {
+        format!("{volume_label} · {relative_dir}")
+    }
+}
+
+fn build_tab_tile(tab: &zeex_core::TabSnapshot) -> TabTile {
+    let (title, subtitle, view_kind, dirty) = match &tab.active_view {
+        TabActiveView::Folder => {
+            let folder_title =
+                format_tab_location(&tab.volume_id, &tab.volume_label, &tab.current_path);
+            let parent = parent_dir(&tab.current_path);
+            let subtitle = if parent.is_empty() {
+                String::new()
+            } else {
+                entry_name(parent).to_owned()
+            };
+            (folder_title, subtitle, TabViewKind::Folder, false)
+        }
+        TabActiveView::TextEditor {
+            path,
+            read_only,
+            is_dirty,
+            ..
+        } => {
+            let name = entry_name(path).to_owned();
+            let loc = format_tab_location(&tab.volume_id, &tab.volume_label, parent_dir(path));
+            let kind_label = if *is_dirty {
+                "Unsaved text"
+            } else if *read_only {
+                "Read-only text"
+            } else {
+                "Text"
+            };
+            (
+                name,
+                format!("{kind_label} · {loc}"),
+                TabViewKind::Text,
+                *is_dirty,
+            )
+        }
+        TabActiveView::ImageViewer { path } => {
+            let name = entry_name(path).to_owned();
+            let loc = format_tab_location(&tab.volume_id, &tab.volume_label, parent_dir(path));
+            (name, format!("Image · {loc}"), TabViewKind::Image, false)
+        }
+    };
+    TabTile {
+        id: tab.tab_id.clone(),
+        volume_id: tab.volume_id.clone(),
+        volume_label: tab.volume_label.clone(),
+        title,
+        subtitle,
+        view_kind,
+        active_view: tab.active_view.clone(),
+        dirty,
+        selected: tab.selection.len(),
+    }
 }
 
 impl Navigation {
@@ -43,6 +124,7 @@ impl Navigation {
         let active_label = active.volume_label.clone();
         Some(Self {
             active: active.tab_id.clone(),
+            active_view: active.active_view.clone(),
             volume_id: active.volume_id.clone(),
             volume_label: active_label.clone(),
             breadcrumbs: active
@@ -56,26 +138,7 @@ impl Navigation {
                     }
                 })
                 .collect(),
-            tabs: session
-                .tabs
-                .iter()
-                .map(|tab| {
-                    let title = if tab.current_path.is_empty() {
-                        tab.volume_label.clone()
-                    } else if tab.volume_id.is_primary_id() {
-                        tab.current_path.clone()
-                    } else {
-                        format!("{} · {}", tab.volume_label, tab.current_path)
-                    };
-                    TabTile {
-                        id: tab.tab_id.clone(),
-                        volume_id: tab.volume_id.clone(),
-                        volume_label: tab.volume_label.clone(),
-                        title,
-                        selected: tab.selection.len(),
-                    }
-                })
-                .collect(),
+            tabs: session.tabs.iter().map(build_tab_tile).collect(),
             can_restore: !session.closed_tabs.is_empty(),
         })
     }
@@ -92,6 +155,8 @@ pub enum NavigationAction {
     Previous,
     Next,
     Breadcrumb { index: u32 },
+    OpenImageView { path: String },
+    ReturnToFolder,
 }
 
 impl NavigationAction {
@@ -117,6 +182,8 @@ impl NavigationAction {
             Self::Previous => SessionAction::SwitchPreviousTab,
             Self::Next => SessionAction::SwitchNextTab,
             Self::Breadcrumb { index } => SessionAction::NavigateToBreadcrumb { index },
+            Self::OpenImageView { path } => SessionAction::OpenImageView { path },
+            Self::ReturnToFolder => SessionAction::ReturnToFolder,
         };
         CoreCommand::Session { session_id, action }
     }

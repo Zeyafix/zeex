@@ -16,7 +16,9 @@ use windows::Win32::{
 };
 use windows::core::{Result, w};
 use zeex_core::{RotationDirection, TextDocumentSaveMode};
-use zeex_ui::{Navigation, NavigationAction as Action, ROW_STYLE, tabs_accessible_name};
+use zeex_ui::{
+    Navigation, NavigationAction as Action, ROW_STYLE, TabViewKind, tabs_accessible_name,
+};
 
 use super::editors::CloseTarget;
 
@@ -235,23 +237,10 @@ impl TabBar {
         place(self.later, later_x, pad, h, h, show_later);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn place(
-        &self,
-        area: [i32; 4],
-        icon_btn: i32,
-        crumb_left: i32,
-        crumb_right: i32,
-        char_px: i32,
-        place: impl Fn(HWND, i32, i32, i32, i32, bool),
-    ) {
+    fn place_overview_grid(&self, area: [i32; 4], place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
         let [pad, width, h, _button] = area;
         let data = self.data.as_ref();
         let count = data.map_or(0, |nav| nav.tabs.len());
-        text(self.counter, &tabs_accessible_name(count));
-        place(self.counter, pad, pad, icon_btn, h, data.is_some());
-        self.place_breadcrumbs(data, pad, h, crumb_left, crumb_right, char_px, &place);
-
         let y = h + 2 * pad;
         let slot = width / 4;
         place(self.new_tab, pad, y, slot, h, self.open);
@@ -303,7 +292,19 @@ impl TabBar {
                 } else {
                     "Tab"
                 };
-                text(tile, &format!("{prefix} {} · {}", index + 1, tab.title));
+                let label = match (tab.view_kind, tab.dirty) {
+                    (TabViewKind::Text, true) => {
+                        format!("{prefix} {} · {} • Unsaved", index + 1, tab.title)
+                    }
+                    (TabViewKind::Text, false) => {
+                        format!("{prefix} {} · {} · Text", index + 1, tab.title)
+                    }
+                    (TabViewKind::Image, _) => {
+                        format!("{prefix} {} · {} · Image", index + 1, tab.title)
+                    }
+                    (TabViewKind::Folder, _) => format!("{prefix} {} · {}", index + 1, tab.title),
+                };
+                text(tile, &label);
                 text(close, &format!("Close tab {} · {}", index + 1, tab.title));
             }
             let visible = tab.is_some();
@@ -311,23 +312,68 @@ impl TabBar {
             place(close, x + tile_width - h, origin, h, 2 * h, visible);
         }
     }
+
+    pub(super) fn place_in_editor(
+        &self,
+        area: [i32; 4],
+        icon_btn: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, _width, h, _button] = area;
+        let data = self.data.as_ref();
+        let count = data.map_or(0, |nav| nav.tabs.len());
+        text(self.counter, &tabs_accessible_name(count));
+        place(self.counter, pad, pad, icon_btn, h, data.is_some());
+        place(self.earlier, 0, 0, 1, 1, false);
+        place(self.later, 0, 0, 1, 1, false);
+        for &hwnd in &self.crumbs {
+            place(hwnd, 0, 0, 1, 1, false);
+        }
+        self.place_overview_grid(area, place);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place(
+        &self,
+        area: [i32; 4],
+        icon_btn: i32,
+        crumb_left: i32,
+        crumb_right: i32,
+        char_px: i32,
+        place: impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, _width, h, _button] = area;
+        let data = self.data.as_ref();
+        let count = data.map_or(0, |nav| nav.tabs.len());
+        text(self.counter, &tabs_accessible_name(count));
+        place(self.counter, pad, pad, icon_btn, h, data.is_some());
+        self.place_breadcrumbs(data, pad, h, crumb_left, crumb_right, char_px, &place);
+        self.place_overview_grid(area, &place);
+    }
 }
 
 impl App {
     pub(super) fn show_tabs(&mut self, open: bool) {
-        let Some(nav) = self.tabs.data.as_ref() else {
-            return;
-        };
         if open {
+            self.save_active_tab_editor_viewport();
+        }
+        if self.tabs.data.is_none() {
+            return;
+        }
+        if open {
+            if self.editors.text_active() {
+                self.flush_pending_text_sync(true);
+            }
             self.volumes.open = false;
             self.ops.trash_open = false;
             self.clipboard.open = false;
         }
         self.tabs.open = open;
-        let index = nav
+        let index = self
             .tabs
-            .iter()
-            .position(|tab| tab.id == nav.active)
+            .data
+            .as_ref()
+            .and_then(|nav| nav.tabs.iter().position(|tab| tab.id == nav.active))
             .unwrap_or_default();
         self.tabs.page = index / PAGE;
         self.tabs.transition = (open && !self.reduced_motion).then(Instant::now);
@@ -338,12 +384,12 @@ impl App {
                 .get(index % PAGE)
                 .map_or(self.tabs.new_tab, |pair| pair.0)
         } else {
-            self.list
+            self.editors.active_focus_handle().unwrap_or(self.list)
         };
         unsafe {
             let _ = SetFocus(Some(focus));
         }
-        self.list_focused = !open;
+        self.list_focused = !open && !self.editors.overlay_active();
         self.sync_uia();
     }
 
@@ -359,15 +405,19 @@ impl App {
     }
 
     fn navigate(&mut self, action: Action) {
+        if let Action::Close { id } = action {
+            self.request_close_tab_safely(id);
+            return;
+        }
+        self.save_active_tab_editor_viewport();
         if let Some(connection) = &self.connection {
-            let leave = !matches!(action, Action::Close { .. });
             if connection
                 .input
                 .try_send(Input::Navigate(action, self.first_visible))
                 .is_err()
             {
                 text(self.status, "Waiting for the phone. Try again.");
-            } else if leave && self.tabs.open {
+            } else if self.tabs.open {
                 self.show_tabs(false);
             }
         }
@@ -428,6 +478,19 @@ impl App {
             }
             return true;
         }
+        if msg.message == WM_KEYDOWN && self.tabs.open && key == VK_ESCAPE {
+            self.show_tabs(false);
+            return true;
+        }
+        if msg.message == WM_KEYDOWN
+            && down(VK_CONTROL)
+            && self.tabs.data.is_some()
+            && self.ops.prompt.is_none()
+            && self.ops.conflict.is_none()
+            && self.handle_ctrl_tab_shortcut(msg, key, down)
+        {
+            return true;
+        }
         if self.editors.text_active() {
             return self.text_editor_shortcut(msg, key, down);
         }
@@ -476,25 +539,33 @@ impl App {
             self.submit(zeex_core::SessionAction::NavigateUp);
         } else if msg.message == WM_KEYDOWN && self.tabs.open && key == VK_ESCAPE {
             self.show_tabs(false);
-        } else if msg.message == WM_KEYDOWN && down(VK_CONTROL) {
-            let Some(nav) = self.tabs.data.as_ref() else {
-                return false;
-            };
-            let action = match key {
-                VK_T if down(VK_SHIFT) && nav.can_restore => Action::Restore,
-                VK_T if !down(VK_SHIFT) => Action::New,
-                VK_W => Action::Close {
-                    id: nav.active.clone(),
-                },
-                VK_TAB if down(VK_SHIFT) => Action::Previous,
-                VK_TAB => Action::Next,
-                _ => return false,
-            };
-            if msg.lParam.0 & (1 << 30) == 0 {
-                self.navigate(action);
-            }
         } else {
             return false;
+        }
+        true
+    }
+
+    fn handle_ctrl_tab_shortcut(
+        &mut self,
+        msg: &MSG,
+        key: VIRTUAL_KEY,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        let Some(nav) = self.tabs.data.as_ref() else {
+            return false;
+        };
+        let action = match key {
+            VK_T if down(VK_SHIFT) && nav.can_restore => Action::Restore,
+            VK_T if !down(VK_SHIFT) => Action::New,
+            VK_W => Action::Close {
+                id: nav.active.clone(),
+            },
+            VK_TAB if down(VK_SHIFT) => Action::Previous,
+            VK_TAB => Action::Next,
+            _ => return false,
+        };
+        if msg.lParam.0 & (1 << 30) == 0 {
+            self.navigate(action);
         }
         true
     }

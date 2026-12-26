@@ -7,7 +7,7 @@ use crate::session::state::{
     ClientSession, PersistedClientSession, PersistedSessionManagerState, PersistedTabState,
     TabState,
 };
-use crate::session::types::{ClosedTabRecord, SessionClipboard, SessionEvent};
+use crate::session::types::{ClosedTabRecord, SessionClipboard, SessionEvent, TabActiveView};
 use crate::session::{MAX_CLOSED_TABS, MAX_QUEUED_EVENTS};
 
 pub(super) fn validate_session_id(session_id: &SessionId) -> Result<(), ZeexError> {
@@ -103,6 +103,43 @@ fn parse_tab_sequence(tab_id: &TabId) -> Option<u64> {
     tab_id.as_str().strip_prefix("tab-")?.parse::<u64>().ok()
 }
 
+fn validate_persisted_tab_view(root: &StorageRoot, view: TabActiveView) -> TabActiveView {
+    match view {
+        TabActiveView::Folder => TabActiveView::Folder,
+        TabActiveView::TextEditor {
+            path,
+            document_id,
+            read_only,
+            window_offset_bytes,
+            is_dirty,
+        } => {
+            let Ok(validated) = root.resolve_non_root(&path) else {
+                return TabActiveView::Folder;
+            };
+            if let Some(id) = &document_id
+                && id.trim().is_empty()
+            {
+                return TabActiveView::Folder;
+            }
+            TabActiveView::TextEditor {
+                path: validated.relative_path().to_owned(),
+                document_id,
+                read_only,
+                window_offset_bytes,
+                is_dirty,
+            }
+        }
+        TabActiveView::ImageViewer { path } => {
+            let Ok(validated) = root.resolve_non_root(&path) else {
+                return TabActiveView::Folder;
+            };
+            TabActiveView::ImageViewer {
+                path: validated.relative_path().to_owned(),
+            }
+        }
+    }
+}
+
 fn validate_persisted_tabs(
     volumes: &VolumeRegistry,
     session_id: &SessionId,
@@ -133,23 +170,30 @@ fn validate_persisted_tabs(
             *max_tab_sequence = (*max_tab_sequence).max(seq);
         }
         let volume_id = volumes.resolve_volume_id(tab.volume_id.as_ref());
-        let (current_path, selected_paths) = if let Ok(root) = volumes.require_root(&volume_id) {
-            let validated_dir = root.resolve(&tab.current_path)?;
-            let mut selected = BTreeSet::new();
-            for item in tab.selected_paths {
-                let validated_selected = root.resolve_non_root(&item)?;
-                selected.insert(validated_selected.relative_path().to_owned());
-            }
-            (validated_dir.relative_path().to_owned(), selected)
-        } else {
-            let normalized = validate_unmounted_relative_path(&tab.current_path)?;
-            (normalized, BTreeSet::new())
-        };
+        let (current_path, selected_paths, active_view) =
+            if let Ok(root) = volumes.require_root(&volume_id) {
+                let validated_dir = root.resolve(&tab.current_path)?;
+                let mut selected = BTreeSet::new();
+                for item in tab.selected_paths {
+                    let validated_selected = root.resolve_non_root(&item)?;
+                    selected.insert(validated_selected.relative_path().to_owned());
+                }
+                let validated_view = validate_persisted_tab_view(root, tab.active_view);
+                (
+                    validated_dir.relative_path().to_owned(),
+                    selected,
+                    validated_view,
+                )
+            } else {
+                let normalized = validate_unmounted_relative_path(&tab.current_path)?;
+                (normalized, BTreeSet::new(), TabActiveView::Folder)
+            };
         tabs.push(TabState {
             tab_id: tab.tab_id,
             volume_id,
             current_path,
             selected_paths,
+            active_view,
         });
     }
 
@@ -311,6 +355,7 @@ pub(super) fn export_persisted_sessions(
                         volume_id: volumes.persisted_volume_id(&tab.volume_id),
                         current_path: tab.current_path.clone(),
                         selected_paths: tab.selected_paths.iter().cloned().collect(),
+                        active_view: tab.active_view.clone(),
                     })
                     .collect(),
                 closed_tabs: session.closed_tabs.iter().cloned().collect(),

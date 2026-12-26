@@ -5,7 +5,7 @@ use std::sync::Arc;
 use zeex_core::{DecodedVideoThumbnail, VideoThumbnailProvider};
 
 use super::connection::{Input, Update};
-use super::tests::{connect_manual_and_approve, fixture, folder, next};
+use super::tests::{connect_manual_and_approve, fixture, folder, make_test_png, next};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -217,6 +217,109 @@ async fn clipboard_queue_projects_entries_row_markers_and_supports_item_removal_
             .find(|r| r.path == "001-beta.txt")
             .is_some_and(|r| r.clipboard_state.is_none())
     );
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_tab_text_and_image_views_switch_and_restore_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("tab-views-pc").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("000-draft.txt"), b"initial")?;
+    fs::write(storage.join("001-img.png"), make_test_png(16, 12))?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let initial = super::tests::folder_update(&client)?;
+    let tab1 = initial.navigation.active;
+
+    client
+        .input
+        .try_send(Input::OpenText("000-draft.txt".into()))?;
+    let doc_id = loop {
+        match next(&client)? {
+            Update::TextOpened(opened) => match *opened {
+                super::connection::TextOpenUpdate::Editable { document_id, .. } => {
+                    break document_id;
+                }
+                super::connection::TextOpenUpdate::ReadOnly { .. } => {
+                    return Err("expected editable text".into());
+                }
+            },
+            Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for TextOpened".into()),
+        }
+    };
+
+    client.input.try_send(Input::UpdateText {
+        document_id: doc_id.clone(),
+        content: "unsaved draft".into(),
+    })?;
+    let dirty_nav = loop {
+        match next(&client)? {
+            Update::Navigation(nav) if nav.tabs.iter().any(|t| t.dirty) => break *nav,
+            Update::TextSynced(_) | Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for dirty nav".into()),
+        }
+    };
+    assert!(dirty_nav.tabs.first().is_some_and(|t| t.dirty));
+
+    client
+        .input
+        .try_send(Input::Navigate(zeex_ui::NavigationAction::New, 0))?;
+    let tab2_folder = super::tests::folder_update(&client)?;
+    assert_ne!(tab2_folder.navigation.active, tab1);
+
+    client.input.try_send(Input::OpenImage {
+        path: "001-img.png".into(),
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let img_nav = loop {
+        match next(&client)? {
+            Update::Navigation(nav)
+                if matches!(
+                    nav.active_view,
+                    zeex_core::TabActiveView::ImageViewer { .. }
+                ) =>
+            {
+                break *nav;
+            }
+            Update::ImageLoaded(_) | Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for image nav".into()),
+        }
+    };
+    assert_eq!(img_nav.tabs.len(), 2);
+
+    client.input.try_send(Input::Navigate(
+        zeex_ui::NavigationAction::Switch { id: tab1 },
+        0,
+    ))?;
+    let back_to_tab1 = super::tests::folder_update(&client)?;
+    assert!(matches!(
+        back_to_tab1.navigation.active_view,
+        zeex_core::TabActiveView::TextEditor { is_dirty: true, .. }
+    ));
+
+    client.input.try_send(Input::GetOpenText(doc_id))?;
+    let restored = loop {
+        match next(&client)? {
+            Update::TextOpened(opened) => break *opened,
+            Update::Navigation(_) => {}
+            _ => return Err("unexpected update waiting for GetOpenText".into()),
+        }
+    };
+    match restored {
+        super::connection::TextOpenUpdate::Editable { snapshot, .. } => {
+            assert_eq!(snapshot.content, "unsaved draft");
+            assert!(snapshot.is_dirty);
+        }
+        super::connection::TextOpenUpdate::ReadOnly { .. } => {
+            return Err("expected editable restored text".into());
+        }
+    }
 
     client.close();
     server.disable().await;

@@ -6,7 +6,7 @@ use crate::contracts::{SessionId, TabId, ZeexError};
 use crate::fs::{PathProtection, VolumeId, VolumeRegistry};
 use crate::session::types::{
     BreadcrumbSegment, ClientKind, ClosedTabRecord, SelectionState, SessionClipboard, SessionEvent,
-    TabSnapshot,
+    TabActiveView, TabSnapshot,
 };
 use crate::session::{MAX_CLOSED_TABS, MAX_QUEUED_EVENTS};
 
@@ -18,6 +18,8 @@ pub(crate) struct PersistedTabState {
     pub(crate) volume_id: Option<VolumeId>,
     pub(crate) current_path: String,
     pub(crate) selected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "TabActiveView::is_folder")]
+    pub(crate) active_view: TabActiveView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +48,7 @@ pub(crate) struct TabState {
     pub(crate) volume_id: VolumeId,
     pub(crate) current_path: String,
     pub(crate) selected_paths: BTreeSet<String>,
+    pub(crate) active_view: TabActiveView,
 }
 
 impl TabState {
@@ -55,6 +58,7 @@ impl TabState {
             volume_id,
             current_path,
             selected_paths: BTreeSet::new(),
+            active_view: TabActiveView::Folder,
         }
     }
 
@@ -78,6 +82,7 @@ impl TabState {
             selection: self.selection_state(),
             readonly: protection != PathProtection::None,
             protection,
+            active_view: self.active_view.clone(),
         }
     }
 }

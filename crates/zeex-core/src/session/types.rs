@@ -121,6 +121,34 @@ pub struct ClosedTabRecord {
     pub relative_path: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TabActiveView {
+    #[default]
+    Folder,
+    #[serde(rename_all = "camelCase")]
+    TextEditor {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document_id: Option<String>,
+        #[serde(default)]
+        read_only: bool,
+        #[serde(default)]
+        window_offset_bytes: u64,
+        #[serde(default)]
+        is_dirty: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ImageViewer { path: String },
+}
+
+impl TabActiveView {
+    #[must_use]
+    pub const fn is_folder(&self) -> bool {
+        matches!(self, Self::Folder)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TabSnapshot {
@@ -136,6 +164,8 @@ pub struct TabSnapshot {
     pub readonly: bool,
     #[serde(default)]
     pub protection: PathProtection,
+    #[serde(default)]
+    pub active_view: TabActiveView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

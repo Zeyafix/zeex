@@ -2,13 +2,16 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::core::{Result, w};
-use zeex_core::{TextDocumentSaveMode, TextEditorSnapshot};
+use zeex_core::{TabId, TextDocumentSaveMode, TextEditorSnapshot};
 use zeex_ui::{Palette, entry_name};
 
 use super::super::{App, Input, set_enabled, text};
 use super::richedit::{
-    apply_richedit_style, create_richedit_input, read_full_text, set_richedit_content,
+    apply_richedit_style, create_richedit_input, get_richedit_first_visible_line,
+    get_richedit_selection, read_full_text, scroll_richedit_to_line, set_richedit_content,
+    set_richedit_selection,
 };
+use super::tab_state::SavedTextViewport;
 use super::{editor_button, editor_header_label, editor_label, focus_control};
 use crate::connection::{TextOpenUpdate, TextWindowUpdate};
 
@@ -31,15 +34,17 @@ pub(in crate::win32) const TEXT_WINDOW_LABEL: usize = 311;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::win32) const TEXT_NEXT_WINDOW: usize = 312;
 pub(in crate::win32) const TEXT_CONFIRM_PRIMARY: usize = 313;
-const TEXT_CONFIRM_SECONDARY: usize = 314;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::win32) const TEXT_CONFIRM_SECONDARY: usize = 314;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::win32) const TEXT_CONFIRM_CANCEL: usize = 315;
 
 const TEXT_SYNC_DEBOUNCE: Duration = Duration::from_millis(250);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(in crate::win32) enum CloseTarget {
     BackToFiles,
+    CloseTab(TabId),
     Disconnect,
     CloseWindow,
 }
@@ -150,6 +155,49 @@ impl TextEditorState {
             Some(TextMode::Editable { document_id, .. }) => Some(document_id.clone()),
             _ => None,
         }
+    }
+
+    pub(super) fn matches_document(&self, id: &str) -> bool {
+        matches!(&self.mode, Some(TextMode::Editable { document_id, .. }) if document_id == id)
+    }
+
+    pub(super) fn matches_read_only(&self, target_path: &str, offset: u64) -> bool {
+        matches!(
+            &self.mode,
+            Some(TextMode::ReadOnly {
+                path,
+                current_offset,
+                ..
+            }) if path == target_path && *current_offset == offset
+        )
+    }
+
+    pub(super) const fn input_handle(&self) -> HWND {
+        self.input
+    }
+
+    pub(super) fn capture_viewport(&self) -> SavedTextViewport {
+        let (sel_start, sel_end) = get_richedit_selection(self.input);
+        let first_visible_line = get_richedit_first_visible_line(self.input);
+        let read_only_history = match &self.mode {
+            Some(TextMode::ReadOnly { history, .. }) => history.clone(),
+            _ => Vec::new(),
+        };
+        SavedTextViewport {
+            sel_start,
+            sel_end,
+            first_visible_line,
+            read_only_history,
+        }
+    }
+
+    pub(super) fn restore_viewport(&mut self, viewport: SavedTextViewport) {
+        if let Some(TextMode::ReadOnly { history, .. }) = &mut self.mode {
+            *history = viewport.read_only_history;
+            set_enabled(self.prev_window, !history.is_empty());
+        }
+        set_richedit_selection(self.input, viewport.sel_start, viewport.sel_end);
+        scroll_richedit_to_line(self.input, viewport.first_visible_line);
     }
 
     fn active_file_name(&self) -> String {
@@ -409,6 +457,7 @@ impl TextEditorState {
     fn place_header(
         &self,
         area: [i32; 4],
+        left_inset: i32,
         visible: bool,
         is_editable: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
@@ -417,7 +466,8 @@ impl TextEditorState {
         let is_dirty = self.has_unsaved();
         let icon_btn = (h + 4).max(36);
         let gap = pad / 2;
-        place(self.back, pad, pad, icon_btn, h, visible);
+        let start_x = pad + left_inset;
+        place(self.back, start_x, pad, icon_btn, h, visible);
         let actions_total = if is_editable {
             icon_btn * 3 + gap * 2
         } else {
@@ -428,8 +478,8 @@ impl TextEditorState {
         } else {
             0
         };
-        let title_x = pad + icon_btn + pad;
-        let title_w = (width - icon_btn - pad - actions_total - dirty_w - pad).max(60);
+        let title_x = start_x + icon_btn + pad;
+        let title_w = (width - left_inset - icon_btn - pad - actions_total - dirty_w - pad).max(60);
         place(self.title, title_x, pad, title_w, h, visible);
         place(
             self.dirty,
@@ -498,17 +548,18 @@ impl TextEditorState {
         &self,
         rect: RECT,
         area: [i32; 4],
-        settings_open: bool,
+        obscured: bool,
+        left_inset: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let [pad, width, h, button] = area;
-        let visible = self.mode.is_some() && !settings_open;
+        let visible = self.mode.is_some() && !obscured;
         let is_editable = matches!(self.mode, Some(TextMode::Editable { .. }));
         let is_readonly = matches!(self.mode, Some(TextMode::ReadOnly { .. }));
         let is_error = matches!(self.mode, Some(TextMode::Error));
         let has_confirm = visible && self.confirm.is_some();
 
-        self.place_header(area, visible, is_editable, place);
+        self.place_header(area, left_inset, visible, is_editable, place);
 
         let mut content_top = pad + h + pad;
         if has_confirm {
@@ -616,8 +667,19 @@ impl App {
             .editors
             .text
             .apply_opened(opened, self.palette, self.font_scale_pct);
+        if let Some(viewport) = self.editors.tab_state.pending_text_restore.take() {
+            self.editors.text.restore_viewport(viewport);
+        }
+        if let Some((path, offset_bytes)) = self.editors.tab_state.pending_readonly_offset.take() {
+            self.send_input(Input::ReadTextWindow { path, offset_bytes });
+        }
         self.layout();
-        focus_control(focus);
+        if !self.tabs.open && !self.editors.settings_open() {
+            focus_control(focus);
+        }
+        if let Some(tab_id) = self.editors.tab_state.pending_close_dirty_tab.take() {
+            self.request_close_text_editor(CloseTarget::CloseTab(tab_id));
+        }
     }
 
     pub(in crate::win32) fn handle_text_window(&mut self, update: &TextWindowUpdate) {
@@ -836,6 +898,7 @@ mod tests {
             rect,
             [20, 784, 36, 124],
             settings_open,
+            0,
             &|hwnd, _, _, _, _, vis| {
                 out.borrow_mut().insert(hwnd.0 as isize, vis);
             },

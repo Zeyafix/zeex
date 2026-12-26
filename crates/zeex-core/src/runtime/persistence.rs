@@ -424,6 +424,11 @@ impl CoreRuntime {
         )?;
 
         self.sessions.apply_validated_state(validated_sessions);
+        let valid_docs: std::collections::BTreeSet<(String, String)> = validated_text_documents
+            .iter()
+            .map(|(doc_id, entry)| (entry.session_id.as_str().to_owned(), doc_id.clone()))
+            .collect();
+        self.sessions.reconcile_open_text_documents(&valid_docs);
         self.transport_settings = parsed.transport_settings;
         self.pending_conflicts = validated_conflicts;
         self.next_conflict_sequence = next_conflict_sequence;

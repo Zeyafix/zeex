@@ -364,43 +364,6 @@
                 android:dividerHeight="1dp" />
         </LinearLayout>
         <LinearLayout
-            android:id="@+id/overview"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@color/surface"
-            android:orientation="vertical"
-            android:paddingHorizontal="@dimen/gap"
-            android:visibility="gone">
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-                <Button
-                    android:id="@+id/new_tab"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:layout_height="wrap_content"
-                    android:text="@string/new_tab" />
-                <Button
-                    android:id="@+id/restore_tab"
-                    style="@style/Action"
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:layout_height="wrap_content"
-                    android:text="@string/restore_tab" />
-            </LinearLayout>
-            <GridView
-                android:id="@+id/tiles"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:columnWidth="172sp"
-                android:numColumns="auto_fit"
-                android:horizontalSpacing="@dimen/gap"
-                android:verticalSpacing="@dimen/gap" />
-        </LinearLayout>
-        <LinearLayout
             android:id="@+id/volumes_panel"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
@@ -508,6 +471,10 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal" />
+            <FrameLayout
+                android:id="@+id/editor_tabs_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
         </LinearLayout>
         <View
             android:layout_width="match_parent"
@@ -658,6 +625,10 @@
                     android:textColor="@color/muted"
                     android:textSize="12sp" />
             </LinearLayout>
+            <FrameLayout
+                android:id="@+id/viewer_tabs_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
         </LinearLayout>
         <View
             android:layout_width="match_parent"
@@ -739,6 +710,60 @@
                 android:textSize="12sp"
                 android:visibility="gone" />
         </LinearLayout>
+    </LinearLayout>
+    <LinearLayout
+        android:id="@+id/overview"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/surface"
+        android:orientation="vertical"
+        android:paddingHorizontal="@dimen/gap"
+        android:visibility="gone">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingVertical="4dp">
+            <FrameLayout
+                android:id="@+id/overview_back_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+            <TextView
+                style="@style/Label"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:paddingStart="@dimen/gap"
+                android:text="@string/tabs_title"
+                android:textStyle="bold" />
+            <Button
+                android:id="@+id/new_tab"
+                style="@style/Action"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/new_tab" />
+            <Button
+                android:id="@+id/restore_tab"
+                style="@style/Action"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/restore_tab" />
+        </LinearLayout>
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/divider" />
+        <GridView
+            android:id="@+id/tiles"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:columnWidth="172sp"
+            android:numColumns="auto_fit"
+            android:horizontalSpacing="@dimen/gap"
+            android:verticalSpacing="@dimen/gap"
+            android:paddingTop="@dimen/gap" />
     </LinearLayout>
     <LinearLayout
         android:id="@+id/settings_panel"

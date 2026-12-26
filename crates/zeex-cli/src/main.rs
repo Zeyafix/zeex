@@ -370,12 +370,15 @@ enum CliCommand {
     ImageAnimation(Box<ImageAnimationArgs>),
     ImageRotate(Box<ImageRotateArgs>),
     TextOpen(Box<text::TextOpenArgs>),
+    TextGet(Box<text::TextGetArgs>),
     TextWindow(Box<text::TextWindowArgs>),
     TextEdit(Box<text::TextEditArgs>),
     TextUndo(Box<text::TextDocumentArgs>),
     TextRedo(Box<text::TextDocumentArgs>),
     TextSave(Box<text::TextSaveArgs>),
     TextClose(Box<text::TextDocumentArgs>),
+    OpenImageView(Box<text::OpenImageViewArgs>),
+    ReturnToFolder(Box<text::ReturnToFolderArgs>),
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -827,12 +830,15 @@ fn run(cli: Cli) -> Result<(), String> {
         CliCommand::ImageAnimation(args) => run_image_animation(*args, json_mode),
         CliCommand::ImageRotate(args) => run_image_rotate(*args, json_mode),
         CliCommand::TextOpen(args) => text::run_text_open(*args, json_mode),
+        CliCommand::TextGet(args) => text::run_text_get(*args, json_mode),
         CliCommand::TextWindow(args) => text::run_text_window(*args, json_mode),
         CliCommand::TextEdit(args) => text::run_text_edit(*args, json_mode),
         CliCommand::TextUndo(args) => text::run_text_undo(*args, json_mode),
         CliCommand::TextRedo(args) => text::run_text_redo(*args, json_mode),
         CliCommand::TextSave(args) => text::run_text_save(*args, json_mode),
         CliCommand::TextClose(args) => text::run_text_close(*args, json_mode),
+        CliCommand::OpenImageView(args) => text::run_open_image_view(*args, json_mode),
+        CliCommand::ReturnToFolder(args) => text::run_return_to_folder(*args, json_mode),
     }
 }
 

@@ -3,7 +3,7 @@ use windows::Win32::{
     System::LibraryLoader::LoadLibraryW,
     UI::{
         Controls::{
-            EM_SETREADONLY,
+            EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINESCROLL, EM_SETREADONLY, EM_SETSEL,
             RichEdit::{
                 CFM_COLOR, CFM_FACE, CFM_SIZE, CHARFORMATW, EM_EXLIMITTEXT, EM_SETBKGNDCOLOR,
                 EM_SETCHARFORMAT, EM_SETEVENTMASK, ENM_CHANGE, MSFTEDIT_CLASS, SCF_ALL,
@@ -102,4 +102,37 @@ pub(super) fn set_richedit_content(
     send(hwnd, EM_SETREADONLY, usize::from(read_only), 0);
     text(hwnd, &value.replace('\n', "\r\n"));
     apply_richedit_style(hwnd, palette, font_scale_pct);
+}
+
+pub(super) fn get_richedit_selection(hwnd: HWND) -> (u32, u32) {
+    let mut start = 0_u32;
+    let mut end = 0_u32;
+    send(
+        hwnd,
+        EM_GETSEL,
+        (&raw mut start) as usize,
+        (&raw mut end) as isize,
+    );
+    (start, end)
+}
+
+pub(super) fn set_richedit_selection(hwnd: HWND, start: u32, end: u32) {
+    send(
+        hwnd,
+        EM_SETSEL,
+        usize::try_from(start).unwrap_or(0),
+        isize::try_from(end).unwrap_or(0),
+    );
+}
+
+pub(super) fn get_richedit_first_visible_line(hwnd: HWND) -> i32 {
+    i32::try_from(send(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0)).unwrap_or(0)
+}
+
+pub(super) fn scroll_richedit_to_line(hwnd: HWND, target_line: i32) {
+    let current = get_richedit_first_visible_line(hwnd);
+    let delta = target_line.saturating_sub(current);
+    if delta != 0 {
+        send(hwnd, EM_LINESCROLL, 0, isize::try_from(delta).unwrap_or(0));
+    }
 }

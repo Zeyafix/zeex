@@ -7,7 +7,7 @@ use crate::session::manager::SessionManager;
 use crate::session::state::{TabState, build_breadcrumbs, parent_of_relative_path};
 use crate::session::types::{
     BackActionOutcome, ClipboardMode, ClosedTabRecord, NavigateUpOutcome, SelectionState,
-    SessionClipboard, SessionEvent, SessionSnapshot, TabSnapshot,
+    SessionClipboard, SessionEvent, SessionSnapshot, TabActiveView, TabSnapshot,
 };
 use crate::session::validation::{
     heal_directory_path, validate_existing_child_entry, validate_existing_directory,
@@ -60,6 +60,7 @@ impl SessionManager {
         active_tab.volume_id = volume_id.clone();
         active_tab.current_path = validated_root;
         active_tab.selected_paths.clear();
+        active_tab.active_view = TabActiveView::Folder;
         Ok(active_tab.snapshot(&volumes))
     }
 
@@ -144,6 +145,7 @@ impl SessionManager {
         let active_tab = session.active_tab_mut()?;
         active_tab.current_path = validated_dir;
         active_tab.selected_paths.clear();
+        active_tab.active_view = TabActiveView::Folder;
         Ok(active_tab.snapshot(&volumes))
     }
 
@@ -168,6 +170,7 @@ impl SessionManager {
         let active_tab = session.active_tab_mut()?;
         active_tab.current_path.clone_from(&validated_dir);
         active_tab.selected_paths.clear();
+        active_tab.active_view = TabActiveView::Folder;
         Ok(NavigateUpOutcome::Navigated {
             path: validated_dir,
         })

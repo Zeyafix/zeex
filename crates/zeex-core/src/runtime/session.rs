@@ -1,5 +1,5 @@
 use super::CoreRuntime;
-use crate::{CoreEvent, SessionAction, SessionId, ZeexError};
+use crate::{CoreEvent, SessionAction, SessionId, TabId, ZeexError};
 
 impl CoreRuntime {
     pub(super) fn execute_session_action(
@@ -8,71 +8,96 @@ impl CoreRuntime {
         action: SessionAction,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(id)?;
-        let sessions = &mut self.sessions;
         match action {
             SessionAction::GetSnapshot => {}
             SessionAction::SwitchTab { tab_id } => {
-                sessions.switch_tab(id, &tab_id)?;
+                self.sessions.switch_tab(id, &tab_id)?;
             }
             SessionAction::SwitchVolume { volume_id } => {
-                sessions.switch_volume(id, &volume_id)?;
+                self.sessions.switch_volume(id, &volume_id)?;
             }
             SessionAction::SwitchNextTab => {
-                sessions.switch_next_tab(id)?;
+                self.sessions.switch_next_tab(id)?;
             }
             SessionAction::SwitchPreviousTab => {
-                sessions.switch_previous_tab(id)?;
+                self.sessions.switch_previous_tab(id)?;
             }
             SessionAction::ReopenLastClosedTab => {
-                sessions.reopen_last_closed_tab(id)?;
+                self.sessions.reopen_last_closed_tab(id)?;
             }
             SessionAction::NavigateTo { path } => {
-                sessions.navigate_to(id, &path)?;
+                self.sessions.navigate_to(id, &path)?;
             }
             SessionAction::NavigateToBreadcrumb { index } => {
                 let index = usize::try_from(index).map_err(|_| ZeexError::InvalidPath {
                     path: index.to_string(),
                     reason: String::from("breadcrumb index is out of range"),
                 })?;
-                sessions.navigate_to_breadcrumb(id, index)?;
+                self.sessions.navigate_to_breadcrumb(id, index)?;
             }
             SessionAction::NavigateUp => {
                 return Ok(CoreEvent::NavigateUpHandled {
-                    outcome: sessions.navigate_up(id)?,
-                    snapshot: sessions.session_snapshot(id)?,
+                    outcome: self.sessions.navigate_up(id)?,
+                    snapshot: self.sessions.session_snapshot(id)?,
                 });
             }
             SessionAction::Back => {
                 return Ok(CoreEvent::BackHandled {
-                    outcome: sessions.handle_back_action(id)?,
-                    snapshot: sessions.session_snapshot(id)?,
+                    outcome: self.sessions.handle_back_action(id)?,
+                    snapshot: self.sessions.session_snapshot(id)?,
                 });
             }
             SessionAction::ToggleSelection { path } => {
-                sessions.toggle_selection(id, &path)?;
+                self.sessions.toggle_selection(id, &path)?;
             }
             SessionAction::SelectOnly { path } => {
-                sessions.select_only(id, &path)?;
+                self.sessions.select_only(id, &path)?;
             }
             SessionAction::SelectMany { paths } => {
-                sessions.select_many(id, paths)?;
+                self.sessions.select_many(id, paths)?;
             }
             SessionAction::SelectAll => {
-                sessions.select_all(id)?;
+                self.sessions.select_all(id)?;
             }
             SessionAction::ClearSelection => {
-                sessions.clear_selection(id)?;
+                self.sessions.clear_selection(id)?;
             }
             SessionAction::CopySelected => {
-                sessions.copy_selected(id)?;
+                self.sessions.copy_selected(id)?;
             }
             SessionAction::CutSelected => {
-                sessions.cut_selected(id)?;
+                self.sessions.cut_selected(id)?;
+            }
+            SessionAction::OpenImageView { path } => {
+                self.sessions.open_image_view(id, &path)?;
+            }
+            SessionAction::ReturnToFolder => {
+                if let Some(doc_id) = self.sessions.return_to_folder(id)?
+                    && !self.sessions.any_tab_uses_document(id, &doc_id)
+                {
+                    let _ = self.open_text_documents.remove(&doc_id);
+                }
             }
         }
         Ok(CoreEvent::SessionState {
-            snapshot: sessions.session_snapshot(id)?,
+            snapshot: self.sessions.session_snapshot(id)?,
         })
+    }
+
+    pub(super) fn handle_close_tab_action(
+        &mut self,
+        session_id: SessionId,
+        tab_id: TabId,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let open_doc = self.sessions.tab_open_document_id(&session_id, &tab_id)?;
+        let _ = self.sessions.close_tab(&session_id, &tab_id)?;
+        if let Some(doc_id) = open_doc
+            && !self.sessions.any_tab_uses_document(&session_id, &doc_id)
+        {
+            let _ = self.open_text_documents.remove(&doc_id);
+        }
+        Ok(CoreEvent::TabClosed { session_id, tab_id })
     }
 
     pub(super) fn handle_get_clipboard(
