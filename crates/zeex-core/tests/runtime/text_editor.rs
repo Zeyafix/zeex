@@ -328,6 +328,36 @@ fn verify_deleted_text_conflict_and_recreate(
     Ok(())
 }
 
+fn assert_opens_non_txt_editable(
+    runtime: &mut CoreRuntime,
+    session: &SessionId,
+    path: &str,
+    expected: &str,
+) -> TestResult {
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::Editable {
+                document_id,
+                snapshot,
+            },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session.clone(),
+        path: String::from(path),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected markdown file to open as editable text".into());
+    };
+    assert_eq!(snapshot.content, expected);
+    let _ = runtime.execute(CoreCommand::CloseTextDocument {
+        session_id: session.clone(),
+        document_id,
+    })?;
+    Ok(())
+}
+
 #[test]
 fn text_commands_handle_oversized_windowing_and_reject_invalid_or_binary_files() -> TestResult {
     let temp = TempTestDir::create("text-window-and-guards")?;
@@ -362,15 +392,7 @@ fn text_commands_handle_oversized_windowing_and_reject_invalid_or_binary_files()
         }),
         Err(ZeexError::InvalidTextEncoding { valid_up_to: 3, .. })
     ));
-    assert!(matches!(
-        runtime.execute(CoreCommand::OpenTextDocument {
-            session_id: session.clone(),
-            path: String::from("note.md"),
-            max_editable_bytes: None,
-            window_bytes: None,
-        }),
-        Err(ZeexError::UnsupportedTextExtension { .. })
-    ));
+    assert_opens_non_txt_editable(&mut runtime, &session, "note.md", "# markdown")?;
     assert!(matches!(
         runtime.execute(CoreCommand::ReadTextWindow {
             session_id: session.clone(),

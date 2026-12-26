@@ -201,4 +201,22 @@
     <string name="image_single_boundary">Only image in folder</string>
     <string name="image_position_subtitle">%1$d / %2$d · %3$s</string>
     <string name="editor_scrollbar_description">Document scrollbar, %1$d%%</string>
+    <string name="zeex_text_editor_name">ZeEx Text Editor</string>
+    <string name="open_with_title">Open %1$s with</string>
+    <string name="open_with_always">Always</string>
+    <string name="open_with_just_once">Just once</string>
+    <string name="external_handler_unavailable">Saved app is no longer available. Choose another way to open this file.</string>
+    <string name="settings_file_associations">File associations</string>
+    <string name="settings_file_associations_count">File associations (%1$d)</string>
+    <string name="no_saved_file_associations">No remembered file-open defaults yet.</string>
+    <string name="change_association_action">Change</string>
+    <string name="change_association_for">Change handler for %1$s</string>
+    <string name="change_association_title">Default app for %1$s files</string>
+    <string name="save_association_action">Save</string>
+    <string name="reset_association_action">Reset</string>
+    <string name="reset_association_for">Reset default for %1$s</string>
+    <string name="reset_all_associations">Reset all</string>
+    <string name="reset_all_associations_confirm">Reset all %1$d remembered file-open defaults?</string>
+    <string name="association_reset_done">Default reset for %1$s</string>
+    <string name="all_associations_reset_done">All file associations reset</string>
 </resources>

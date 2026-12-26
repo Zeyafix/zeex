@@ -3,6 +3,8 @@
 #[cfg(any(windows, test))]
 mod connection;
 #[cfg(any(windows, test))]
+mod file_open_store;
+#[cfg(any(windows, test))]
 mod qr;
 #[cfg(windows)]
 #[allow(unsafe_code)]

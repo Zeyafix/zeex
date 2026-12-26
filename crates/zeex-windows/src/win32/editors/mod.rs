@@ -1,4 +1,5 @@
 mod image;
+mod open_with;
 mod richedit;
 mod settings;
 mod tab_state;
@@ -24,11 +25,16 @@ pub(super) use image::{
 };
 #[cfg(test)]
 pub(super) use image::{IMAGE_TITLE, IMAGE_VIEW};
+pub(super) use open_with::{ASSOC_BACK, OPEN_WITH_CANCEL};
+#[cfg(test)]
+pub(super) use open_with::{
+    ASSOC_CHANGE_BASE, ASSOC_RESET_BASE, OPEN_WITH_ZEEX_ALWAYS, OPEN_WITH_ZEEX_ONCE,
+};
 pub(super) use richedit::init_richedit;
 #[cfg(test)]
 pub(super) use richedit::{get_richedit_max_scroll_y, get_richedit_scroll_y};
 pub(super) use settings::{
-    SETTINGS_BACK, SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE,
+    SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE,
 };
 #[cfg(test)]
 pub(super) use settings::{SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY};
@@ -92,6 +98,7 @@ pub(super) struct EditorsPanel {
     text: text::TextEditorState,
     image: image::ImageViewerState,
     settings: settings::SettingsState,
+    open_with: open_with::OpenWithState,
     tab_state: tab_state::PerTabEditorState,
 }
 
@@ -101,12 +108,20 @@ impl EditorsPanel {
             text: text::TextEditorState::new(root)?,
             image: image::ImageViewerState::new(root)?,
             settings: settings::SettingsState::new(root)?,
+            open_with: open_with::OpenWithState::new(root)?,
             tab_state: tab_state::PerTabEditorState::default(),
         })
     }
 
     pub(super) fn overlay_active(&self) -> bool {
-        self.text.is_active() || self.image.is_active() || self.settings.is_open()
+        self.text.is_active()
+            || self.image.is_active()
+            || self.settings.is_open()
+            || self.open_with.is_open()
+    }
+
+    pub(super) const fn open_with_open(&self) -> bool {
+        self.open_with.is_open()
     }
 
     pub(super) fn text_active(&self) -> bool {
@@ -132,6 +147,7 @@ impl EditorsPanel {
     pub(super) fn reset_connected_views(&mut self) {
         self.text.reset();
         self.image.reset();
+        self.open_with.reset_connected();
         self.tab_state.clear();
     }
 
@@ -177,16 +193,24 @@ impl EditorsPanel {
         left_inset: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let obscured = self.settings.is_open() || tabs_open;
+        let obscured = self.settings.is_open() || self.open_with.is_open() || tabs_open;
         self.text.place(rect, area, obscured, left_inset, place);
         self.image.place(rect, area, obscured, left_inset, place);
-        self.settings
-            .place(rect, area, dpi, font_scale_pct, connected, place);
+        self.settings.place(
+            rect,
+            area,
+            dpi,
+            font_scale_pct,
+            connected,
+            self.open_with.is_managing() || self.open_with.is_chooser_open(),
+            place,
+        );
+        self.open_with.place(area, dpi, font_scale_pct, place);
     }
 }
 
 impl App {
-    pub(super) fn open_file_if_supported(&mut self, path: &str, name: &str) -> bool {
+    pub(super) fn open_file_or_chooser(&mut self, path: &str, name: &str) -> bool {
         match file_viewer_kind(name) {
             Some(FileViewerKind::Text) => {
                 self.open_text_editor(path);
@@ -196,7 +220,10 @@ impl App {
                 self.open_image_viewer(path);
                 true
             }
-            None => false,
+            None => {
+                self.open_unknown_file(path, name);
+                true
+            }
         }
     }
 
@@ -237,6 +264,9 @@ impl App {
             return;
         }
         self.editors.settings.set_open(open);
+        if !open {
+            let _ = self.editors.open_with.close_manager();
+        }
         if open {
             self.tabs.open = false;
             self.list_focused = false;
@@ -322,6 +352,10 @@ impl App {
                 self.toggle_settings(false);
                 true
             }
+            SETTINGS_ASSOCIATIONS => {
+                self.open_associations_manager();
+                true
+            }
             SETTINGS_THEME_TOGGLE => {
                 self.toggle_palette();
                 true
@@ -331,7 +365,11 @@ impl App {
                 self.end("Disconnected. Pair again to reconnect.");
                 true
             }
-            _ => self.text_editor_click(id) || self.image_viewer_click(id),
+            _ => {
+                self.open_with_click(id)
+                    || self.text_editor_click(id)
+                    || self.image_viewer_click(id)
+            }
         }
     }
 }

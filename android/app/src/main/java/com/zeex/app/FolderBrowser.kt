@@ -42,6 +42,7 @@ private class FolderKeyboard(
     private val onMoveResult: (RowFocus?, Int?) -> Unit,
     private val onNavigate: (JSONObject) -> Unit,
     private val onOpenFile: (String, String) -> Unit,
+    private val onOpenUnknownFile: (String, String) -> Unit,
     private val onBack: () -> Boolean,
 ) : View.OnKeyListener {
     override fun onKey(
@@ -125,11 +126,14 @@ private class FolderKeyboard(
                     null
                 }
             val focusedPath = result?.optJSONObject("focus")?.optString("path", "").orEmpty()
+            val action = result?.optJSONObject(field)
+            val isFolderAction = action?.optString("type") == "navigate_to"
             if (viewer != null && focusedPath.isNotEmpty()) {
                 onOpenFile(focusedPath, viewer)
-            } else {
-                val action = result?.optJSONObject(field)
-                if (action != null) onNavigate(action)
+            } else if (field == "activateAction" && focusedPath.isNotEmpty() && !isFolderAction) {
+                onOpenUnknownFile(focusedPath, focusedPath.substringAfterLast('/'))
+            } else if (action != null) {
+                onNavigate(action)
             }
         }
     }
@@ -168,6 +172,7 @@ internal class FolderBrowser(
     private var restore: FolderPosition?,
     onOpenPcAccessSettings: () -> Unit,
     private val onOpenFile: (String, String) -> Unit,
+    private val onOpenUnknownFile: (String?, String, String) -> Unit,
     private val onStyleReady: (RowStyle) -> Unit,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
@@ -244,6 +249,7 @@ internal class FolderBrowser(
                 },
                 onNavigate = ::navigate,
                 onOpenFile = onOpenFile,
+                onOpenUnknownFile = { path, name -> onOpenUnknownFile(activeVolume, path, name) },
                 onBack = ::back,
             ),
         )
@@ -370,6 +376,8 @@ internal class FolderBrowser(
                                     }
                                     if (part == RowGeometry.PART_ROW && item.viewerKind != null) {
                                         onOpenFile(item.path, item.viewerKind)
+                                    } else if (part == RowGeometry.PART_ROW && !item.folder) {
+                                        onOpenUnknownFile(activeVolume, item.path, item.name)
                                     } else {
                                         navigate(action)
                                     }

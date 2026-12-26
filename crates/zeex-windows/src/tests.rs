@@ -135,6 +135,7 @@ pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::Notice(_)
             | Update::TransferProgress { .. }
             | Update::TransferFinished(_)
+            | Update::ExternalOpenReady { .. }
             | Update::UndoAvailable { .. } => {}
             Update::Trash(_) => return Err("unexpected trash update".into()),
             Update::Conflict(_) => return Err("unexpected conflict".into()),

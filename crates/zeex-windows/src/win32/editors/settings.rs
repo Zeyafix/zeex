@@ -21,6 +21,7 @@ pub(in crate::win32) const SETTINGS_POLICY_SUMMARY: usize = 346;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::win32) const SETTINGS_POLICY_NOTE: usize = 347;
 pub(in crate::win32) const SETTINGS_DISCONNECT: usize = 348;
+pub(in crate::win32) const SETTINGS_ASSOCIATIONS: usize = 349;
 
 pub(super) struct SettingsState {
     open: bool,
@@ -28,6 +29,7 @@ pub(super) struct SettingsState {
     heading: HWND,
     theme_label: HWND,
     theme_toggle: HWND,
+    associations: HWND,
     display_info: HWND,
     policy_heading: HWND,
     policy_summary: HWND,
@@ -43,6 +45,7 @@ impl SettingsState {
             heading: editor_header_label(root, SETTINGS_HEADING, w!("Settings"))?,
             theme_label: editor_label(root, SETTINGS_THEME_LABEL, w!("Appearance · Light theme"))?,
             theme_toggle: editor_button(root, SETTINGS_THEME_TOGGLE, w!("Switch to Dark theme"))?,
+            associations: editor_button(root, SETTINGS_ASSOCIATIONS, w!("File associations"))?,
             display_info: editor_label(root, SETTINGS_DISPLAY_INFO, w!(""))?,
             policy_heading: editor_label(
                 root,
@@ -80,6 +83,7 @@ impl SettingsState {
         font_scale_pct: u16,
         reduced_motion: bool,
         policy: Option<&ConnectedPolicy>,
+        associations_count: usize,
     ) {
         let is_dark = palette == Palette::DARK;
         text(
@@ -98,6 +102,12 @@ impl SettingsState {
                 "Switch to Dark theme"
             },
         );
+        let assoc_label = if associations_count == 0 {
+            "File associations".to_owned()
+        } else {
+            format!("File associations ({associations_count})")
+        };
+        text(self.associations, &assoc_label);
         let dpi_pct = u32::from(dpi.max(96)).saturating_mul(100) / 96;
         let motion = if reduced_motion {
             "Reduced motion on"
@@ -112,6 +122,7 @@ impl SettingsState {
         text(self.policy_summary, &summary);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place(
         &self,
         rect: RECT,
@@ -119,9 +130,10 @@ impl SettingsState {
         dpi: u16,
         font_scale_pct: u16,
         connected: bool,
+        obscured: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let visible = self.open;
+        let visible = self.open && !obscured;
         let [pad, width, _h, button] = area;
         let summary_text = read(self.policy_summary);
         let note_text = read(self.policy_note);
@@ -166,6 +178,14 @@ impl SettingsState {
             layout.theme_toggle[1],
             layout.theme_toggle[2],
             layout.theme_toggle[3],
+            visible,
+        );
+        place(
+            self.associations,
+            layout.associations[0],
+            layout.associations[1],
+            layout.associations[2],
+            layout.associations[3],
             visible,
         );
         place(
@@ -219,6 +239,7 @@ impl App {
             self.font_scale_pct,
             self.reduced_motion,
             self.connected_policy.as_ref(),
+            self.editors.open_with.associations_count(),
         );
     }
 
@@ -297,6 +318,7 @@ struct SettingsLayout {
     heading: [i32; 4],
     theme_label: [i32; 4],
     theme_toggle: [i32; 4],
+    associations: [i32; 4],
     display_info: [i32; 4],
     policy_heading: [i32; 4],
     policy_summary: [i32; 4],
@@ -352,7 +374,11 @@ fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
     let mut y = top_y + btn_h + section_gap;
     let theme_label = [left, y, form, label_h];
     y += label_h + tight_gap;
-    let theme_toggle = [left, y, toggle_w, btn_h];
+    let pair_w = ((form - input.pad) / 2).max(120.min(form));
+    let theme_w = toggle_w.min(pair_w);
+    let assoc_w = (form - theme_w - input.pad).min(pair_w).max(120.min(form));
+    let theme_toggle = [left, y, theme_w, btn_h];
+    let associations = [left + theme_w + input.pad, y, assoc_w, btn_h];
     y += btn_h + item_gap;
     let display_info = [left, y, form, label_h];
     y += label_h + section_gap;
@@ -386,6 +412,7 @@ fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
         heading: [input.pad + icon_btn + input.pad, top_y, heading_w, btn_h],
         theme_label,
         theme_toggle,
+        associations,
         display_info,
         policy_heading,
         policy_summary,

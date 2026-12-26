@@ -418,6 +418,85 @@ pub(super) async fn run_download(
     }
 }
 
+pub(super) async fn run_stage_external_open(
+    ctx: &TransferContext<'_>,
+    remote_path: &str,
+    local_destination: &Path,
+    choose_app: bool,
+) {
+    let Some((parent, file_name)) = split_local_path(local_destination) else {
+        let _ = ctx.output.send(Update::Notice(
+            "Cannot prepare temporary copy for external app.".into(),
+        ));
+        return;
+    };
+    if local_destination.exists() {
+        let _ = std::fs::remove_file(local_destination);
+    }
+    let root = match StorageRoot::new(&parent) {
+        Ok(root) => root,
+        Err(error) => {
+            let _ = ctx.output.send(Update::Notice(format!(
+                "Cannot open temporary folder: {error}"
+            )));
+            return;
+        }
+    };
+    ctx.cancel.reset();
+    let max_bytes = crate::file_open_store::MAX_EXTERNAL_OPEN_BYTES;
+    let label = format!("Preparing {file_name}");
+    let output = ctx.output;
+    let cancel = ctx.cancel;
+    let fut = ctx
+        .client
+        .download_file(remote_path, &root, &file_name, None, |progress| {
+            if cancel.is_cancelled() {
+                return Err(RemoteFailure::Core(zeex_core::ZeexError::Internal {
+                    detail: "cancelled".into(),
+                }));
+            }
+            if progress.total_bytes > max_bytes || progress.received_bytes > max_bytes {
+                return Err(RemoteFailure::Core(zeex_core::ZeexError::Internal {
+                    detail: "File exceeds the 64 MB temporary external-open limit. Use Download instead."
+                        .into(),
+                }));
+            }
+            let _ = output.send(Update::TransferProgress {
+                label: label.clone(),
+                done_bytes: progress.received_bytes,
+                total_bytes: progress.total_bytes,
+            });
+            Ok(())
+        });
+    let result = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => {
+            let _ = ctx.output.send(Update::TransferFinished("External open cancelled.".into()));
+            return;
+        }
+        res = fut => res,
+    };
+    match result {
+        Ok(_) => {
+            let _ = ctx.output.send(Update::ExternalOpenReady {
+                local_path: local_destination.to_path_buf(),
+                file_name,
+                choose_app,
+            });
+        }
+        Err(_) if ctx.cancel.is_cancelled() => {
+            let _ = ctx
+                .output
+                .send(Update::TransferFinished("External open cancelled.".into()));
+        }
+        Err(error) => {
+            let _ = ctx.output.send(Update::TransferFinished(format!(
+                "Cannot prepare external copy: {error}"
+            )));
+        }
+    }
+}
+
 pub(super) fn describe_operation_error(error: &RemoteFailure) -> String {
     match error {
         RemoteFailure::Core(core_err) => {
