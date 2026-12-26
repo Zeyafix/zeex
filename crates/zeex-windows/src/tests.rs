@@ -1233,13 +1233,15 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
             }
         }
     };
-    let wait_err = |c: &Connection| -> Result<(String, String)> {
+    let wait_err = |c: &Connection| -> Result<(u64, String, String)> {
         loop {
             if let Update::ImageError {
-                file_name, message, ..
+                request_id,
+                file_name,
+                message,
             } = next(c)?
             {
-                return Ok((file_name, message));
+                return Ok((request_id, file_name, message));
             }
         }
     };
@@ -1289,8 +1291,8 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         max_height: 600,
         reduced_motion: false,
     })?;
-    let (file_name, message) = wait_err(&client)?;
-    assert_eq!(file_name, "missing.png");
+    let (req_id, file_name, message) = wait_err(&client)?;
+    assert_eq!((req_id, file_name.as_str()), (4, "missing.png"));
     assert_ne!(message, "");
 
     fs::write(storage.join("corrupt.png"), b"not-a-png")?;
@@ -1301,8 +1303,8 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         max_height: 600,
         reduced_motion: false,
     })?;
-    let (file_name, message) = wait_err(&client)?;
-    assert_eq!(file_name, "corrupt.png");
+    let (req_id, file_name, message) = wait_err(&client)?;
+    assert_eq!((req_id, file_name.as_str()), (5, "corrupt.png"));
     assert!(message.contains("damaged or unreadable"));
 
     client.close();
