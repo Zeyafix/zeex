@@ -274,6 +274,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_BACK
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
+        | editors::UPDATES_BACK
         | editors::OPEN_WITH_CANCEL
         | editors::ASSOC_BACK
         | operations::TRASH_BACK
@@ -372,6 +373,7 @@ fn button_colors(
         || id == editors::TEXT_BACK
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
+        || id == editors::UPDATES_BACK
         || id == operations::TRASH_BACK
         || id == operations::TRASH_OPEN
         || id == volumes::VOLUMES_BACK;

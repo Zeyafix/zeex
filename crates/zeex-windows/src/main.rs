@@ -6,6 +6,8 @@ mod connection;
 mod file_open_store;
 #[cfg(any(windows, test))]
 mod qr;
+#[cfg(any(windows, test))]
+mod updater;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32;

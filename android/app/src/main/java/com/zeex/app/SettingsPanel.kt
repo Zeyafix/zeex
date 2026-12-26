@@ -503,6 +503,7 @@ internal class SettingsPanel(
     private val pcFingerprint: TextView = activity.findViewById(R.id.settings_pc_fingerprint)
     private val scanQrButton: Button = activity.findViewById(R.id.settings_scan_qr)
     private val dialogs = SettingsDialogs(activity)
+    private val updates = AppUpdaterSection(activity)
     private val associations = FileAssociationsSection(activity, dialogs, fileOpen)
     private val pendingPairings = PendingPairingsSection(activity, ::syncAfterMutation)
     private val sessions = SessionListSection(activity, dialogs, ::syncAfterMutation)
@@ -586,8 +587,13 @@ internal class SettingsPanel(
         return true
     }
 
+    fun onResume() {
+        updates.onResume()
+    }
+
     fun release() {
         dialogs.dismissAll()
+        updates.release()
         pendingPairings.clear()
         sessions.clear()
         openState = false

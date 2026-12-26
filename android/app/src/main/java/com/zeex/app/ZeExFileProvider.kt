@@ -12,8 +12,11 @@ import java.io.File
 import java.io.FileNotFoundException
 
 private const val PROVIDER_SEGMENT_VOLUME = "volume"
+private const val PROVIDER_SEGMENT_UPDATES = "updates"
+private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
 private const val READ_ONLY_MODE = "r"
 private const val MIN_URI_SEGMENTS = 3
+private const val UPDATE_URI_SEGMENTS = 2
 
 private fun resolveVolumeRoot(
     context: Context,
@@ -65,6 +68,29 @@ internal fun resolveSharedStorageFile(
     return if (confined) target else null
 }
 
+internal fun resolveUpdateApkFile(
+    context: Context,
+    fileName: String,
+): File? {
+    val validName =
+        isSafeRelativeSegment(fileName) &&
+            !fileName.contains('/') &&
+            fileName.endsWith(".apk", ignoreCase = true)
+    val updatesDir = File(context.noBackupFilesDir, PROVIDER_SEGMENT_UPDATES)
+    val dirCanonical = if (validName) runCatching { updatesDir.canonicalPath }.getOrNull() else null
+    val target = dirCanonical?.let { File(updatesDir, fileName) }
+    val targetCanonical = target?.let { runCatching { it.canonicalPath }.getOrNull() }
+    val prefix =
+        dirCanonical?.let { if (it.endsWith(File.separator)) it else it + File.separator }
+    val confined =
+        prefix != null &&
+            target != null &&
+            targetCanonical != null &&
+            targetCanonical.startsWith(prefix) &&
+            target.isFile
+    return if (confined) target else null
+}
+
 class ZeExFileProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
@@ -91,6 +117,10 @@ class ZeExFileProvider : ContentProvider() {
     }
 
     override fun getType(uri: Uri): String {
+        val segments = uri.pathSegments
+        if (segments.size == UPDATE_URI_SEGMENTS && segments[0] == PROVIDER_SEGMENT_UPDATES) {
+            return APK_MIME_TYPE
+        }
         val file = resolveUri(uri)
         return if (file != null) detectAndroidMimeType(file.name) else "application/octet-stream"
     }
@@ -127,18 +157,32 @@ class ZeExFileProvider : ContentProvider() {
     private fun resolveUri(uri: Uri): File? {
         val ctx = context ?: return null
         val segments = uri.pathSegments
-        val valid = segments.size >= MIN_URI_SEGMENTS && segments[0] == PROVIDER_SEGMENT_VOLUME
-        return if (!valid) {
-            null
-        } else {
-            val volumeId = segments[1]
-            val relativePath = segments.subList(2, segments.size).joinToString("/")
-            resolveSharedStorageFile(ctx, volumeId, relativePath)
+        return when {
+            segments.size == UPDATE_URI_SEGMENTS && segments[0] == PROVIDER_SEGMENT_UPDATES ->
+                resolveUpdateApkFile(ctx, segments[1])
+            segments.size >= MIN_URI_SEGMENTS && segments[0] == PROVIDER_SEGMENT_VOLUME -> {
+                val volumeId = segments[1]
+                val relativePath = segments.subList(2, segments.size).joinToString("/")
+                resolveSharedStorageFile(ctx, volumeId, relativePath)
+            }
+            else -> null
         }
     }
 
     companion object {
         fun authority(context: Context): String = "${context.packageName}.fileprovider"
+
+        fun buildUpdateApkUri(
+            context: Context,
+            fileName: String,
+        ): Uri =
+            Uri
+                .Builder()
+                .scheme("content")
+                .authority(authority(context))
+                .appendPath(PROVIDER_SEGMENT_UPDATES)
+                .appendPath(fileName)
+                .build()
 
         fun buildUri(
             context: Context,

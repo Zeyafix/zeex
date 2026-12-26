@@ -57,6 +57,7 @@ cargo_direct:
   - normal/tokio
   - normal/tokio-rustls
   - normal/tokio-tungstenite
+  - normal/webpki-roots
   - normal/zeex-core
   - normal/zeex-protocol
   zeex-core:

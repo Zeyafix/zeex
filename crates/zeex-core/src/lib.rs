@@ -8,6 +8,7 @@ pub mod runtime;
 pub mod session;
 pub mod text;
 pub mod trash;
+pub mod update;
 
 pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
@@ -71,4 +72,12 @@ pub use trash::{
     ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, SingleTransferOutcome,
     TRASH_LOCK_FILE_NAME, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
     TrashReason, generate_non_conflicting_name,
+};
+pub use update::{
+    APP_VERSION, AvailableRelease, ChangelogSection, ChangelogSectionKind, DEFAULT_RELEASES_URL,
+    GITHUB_REPOSITORY, MAX_RELEASE_METADATA_BYTES, MAX_SHA256_FILE_BYTES, MAX_UPDATE_ASSET_BYTES,
+    ReleaseAssetInfo, SemVer, StructuredChangelog, UpdateCheckReport, UpdateError, UpdatePlatform,
+    UpdateStatus, VersionComparison, classify_conventional_subject, compare_versions,
+    format_asset_size, format_release_date, format_structured_release_notes, parse_changelog,
+    parse_github_release_json, parse_sha256_checksum, validate_update_url, verify_sha256_hex,
 };

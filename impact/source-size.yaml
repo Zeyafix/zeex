@@ -1,18 +1,18 @@
 comfortable_max_lines: 500
 acceptable_max_lines: 1000
 hard_max_lines: 1500
-total_files: 325
-rust_files: 299
-kotlin_files: 26
-total_lines: 130524
-rust_lines: 119131
-kotlin_lines: 11393
-mean_lines: 401.61
-median_lines: 343.0
+total_files: 340
+rust_files: 313
+kotlin_files: 27
+total_lines: 134984
+rust_lines: 122758
+kotlin_lines: 12226
+mean_lines: 397.01
+median_lines: 340.0
 max_lines: 1468
 bands:
-  up_to_500: 226
-  lines_501_to_1000: 87
+  up_to_500: 239
+  lines_501_to_1000: 89
   lines_1001_to_1500: 12
   over_1500: 0
 warning_files: 12

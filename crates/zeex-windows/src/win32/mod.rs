@@ -26,6 +26,8 @@ mod uia_open_with_test;
 mod uia_tab_views_test;
 #[cfg(test)]
 mod uia_test;
+#[cfg(test)]
+mod uia_updates_test;
 mod volumes;
 
 use std::cell::RefCell;
@@ -567,6 +569,7 @@ impl App {
 
     fn tick(&mut self) {
         self.poll_lan_discovery();
+        self.poll_app_updates();
         while let Some(update) = self
             .connection
             .as_ref()
@@ -822,6 +825,7 @@ fn run_window(
 }
 
 pub(super) fn run() -> Result<()> {
+    crate::updater::cleanup_current_exe_artifacts();
     #[cfg(test)]
     {
         run_window(None, true, None, true)
