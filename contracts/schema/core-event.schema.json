@@ -1276,9 +1276,38 @@
         "bytesCopied"
       ]
     },
+    "DirectoryChildCounts": {
+      "type": "object",
+      "properties": {
+        "fileCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "folderCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "folderCount",
+        "fileCount"
+      ]
+    },
     "DirectoryEntryDetails": {
       "type": "object",
       "properties": {
+        "folderCounts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectoryChildCounts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "imageDimensions": {
           "anyOf": [
             {

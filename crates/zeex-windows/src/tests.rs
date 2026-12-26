@@ -1100,16 +1100,18 @@ fn verify_binary_and_oversized_text(client: &Connection) -> Result {
     Ok(())
 }
 
-fn assert_inspect_image_dimensions(
+fn assert_inspect_entries(
     client: &Connection,
     expected_revision: &str,
-    path: &str,
-    expected: (u32, u32),
+    image_path: &str,
+    expected_dims: (u32, u32),
+    dir_path: &str,
+    expected_counts: (u64, u64),
 ) -> Result {
     client.input.try_send(Input::InspectEntries {
         generation: 1,
         revision: expected_revision.to_owned(),
-        paths: vec![path.to_owned()],
+        paths: vec![image_path.to_owned(), dir_path.to_owned()],
     })?;
     loop {
         if let Update::EntryDetails {
@@ -1125,7 +1127,14 @@ fn assert_inspect_image_dimensions(
                     .first()
                     .and_then(|detail| detail.image_dimensions)
                     .map(|dims| (dims.width, dims.height)),
-                Some(expected)
+                Some(expected_dims)
+            );
+            assert_eq!(
+                entries
+                    .get(1)
+                    .and_then(|detail| detail.folder_counts)
+                    .map(|counts| (counts.folder_count, counts.file_count)),
+                Some(expected_counts)
             );
             return Ok(());
         }
@@ -1136,11 +1145,20 @@ fn assert_inspect_image_dimensions(
 async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> Result {
     let (root, server, pair) = fixture("editors-image").await?;
     let storage = root.0.join("storage");
+    fs::create_dir_all(storage.join("Album/Sub"))?;
+    fs::write(storage.join("Album/note.txt"), b"hi")?;
     fs::write(storage.join("diagram.png"), make_test_png(6, 4))?;
 
     let client = connect_manual_and_approve(&server, &pair.url).await?;
     let initial_folder = folder(&client)?;
-    assert_inspect_image_dimensions(&client, &initial_folder.revision, "diagram.png", (6, 4))?;
+    assert_inspect_entries(
+        &client,
+        &initial_folder.revision,
+        "diagram.png",
+        (6, 4),
+        "Album",
+        (1, 1),
+    )?;
 
     client.input.try_send(Input::OpenImage {
         path: "diagram.png".into(),

@@ -542,6 +542,8 @@ impl Phone {
                     "path": detail.relative_path,
                     "imageWidth": detail.image_dimensions.map(|d| d.width),
                     "imageHeight": detail.image_dimensions.map(|d| d.height),
+                    "folderCount": detail.folder_counts.map(|c| c.folder_count),
+                    "fileCount": detail.folder_counts.map(|c| c.file_count),
                     "subtitle": row.and_then(|r| r.subtitle.clone()),
                     "label": row.map(zeex_ui::Row::label),
                 })

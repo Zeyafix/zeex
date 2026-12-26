@@ -92,6 +92,8 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
         modified_unix_secs: None,
         image_width: None,
         image_height: None,
+        folder_count: None,
+        file_count: None,
         subtitle: None,
     };
     let nodes = row.semantics();
@@ -193,6 +195,8 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
         modified_unix_secs: None,
         image_width: None,
         image_height: None,
+        folder_count: None,
+        file_count: None,
         subtitle: None,
     };
     let geom = LayoutConfig::new(360, 640, 200, true).row_geometry(64);
@@ -258,6 +262,8 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
                 modified_unix_secs: None,
                 image_width: None,
                 image_height: None,
+                folder_count: None,
+                file_count: None,
                 subtitle: None,
             },
             Row {
@@ -272,6 +278,8 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
                 modified_unix_secs: None,
                 image_width: None,
                 image_height: None,
+                folder_count: None,
+                file_count: None,
                 subtitle: None,
             },
         ],

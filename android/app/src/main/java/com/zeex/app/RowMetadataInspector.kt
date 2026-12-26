@@ -8,6 +8,8 @@ import java.util.TimeZone
 internal data class CachedRowMeta(
     val imageWidth: Int?,
     val imageHeight: Int?,
+    val folderCount: Long?,
+    val fileCount: Long?,
     val subtitle: String?,
     val label: String?,
 )
@@ -99,12 +101,15 @@ internal class RowMetadataInspector(
         val candidates = entries.sliceRows(first, count)
         val out = ArrayList<BoundRow>()
         for (row in candidates) {
+            if (out.size >= MAX_INSPECT_BATCH) break
             val needsInspect =
-                row.inspectableImage &&
-                    row.imageWidth == null &&
-                    row.path !in inFlightPaths &&
-                    cacheKey(revision, row) !in metaCache
-            if (needsInspect && out.size < MAX_INSPECT_BATCH) {
+                if (row.folder) {
+                    row.folderCount == null
+                } else {
+                    row.inspectableImage && row.imageWidth == null
+                }
+            val alreadyTracked = row.path in inFlightPaths || cacheKey(revision, row) in metaCache
+            if (needsInspect && !alreadyTracked) {
                 out.add(row)
             }
         }
@@ -123,6 +128,8 @@ internal class RowMetadataInspector(
                 CachedRowMeta(
                     imageWidth = item.optPositiveInt("imageWidth"),
                     imageHeight = item.optPositiveInt("imageHeight"),
+                    folderCount = item.optNonNegativeLong("folderCount"),
+                    fileCount = item.optNonNegativeLong("fileCount"),
                     subtitle = item.optNonEmptyString("subtitle"),
                     label = item.optNonEmptyString("label"),
                 )

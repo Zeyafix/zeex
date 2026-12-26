@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::{
-    CoreCommand, CoreEvent, CoreRuntime, ImageDimensions, MAX_INSPECT_ENTRIES_BATCH,
-    MountedVolumeSpec, RotationDirection, SessionAction, SessionId, TabId, VolumeId, ZeexError,
+    CoreCommand, CoreEvent, CoreRuntime, DirectoryChildCounts, ImageDimensions,
+    MAX_INSPECT_ENTRIES_BATCH, MountedVolumeSpec, RotationDirection, SessionAction, SessionId,
+    TabId, VolumeId, ZeexError,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -133,6 +134,119 @@ fn inspect_directory_entries_reports_header_dimensions_and_omits_non_images_and_
     assert_eq!(entries.get(3).and_then(|e| e.image_dimensions), None);
     assert_eq!(entries.get(4).and_then(|e| e.image_dimensions), None);
     assert_eq!(entries.get(5).and_then(|e| e.image_dimensions), None);
+    assert_eq!(
+        entries.get(5).and_then(|e| e.folder_counts),
+        Some(DirectoryChildCounts {
+            folder_count: 0,
+            file_count: 0
+        })
+    );
+    Ok(())
+}
+
+fn inspect_folder_counts(
+    runtime: &mut CoreRuntime,
+    session_id: &SessionId,
+    tab_id: &TabId,
+    path: &str,
+) -> Result<Option<DirectoryChildCounts>, Box<dyn std::error::Error>> {
+    let event = runtime.execute(CoreCommand::InspectDirectoryEntries {
+        session_id: session_id.clone(),
+        tab_id: tab_id.clone(),
+        paths: vec![path.to_owned()],
+    })?;
+    let CoreEvent::DirectoryEntriesInspected { entries, .. } = event else {
+        return Err("expected DirectoryEntriesInspected".into());
+    };
+    Ok(entries.first().and_then(|e| e.folder_counts))
+}
+
+#[test]
+fn inspect_directory_entries_counts_direct_children_only_and_invalidates_on_mutations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("folder-counts")?;
+    fs::create_dir_all(dir.0.join("Archive/2025/DeepNested"))?;
+    fs::create_dir_all(dir.0.join("Archive/2026"))?;
+    fs::create_dir_all(dir.0.join("EmptyDir"))?;
+    fs::write(dir.0.join("Archive/2025/DeepNested/grandchild.txt"), b"x")?;
+    fs::write(dir.0.join("Archive/a.txt"), b"a")?;
+    fs::write(dir.0.join("Archive/b.txt"), b"b")?;
+    fs::write(dir.0.join("Archive/c.txt"), b"c")?;
+
+    let mut runtime = CoreRuntime::open(&dir.0)?;
+    let session = SessionId::new("inspect-folders")?;
+    let tab_id = active_tab(&mut runtime, &session)?;
+
+    assert_eq!(
+        inspect_folder_counts(&mut runtime, &session, &tab_id, "Archive")?,
+        Some(DirectoryChildCounts {
+            folder_count: 2,
+            file_count: 3
+        })
+    );
+    assert_eq!(
+        inspect_folder_counts(&mut runtime, &session, &tab_id, "EmptyDir")?,
+        Some(DirectoryChildCounts {
+            folder_count: 0,
+            file_count: 0
+        })
+    );
+
+    let _ = runtime.execute(CoreCommand::CreateFile {
+        session_id: session.clone(),
+        path: "Archive/d.txt".into(),
+    })?;
+    let _ = runtime.execute(CoreCommand::CreateDirectory {
+        session_id: session.clone(),
+        path: "EmptyDir/NewSub".into(),
+    })?;
+    assert_eq!(
+        inspect_folder_counts(&mut runtime, &session, &tab_id, "Archive")?,
+        Some(DirectoryChildCounts {
+            folder_count: 2,
+            file_count: 4
+        })
+    );
+    assert_eq!(
+        inspect_folder_counts(&mut runtime, &session, &tab_id, "EmptyDir")?,
+        Some(DirectoryChildCounts {
+            folder_count: 1,
+            file_count: 0
+        })
+    );
+
+    let trashed = runtime.execute(CoreCommand::MoveToTrash {
+        session_id: session.clone(),
+        paths: vec!["Archive/d.txt".into()],
+    })?;
+    let CoreEvent::TrashItemsMoved { items, .. } = trashed else {
+        return Err("expected TrashItemsMoved".into());
+    };
+    let trashed_id = items.first().ok_or("missing trashed item")?.id.clone();
+    assert_eq!(
+        inspect_folder_counts(&mut runtime, &session, &tab_id, "Archive")?,
+        Some(DirectoryChildCounts {
+            folder_count: 2,
+            file_count: 3
+        })
+    );
+
+    let _ = runtime.execute(CoreCommand::RestoreFromTrash {
+        session_id: session.clone(),
+        item_ids: vec![trashed_id],
+        conflict_resolution: None,
+    })?;
+    assert_eq!(
+        inspect_folder_counts(&mut runtime, &session, &tab_id, "Archive")?,
+        Some(DirectoryChildCounts {
+            folder_count: 2,
+            file_count: 4
+        })
+    );
+
+    let job = runtime.begin_entry_inspection(session, tab_id, vec!["Archive".into()])?;
+    let cancelled = job.run(|| true);
+    assert!(matches!(cancelled, Err(ZeexError::StaleDirectory { .. })));
     Ok(())
 }
 

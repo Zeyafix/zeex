@@ -88,6 +88,42 @@ pub fn format_image_dimensions(width: u32, height: u32) -> String {
     format!("{width}×{height}")
 }
 
+fn format_count_unit(count: u64, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+#[must_use]
+pub fn format_folder_counts_subtitle(folder_count: u64, file_count: u64) -> String {
+    match (folder_count, file_count) {
+        (0, 0) => String::from("Empty"),
+        (folders, 0) => format_count_unit(folders, "folder", "folders"),
+        (0, files) => format_count_unit(files, "file", "files"),
+        (folders, files) => format!(
+            "{} · {}",
+            format_count_unit(folders, "folder", "folders"),
+            format_count_unit(files, "file", "files")
+        ),
+    }
+}
+
+#[must_use]
+pub fn format_folder_counts_accessible(folder_count: u64, file_count: u64) -> String {
+    match (folder_count, file_count) {
+        (0, 0) => String::from("Empty"),
+        (folders, 0) => format_count_unit(folders, "folder", "folders"),
+        (0, files) => format_count_unit(files, "file", "files"),
+        (folders, files) => format!(
+            "{}, {}",
+            format_count_unit(folders, "folder", "folders"),
+            format_count_unit(files, "file", "files")
+        ),
+    }
+}
+
 #[must_use]
 pub fn format_file_metadata_subtitle(
     size_bytes: u64,

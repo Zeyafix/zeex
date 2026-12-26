@@ -172,6 +172,8 @@ fn verify_layout_fixture() -> Result {
             || geom.activate_rect.intersects(geom.toggle_rect)
             || semantics.nodes.len() != expected.expected_node_count
             || semantics.focused_node_id.as_deref() != Some(expected.focused_node_id.as_str())
+            || semantics.nodes.first().map(|node| node.name.as_str())
+                != Some("Folder, Documents, 2 folders, 5 files")
         {
             return Err(
                 format!("layout fixture case `{}` drifted from expectation", case.id).into(),
