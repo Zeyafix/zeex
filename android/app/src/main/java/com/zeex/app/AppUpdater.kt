@@ -135,11 +135,6 @@ private object UpdateFormatters {
         }
     }
 
-    fun installedVersion(context: Context): String =
-        runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.0"
-
     fun formatBytes(bytes: Long): String =
         when {
             bytes >= MIB -> {
@@ -519,7 +514,7 @@ private class UpdateCardRenderer(
 internal class AppUpdaterSection(
     private val activity: Activity,
 ) {
-    private val currentVersion = UpdateFormatters.installedVersion(activity)
+    private val currentVersion = BuildConfig.VERSION_NAME
     private val renderer = UpdateCardRenderer(activity)
     private val executor = Executors.newSingleThreadExecutor()
     private val cancelled = AtomicBoolean(false)
