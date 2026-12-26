@@ -3,8 +3,13 @@ use std::collections::BTreeMap;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::{
     Direct2D::{
-        Common::{D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
-        D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+        Common::{
+            D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
+            D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+        },
+        D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        D2D1_BITMAP_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
         D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
         D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1DCRenderTarget,
         ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
@@ -21,10 +26,18 @@ use windows::Win32::Graphics::{
     Gdi::HDC,
 };
 use windows::core::{Result, w};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 use zeex_ui::{
     ActionIcon, DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, Stroke, format_tab_badge,
 };
+
+pub(super) struct RowThumbnailDraw<'a> {
+    pub(super) rect: Rect,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) bgra_bytes: &'a [u8],
+    pub(super) is_video: bool,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct VolumeVisualState {
@@ -700,13 +713,137 @@ impl Drawing {
         }
     }
 
-    pub(super) fn render_frame(
+    fn draw_row_thumbnail(&self, palette: Palette, thumb: &RowThumbnailDraw<'_>) {
+        if thumb.width == 0 || thumb.height == 0 {
+            return;
+        }
+        let max_side =
+            f32::from(u16::try_from(thumb.rect.width.min(thumb.rect.height)).unwrap_or(0)) - 12.0;
+        let side = max_side.clamp(0.0, 36.0);
+        if side <= 1.0 {
+            return;
+        }
+        let cx = dip(thumb.rect.x) + f32::from(u16::try_from(thumb.rect.width).unwrap_or(0)) * 0.5;
+        let cy = dip(thumb.rect.y) + f32::from(u16::try_from(thumb.rect.height).unwrap_or(0)) * 0.5;
+        let half = side * 0.5;
+        let dst = D2D_RECT_F {
+            left: cx - half,
+            top: cy - half,
+            right: cx + half,
+            bottom: cy + half,
+        };
+        let rounded = D2D1_ROUNDED_RECT {
+            rect: dst,
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        let bw = f32::from(u16::try_from(thumb.width).unwrap_or(1)).max(1.0);
+        let bh = f32::from(u16::try_from(thumb.height).unwrap_or(1)).max(1.0);
+        let crop_side = bw.min(bh);
+        let crop_x = (bw - crop_side) * 0.5;
+        let crop_y = (bh - crop_side) * 0.5;
+        let scale = side / crop_side;
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        let xform = D2D1_BRUSH_PROPERTIES {
+            opacity: 1.0,
+            transform: Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: dst.left - scale * crop_x,
+                M32: dst.top - scale * crop_y,
+            },
+        };
+        unsafe {
+            let Ok(bitmap) = self.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: thumb.width,
+                    height: thumb.height,
+                },
+                Some(thumb.bgra_bytes.as_ptr().cast()),
+                thumb.width.saturating_mul(4),
+                &raw const props,
+            ) else {
+                return;
+            };
+            let Ok(bitmap_brush) = self.dc.CreateBitmapBrush(
+                &bitmap,
+                Some(&raw const brush_props),
+                Some(&raw const xform),
+            ) else {
+                return;
+            };
+            self.dc
+                .FillRoundedRectangle(&raw const rounded, &bitmap_brush);
+            if thumb.is_video {
+                self.draw_video_play_badge(cx, cy, side);
+            }
+            self.brush.SetColor(&color(palette.divider));
+            self.dc
+                .DrawRoundedRectangle(&raw const rounded, &self.brush, 1.0, None);
+        }
+    }
+
+    fn draw_video_play_badge(&self, cx: f32, cy: f32, side: f32) {
+        let badge_r = side * 0.21;
+        unsafe {
+            self.brush.SetColor(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.67,
+            });
+            self.dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: badge_r,
+                    radiusY: badge_r,
+                },
+                &self.brush,
+            );
+            self.brush.SetColor(&color(0xff_ff_ff));
+            let p0 = Vector2 {
+                X: cx - badge_r * 0.28,
+                Y: cy - badge_r * 0.34,
+            };
+            let p1 = Vector2 {
+                X: cx + badge_r * 0.36,
+                Y: cy,
+            };
+            let p2 = Vector2 {
+                X: cx - badge_r * 0.28,
+                Y: cy + badge_r * 0.34,
+            };
+            self.dc
+                .DrawLine(p0, p1, &self.brush, 1.8, &self.round_stroke);
+            self.dc
+                .DrawLine(p1, p2, &self.brush, 1.8, &self.round_stroke);
+            self.dc
+                .DrawLine(p2, p0, &self.brush, 1.8, &self.round_stroke);
+        }
+    }
+
+    pub(super) fn render_frame_with_thumbnails(
         &mut self,
         hdc: HDC,
         bounds: &RECT,
         dpi: u16,
         palette: Palette,
         commands: &[DrawCommand],
+        thumbnails: &[RowThumbnailDraw<'_>],
     ) -> Result<()> {
         for command in commands {
             if let DrawCommand::DrawText { size, .. } = command {
@@ -721,6 +858,9 @@ impl Drawing {
             self.dc.Clear(Some(&color(palette.surface)));
             for command in commands {
                 self.draw_command(palette, command);
+            }
+            for thumb in thumbnails {
+                self.draw_row_thumbnail(palette, thumb);
             }
             self.dc.EndDraw(None, None)
         }

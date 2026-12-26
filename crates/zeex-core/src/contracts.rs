@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::fs::{DirectoryEntryDetails, StorageEntryMetadata, StorageVolumeInfo, VolumeId};
 use crate::image::{
-    ImageAnimation, ImageMetadata, ImagePreview, ImageRotationReport, PreviewRequest,
-    RotationDirection,
+    EntryThumbnail, ImageAnimation, ImageMetadata, ImagePreview, ImageRotationReport,
+    PreviewRequest, RotationDirection,
 };
 use crate::session::{
     BackActionOutcome, ClipboardMode, NavigateUpOutcome, SessionClipboard, SessionEvent,
@@ -653,6 +653,14 @@ pub enum CoreCommand {
         tab_id: TabId,
         paths: Vec<String>,
     },
+
+    #[serde(rename_all = "camelCase")]
+    LoadEntryThumbnail {
+        session_id: SessionId,
+        tab_id: TabId,
+        path: String,
+        max_size: u32,
+    },
 }
 
 impl CoreCommand {
@@ -705,6 +713,7 @@ impl CoreCommand {
             | Self::ListDirectory { session_id, .. }
             | Self::ListDirectoryRange { session_id, .. }
             | Self::InspectDirectoryEntries { session_id, .. }
+            | Self::LoadEntryThumbnail { session_id, .. }
             | Self::CreateFile { session_id, .. }
             | Self::CreateDirectory { session_id, .. }
             | Self::RenameEntry { session_id, .. }
@@ -1044,6 +1053,14 @@ pub enum CoreEvent {
         tab_id: TabId,
         entries: Vec<DirectoryEntryDetails>,
     },
+
+    #[serde(rename_all = "camelCase")]
+    EntryThumbnailLoaded {
+        session_id: SessionId,
+        tab_id: TabId,
+        thumbnail: EntryThumbnail,
+        cache_hit: bool,
+    },
 }
 
 fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
@@ -1114,6 +1131,7 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::DrainSessionEvents { .. }
         | CoreCommand::ListDirectoryRange { .. }
         | CoreCommand::InspectDirectoryEntries { .. }
+        | CoreCommand::LoadEntryThumbnail { .. }
         | CoreCommand::CreateFile { .. }
         | CoreCommand::CreateDirectory { .. }
         | CoreCommand::RenameEntry { .. }

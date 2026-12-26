@@ -8,6 +8,7 @@ mod jpeg_codec;
 mod jpeg_dct;
 mod png_codec;
 mod svg_codec;
+mod thumbnail;
 mod transform;
 mod types;
 mod webp_codec;
@@ -31,6 +32,11 @@ use crate::image::svg_codec::{decode_svg_preview, inspect_svg_header};
 use crate::image::webp_codec::{decode_webp_animation, decode_webp_preview, inspect_webp_header};
 
 pub use cache::{ImagePreviewCache, PreviewCacheKey, PreviewCacheStats};
+pub use thumbnail::{
+    DEFAULT_THUMBNAIL_CACHE_MAX_BYTES, DEFAULT_THUMBNAIL_MAX_DIMENSION, EntryThumbnail,
+    EntryThumbnailJob, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES, MIN_THUMBNAIL_DIMENSION,
+    ThumbnailCache, ThumbnailCacheKey, ThumbnailCacheStats, ThumbnailMediaKind,
+};
 pub(crate) use types::clamp_frame_delay_ms;
 pub use types::{
     DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_PREVIEW_CACHE_MAX_BYTES, ExifOrientation,
@@ -46,9 +52,10 @@ pub use types::{
 };
 
 #[derive(Debug)]
-struct EngineState {
-    cache: ImagePreviewCache,
-    generations: HashMap<(VolumeId, String), u64>,
+pub(super) struct EngineState {
+    pub(super) cache: ImagePreviewCache,
+    pub(super) thumbnails: ThumbnailCache,
+    pub(super) generations: HashMap<(VolumeId, String), u64>,
 }
 
 #[derive(Debug)]
@@ -83,6 +90,7 @@ impl ImageEngine {
             config,
             state: Mutex::new(EngineState {
                 cache: ImagePreviewCache::new(config.preview_cache_max_bytes),
+                thumbnails: ThumbnailCache::default(),
                 generations: HashMap::new(),
             }),
         }
@@ -111,6 +119,9 @@ impl ImageEngine {
         let removed = guard
             .cache
             .invalidate_path_in_volume(volume_id, relative_path);
+        let _ = guard
+            .thumbnails
+            .invalidate_path_in_volume(volume_id, relative_path);
         let counter = guard
             .generations
             .entry((volume_id.clone(), relative_path.to_owned()))
@@ -131,6 +142,9 @@ impl ImageEngine {
         let mut guard = self.lock_state()?;
         let removed = guard
             .cache
+            .invalidate_path_or_prefix_in_volume(volume_id, relative_path);
+        let _ = guard
+            .thumbnails
             .invalidate_path_or_prefix_in_volume(volume_id, relative_path);
         if relative_path.is_empty() {
             for ((key_volume, _), counter) in &mut guard.generations {
@@ -168,6 +182,7 @@ impl ImageEngine {
     pub fn invalidate_volume(&self, volume_id: &VolumeId) -> Result<usize, ZeexError> {
         let mut guard = self.lock_state()?;
         let removed = guard.cache.invalidate_volume(volume_id);
+        let _ = guard.thumbnails.invalidate_volume(volume_id);
         guard
             .generations
             .retain(|(key_volume, _), _| key_volume != volume_id);
@@ -177,6 +192,7 @@ impl ImageEngine {
     pub fn clear_cache(&self) -> Result<(), ZeexError> {
         let mut guard = self.lock_state()?;
         guard.cache.clear();
+        guard.thumbnails.clear();
         Ok(())
     }
 
@@ -378,7 +394,7 @@ impl ImageEngine {
         Ok((preview, false))
     }
 
-    fn decode_preview_uncached<R: Read + Seek>(
+    pub(super) fn decode_preview_uncached<R: Read + Seek>(
         &self,
         file: &mut R,
         format: ImageFormat,
@@ -791,6 +807,9 @@ impl ImageEngine {
             let invalidated = guard
                 .cache
                 .invalidate_path_in_volume(volume_id, canonical_relative);
+            let _ = guard
+                .thumbnails
+                .invalidate_path_in_volume(volume_id, canonical_relative);
             let counter = guard
                 .generations
                 .entry((volume_id.clone(), canonical_relative.to_owned()))
@@ -815,13 +834,17 @@ impl ImageEngine {
         })
     }
 
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EngineState>, ZeexError> {
+    pub(super) fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EngineState>, ZeexError> {
         self.state.lock().map_err(|_| ZeexError::Internal {
             detail: String::from("image engine state lock poisoned"),
         })
     }
 
-    fn path_generation(&self, volume_id: &VolumeId, relative_path: &str) -> Result<u64, ZeexError> {
+    pub(super) fn path_generation(
+        &self,
+        volume_id: &VolumeId,
+        relative_path: &str,
+    ) -> Result<u64, ZeexError> {
         let guard = self.lock_state()?;
         Ok(guard
             .generations
@@ -928,7 +951,7 @@ fn static_preview_as_animation(preview: ImagePreview) -> ImageAnimation {
     }
 }
 
-fn compute_file_revision(metadata: &CapMetadata, generation: u64) -> u64 {
+pub(super) fn compute_file_revision(metadata: &CapMetadata, generation: u64) -> u64 {
     let modified = metadata
         .modified()
         .ok()

@@ -10,6 +10,7 @@ mod operations;
 mod pairing;
 mod shell;
 mod theme;
+mod thumbnails;
 mod toolbar;
 mod uia;
 #[cfg(test)]
@@ -206,6 +207,7 @@ struct App {
     inspect_generation: u64,
     inspected_cache: HashMap<String, entry_details::CachedRowDetails>,
     in_flight_inspect: HashSet<String>,
+    thumbnails: thumbnails::WinThumbnailStore,
     tz_offset_secs: i32,
     transition: Option<(Instant, Vec<String>)>,
     uia: UiaBridge,
@@ -265,6 +267,7 @@ impl App {
             inspect_generation: 0,
             inspected_cache: HashMap::new(),
             in_flight_inspect: HashSet::new(),
+            thumbnails: thumbnails::WinThumbnailStore::default(),
             tz_offset_secs: read_local_tz_offset_secs(),
             transition: None,
             uia: UiaBridge::new(list, 96),
@@ -380,6 +383,7 @@ impl App {
         self.inspect_generation = self.inspect_generation.saturating_add(1);
         self.inspected_cache.clear();
         self.in_flight_inspect.clear();
+        self.thumbnails.clear_all();
         self.sync_scrollbar();
         self.sync_uia();
         self.uia.raise_structure_changed();
@@ -444,6 +448,28 @@ impl App {
                     revision,
                     entries,
                 } => self.apply_entry_details(generation, &revision, &entries),
+                Update::ThumbnailLoaded {
+                    generation,
+                    revision,
+                    path,
+                    width,
+                    height,
+                    is_video,
+                    rgba_bytes,
+                } => self.apply_thumbnail_loaded(thumbnails::ThumbnailLoadedPayload {
+                    generation,
+                    revision: &revision,
+                    path: &path,
+                    width,
+                    height,
+                    is_video,
+                    rgba_bytes: &rgba_bytes,
+                }),
+                Update::ThumbnailFailed {
+                    generation,
+                    revision,
+                    path,
+                } => self.apply_thumbnail_failed(generation, &revision, &path),
                 Update::Volumes(items) => {
                     if self.volumes.update(items) {
                         self.layout();

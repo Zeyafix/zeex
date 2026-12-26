@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EntryThumbnail",
+  "type": "object",
+  "properties": {
+    "height": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "mediaKind": {
+      "$ref": "#/$defs/ThumbnailMediaKind"
+    },
+    "relativePath": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "rgbaBytes": {
+      "type": "string"
+    },
+    "width": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "relativePath",
+    "mediaKind",
+    "width",
+    "height",
+    "revision",
+    "rgbaBytes"
+  ],
+  "$defs": {
+    "ThumbnailMediaKind": {
+      "type": "string",
+      "enum": [
+        "image",
+        "video"
+      ]
+    }
+  }
+}

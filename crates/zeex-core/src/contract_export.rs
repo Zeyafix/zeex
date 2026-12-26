@@ -17,9 +17,9 @@ use crate::fs::{
     PathProtection, StorageEntryMetadata, StorageVolumeInfo, VolumeId,
 };
 use crate::image::{
-    ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent, ImageFormat,
-    ImageMetadata, ImagePreview, ImageRotationReport, JpegRotationMode, PreviewRequest,
-    RotationDirection,
+    EntryThumbnail, ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent,
+    ImageFormat, ImageMetadata, ImagePreview, ImageRotationReport, JpegRotationMode,
+    PreviewRequest, RotationDirection, ThumbnailMediaKind,
 };
 use crate::session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
@@ -141,6 +141,8 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<PreviewRequest>("preview-request.schema.json", &mut files)?;
     export_json_schema::<ImageMetadata>("image-metadata.schema.json", &mut files)?;
     export_json_schema::<ImagePreview>("image-preview.schema.json", &mut files)?;
+    export_json_schema::<ThumbnailMediaKind>("thumbnail-media-kind.schema.json", &mut files)?;
+    export_json_schema::<EntryThumbnail>("entry-thumbnail.schema.json", &mut files)?;
     export_json_schema::<ImageAnimationFrame>("image-animation-frame.schema.json", &mut files)?;
     export_json_schema::<ImageAnimation>("image-animation.schema.json", &mut files)?;
     export_json_schema::<ImageChangeEvent>("image-change-event.schema.json", &mut files)?;

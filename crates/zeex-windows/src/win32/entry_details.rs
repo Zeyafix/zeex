@@ -117,6 +117,7 @@ impl App {
             self.inspect_generation = self.inspect_generation.saturating_add(1);
             self.inspected_cache.clear();
             self.in_flight_inspect.clear();
+            self.thumbnails.reset_for_revision();
             return;
         }
         for row in &mut window.rows {

@@ -13,7 +13,7 @@ pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, PcAccessTransportSettings,
@@ -24,7 +24,7 @@ use crate::fs::{
     EntryInspectionJob, EntryInspectionResult, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH,
     MountedVolumeSpec, StorageRoot, VolumeId, VolumeRegistry, VolumeSyncDiff,
 };
-use crate::image::{ImageEngine, ImageEngineConfig};
+use crate::image::{EntryThumbnailJob, ImageEngine, ImageEngineConfig};
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
@@ -49,7 +49,7 @@ struct TransferBatchContext {
 #[derive(Debug)]
 pub struct CoreRuntime {
     sessions: SessionManager,
-    image_engine: ImageEngine,
+    image_engine: Arc<ImageEngine>,
     image_dimensions_cache: Mutex<ImageDimensionsCache>,
     transport_settings: PcAccessTransportSettings,
     pending_conflicts: BTreeMap<String, PendingConflict>,
@@ -98,7 +98,7 @@ impl CoreRuntime {
     ) -> Self {
         Self {
             sessions: SessionManager::with_volumes(volumes),
-            image_engine: ImageEngine::with_config(image_config),
+            image_engine: Arc::new(ImageEngine::with_config(image_config)),
             image_dimensions_cache: Mutex::new(ImageDimensionsCache::default()),
             transport_settings: PcAccessTransportSettings::secure_default(),
             pending_conflicts: BTreeMap::new(),
@@ -155,7 +155,7 @@ impl CoreRuntime {
     }
 
     #[must_use]
-    pub const fn image_engine(&self) -> &ImageEngine {
+    pub fn image_engine(&self) -> &ImageEngine {
         &self.image_engine
     }
 
@@ -352,6 +352,15 @@ impl CoreRuntime {
                 let job = self.begin_entry_inspection(session_id, tab_id, paths)?;
                 self.finish_entry_inspection(job.run(|| false)?)
             }
+            CoreCommand::LoadEntryThumbnail {
+                session_id,
+                tab_id,
+                path,
+                max_size,
+            } => {
+                let job = self.begin_entry_thumbnail(session_id, tab_id, &path, max_size)?;
+                job.run(|| false)
+            }
             CoreCommand::InspectImage { session_id, path } => {
                 self.handle_inspect_image(session_id, &path)
             }
@@ -436,6 +445,28 @@ impl CoreRuntime {
                 detail: String::from("image dimensions cache lock poisoned"),
             })?;
         Ok(result.into_event(&mut cache))
+    }
+
+    pub fn begin_entry_thumbnail(
+        &mut self,
+        session_id: SessionId,
+        tab_id: TabId,
+        path: &str,
+        max_size: u32,
+    ) -> Result<EntryThumbnailJob, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let volume_id = self.sessions.tab_volume_id(&session_id, &tab_id)?;
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let validated = root.resolve_non_root(path)?;
+        Ok(EntryThumbnailJob::new(
+            session_id,
+            tab_id,
+            volume_id,
+            root,
+            Arc::clone(&self.image_engine),
+            validated.relative_path().to_owned(),
+            max_size,
+        ))
     }
 
     pub(super) fn invalidate_image_dimensions_for_paths_in_volume(

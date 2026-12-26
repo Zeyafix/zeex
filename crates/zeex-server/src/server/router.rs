@@ -8,8 +8,11 @@ use axum::routing::{get, post};
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
-use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
-use zeex_core::{DirectoryRange, DirectoryReadResult, EntryInspectionResult, TabId};
+use zeex_core::{ContractVersion, CoreCommand, CoreEvent, CoreRuntime, SessionId, ZeexError};
+use zeex_core::{
+    DirectoryRange, DirectoryReadResult, EntryInspectionResult, MAX_THUMBNAIL_DIMENSION,
+    MAX_THUMBNAIL_RGBA_BYTES, MIN_THUMBNAIL_DIMENSION, TabId,
+};
 use zeex_protocol::{
     CancelPairingChallengeRequest, ClaimPairingChallengeRequest, CreatePairingChallengeRequest,
     IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES, PAIRING_CANCEL_PATH,
@@ -39,6 +42,7 @@ pub(crate) struct AppState {
     pub(crate) ws_hub: Arc<WsSessionHub>,
     pub(crate) response_budget: ResponseMemoryBudget,
     pub(crate) listing_slot: Arc<Semaphore>,
+    pub(crate) thumbnail_slots: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -96,6 +100,35 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let result = job.run(|| tx.is_closed());
             let _ = tx.send(result.map(|details| (details, permit)));
+        });
+        rx.await.map_err(|_| stopped())?
+    }
+
+    pub(super) async fn run_entry_thumbnail(
+        &self,
+        session: SessionId,
+        tab: TabId,
+        path: String,
+        max_size: u32,
+    ) -> Result<(CoreEvent, OwnedSemaphorePermit), ZeexError> {
+        let job = self
+            .runtime
+            .write()
+            .await
+            .begin_entry_thumbnail(session, tab, &path, max_size)?;
+        let stopped = || ZeexError::Internal {
+            detail: "thumbnail worker stopped".into(),
+        };
+        let permit = self
+            .thumbnail_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| stopped())?;
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = job.run(|| tx.is_closed());
+            let _ = tx.send(result.map(|event| (event, permit)));
         });
         rx.await.map_err(|_| stopped())?
     }
@@ -520,6 +553,17 @@ fn reserve_command_response_budget(
                 *reduced_motion,
             ),
         ),
+        CoreCommand::LoadEntryThumbnail { path, max_size, .. } => {
+            let clamped = (*max_size).clamp(MIN_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_DIMENSION);
+            let estimated = usize::try_from(clamped)
+                .unwrap_or(MAX_THUMBNAIL_DIMENSION as usize)
+                .saturating_mul(
+                    usize::try_from(clamped).unwrap_or(MAX_THUMBNAIL_DIMENSION as usize),
+                )
+                .saturating_mul(4)
+                .min(MAX_THUMBNAIL_RGBA_BYTES);
+            (path.as_str(), Ok(estimated))
+        }
         _ => return Ok(None),
     };
     match estimate {
@@ -582,6 +626,7 @@ fn validate_pc_command_policy(
 enum OffloadedCommandResult {
     Listing(Result<(DirectoryReadResult, OwnedSemaphorePermit), ZeexError>),
     Inspection(Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError>),
+    Thumbnail(Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>),
 }
 
 async fn run_offloaded_command(
@@ -611,6 +656,16 @@ async fn run_offloaded_command(
         } => Some(OffloadedCommandResult::Inspection(
             state
                 .run_entry_inspection(session_id.clone(), tab_id.clone(), paths.clone())
+                .await,
+        )),
+        CoreCommand::LoadEntryThumbnail {
+            session_id,
+            tab_id,
+            path,
+            max_size,
+        } => Some(OffloadedCommandResult::Thumbnail(
+            state
+                .run_entry_thumbnail(session_id.clone(), tab_id.clone(), path.clone(), *max_size)
                 .await,
         )),
         _ => None,
@@ -690,6 +745,7 @@ async fn handle_commands(
             Some(OffloadedCommandResult::Inspection(result)) => {
                 result.and_then(|(details, _permit)| runtime.finish_entry_inspection(details))
             }
+            Some(OffloadedCommandResult::Thumbnail(result)) => result.map(|(event, _permit)| event),
             None => {
                 let result = dispatch_runtime_command(&mut runtime, command);
                 state.ws_hub.runtime_changed();

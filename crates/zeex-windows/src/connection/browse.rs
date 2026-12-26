@@ -1,17 +1,19 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Receiver;
+use tokio::task::JoinSet;
 use zeex_client::{Client, RemoteFailure, SessionUpdate};
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryRange, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot,
-    VolumeId,
+    ThumbnailMediaKind, VolumeId,
 };
 use zeex_ui::{
     AcceptOutcome, FolderToolbar, Navigation, PendingRequest, RecoveryAction, StorageVolumeView,
     TrashEntryView, VirtualFolder, clear_clipboard_command, create_directory_command,
     create_file_command, delete_trash_item_command, empty_trash_command, inspect_entries_command,
-    list_trash_command, list_volumes_command, move_to_trash_command, paste_command, rename_command,
-    restore_from_trash_command,
+    list_trash_command, list_volumes_command, load_entry_thumbnail_command, move_to_trash_command,
+    paste_command, rename_command, restore_from_trash_command,
 };
 
 use super::editors::{self, EditorRefresh};
@@ -107,19 +109,22 @@ async fn drive_request(
 }
 
 struct BrowseState<'a> {
-    client: &'a Client,
+    client: Arc<Client>,
     output: &'a mpsc::Sender<Update>,
     cancel: &'a TransferCancel,
     snapshot: SessionSnapshot,
     folder: VirtualFolder,
     visible: u32,
     transfers: TransferQueue,
+    thumbnail_slots: Arc<Semaphore>,
+    thumbnail_tasks: JoinSet<()>,
+    thumbnail_revision: String,
 }
 
-impl<'a> BrowseState<'a> {
-    fn transfer_context(&self) -> TransferContext<'a> {
+impl BrowseState<'_> {
+    fn transfer_context(&self) -> TransferContext<'_> {
         TransferContext {
-            client: self.client,
+            client: self.client.as_ref(),
             output: self.output,
             cancel: self.cancel,
         }
@@ -132,20 +137,29 @@ impl<'a> BrowseState<'a> {
     }
 
     async fn refresh_folder(&mut self, force_reload: bool) -> Result<(), String> {
-        self.snapshot = session(self.client, SessionAction::GetSnapshot).await?;
+        self.snapshot = session(self.client.as_ref(), SessionAction::GetSnapshot).await?;
         if let Some(request) = self
             .folder
             .sync_session(&self.snapshot, self.visible, force_reload)
         {
-            let update =
-                drive_request(self.client, &self.snapshot, &mut self.folder, request).await?;
+            let update = drive_request(
+                self.client.as_ref(),
+                &self.snapshot,
+                &mut self.folder,
+                request,
+            )
+            .await?;
+            if update.revision_changed || self.thumbnail_revision != update.window.revision {
+                self.thumbnail_tasks.abort_all();
+                self.thumbnail_revision.clone_from(&update.window.revision);
+            }
             let _ = self.output.send(Update::Folder(Box::new(update)));
         }
         Ok(())
     }
 
     async fn refresh_trash(&self) -> Result<(), String> {
-        let volumes = fetch_volumes(self.client).await;
+        let volumes = fetch_volumes(self.client.as_ref()).await;
         let event = self
             .client
             .execute(&list_trash_command(self.client.session_id()))
@@ -373,12 +387,20 @@ impl<'a> BrowseState<'a> {
                 self.refresh_trash().await
             }
             Input::ResolveConflict(resolution) => {
-                let ctx = self.transfer_context();
+                let ctx = TransferContext {
+                    client: self.client.as_ref(),
+                    output: self.output,
+                    cancel: self.cancel,
+                };
                 let refresh = self.transfers.resolve_conflict(&ctx, resolution).await;
                 self.apply_transfer_refresh(refresh).await
             }
             Input::CancelConflict => {
-                let ctx = self.transfer_context();
+                let ctx = TransferContext {
+                    client: self.client.as_ref(),
+                    output: self.output,
+                    cancel: self.cancel,
+                };
                 let refresh = self.transfers.cancel_conflict(&ctx).await;
                 self.apply_transfer_refresh(refresh).await
             }
@@ -388,8 +410,17 @@ impl<'a> BrowseState<'a> {
 
     async fn send_pending(&mut self, pending: Option<PendingRequest>) -> Result<(), String> {
         if let Some(request) = pending {
-            let update =
-                drive_request(self.client, &self.snapshot, &mut self.folder, request).await?;
+            let update = drive_request(
+                self.client.as_ref(),
+                &self.snapshot,
+                &mut self.folder,
+                request,
+            )
+            .await?;
+            if update.revision_changed || self.thumbnail_revision != update.window.revision {
+                self.thumbnail_tasks.abort_all();
+                self.thumbnail_revision.clone_from(&update.window.revision);
+            }
             let _ = self.output.send(Update::Folder(Box::new(update)));
         }
         Ok(())
@@ -414,22 +445,23 @@ impl<'a> BrowseState<'a> {
                         if other.is_err() {
                             let _ = self.output.send(Update::Rejected);
                         }
-                        session(self.client, SessionAction::GetSnapshot).await?
+                        session(self.client.as_ref(), SessionAction::GetSnapshot).await?
                     }
                 };
                 let pending = self.folder.sync_session(&self.snapshot, self.visible, true);
                 self.send_pending(pending).await
             }
             Input::Action(action) => {
-                let (next, force_reload) = if let Ok(next) = session(self.client, action).await {
-                    (next, false)
-                } else {
-                    let _ = self.output.send(Update::Rejected);
-                    (
-                        session(self.client, SessionAction::GetSnapshot).await?,
-                        true,
-                    )
-                };
+                let (next, force_reload) =
+                    if let Ok(next) = session(self.client.as_ref(), action).await {
+                        (next, false)
+                    } else {
+                        let _ = self.output.send(Update::Rejected);
+                        (
+                            session(self.client.as_ref(), SessionAction::GetSnapshot).await?,
+                            true,
+                        )
+                    };
                 self.snapshot = next;
                 let pending = self
                     .folder
@@ -440,7 +472,7 @@ impl<'a> BrowseState<'a> {
                 let paths = self.collect_range_paths(start, end).await?;
                 if !paths.is_empty() {
                     self.snapshot =
-                        session(self.client, SessionAction::SelectMany { paths }).await?;
+                        session(self.client.as_ref(), SessionAction::SelectMany { paths }).await?;
                     let pending = self
                         .folder
                         .sync_session(&self.snapshot, self.visible, false);
@@ -472,7 +504,11 @@ impl<'a> BrowseState<'a> {
             | Input::CancelConflict => self.handle_trash_or_conflict(value).await,
             Input::UploadPaths(paths) => {
                 let destination_dir = self.active_path();
-                let ctx = self.transfer_context();
+                let ctx = TransferContext {
+                    client: self.client.as_ref(),
+                    output: self.output,
+                    cancel: self.cancel,
+                };
                 let refresh = self
                     .transfers
                     .run_upload_queue(&ctx, destination_dir, paths, None, Vec::new())
@@ -488,6 +524,12 @@ impl<'a> BrowseState<'a> {
                 run_download(&ctx, &remote_path, folder, &local_destination).await;
                 Ok(())
             }
+            other => self.handle_editor_or_enrichment_input(other).await,
+        }
+    }
+
+    async fn handle_editor_or_enrichment_input(&mut self, value: Input) -> Result<(), String> {
+        match value {
             Input::OpenText(_)
             | Input::ReadTextWindow { .. }
             | Input::UpdateText { .. }
@@ -495,7 +537,8 @@ impl<'a> BrowseState<'a> {
             | Input::RedoText(_)
             | Input::SaveText { .. }
             | Input::CloseText(_) => {
-                let refresh = editors::handle_text_editor(self.client, self.output, value).await;
+                let refresh =
+                    editors::handle_text_editor(self.client.as_ref(), self.output, value).await;
                 self.apply_editor_refresh(refresh).await
             }
             Input::OpenImage {
@@ -505,7 +548,7 @@ impl<'a> BrowseState<'a> {
                 reduced_motion,
             } => {
                 editors::load_image_preview(
-                    self.client,
+                    self.client.as_ref(),
                     self.output,
                     path,
                     max_width,
@@ -523,7 +566,7 @@ impl<'a> BrowseState<'a> {
                 max_height,
             } => {
                 let refresh = editors::rotate_and_reload_image(
-                    self.client,
+                    self.client.as_ref(),
                     self.output,
                     path,
                     direction,
@@ -541,7 +584,67 @@ impl<'a> BrowseState<'a> {
                 self.handle_inspect_entries(generation, revision, paths)
                     .await
             }
+            Input::LoadThumbnail {
+                generation,
+                revision,
+                path,
+                max_size,
+            } => {
+                self.spawn_thumbnail_fetch(generation, revision, path, max_size);
+                Ok(())
+            }
+            _ => Ok(()),
         }
+    }
+
+    fn spawn_thumbnail_fetch(
+        &mut self,
+        generation: u64,
+        revision: String,
+        path: String,
+        max_size: u32,
+    ) {
+        let matches_revision = self
+            .folder
+            .window()
+            .is_some_and(|window| window.revision == revision);
+        let Some(tab_id) = self.snapshot.active_tab().map(|tab| tab.tab_id.clone()) else {
+            return;
+        };
+        if !matches_revision {
+            return;
+        }
+        while self.thumbnail_tasks.try_join_next().is_some() {}
+        let client = Arc::clone(&self.client);
+        let output = self.output.clone();
+        let slots = Arc::clone(&self.thumbnail_slots);
+        self.thumbnail_tasks.spawn(async move {
+            let Ok(_permit) = slots.acquire_owned().await else {
+                return;
+            };
+            let cmd =
+                load_entry_thumbnail_command(client.session_id(), &tab_id, path.clone(), max_size);
+            match client.execute(&cmd).await {
+                Ok(CoreEvent::EntryThumbnailLoaded { thumbnail, .. }) => {
+                    let _ = output.send(Update::ThumbnailLoaded {
+                        generation,
+                        revision,
+                        path: thumbnail.relative_path,
+                        width: thumbnail.width,
+                        height: thumbnail.height,
+                        is_video: thumbnail.media_kind == ThumbnailMediaKind::Video,
+                        rgba_bytes: thumbnail.rgba_bytes,
+                    });
+                }
+                _ => {
+                    let _ = output.send(Update::ThumbnailFailed {
+                        generation,
+                        revision,
+                        path,
+                    });
+                }
+            }
+        });
     }
 
     async fn handle_inspect_entries(
@@ -577,28 +680,37 @@ impl<'a> BrowseState<'a> {
 }
 
 pub(super) async fn browse(
-    client: &Client,
+    client: Arc<Client>,
     input: &mut Receiver<Input>,
     output: &mpsc::Sender<Update>,
     cancel: &TransferCancel,
 ) -> Result<(), String> {
     let mut updates = client.subscribe().map_err(|e| e.message)?;
-    let snapshot = session(client, SessionAction::GetSnapshot).await?;
+    let snapshot = session(client.as_ref(), SessionAction::GetSnapshot).await?;
     let mut state = BrowseState {
-        client,
+        client: Arc::clone(&client),
         output,
         cancel,
         snapshot,
         folder: VirtualFolder::new(),
         visible: 32,
         transfers: TransferQueue::new(),
+        thumbnail_slots: Arc::new(Semaphore::new(2)),
+        thumbnail_tasks: JoinSet::new(),
+        thumbnail_revision: String::new(),
     };
     let initial = state
         .folder
         .sync_session(&state.snapshot, state.visible, false)
         .ok_or("No active tab.")?;
-    let first_update =
-        drive_request(state.client, &state.snapshot, &mut state.folder, initial).await?;
+    let first_update = drive_request(
+        state.client.as_ref(),
+        &state.snapshot,
+        &mut state.folder,
+        initial,
+    )
+    .await?;
+    state.thumbnail_revision = first_update.window.revision.clone();
     if output.send(Update::Folder(Box::new(first_update))).is_err() {
         return Ok(());
     }

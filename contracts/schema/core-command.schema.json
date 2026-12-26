@@ -986,6 +986,36 @@
         "tabId",
         "paths"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "maxSize": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "tabId": {
+          "$ref": "#/$defs/TabId"
+        },
+        "type": {
+          "type": "string",
+          "const": "load_entry_thumbnail"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "tabId",
+        "path",
+        "maxSize"
+      ]
     }
   ],
   "$defs": {
