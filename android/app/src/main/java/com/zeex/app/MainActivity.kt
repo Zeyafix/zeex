@@ -94,8 +94,8 @@ private class FileOverlays(
         }
     }
 
-    fun openSettings() {
-        settings.open()
+    fun openSettings(focusPcAccess: Boolean = false) {
+        settings.open(focusPcAccess = focusPcAccess)
     }
 
     fun renderAccess(
@@ -271,7 +271,7 @@ class MainActivity : Activity() {
     private lateinit var overlays: FileOverlays
     private lateinit var pairingPrompter: PendingPairingPrompter
     private val service by lazy { Intent(this, PcAccessService::class.java) }
-    private val header by lazy { findViewById<View>(R.id.header) }
+    private val topBar by lazy { findViewById<View>(R.id.top_bar) }
     private val settingsSlot by lazy { findViewById<FrameLayout>(R.id.settings_slot) }
     private val mediaReceiver by lazy {
         StorageMediaReceiver { browser.volumesPanel.sync(browser.activeVolume, browser::load) }
@@ -282,7 +282,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main)
         val minRightPad = resources.getDimensionPixelSize(R.dimen.edge_safe)
-        header.setOnApplyWindowInsetsListener { view, insets ->
+        topBar.setOnApplyWindowInsetsListener { view, insets ->
             val gestureRight = insets.getInsets(WindowInsets.Type.systemGestures()).right
             val safeEnd = maxOf(minRightPad, gestureRight)
             if (view.paddingEnd != safeEnd) {
@@ -309,7 +309,7 @@ class MainActivity : Activity() {
             FolderBrowser(
                 activity = this,
                 restore = retained?.folder,
-                onTogglePcAccess = ::toggleAccess,
+                onOpenPcAccessSettings = { overlays.openSettings(focusPcAccess = true) },
                 onOpenFile = overlays::open,
                 onStyleReady = ::applyStyle,
             )
@@ -378,7 +378,7 @@ class MainActivity : Activity() {
                 strokes = style.actionIcons["settings"].orEmpty(),
                 tintColor = style.ink,
                 label = getString(R.string.settings_title),
-                onPress = overlays::openSettings,
+                onPress = { overlays.openSettings() },
             ),
         )
         overlays.applyStyle(style)

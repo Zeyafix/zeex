@@ -43,6 +43,7 @@ pub enum ActionIcon {
     Lock,
     HardDrive,
     SdCard,
+    Tabs,
 }
 
 impl ActionIcon {
@@ -85,6 +86,7 @@ impl ActionIcon {
         Self::Lock,
         Self::HardDrive,
         Self::SdCard,
+        Self::Tabs,
     ];
 
     #[must_use]
@@ -128,6 +130,7 @@ impl ActionIcon {
             Self::Lock => LOCK,
             Self::HardDrive => HARD_DRIVE,
             Self::SdCard => SD_CARD,
+            Self::Tabs => TABS,
         }
     }
 }
@@ -173,6 +176,7 @@ pub struct ActionIcons {
     pub lock: MultiStroke,
     pub hard_drive: MultiStroke,
     pub sd_card: MultiStroke,
+    pub tabs: MultiStroke,
 }
 
 const FILE_PLUS: MultiStroke = &[
@@ -216,10 +220,30 @@ const COPY: MultiStroke = &[
 ];
 
 const SCISSORS: MultiStroke = &[
-    &[(4, 6), (6, 4), (8, 6), (6, 8), (4, 6)],
-    &[(4, 18), (6, 16), (8, 18), (6, 20), (4, 18)],
-    &[(8, 8), (20, 20)],
-    &[(8, 16), (20, 4)],
+    &[
+        (5, 3),
+        (7, 3),
+        (9, 5),
+        (9, 7),
+        (7, 9),
+        (5, 9),
+        (3, 7),
+        (3, 5),
+        (5, 3),
+    ],
+    &[
+        (5, 15),
+        (7, 15),
+        (9, 17),
+        (9, 19),
+        (7, 21),
+        (5, 21),
+        (3, 19),
+        (3, 17),
+        (5, 15),
+    ],
+    &[(8, 16), (21, 7)],
+    &[(8, 8), (21, 17)],
 ];
 
 const CLIPBOARD_PASTE: MultiStroke = &[
@@ -618,6 +642,21 @@ const SD_CARD: MultiStroke = &[
     &[(15, 8), (15, 11)],
 ];
 
+const TABS: MultiStroke = &[
+    &[(7, 4), (17, 4)],
+    &[
+        (4, 9),
+        (6, 7),
+        (18, 7),
+        (20, 9),
+        (20, 19),
+        (18, 21),
+        (6, 21),
+        (4, 19),
+        (4, 9),
+    ],
+];
+
 pub const ACTION_ICONS: ActionIcons = ActionIcons {
     file_plus: FILE_PLUS,
     folder_plus: FOLDER_PLUS,
@@ -657,4 +696,5 @@ pub const ACTION_ICONS: ActionIcons = ActionIcons {
     lock: LOCK,
     hard_drive: HARD_DRIVE,
     sd_card: SD_CARD,
+    tabs: TABS,
 };

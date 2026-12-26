@@ -32,7 +32,7 @@ use zeex_ui::{
 
 use super::theme;
 use super::uia::{WM_APP_UIA_FOCUS, WM_APP_UIA_OPEN_FILE};
-use super::{APP, App, FolderUpdate, Input, bounds, invalidate, set_enabled, text};
+use super::{APP, App, FolderUpdate, Input, bounds, invalidate, text};
 
 pub(super) const LIST_CLASS: &str = "ZeExFolderList";
 
@@ -368,6 +368,7 @@ impl App {
         let prev_clip = self.toolbar.as_ref().map_or(0, |bar| bar.clipboard_count);
         let next_clip = update.toolbar.clipboard_count;
         self.toolbar = Some(update.toolbar);
+        let toolbar_changed = self.toolbar_bar.sync(self.toolbar.as_ref());
         let volumes_changed = self.volumes.update(update.volumes);
         let prev_volume_id = self.tabs.data.as_ref().map(|nav| nav.volume_id.clone());
         let volume_switched = prev_volume_id
@@ -375,6 +376,7 @@ impl App {
             .is_some_and(|prev| *prev != update.navigation.volume_id);
         let changed = self.tabs.data.as_ref() != Some(&update.navigation)
             || (prev_clip == 0) != (next_clip == 0)
+            || toolbar_changed
             || volumes_changed;
         let switched = self.tabs.update(update.navigation) || volume_switched;
         let previous = self.folder.replace(update.window);
@@ -426,15 +428,6 @@ impl App {
             summary
         };
         text(self.status, &status);
-        text(
-            self.back,
-            if folder.selected > 0 {
-                "Clear selection"
-            } else {
-                "Up"
-            },
-        );
-        set_enabled(self.back, folder.selected > 0 || !folder.path.is_empty());
         if changed {
             self.layout();
         }

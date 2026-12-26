@@ -16,7 +16,7 @@ use windows::Win32::{
 };
 use windows::core::{Result, w};
 use zeex_core::{RotationDirection, TextDocumentSaveMode};
-use zeex_ui::{Navigation, NavigationAction as Action, ROW_STYLE};
+use zeex_ui::{Navigation, NavigationAction as Action, ROW_STYLE, tabs_accessible_name};
 
 use super::editors::CloseTarget;
 
@@ -133,6 +133,7 @@ impl TabBar {
     }
 
     pub(super) fn invalidate_highlights(&self) {
+        invalidate(self.counter);
         for &hwnd in &self.crumbs {
             invalidate(hwnd);
         }
@@ -142,33 +143,116 @@ impl TabBar {
         }
     }
 
-    pub(super) fn place(&self, area: [i32; 4], place: impl Fn(HWND, i32, i32, i32, i32, bool)) {
-        let [pad, width, h, button] = area;
+    pub(super) fn hide_all(&self, place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
+        for hidden in [
+            self.counter,
+            self.new_tab,
+            self.restore,
+            self.earlier,
+            self.later,
+            self.prev_page,
+            self.next_page,
+        ] {
+            place(hidden, 0, 0, 1, 1, false);
+        }
+        for &hwnd in &self.crumbs {
+            place(hwnd, 0, 0, 1, 1, false);
+        }
+        for &(tile, close) in &self.tiles {
+            place(tile, 0, 0, 1, 1, false);
+            place(close, 0, 0, 1, 1, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_breadcrumbs(
+        &self,
+        data: Option<&Navigation>,
+        pad: i32,
+        h: i32,
+        crumb_left: i32,
+        crumb_right: i32,
+        char_px: i32,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let depth = data.map_or(0, |nav| nav.breadcrumbs.len());
+        let show_crumbs = data.is_some();
+        let crumb_avail = (crumb_right - crumb_left).max(0);
+        let more = depth > TRAIL;
+        let show_earlier = show_crumbs && self.first > 0;
+        let show_later = show_crumbs && self.first + TRAIL < depth;
+        let left_arrow = if show_earlier { h } else { 0 };
+        let right_arrow = if show_later { h } else { 0 };
+        let inner_avail = (crumb_avail - left_arrow - right_arrow).max(0);
+        let visible_parts: Vec<&str> = (0..TRAIL)
+            .filter_map(|i| data.and_then(|nav| nav.breadcrumbs.get(self.first + i)))
+            .map(String::as_str)
+            .collect();
+        let min_crumb = (char_px * 7).max(48);
+        let max_crumb = (char_px * 26).max(160);
+        let raw_widths: Vec<i32> = visible_parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let extra = if i > 0 { 4 } else { 0 };
+                let chars = i32::try_from(part.chars().count()).unwrap_or(12);
+                ((chars + extra) * char_px + pad + 4).clamp(min_crumb, max_crumb)
+            })
+            .collect();
+        let sum_raw: i32 = raw_widths.iter().sum();
+        let widths: Vec<i32> = if sum_raw > inner_avail && sum_raw > 0 {
+            let count_i = i32::try_from(raw_widths.len()).unwrap_or(1).max(1);
+            let floor_w = (inner_avail / count_i).min(min_crumb).max(24);
+            raw_widths
+                .iter()
+                .map(|&w| (w * inner_avail / sum_raw).max(floor_w))
+                .collect()
+        } else {
+            raw_widths
+        };
+        let mut cursor_x = crumb_left;
+        place(self.earlier, cursor_x, pad, h, h, show_earlier);
+        if show_earlier {
+            cursor_x += h;
+        }
+        for (i, &hwnd) in self.crumbs.iter().enumerate() {
+            let part = visible_parts.get(i).copied();
+            text(hwnd, part.unwrap_or(""));
+            if part.is_some() {
+                let remaining = (crumb_right - right_arrow - cursor_x).max(0);
+                let w = widths.get(i).copied().unwrap_or(min_crumb).min(remaining);
+                place(hwnd, cursor_x, pad, w.max(1), h, show_crumbs && w >= 16);
+                cursor_x += w;
+            } else {
+                place(hwnd, 0, 0, 1, 1, false);
+            }
+        }
+        let later_x = if more {
+            cursor_x.min(crumb_right - h).max(crumb_left)
+        } else {
+            crumb_right - h
+        };
+        place(self.later, later_x, pad, h, h, show_later);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place(
+        &self,
+        area: [i32; 4],
+        icon_btn: i32,
+        crumb_left: i32,
+        crumb_right: i32,
+        char_px: i32,
+        place: impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, width, h, _button] = area;
         let data = self.data.as_ref();
         let count = data.map_or(0, |nav| nav.tabs.len());
-        let depth = data.map_or(0, |nav| nav.breadcrumbs.len());
-        text(self.counter, &format!("Tabs ({count})"));
-        place(self.counter, pad, pad, button, h, data.is_some());
-        let top = h + 2 * pad;
-        let more = depth > TRAIL;
-        let arrow = if more { h } else { 0 };
-        place(self.earlier, pad, top, h, h, self.first > 0);
-        place(
-            self.later,
-            pad + width - h,
-            top,
-            h,
-            h,
-            self.first + TRAIL < depth,
-        );
-        let crumb_width = (width - 2 * arrow) / i32::try_from(depth.clamp(1, TRAIL)).unwrap_or(1);
-        for (i, &hwnd) in self.crumbs.iter().enumerate() {
-            let part = data.and_then(|nav| nav.breadcrumbs.get(self.first + i));
-            let x = pad + arrow + i32::try_from(i).unwrap_or_default() * crumb_width;
-            text(hwnd, part.map_or("", String::as_str));
-            place(hwnd, x, top, crumb_width, h, part.is_some());
-        }
-        let y = top + h + pad;
+        text(self.counter, &tabs_accessible_name(count));
+        place(self.counter, pad, pad, icon_btn, h, data.is_some());
+        self.place_breadcrumbs(data, pad, h, crumb_left, crumb_right, char_px, &place);
+
+        let y = h + 2 * pad;
         let slot = width / 4;
         place(self.new_tab, pad, y, slot, h, self.open);
         place(

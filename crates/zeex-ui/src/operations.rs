@@ -46,6 +46,34 @@ impl ToolbarControl {
     }
 }
 
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolbarGroupKind {
+    Create,
+    Clipboard,
+    FileActions,
+    Selection,
+}
+
+impl ToolbarGroupKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Create => "Create",
+            Self::Clipboard => "Clipboard",
+            Self::FileActions => "File actions",
+            Self::Selection => "Selection",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolbarGroup {
+    pub kind: ToolbarGroupKind,
+    pub controls: Vec<ToolbarControl>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderToolbar {
@@ -55,33 +83,45 @@ pub struct FolderToolbar {
     pub selected_paths: Vec<String>,
     pub clipboard_count: usize,
     pub clipboard_mode: Option<ClipboardMode>,
+    #[serde(default)]
+    pub primary_groups: Vec<ToolbarGroup>,
     pub primary: Vec<ToolbarControl>,
     pub danger: Option<ToolbarControl>,
     pub trash: ToolbarControl,
 }
 
-fn selection_controls(
+fn push_non_empty_group(
+    groups: &mut Vec<ToolbarGroup>,
+    kind: ToolbarGroupKind,
+    controls: Vec<ToolbarControl>,
+) {
+    if !controls.is_empty() {
+        groups.push(ToolbarGroup { kind, controls });
+    }
+}
+
+fn selection_groups(
     actions: &[SelectionContextAction],
     selected_count: usize,
     total_entries: u32,
-) -> (Vec<ToolbarControl>, Option<ToolbarControl>) {
-    let mut primary = Vec::new();
+) -> (Vec<ToolbarGroup>, Option<ToolbarControl>) {
+    let mut file_actions = Vec::new();
     let mut danger = None;
     for action in actions {
         match action {
-            SelectionContextAction::Copy => primary.push(ToolbarControl::new(
+            SelectionContextAction::Copy => file_actions.push(ToolbarControl::new(
                 ToolbarActionId::Copy,
                 "Copy",
                 ActionIcon::Copy,
                 false,
             )),
-            SelectionContextAction::Cut => primary.push(ToolbarControl::new(
+            SelectionContextAction::Cut => file_actions.push(ToolbarControl::new(
                 ToolbarActionId::Cut,
                 "Cut",
                 ActionIcon::Scissors,
                 false,
             )),
-            SelectionContextAction::Rename => primary.push(ToolbarControl::new(
+            SelectionContextAction::Rename => file_actions.push(ToolbarControl::new(
                 ToolbarActionId::Rename,
                 "Rename",
                 ActionIcon::Pencil,
@@ -95,19 +135,19 @@ fn selection_controls(
                     true,
                 ));
             }
-            SelectionContextAction::EditText => primary.push(ToolbarControl::new(
+            SelectionContextAction::EditText => file_actions.push(ToolbarControl::new(
                 ToolbarActionId::EditText,
                 "Edit text",
                 ActionIcon::FileText,
                 false,
             )),
-            SelectionContextAction::ViewText => primary.push(ToolbarControl::new(
+            SelectionContextAction::ViewText => file_actions.push(ToolbarControl::new(
                 ToolbarActionId::ViewText,
                 "View text",
                 ActionIcon::FileText,
                 false,
             )),
-            SelectionContextAction::EditImage => primary.push(ToolbarControl::new(
+            SelectionContextAction::EditImage => file_actions.push(ToolbarControl::new(
                 ToolbarActionId::EditImage,
                 "View image",
                 ActionIcon::Image,
@@ -116,46 +156,51 @@ fn selection_controls(
             SelectionContextAction::Open => {}
         }
     }
+    let mut selection = Vec::new();
     if usize::try_from(total_entries).is_ok_and(|total| selected_count < total) {
-        primary.push(ToolbarControl::new(
+        selection.push(ToolbarControl::new(
             ToolbarActionId::SelectAll,
             "Select all",
             ActionIcon::SelectAll,
             false,
         ));
     }
-    primary.push(ToolbarControl::new(
+    selection.push(ToolbarControl::new(
         ToolbarActionId::ClearSelection,
         "Clear selection",
         ActionIcon::Clear,
         false,
     ));
-    (primary, danger)
+    let mut groups = Vec::with_capacity(2);
+    push_non_empty_group(&mut groups, ToolbarGroupKind::FileActions, file_actions);
+    push_non_empty_group(&mut groups, ToolbarGroupKind::Selection, selection);
+    (groups, danger)
 }
 
-fn folder_controls(actions: &[FolderContextAction], total_entries: u32) -> Vec<ToolbarControl> {
-    let mut primary = Vec::new();
+fn folder_groups(actions: &[FolderContextAction], total_entries: u32) -> Vec<ToolbarGroup> {
+    let mut create = Vec::new();
+    let mut clipboard = Vec::new();
     for action in actions {
         match action {
-            FolderContextAction::CreateFile => primary.push(ToolbarControl::new(
+            FolderContextAction::CreateFile => create.push(ToolbarControl::new(
                 ToolbarActionId::CreateFile,
                 "Create file",
                 ActionIcon::FilePlus,
                 false,
             )),
-            FolderContextAction::CreateDirectory => primary.push(ToolbarControl::new(
+            FolderContextAction::CreateDirectory => create.push(ToolbarControl::new(
                 ToolbarActionId::CreateFolder,
                 "Create folder",
                 ActionIcon::FolderPlus,
                 false,
             )),
-            FolderContextAction::Paste => primary.push(ToolbarControl::new(
+            FolderContextAction::Paste => clipboard.push(ToolbarControl::new(
                 ToolbarActionId::Paste,
                 "Paste",
                 ActionIcon::ClipboardPaste,
                 false,
             )),
-            FolderContextAction::CancelClipboard => primary.push(ToolbarControl::new(
+            FolderContextAction::CancelClipboard => clipboard.push(ToolbarControl::new(
                 ToolbarActionId::CancelClipboard,
                 "Cancel clipboard",
                 ActionIcon::ClipboardX,
@@ -163,15 +208,20 @@ fn folder_controls(actions: &[FolderContextAction], total_entries: u32) -> Vec<T
             )),
         }
     }
+    let mut selection = Vec::new();
     if total_entries > 0 {
-        primary.push(ToolbarControl::new(
+        selection.push(ToolbarControl::new(
             ToolbarActionId::SelectAll,
             "Select all",
             ActionIcon::SelectAll,
             false,
         ));
     }
-    primary
+    let mut groups = Vec::with_capacity(3);
+    push_non_empty_group(&mut groups, ToolbarGroupKind::Create, create);
+    push_non_empty_group(&mut groups, ToolbarGroupKind::Clipboard, clipboard);
+    push_non_empty_group(&mut groups, ToolbarGroupKind::Selection, selection);
+    groups
 }
 
 impl FolderToolbar {
@@ -186,18 +236,22 @@ impl FolderToolbar {
             .filter(|clip| !clip.is_empty())
             .map_or((0, None), |clip| (clip.len(), Some(clip.mode)));
 
-        let (primary, danger) = if selection_mode {
-            selection_controls(
+        let (primary_groups, danger) = if selection_mode {
+            selection_groups(
                 &session.context_actions.selection_actions,
                 selected_paths.len(),
                 total_entries,
             )
         } else {
             (
-                folder_controls(&session.context_actions.folder_actions, total_entries),
+                folder_groups(&session.context_actions.folder_actions, total_entries),
                 None,
             )
         };
+        let primary = primary_groups
+            .iter()
+            .flat_map(|group| group.controls.iter().cloned())
+            .collect();
 
         Some(Self {
             selection_mode,
@@ -205,6 +259,7 @@ impl FolderToolbar {
             selected_paths,
             clipboard_count,
             clipboard_mode,
+            primary_groups,
             primary,
             danger,
             trash: ToolbarControl::new(

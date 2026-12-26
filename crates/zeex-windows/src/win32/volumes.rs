@@ -118,17 +118,31 @@ impl VolumesPanel {
         icon_btn: i32,
         card_min_h: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
-    ) {
+    ) -> i32 {
         let [pad, width, h, button] = area;
         let gap = pad / 2;
-        let left = pad + button + gap + icon_btn + gap;
-        let right = pad + width - icon_btn * 3 - gap * 3;
-        let avail_w = (right - left).max(0);
-        let max_trigger_w = (button * 2 + pad).max(icon_btn * 5);
-        let trigger_w = avail_w.min(max_trigger_w);
-        let show_trigger =
-            connected && !self.items.is_empty() && !other_overlay && trigger_w >= icon_btn * 2;
-        place(self.trigger, left, pad, trigger_w.max(1), h, show_trigger);
+        let right_edge = pad + width - icon_btn * 3 - gap * 3;
+        let min_crumb_band = (button * 2).max(icon_btn * 4);
+        let max_trigger_left = pad + icon_btn + gap + min_crumb_band + gap;
+        let full_trigger_w = (button + icon_btn + pad).min(icon_btn * 4 + pad);
+        let trigger_w = if right_edge - full_trigger_w >= max_trigger_left {
+            full_trigger_w
+        } else {
+            icon_btn
+        };
+        let trigger_x = right_edge - trigger_w;
+        let show_trigger = connected
+            && !self.items.is_empty()
+            && !other_overlay
+            && trigger_x > pad + icon_btn + gap;
+        place(
+            self.trigger,
+            trigger_x,
+            pad,
+            trigger_w.max(1),
+            h,
+            show_trigger,
+        );
 
         let show_panel = connected && self.open;
         let top = h + 2 * pad;
@@ -148,6 +162,11 @@ impl VolumesPanel {
             let visible = show_panel && index < self.items.len();
             let y = list_top + i32::try_from(index).unwrap_or_default() * (card_h + gap);
             place(slot, pad, y, width, card_h, visible);
+        }
+        if show_trigger {
+            trigger_x - gap
+        } else {
+            right_edge
         }
     }
 }
@@ -287,7 +306,7 @@ mod tests {
         other_overlay: bool,
     ) -> BTreeMap<isize, bool> {
         let state = RefCell::new(BTreeMap::new());
-        panel.place(
+        let _ = panel.place(
             connected,
             other_overlay,
             [20, 784, 36, 124],

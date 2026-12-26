@@ -19,11 +19,9 @@
     <string name="volume_removable_badge">Removable</string>
     <string name="volume_readonly_badge">Read-only</string>
     <string name="volume_unmounted_notice">Storage removed — returned to Internal storage</string>
-    <string name="parent">Up</string>
     <string name="empty">Empty folder</string>
     <string name="failed">Cannot open this folder. Check file access and try again.</string>
     <string name="retry">Try again</string>
-    <string name="clear_selection">Clear (%1$d)</string>
     <string name="light_theme">Light theme</string>
     <string name="dark_theme">Dark theme</string>
     <string name="action_failed">Could not complete this action. The folder has been refreshed.</string>
@@ -112,8 +110,8 @@
     <string name="settings_transport_section">Transport security</string>
     <string name="settings_sessions_section">Active PC sessions</string>
     <string name="settings_sessions_count">Active PC sessions (%1$d)</string>
-    <string name="pc_access_toggle_off">PC access: off. Turn on PC access</string>
-    <string name="pc_access_toggle_on">PC access: on, %1$s, %2$d connected. Turn off PC access</string>
+    <string name="pc_access_button_off">PC access: off. Open PC access settings</string>
+    <string name="pc_access_button_on">PC access: on, %1$s, %2$d connected. Open PC access settings</string>
     <string name="pc_access_off_status">Off</string>
     <string name="pc_access_on_status">Active · %1$s · %2$d connected</string>
     <string name="pc_access_storage_required">Allow file access to turn on PC access.</string>

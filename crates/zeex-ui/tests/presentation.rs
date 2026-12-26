@@ -11,8 +11,8 @@ use zeex_ui::{
     ActionIcon, ColorRole, ConflictDialogView, DrawCommand, FOLDER_LIST_CONTAINER_ID, FocusTarget,
     FolderSemantics, FolderToolbar, FolderWindow, IconKind, LayoutConfig, Navigation, Palette,
     ROW_STYLE, Row, RowFocusPart, SelectionTransition, SemanticRole, StorageVolumeView, ThemeMode,
-    ToolbarActionId, TrashEntryView, Viewport, join_child_path, runtime_id_parts, stable_node_id,
-    virtual_node_id,
+    ToolbarActionId, ToolbarGroupKind, TrashEntryView, Viewport, format_tab_badge, join_child_path,
+    runtime_id_parts, stable_node_id, tabs_accessible_name, virtual_node_id,
 };
 
 fn luminance(rgb: u32) -> f64 {
@@ -314,7 +314,7 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
 
 #[test]
 fn action_icons_fit_within_the_shared_viewbox() {
-    assert_eq!(ActionIcon::ALL.len(), 38);
+    assert_eq!(ActionIcon::ALL.len(), 39);
     for &icon in ActionIcon::ALL {
         let strokes = icon.strokes();
         assert_ne!(strokes.len(), 0);
@@ -340,46 +340,69 @@ fn action_icons_fit_within_the_shared_viewbox() {
             }
         );
     }
+
+    let scissors = ActionIcon::Scissors.strokes();
+    assert_eq!(scissors.len(), 4);
+    assert_ne!(scissors, ActionIcon::Clear.strokes());
+    let closed_loops: Vec<_> = scissors
+        .iter()
+        .filter(|stroke| stroke.len() >= 5 && stroke.first() == stroke.last())
+        .collect();
+    assert_eq!(closed_loops.len(), 2);
+    for ring in &closed_loops {
+        let min_x = ring.iter().map(|&(x, _)| x).min().unwrap_or(0);
+        let max_x = ring.iter().map(|&(x, _)| x).max().unwrap_or(0);
+        let min_y = ring.iter().map(|&(_, y)| y).min().unwrap_or(0);
+        let max_y = ring.iter().map(|&(_, y)| y).max().unwrap_or(0);
+        assert!(max_x - min_x >= 6);
+        assert!(max_y - min_y >= 6);
+    }
+
+    assert_eq!(format_tab_badge(1), "1");
+    assert_eq!(format_tab_badge(99), "99");
+    assert_eq!(format_tab_badge(100), "99+");
+    assert_eq!(tabs_accessible_name(3), "Tabs (3)");
+}
+
+fn make_toolbar_session(
+    selected: Vec<String>,
+    clipboard: Option<SessionClipboard>,
+    folder_actions: Vec<FolderContextAction>,
+    selection_actions: Vec<SelectionContextAction>,
+) -> Result<SessionSnapshot, Box<dyn std::error::Error>> {
+    let tab_id = TabId::new("tab-1")?;
+    Ok(SessionSnapshot {
+        session_id: SessionId::new("android-main")?,
+        client_kind: ClientKind::Android,
+        active_tab_id: tab_id.clone(),
+        tabs: vec![TabSnapshot {
+            tab_id,
+            volume_id: VolumeId::primary(),
+            volume_label: default_primary_volume_label(),
+            current_path: "Docs".into(),
+            breadcrumbs: vec![BreadcrumbSegment {
+                name: "Docs".into(),
+                relative_path: "Docs".into(),
+            }],
+            selection: SelectionState {
+                selected_paths: selected,
+            },
+            readonly: false,
+            protection: zeex_core::PathProtection::None,
+        }],
+        closed_tabs: Vec::new(),
+        clipboard,
+        context_actions: SessionContextActions {
+            folder_actions,
+            selection_actions,
+        },
+        pending_events_count: 0,
+    })
 }
 
 #[test]
 fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std::error::Error>> {
-    let make_session = |selected: Vec<String>,
-                        clipboard: Option<SessionClipboard>,
-                        folder_actions: Vec<FolderContextAction>,
-                        selection_actions: Vec<SelectionContextAction>|
-     -> Result<SessionSnapshot, Box<dyn std::error::Error>> {
-        let tab_id = TabId::new("tab-1")?;
-        Ok(SessionSnapshot {
-            session_id: SessionId::new("android-main")?,
-            client_kind: ClientKind::Android,
-            active_tab_id: tab_id.clone(),
-            tabs: vec![TabSnapshot {
-                tab_id,
-                volume_id: VolumeId::primary(),
-                volume_label: default_primary_volume_label(),
-                current_path: "Docs".into(),
-                breadcrumbs: vec![BreadcrumbSegment {
-                    name: "Docs".into(),
-                    relative_path: "Docs".into(),
-                }],
-                selection: SelectionState {
-                    selected_paths: selected,
-                },
-                readonly: false,
-                protection: zeex_core::PathProtection::None,
-            }],
-            closed_tabs: Vec::new(),
-            clipboard,
-            context_actions: SessionContextActions {
-                folder_actions,
-                selection_actions,
-            },
-            pending_events_count: 0,
-        })
-    };
-
-    let folder_clip = make_session(
+    let folder_clip = make_toolbar_session(
         Vec::new(),
         Some(SessionClipboard {
             mode: ClipboardMode::Copy,
@@ -409,8 +432,22 @@ fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std
             ToolbarActionId::SelectAll,
         ]
     );
+    let group_kinds: Vec<ToolbarGroupKind> =
+        toolbar.primary_groups.iter().map(|g| g.kind).collect();
+    assert_eq!(
+        group_kinds,
+        vec![
+            ToolbarGroupKind::Create,
+            ToolbarGroupKind::Clipboard,
+            ToolbarGroupKind::Selection,
+        ]
+    );
+    assert_eq!(ToolbarGroupKind::Create.label(), "Create");
+    assert_eq!(ToolbarGroupKind::Clipboard.label(), "Clipboard");
+    assert_eq!(ToolbarGroupKind::FileActions.label(), "File actions");
+    assert_eq!(ToolbarGroupKind::Selection.label(), "Selection");
 
-    let single_selected = make_session(
+    let single_selected = make_toolbar_session(
         vec!["Docs/note.txt".into()],
         None,
         vec![
@@ -444,6 +481,18 @@ fn toolbar_and_dialogs_project_authoritative_actions() -> Result<(), Box<dyn std
             ToolbarActionId::ClearSelection,
         ]
     );
+    let sel_group_kinds: Vec<ToolbarGroupKind> =
+        sel_bar.primary_groups.iter().map(|g| g.kind).collect();
+    assert_eq!(
+        sel_group_kinds,
+        vec![ToolbarGroupKind::FileActions, ToolbarGroupKind::Selection]
+    );
+    let sel_group_sizes: Vec<usize> = sel_bar
+        .primary_groups
+        .iter()
+        .map(|g| g.controls.len())
+        .collect();
+    assert_eq!(sel_group_sizes, vec![3, 2]);
     Ok(())
 }
 

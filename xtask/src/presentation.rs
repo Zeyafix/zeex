@@ -5,14 +5,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeex_core::{
-    ClientKind, CoreCommand, CoreRuntime, SessionAction, SessionContextActions, SessionId,
-    SessionSnapshot, StorageRoot,
+    BreadcrumbSegment, ClientKind, ClipboardMode, CoreCommand, CoreRuntime, FolderContextAction,
+    PathProtection, SelectionContextAction, SelectionState, SessionAction, SessionClipboard,
+    SessionContextActions, SessionId, SessionSnapshot, StorageRoot, TabId, TabSnapshot, VolumeId,
+    default_primary_volume_label,
 };
 use zeex_protocol::ApiEnvelope;
 use zeex_ui::{
-    AcceptOutcome, FocusTarget, FolderSemantics, FolderWindow, LayoutConfig, PendingRequest,
-    RecoveryAction, Row, RowFocusPart, RowGeometry, SelectionTransition, SemanticRole,
-    VirtualFolder, stable_node_id, virtual_node_id,
+    AcceptOutcome, ActionIcon, FocusTarget, FolderSemantics, FolderToolbar, FolderWindow,
+    LayoutConfig, PendingRequest, RecoveryAction, Row, RowFocusPart, RowGeometry,
+    SelectionTransition, SemanticRole, ToolbarActionId, ToolbarGroupKind, VirtualFolder,
+    format_tab_badge, stable_node_id, tabs_accessible_name, virtual_node_id,
 };
 
 use crate::Result;
@@ -323,9 +326,153 @@ fn verify_virtualization_fixture() -> Result {
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolbarAndIconsFixture {
+    icon_count: usize,
+    scissors_min_loop_span: u8,
+    scissors_stroke_count: usize,
+    tabs_stroke_count: usize,
+    tab_badges: Vec<TabBadgeCase>,
+    toolbar_cases: Vec<ToolbarFixtureCase>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TabBadgeCase {
+    count: usize,
+    badge: String,
+    accessible_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolbarFixtureCase {
+    id: String,
+    selection_mode: bool,
+    readonly: bool,
+    total_entries: u32,
+    selected_paths: Vec<String>,
+    clipboard_count: usize,
+    folder_actions: Vec<FolderContextAction>,
+    selection_actions: Vec<SelectionContextAction>,
+    expected_groups: Vec<ExpectedToolbarGroup>,
+    expected_danger: Option<ToolbarActionId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedToolbarGroup {
+    kind: ToolbarGroupKind,
+    ids: Vec<ToolbarActionId>,
+}
+
+fn verify_icons_and_badges_fixture(fixture: &ToolbarAndIconsFixture) -> Result {
+    if ActionIcon::ALL.len() != fixture.icon_count {
+        return Err(format!(
+            "icon count mismatch: expected {}, got {}",
+            fixture.icon_count,
+            ActionIcon::ALL.len()
+        )
+        .into());
+    }
+    let scissors = ActionIcon::Scissors.strokes();
+    if scissors.len() != fixture.scissors_stroke_count || scissors == ActionIcon::Clear.strokes() {
+        return Err("scissors icon silhouette drifted from expectation".into());
+    }
+    let loops = scissors
+        .iter()
+        .filter(|stroke| {
+            if stroke.len() < 5 || stroke.first() != stroke.last() {
+                return false;
+            }
+            let min_x = stroke.iter().map(|&(x, _)| x).min().unwrap_or(0);
+            let max_x = stroke.iter().map(|&(x, _)| x).max().unwrap_or(0);
+            let min_y = stroke.iter().map(|&(_, y)| y).min().unwrap_or(0);
+            let max_y = stroke.iter().map(|&(_, y)| y).max().unwrap_or(0);
+            max_x.saturating_sub(min_x) >= fixture.scissors_min_loop_span
+                && max_y.saturating_sub(min_y) >= fixture.scissors_min_loop_span
+        })
+        .count();
+    if loops != 2 {
+        return Err("scissors icon must include two distinct finger loops".into());
+    }
+    if ActionIcon::Tabs.strokes().len() != fixture.tabs_stroke_count {
+        return Err("tabs icon stroke count drifted from expectation".into());
+    }
+    for case in &fixture.tab_badges {
+        if format_tab_badge(case.count) != case.badge
+            || tabs_accessible_name(case.count) != case.accessible_name
+        {
+            return Err(format!("tab badge formatting drifted for count {}", case.count).into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_toolbar_and_icons_fixture() -> Result {
+    let fixture: ToolbarAndIconsFixture = serde_yaml_ng::from_str(include_str!(
+        "../../tests/fixtures/presentation/toolbar-and-icons.yaml"
+    ))?;
+    verify_icons_and_badges_fixture(&fixture)?;
+    for case in fixture.toolbar_cases {
+        let tab_id = TabId::new("tab-1")?;
+        let clipboard = (case.clipboard_count > 0).then(|| SessionClipboard {
+            mode: ClipboardMode::Copy,
+            volume_id: None,
+            entries: (0..case.clipboard_count)
+                .map(|i| format!("item-{i}.txt"))
+                .collect(),
+        });
+        let snapshot = SessionSnapshot {
+            session_id: SessionId::new("fixture-session")?,
+            client_kind: ClientKind::Android,
+            active_tab_id: tab_id.clone(),
+            tabs: vec![TabSnapshot {
+                tab_id,
+                volume_id: VolumeId::primary(),
+                volume_label: default_primary_volume_label(),
+                current_path: "Documents".into(),
+                breadcrumbs: vec![BreadcrumbSegment {
+                    name: "Documents".into(),
+                    relative_path: "Documents".into(),
+                }],
+                selection: SelectionState {
+                    selected_paths: case.selected_paths,
+                },
+                readonly: case.readonly,
+                protection: PathProtection::None,
+            }],
+            closed_tabs: Vec::new(),
+            clipboard,
+            context_actions: SessionContextActions {
+                folder_actions: case.folder_actions,
+                selection_actions: case.selection_actions,
+            },
+            pending_events_count: 0,
+        };
+        let toolbar = FolderToolbar::from_session(&snapshot, case.total_entries)
+            .ok_or("missing toolbar for fixture case")?;
+        if toolbar.selection_mode != case.selection_mode
+            || toolbar.danger.as_ref().map(|d| d.id) != case.expected_danger
+            || toolbar.primary_groups.len() != case.expected_groups.len()
+        {
+            return Err(format!("toolbar case `{}` drifted from expectation", case.id).into());
+        }
+        for (actual, expected) in toolbar.primary_groups.iter().zip(&case.expected_groups) {
+            let actual_ids: Vec<ToolbarActionId> = actual.controls.iter().map(|c| c.id).collect();
+            if actual.kind != expected.kind || actual_ids != expected.ids {
+                return Err(format!("toolbar group mismatch in case `{}`", case.id).into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_fixtures() -> Result {
     verify_layout_fixture()?;
     verify_virtualization_fixture()?;
+    verify_toolbar_and_icons_fixture()?;
     Ok(())
 }
 

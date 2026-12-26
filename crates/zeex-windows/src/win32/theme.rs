@@ -4,7 +4,9 @@ use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
 use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
-use super::{BACK, EXIT, bounds, editors, invalidate, navigation, operations, read, volumes};
+use super::{
+    EXIT, PC_STATUS, bounds, editors, invalidate, navigation, operations, read, toolbar, volumes,
+};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
@@ -30,6 +32,9 @@ pub(super) struct ChromeState {
     pub(super) connected: bool,
     pub(super) current_crumb: Option<usize>,
     pub(super) current_tile: Option<usize>,
+    pub(super) tabs_count: usize,
+    pub(super) tabs_open: bool,
+    pub(super) pc_is_http: bool,
 }
 
 impl ChromeState {
@@ -40,6 +45,9 @@ impl ChromeState {
         connected: false,
         current_crumb: None,
         current_tile: None,
+        tabs_count: 0,
+        tabs_open: false,
+        pc_is_http: false,
     };
 
     pub(super) fn scale(self, value: i32) -> i32 {
@@ -128,6 +136,7 @@ thread_local! {
     static BRUSHES: RefCell<ThemeBrushes> = const { RefCell::new(ThemeBrushes::new()) };
     static RENDERER: RefCell<Option<Drawing>> = const { RefCell::new(None) };
     static VOLUMES_CHROME: RefCell<(Vec<StorageVolumeView>, bool)> = const { RefCell::new((Vec::new(), false)) };
+    static TOOLBAR_CHROME: RefCell<(Vec<ActionIcon>, Option<ActionIcon>)> = const { RefCell::new((Vec::new(), None)) };
 }
 
 pub(super) fn sync_volumes_chrome(items: &[StorageVolumeView], open: bool) {
@@ -140,13 +149,25 @@ pub(super) fn sync_volumes_chrome(items: &[StorageVolumeView], open: bool) {
     });
 }
 
+pub(super) fn sync_toolbar_chrome(primary: &[ActionIcon], danger: Option<ActionIcon>) {
+    TOOLBAR_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            guard.0.clear();
+            guard.0.extend_from_slice(primary);
+            guard.1 = danger;
+        }
+    });
+}
+
 pub(super) fn sync_chrome(next: ChromeState) -> ChromeDelta {
     CHROME.with(|cell| {
         let previous = cell.replace(next);
         ChromeDelta {
             connected_changed: previous.connected != next.connected,
             tab_highlight_changed: previous.current_crumb != next.current_crumb
-                || previous.current_tile != next.current_tile,
+                || previous.current_tile != next.current_tile
+                || previous.tabs_open != next.tabs_open
+                || previous.tabs_count != next.tabs_count,
         }
     })
 }
@@ -170,6 +191,12 @@ pub(super) fn clear_thread_resources() {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             guard.0.clear();
             guard.1 = false;
+        }
+    });
+    TOOLBAR_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            guard.0.clear();
+            guard.1 = None;
         }
     });
     CHROME.with(|cell| cell.set(ChromeState::INITIAL));
@@ -228,8 +255,18 @@ fn configure_control_brush(dc: HDC, background: u32, foreground: u32) -> HBRUSH 
 }
 
 fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon>, bool) {
+    if (toolbar::TOOLBAR_PRIMARY..toolbar::TOOLBAR_PRIMARY + toolbar::MAX_TOOLBAR_SLOTS)
+        .contains(&id)
+    {
+        let idx = id - toolbar::TOOLBAR_PRIMARY;
+        let icon = TOOLBAR_CHROME.with(|slot| slot.borrow().0.get(idx).copied());
+        return (icon, true);
+    }
+    if id == toolbar::TOOLBAR_DANGER {
+        let icon = TOOLBAR_CHROME.with(|slot| slot.borrow().1);
+        return (icon.or(Some(ActionIcon::Trash)), true);
+    }
     match id {
-        BACK => (Some(ActionIcon::ArrowUp), true),
         EXIT => (Some(ActionIcon::LogOut), true),
         editors::SETTINGS_OPEN => (Some(ActionIcon::Settings), true),
         operations::TRASH_OPEN => (Some(ActionIcon::Trash), true),
@@ -306,6 +343,7 @@ fn button_colors(
         || id == operations::CONFLICT_OVERWRITE
         || id == editors::SETTINGS_DISCONNECT
         || id == EXIT
+        || id == toolbar::TOOLBAR_DANGER
         || trash_del;
     let primary_btn = (id == PAIR && !cancel_pair)
         || id == operations::PROMPT_OK
@@ -398,9 +436,52 @@ fn draw_volume_button(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -> 
     false
 }
 
+fn draw_special_control(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -> bool {
+    let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+    if id == navigation::TABS {
+        with_renderer(|drawing| {
+            drawing.render_tabs_button(
+                item.hDC,
+                &item.rcItem,
+                chrome.dpi,
+                chrome.palette,
+                chrome.tabs_count,
+                chrome.tabs_open,
+                pressed,
+                focused,
+            )
+        });
+        return true;
+    }
+    if id == PC_STATUS {
+        with_renderer(|drawing| {
+            drawing.render_pc_status_button(
+                item.hDC,
+                &item.rcItem,
+                chrome.dpi,
+                chrome.palette,
+                chrome.pc_is_http,
+                pressed,
+                focused,
+            )
+        });
+        return true;
+    }
+    if (toolbar::TOOLBAR_DIVIDER..toolbar::TOOLBAR_DIVIDER + toolbar::MAX_TOOLBAR_DIVIDERS)
+        .contains(&id)
+    {
+        with_renderer(|drawing| {
+            drawing.render_toolbar_divider(item.hDC, &item.rcItem, chrome.dpi, chrome.palette)
+        });
+        return true;
+    }
+    false
+}
+
 fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     let id = item.CtlID as usize;
-    if draw_volume_button(id, item, chrome) {
+    if draw_special_control(id, item, chrome) || draw_volume_button(id, item, chrome) {
         return;
     }
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
@@ -539,6 +620,9 @@ mod tests {
                 connected: true,
                 current_crumb: Some(navigation::CRUMB),
                 current_tile: Some(0),
+                tabs_count: 1,
+                tabs_open: false,
+                pc_is_http: false,
             });
             let _ = procedure(
                 hwnd,
@@ -610,6 +694,9 @@ mod tests {
                 connected: false,
                 current_crumb: None,
                 current_tile: None,
+                tabs_count: 0,
+                tabs_open: false,
+                pc_is_http: false,
             });
 
             APP.with(|state| {

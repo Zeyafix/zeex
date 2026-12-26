@@ -9,6 +9,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -405,6 +406,8 @@ internal class SettingsPanel(
     private val onVisibilityChanged: (Boolean) -> Unit,
 ) {
     private val panel: View = activity.findViewById(R.id.settings_panel)
+    private val scroll: ScrollView = activity.findViewById(R.id.settings_scroll)
+    private val pcSection: View = activity.findViewById(R.id.settings_pc_section)
     private val backSlot: FrameLayout = activity.findViewById(R.id.settings_back_slot)
     private val darkThemeSwitch: Switch = activity.findViewById(R.id.settings_dark_theme)
     private val pcAccessSwitch: Switch = activity.findViewById(R.id.settings_pc_access)
@@ -461,19 +464,29 @@ internal class SettingsPanel(
         )
     }
 
-    fun open() {
-        if (openState) return
+    fun open(focusPcAccess: Boolean = false) {
+        val wasOpen = openState
         openState = true
         obscured = false
         panel.show(true)
-        onVisibilityChanged(true)
-        lastSessionTrigger = null
-        renderAccess(
-            allowed = Environment.isExternalStorageManager(),
-            access = activity.phone.access,
-            settings = activity.phone.transportSettings,
-        )
-        syncAfterMutation()
+        if (!wasOpen) {
+            onVisibilityChanged(true)
+            lastSessionTrigger = null
+            renderAccess(
+                allowed = Environment.isExternalStorageManager(),
+                access = activity.phone.access,
+                settings = activity.phone.transportSettings,
+            )
+            syncAfterMutation()
+        }
+        scroll.post {
+            if (focusPcAccess) {
+                scroll.smoothScrollTo(0, pcSection.top)
+                pcAccessSwitch.requestFocus()
+            } else {
+                scroll.scrollTo(0, 0)
+            }
+        }
     }
 
     fun handleBack(): Boolean {

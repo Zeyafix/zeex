@@ -1,4 +1,5 @@
 mod drawing;
+mod drawing_panels;
 mod editors;
 mod icon;
 mod layout;
@@ -8,6 +9,7 @@ mod operations;
 mod pairing;
 mod shell;
 mod theme;
+mod toolbar;
 mod uia;
 #[cfg(test)]
 mod uia_test;
@@ -53,7 +55,9 @@ use zeex_ui::{
     DEFAULT_FONT_SCALE_PCT, FocusTarget, FolderToolbar, FolderWindow, Palette, ROW_STYLE,
 };
 
-use crate::connection::{ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, Update};
+use crate::connection::{
+    ConnectedPolicy, Connection, FolderUpdate, Input, Pairing, TransportMode, Update,
+};
 use list::{LIST_CLASS, read_font_scale_pct, read_reduced_motion, register_list_class};
 use pairing::{ADDRESS_INPUT, PAIR};
 use uia::UiaBridge;
@@ -63,8 +67,8 @@ thread_local! {
 }
 
 const LIST: usize = 100;
-const BACK: usize = 102;
 const EXIT: usize = 104;
+pub(super) const PC_STATUS: usize = 107;
 const STATUS_LABEL: usize = 118;
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -168,12 +172,13 @@ fn create_owner_button(parent: HWND, title: PCWSTR, id: usize) -> Result<HWND> {
 struct App {
     root: HWND,
     pairing: pairing::PairingPanel,
-    back: HWND,
+    pc_status_btn: HWND,
     settings_btn: HWND,
     disconnect: HWND,
     status: HWND,
     list: HWND,
     tabs: navigation::TabBar,
+    toolbar_bar: toolbar::ToolbarBar,
     ops: operations::OpsPanel,
     editors: editors::EditorsPanel,
     volumes: volumes::VolumesPanel,
@@ -210,7 +215,11 @@ impl App {
         Ok(Self {
             root,
             pairing: pairing::PairingPanel::new(root)?,
-            back: create_owner_button(root, w!("Up"), BACK)?,
+            pc_status_btn: create_owner_button(
+                root,
+                w!("PC access: connected. Open settings"),
+                PC_STATUS,
+            )?,
             settings_btn: create_owner_button(root, w!("Settings"), editors::SETTINGS_OPEN)?,
             disconnect: create_owner_button(root, w!("Disconnect"), EXIT)?,
             status: control(
@@ -224,6 +233,7 @@ impl App {
             )?,
             list,
             tabs: navigation::TabBar::new(root)?,
+            toolbar_bar: toolbar::ToolbarBar::new(root)?,
             ops: operations::OpsPanel::new(root)?,
             editors: editors::EditorsPanel::new(root)?,
             volumes: volumes::VolumesPanel::new(root)?,
@@ -254,6 +264,13 @@ impl App {
 
     fn sync_chrome(&self) -> theme::ChromeDelta {
         theme::sync_volumes_chrome(&self.volumes.items, self.volumes.open);
+        let (primary_icons, danger_icon) = self.toolbar_bar.icon_slots();
+        theme::sync_toolbar_chrome(&primary_icons, danger_icon);
+        let tabs_count = self.tabs.data.as_ref().map_or(0, |nav| nav.tabs.len());
+        let pc_is_http = self
+            .connected_policy
+            .as_ref()
+            .is_some_and(|policy| policy.transport == TransportMode::TrustedHttp);
         theme::sync_chrome(theme::ChromeState {
             palette: self.palette,
             dpi: self.dpi,
@@ -261,6 +278,9 @@ impl App {
             connected: self.folder.is_some(),
             current_crumb: self.tabs.current_crumb_id(),
             current_tile: self.tabs.current_tile_slot(),
+            tabs_count,
+            tabs_open: self.tabs.open,
+            pc_is_http,
         })
     }
 
@@ -331,6 +351,7 @@ impl App {
         self.pairing.reset_for_disconnect();
         self.connected_policy = None;
         self.tabs.reset();
+        self.toolbar_bar.reset();
         self.ops.reset();
         self.volumes.reset();
         self.editors.reset_connected_views();
@@ -362,9 +383,13 @@ impl App {
                     self.end("Disconnected. Pair again to reconnect.");
                 }
             }
-            BACK => self.submit(FolderWindow::back()),
+            PC_STATUS => self.toggle_settings(!self.editors.settings_open()),
             _ => {
-                if !self.editors_click(id) && !self.volumes_click(id) && !self.ops_click(id) {
+                if !self.editors_click(id)
+                    && !self.volumes_click(id)
+                    && !self.toolbar_click(id)
+                    && !self.ops_click(id)
+                {
                     self.tab_click(id);
                 }
             }
@@ -382,8 +407,17 @@ impl App {
                 Update::QrChallenge(display) => self.show_qr(&display),
                 Update::ManualPending(display) => self.show_manual_pending(&display),
                 Update::Connected(policy) => {
+                    let pc_label = match policy.transport {
+                        TransportMode::TrustedHttp => "PC access: Trusted HTTP. Open settings",
+                        TransportMode::Https | TransportMode::Invalid => {
+                            "PC access: HTTPS. Open settings"
+                        }
+                    };
+                    text(self.pc_status_btn, pc_label);
                     self.connected_policy = Some(policy);
                     self.refresh_settings_copy();
+                    let _ = self.sync_chrome();
+                    invalidate(self.pc_status_btn);
                 }
                 Update::Folder(folder) => {
                     self.pairing.clear_pending_on_folder();
