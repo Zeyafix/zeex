@@ -17,6 +17,8 @@ mod uia;
 #[cfg(test)]
 mod uia_clipboard_test;
 #[cfg(test)]
+mod uia_image_nav_test;
+#[cfg(test)]
 mod uia_tab_views_test;
 #[cfg(test)]
 mod uia_test;
@@ -495,6 +497,24 @@ impl App {
                 total_bytes,
             } => self.show_transfer_progress(&label, done_bytes, total_bytes),
             Update::TransferFinished(message) => self.finish_transfer(&message),
+            Update::TextOpened(_)
+            | Update::TextWindow(_)
+            | Update::TextSynced(_)
+            | Update::TextRestored(_)
+            | Update::TextSaved { .. }
+            | Update::TextConflict { .. }
+            | Update::TextError { .. }
+            | Update::ImageLoaded(_)
+            | Update::ImageBoundary { .. }
+            | Update::ImageError { .. } => self.apply_editor_update(update),
+            Update::Notice(message) => text(self.status, &message),
+            Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
+            Update::Ended(reason) => self.end(&reason),
+        }
+    }
+
+    fn apply_editor_update(&mut self, update: Update) {
+        match update {
             Update::TextOpened(opened) => self.handle_text_opened(*opened),
             Update::TextWindow(window) => self.handle_text_window(&window),
             Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),
@@ -512,12 +532,19 @@ impl App {
                 self.handle_text_error(&file_name, &message);
             }
             Update::ImageLoaded(view) => self.handle_image_loaded(*view),
-            Update::ImageError { file_name, message } => {
-                self.handle_image_error(&file_name, &message);
+            Update::ImageBoundary {
+                request_id,
+                direction,
+                siblings,
+            } => self.handle_image_boundary(request_id, direction, siblings),
+            Update::ImageError {
+                request_id,
+                file_name,
+                message,
+            } => {
+                self.handle_image_error(request_id, &file_name, &message);
             }
-            Update::Notice(message) => text(self.status, &message),
-            Update::Rejected => text(self.status, "Action failed. Refreshing folder…"),
-            Update::Ended(reason) => self.end(&reason),
+            _ => {}
         }
     }
 

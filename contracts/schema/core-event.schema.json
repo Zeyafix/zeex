@@ -515,6 +515,52 @@
     {
       "type": "object",
       "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "siblings": {
+          "$ref": "#/$defs/ImageSiblings"
+        },
+        "type": {
+          "type": "string",
+          "const": "image_siblings_resolved"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "siblings"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "siblings": {
+          "$ref": "#/$defs/ImageSiblings"
+        },
+        "targetPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "image_sibling_stepped"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "siblings"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "outcome": {
           "$ref": "#/$defs/OpenedTextDocument"
         },
@@ -1814,6 +1860,45 @@
         "fileSizeBytes",
         "revision",
         "invalidatedCacheEntries"
+      ]
+    },
+    "ImageSiblings": {
+      "type": "object",
+      "properties": {
+        "currentPath": {
+          "type": "string"
+        },
+        "nextPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentDirectory": {
+          "type": "string"
+        },
+        "position": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "previousPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "currentPath",
+        "parentDirectory",
+        "position",
+        "total"
       ]
     },
     "JpegRotationMode": {

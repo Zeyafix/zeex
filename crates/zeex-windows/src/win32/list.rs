@@ -433,7 +433,7 @@ impl App {
         let (total, selected, readonly) = (folder.total, folder.selected, folder.readonly);
         let _ = self.sync_chrome();
         self.sync_clipboard_open();
-        self.sync_active_tab_view(switched);
+        self.sync_active_tab_view(switched || initial);
         let summary = if total == 0 {
             "Empty folder".to_owned()
         } else if selected > 0 {

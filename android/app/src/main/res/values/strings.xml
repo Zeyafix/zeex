@@ -190,4 +190,14 @@
     <string name="no_active_sessions">No PC sessions connected</string>
     <string name="session_meta_live">%1$s · Live · %2$s</string>
     <string name="session_meta_idle">%1$s · Idle · %2$s</string>
+    <string name="previous_image_action">Previous image</string>
+    <string name="previous_image_named">Previous image: %1$s</string>
+    <string name="previous_image_first">Previous image (at first image)</string>
+    <string name="next_image_action">Next image</string>
+    <string name="next_image_named">Next image: %1$s</string>
+    <string name="next_image_last">Next image (at last image)</string>
+    <string name="image_first_boundary">First image (%1$d of %2$d)</string>
+    <string name="image_last_boundary">Last image (%1$d of %2$d)</string>
+    <string name="image_single_boundary">Only image in folder</string>
+    <string name="image_position_subtitle">%1$d / %2$d · %3$s</string>
 </resources>

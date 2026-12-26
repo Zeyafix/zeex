@@ -7,6 +7,7 @@ mod heif_codec;
 mod jpeg_codec;
 mod jpeg_dct;
 mod png_codec;
+mod siblings;
 mod svg_codec;
 mod thumbnail;
 mod transform;
@@ -32,6 +33,7 @@ use crate::image::svg_codec::{decode_svg_preview, inspect_svg_header};
 use crate::image::webp_codec::{decode_webp_animation, decode_webp_preview, inspect_webp_header};
 
 pub use cache::{ImagePreviewCache, PreviewCacheKey, PreviewCacheStats};
+pub use siblings::{ImageNavigationDirection, ImageSiblings, resolve_image_siblings};
 pub use thumbnail::{
     DEFAULT_THUMBNAIL_CACHE_MAX_BYTES, DEFAULT_THUMBNAIL_MAX_DIMENSION, DecodedVideoThumbnail,
     EntryThumbnail, EntryThumbnailJob, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES,

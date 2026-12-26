@@ -8,18 +8,16 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
-import android.os.Handler
-import android.os.Looper
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
@@ -158,6 +156,8 @@ class ImageCanvasView(
     attrs: AttributeSet,
 ) : View(context, attrs) {
     internal var onZoomChanged: ((Int) -> Unit)? = null
+    internal var onEdgeTap: ((String) -> Unit)? = null
+    internal var gestureInsets: Pair<Int, Int> = 0 to 0
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val transform = CanvasTransform()
@@ -183,6 +183,27 @@ class ImageCanvasView(
         GestureDetector(
             context,
             object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+                    val direction =
+                        classifyEdgeTap(
+                            query =
+                                EdgeTapQuery(
+                                    x = event.x,
+                                    width = width,
+                                    leftInset = gestureInsets.first,
+                                    rightInset = gestureInsets.second,
+                                    minZonePx = resources.getDimensionPixelSize(R.dimen.target).toFloat(),
+                                ),
+                            zoomFactor = transform.zoomFactor,
+                            isDragging = dragging || scaleDetector.isInProgress,
+                        )
+                    if (direction != null) {
+                        onEdgeTap?.invoke(direction)
+                        return true
+                    }
+                    return false
+                }
+
                 override fun onDoubleTap(event: MotionEvent): Boolean {
                     if (transform.zoomFactor > ZOOM_EPSILON) {
                         resetZoom()
@@ -322,9 +343,9 @@ private class ImageViewerChrome(
     private val activity: Activity,
     private val onBack: () -> Unit,
     private val onTabs: () -> Unit,
-    private val onRotateLeft: () -> Unit,
+    private val onStep: (String) -> Unit,
+    private val onRotate: (String) -> Unit,
     private val onResetZoom: () -> Unit,
-    private val onRotateRight: () -> Unit,
 ) {
     val panel: View = activity.findViewById(R.id.image_viewer_panel)
     val bar: View = activity.findViewById(R.id.viewer_bar)
@@ -337,11 +358,14 @@ private class ImageViewerChrome(
     val errorMessage: TextView = activity.findViewById(R.id.viewer_error_message)
     val status: TextView = activity.findViewById(R.id.viewer_status)
 
+    private val stage: View = activity.findViewById(R.id.viewer_stage)
     private val backSlot: FrameLayout = activity.findViewById(R.id.viewer_back_slot)
     private val tabsSlot: FrameLayout = activity.findViewById(R.id.viewer_tabs_slot)
     private val actions: LinearLayout = activity.findViewById(R.id.viewer_actions)
     private var tabsButton: TabsIconButton? = null
     private var lastTabCount = 1
+    private var prevBtn: ActionIconButton? = null
+    private var nextBtn: ActionIconButton? = null
     private var rotateLeftBtn: ActionIconButton? = null
     private var resetZoomBtn: ActionIconButton? = null
     private var rotateRightBtn: ActionIconButton? = null
@@ -349,6 +373,11 @@ private class ImageViewerChrome(
 
     init {
         activity.findViewById<Button>(R.id.viewer_error_back).setOnClickListener { onBack() }
+        stage.setOnApplyWindowInsetsListener { _, insets ->
+            val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
+            canvas.gestureInsets = gestures.left to gestures.right
+            insets
+        }
     }
 
     fun updateTabCount(count: Int) {
@@ -383,49 +412,93 @@ private class ImageViewerChrome(
         buildActionButtons(style)
     }
 
+    private fun makeActionButton(
+        style: RowStyle,
+        iconKey: String,
+        tintColor: Int,
+        label: String,
+        onPress: () -> Unit,
+    ): ActionIconButton =
+        ActionIconButton(
+            context = activity,
+            style = style,
+            strokes = style.actionIcons[iconKey].orEmpty(),
+            tintColor = tintColor,
+            label = label,
+            onPress = onPress,
+        )
+
     private fun buildActionButtons(style: RowStyle) {
         actions.removeAllViews()
         val gap = (ACTION_GAP_DP * style.density).roundToInt()
         actionGapPx = gap
-        val left =
-            ActionIconButton(
-                context = activity,
+        val params: (Int) -> LinearLayout.LayoutParams = { end ->
+            LinearLayout.LayoutParams(style.target, style.target).apply { marginEnd = end }
+        }
+        val prev =
+            makeActionButton(
                 style = style,
-                strokes = style.actionIcons["rotate_ccw"].orEmpty(),
+                iconKey = "chevron_left",
+                tintColor = style.ink,
+                label = activity.getString(R.string.previous_image_action),
+                onPress = { onStep("previous") },
+            ).apply { layoutParams = params(gap) }
+        val left =
+            makeActionButton(
+                style = style,
+                iconKey = "rotate_ccw",
                 tintColor = style.action,
                 label = activity.getString(R.string.rotate_left_action),
-                onPress = onRotateLeft,
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(style.target, style.target).apply { marginEnd = gap }
-            }
+                onPress = { onRotate("left90") },
+            ).apply { layoutParams = params(gap) }
         val reset =
-            ActionIconButton(
-                context = activity,
+            makeActionButton(
                 style = style,
-                strokes = style.actionIcons["zoom_reset"].orEmpty(),
+                iconKey = "zoom_reset",
                 tintColor = style.folderColor,
                 label = activity.getString(R.string.reset_zoom_action),
                 onPress = onResetZoom,
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(style.target, style.target).apply { marginEnd = gap }
-            }
+            ).apply { layoutParams = params(gap) }
         val right =
-            ActionIconButton(
-                context = activity,
+            makeActionButton(
                 style = style,
-                strokes = style.actionIcons["rotate_cw"].orEmpty(),
+                iconKey = "rotate_cw",
                 tintColor = style.action,
                 label = activity.getString(R.string.rotate_right_action),
-                onPress = onRotateRight,
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(style.target, style.target)
-            }
+                onPress = { onRotate("right90") },
+            ).apply { layoutParams = params(gap) }
+        val next =
+            makeActionButton(
+                style = style,
+                iconKey = "chevron_right",
+                tintColor = style.ink,
+                label = activity.getString(R.string.next_image_action),
+                onPress = { onStep("next") },
+            ).apply { layoutParams = params(0) }
+        prevBtn = prev
         rotateLeftBtn = left
         resetZoomBtn = reset
         rotateRightBtn = right
+        nextBtn = next
+        actions.addView(prev)
         actions.addView(left)
         actions.addView(reset)
         actions.addView(right)
+        actions.addView(next)
+    }
+
+    fun updateSiblings(
+        siblings: ImageSiblingState?,
+        enabled: Boolean,
+    ) {
+        prevBtn?.apply {
+            contentDescription = formatNavLabel(activity, "previous", siblings)
+            setActionEnabled(enabled && siblings?.previousPath != null)
+        }
+        nextBtn?.apply {
+            contentDescription = formatNavLabel(activity, "next", siblings)
+            setActionEnabled(enabled && siblings?.nextPath != null)
+        }
     }
 
     fun setControlsEnabled(
@@ -439,9 +512,8 @@ private class ImageViewerChrome(
         rotateRightBtn?.setActionEnabled(canRotate && showRotate)
         resetZoomBtn?.apply {
             (layoutParams as? LinearLayout.LayoutParams)?.let { params ->
-                val desiredMargin = if (showRotate) actionGapPx else 0
-                if (params.marginEnd != desiredMargin) {
-                    params.marginEnd = desiredMargin
+                if (params.marginEnd != actionGapPx) {
+                    params.marginEnd = actionGapPx
                     layoutParams = params
                 }
             }
@@ -450,155 +522,8 @@ private class ImageViewerChrome(
     }
 
     private companion object {
-        const val ACTION_GAP_DP = 24f
+        const val ACTION_GAP_DP = 12f
     }
-}
-
-private const val MIN_PREVIEW_PX = 256
-private const val MAX_PREVIEW_PX = 1600
-private const val DEFAULT_FRAME_DELAY_MS = 100L
-private const val MIN_FRAME_DELAY_MS = 20L
-
-private data class AnimationFrameSlice(
-    val offset: Int,
-    val length: Int,
-    val delayMs: Long,
-)
-
-private class AnimationPlayback(
-    bytes: ByteArray,
-    private val frames: List<AnimationFrameSlice>,
-    loopCount: Int?,
-    onFrame: (ByteArray, Int, Int) -> Unit,
-) {
-    private val handler = Handler(Looper.getMainLooper())
-    private var frameIndex = 0
-    private var completedLoops = 0
-    private var running = false
-
-    private val tick =
-        object : Runnable {
-            override fun run() {
-                if (!running || frames.size <= 1) return
-                val nextIndex = frameIndex + 1
-                if (nextIndex >= frames.size) {
-                    completedLoops++
-                    if (loopCount != null && completedLoops >= loopCount) {
-                        running = false
-                        return
-                    }
-                    frameIndex = 0
-                } else {
-                    frameIndex = nextIndex
-                }
-                val slice = frames[frameIndex]
-                onFrame(bytes, slice.offset, slice.length)
-                handler.postDelayed(this, slice.delayMs)
-            }
-        }
-
-    fun start() {
-        if (running || frames.size <= 1) return
-        running = true
-        handler.postDelayed(tick, frames[frameIndex].delayMs)
-    }
-
-    fun pause() {
-        running = false
-        handler.removeCallbacks(tick)
-    }
-
-    fun stop() {
-        running = false
-        handler.removeCallbacks(tick)
-        frameIndex = 0
-        completedLoops = 0
-    }
-}
-
-private fun parseAnimationSlices(
-    framesArray: JSONArray?,
-    baseOffset: Int,
-    totalLength: Int,
-    expectedFrameBytes: Int,
-): List<AnimationFrameSlice> {
-    if (framesArray == null || framesArray.length() == 0) return emptyList()
-    val slices = ArrayList<AnimationFrameSlice>(framesArray.length())
-    var cursor = baseOffset
-    val limit = baseOffset + totalLength
-    for (idx in 0 until framesArray.length()) {
-        val item = framesArray.getJSONObject(idx)
-        val byteLen = item.optInt("byteLength", expectedFrameBytes)
-        val delayMs = item.optLong("delayMs", DEFAULT_FRAME_DELAY_MS).coerceAtLeast(MIN_FRAME_DELAY_MS)
-        if (byteLen != expectedFrameBytes || cursor + byteLen > limit) break
-        slices.add(AnimationFrameSlice(cursor, byteLen, delayMs))
-        cursor += byteLen
-    }
-    return slices
-}
-
-private fun createAnimationPlayback(
-    response: NativeBinaryResponse,
-    expectedFrameBytes: Int,
-    reducedMotion: Boolean,
-    onFrame: (ByteArray, Int, Int) -> Unit,
-): AnimationPlayback? {
-    val bytes = response.bytes
-    val slices =
-        if (bytes != null && !reducedMotion && response.json.optBoolean("animated", false)) {
-            parseAnimationSlices(
-                framesArray = response.json.optJSONArray("frames"),
-                baseOffset = response.offset,
-                totalLength = response.length,
-                expectedFrameBytes = expectedFrameBytes,
-            )
-        } else {
-            emptyList()
-        }
-    val loopCount =
-        if (response.json.isNull("loopCount")) {
-            null
-        } else {
-            response.json.optInt("loopCount", 0).takeIf { it > 0 }
-        }
-    return if (bytes != null && slices.size > 1) {
-        AnimationPlayback(bytes, slices, loopCount, onFrame)
-    } else {
-        null
-    }
-}
-
-private fun formatImageStatusBanner(
-    activity: Activity,
-    response: NativeBinaryResponse,
-    meta: JSONObject,
-    statusRes: Int?,
-    reducedMotion: Boolean,
-): String {
-    val readOnly = meta.optBoolean("readonly", false)
-    val staticFallback = response.json.optBoolean("staticFallback", false)
-    val truncated = response.json.optBoolean("truncated", false)
-    val decodedFrames = response.json.optJSONArray("frames")?.length() ?: 0
-    val totalFrames = response.json.optInt("totalFrameCount", decodedFrames)
-    return when {
-        statusRes != null -> activity.getString(statusRes)
-        readOnly -> meta.optString("readOnlyBanner", "")
-        staticFallback && reducedMotion -> activity.getString(R.string.image_animation_reduced_motion)
-        staticFallback -> activity.getString(R.string.image_animation_static_fallback)
-        truncated && decodedFrames > 1 ->
-            activity.getString(R.string.image_animation_truncated, decodedFrames, totalFrames)
-        else -> ""
-    }
-}
-
-private fun previewBoundsPx(
-    activity: Activity,
-    canvas: View,
-): Pair<Int, Int> {
-    val metrics = activity.resources.displayMetrics
-    val w = if (canvas.width > 0) canvas.width else metrics.widthPixels
-    val h = if (canvas.height > 0) canvas.height else metrics.heightPixels
-    return w.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX) to h.coerceIn(MIN_PREVIEW_PX, MAX_PREVIEW_PX)
 }
 
 internal class ImageViewerPanel(
@@ -613,12 +538,14 @@ internal class ImageViewerPanel(
             activity = activity,
             onBack = { handleBack() },
             onTabs = onTabsRequested,
-            onRotateLeft = { rotate("left90") },
+            onStep = { direction -> step(direction) },
+            onRotate = { direction -> rotate(direction) },
             onResetZoom = { chrome.canvas.resetZoom() },
-            onRotateRight = { rotate("right90") },
         )
 
     private var currentPath: String? = null
+    private var optimisticPath: String? = null
+    private var siblings: ImageSiblingState? = null
     private var baseSubtitle: String = ""
     private var readOnly = false
     private var canRotateFormat = false
@@ -642,6 +569,7 @@ internal class ImageViewerPanel(
 
     init {
         attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
+        chrome.canvas.onEdgeTap = { direction -> step(direction) }
         chrome.canvas.onZoomChanged = { percent ->
             zoomPercent = percent
             updateSubtitleAndDescription()
@@ -663,6 +591,8 @@ internal class ImageViewerPanel(
         playback = null
         val current = ++generation
         currentPath = path
+        optimisticPath = path
+        siblings = null
         pendingRestore = saved?.takeIf { it.path == path }
         baseSubtitle = ""
         readOnly = false
@@ -680,6 +610,7 @@ internal class ImageViewerPanel(
         chrome.canvas.show(true)
         chrome.progress.show(true)
         chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = false)
+        chrome.updateSiblings(null, enabled = false)
         val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
         val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
         val payload =
@@ -694,6 +625,54 @@ internal class ImageViewerPanel(
             chrome.progress.show(false)
             response?.json?.optJSONObject("navigation")?.let(onNavigationUpdated)
             applyPreviewResponse(path, response, statusRes = null, reducedMotion = reducedMotion)
+        }
+    }
+
+    private fun step(direction: String) {
+        val origin = optimisticPath ?: currentPath ?: return
+        val nextOptimistic =
+            if (direction == "previous") siblings?.previousPath else siblings?.nextPath
+        if (nextOptimistic != null) {
+            optimisticPath = nextOptimistic
+        }
+        val current = ++generation
+        pendingRestore = null
+        busy = true
+        val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
+        val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
+        val payload =
+            request("step_image")
+                .put("path", origin)
+                .put("direction", direction)
+                .put("maxWidth", maxW)
+                .put("maxHeight", maxH)
+                .put("reducedMotion", reducedMotion)
+        activity.phone.submitBinary(payload) { response ->
+            if (current != generation || !isOpen) return@submitBinary
+            busy = false
+            chrome.progress.show(false)
+            val json = response?.json
+            if (json != null && json.optBoolean("boundary", false)) {
+                val latest = ImageSiblingState.from(json.optJSONObject("siblings"))
+                siblings = latest
+                optimisticPath = latest?.currentPath ?: currentPath
+                chrome.updateSiblings(latest, enabled = true)
+                if (latest != null) {
+                    chrome.status.text = formatBoundaryMessage(activity, direction, latest)
+                    chrome.status.show(true)
+                }
+                return@submitBinary
+            }
+            json?.optJSONObject("navigation")?.let(onNavigationUpdated)
+            val loadedPath =
+                json
+                    ?.optJSONObject("meta")
+                    ?.optString("relativePath", "")
+                    .orEmpty()
+                    .ifEmpty { origin }
+            currentPath = loadedPath
+            optimisticPath = loadedPath
+            applyPreviewResponse(loadedPath, response, statusRes = null, reducedMotion = reducedMotion)
         }
     }
 
@@ -716,6 +695,8 @@ internal class ImageViewerPanel(
         generation++
         busy = false
         currentPath = null
+        optimisticPath = null
+        siblings = null
         pendingRestore = null
         baseSubtitle = ""
         readOnly = false
@@ -744,6 +725,8 @@ internal class ImageViewerPanel(
         generation++
         busy = false
         currentPath = null
+        optimisticPath = null
+        siblings = null
         pendingRestore = null
         baseSubtitle = ""
         readOnly = false
@@ -765,6 +748,8 @@ internal class ImageViewerPanel(
         generation++
         busy = false
         currentPath = null
+        optimisticPath = null
+        siblings = null
         chrome.canvas.setBitmap(null)
     }
 
@@ -820,7 +805,8 @@ internal class ImageViewerPanel(
         playback?.stop()
         playback = null
         val fileName = path.substringAfterLast('/')
-        if (response == null || response.json.has("error") || response.bytes == null) {
+        val decoded = response?.takeIf { !it.json.has("error") }?.let(::decodePreviewBitmap)
+        if (response == null || decoded == null) {
             val detail =
                 response
                     ?.json
@@ -830,18 +816,13 @@ internal class ImageViewerPanel(
             showError(fileName, detail)
             return
         }
-        val width = response.json.optInt("width", 0)
-        val height = response.json.optInt("height", 0)
-        val expectedBytes = width * height * RGBA_BYTES_PER_PIXEL
-        if (width <= 0 || height <= 0 || response.length < expectedBytes) {
-            showError(fileName, activity.getString(R.string.image_load_failed))
-            return
-        }
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(response.bytes, response.offset, expectedBytes))
+        val (bitmap, expectedBytes) = decoded
         val meta = response.json.getJSONObject("meta")
+        val nextSiblings = ImageSiblingState.from(response.json.optJSONObject("siblings"))
+        siblings = nextSiblings
+        optimisticPath = path
         chrome.title.text = meta.getString("fileName")
-        baseSubtitle = meta.getString("subtitle")
+        baseSubtitle = formatImageSubtitle(activity, nextSiblings, meta.getString("subtitle"))
         readOnly = meta.optBoolean("readonly", false)
         canRotateFormat = meta.optBoolean("supportsLosslessRotation", !readOnly)
         val allowRotate = meta.optBoolean("canRotate", canRotateFormat && !readOnly)
@@ -857,23 +838,16 @@ internal class ImageViewerPanel(
                 }
             }
         }
-
-        val player =
+        playback =
             createAnimationPlayback(response, expectedBytes, reducedMotion) { buf, off, len ->
                 chrome.canvas.updateBitmapPixels(buf, off, len)
-            }
-        playback = player
-        player?.start()
-
+            }?.also { it.start() }
         val message = formatImageStatusBanner(activity, response, meta, statusRes, reducedMotion)
         chrome.status.text = message
         chrome.status.show(message.isNotEmpty())
         updateSubtitleAndDescription()
-        chrome.setControlsEnabled(
-            canRotate = allowRotate,
-            canResetZoom = false,
-            showRotate = allowRotate,
-        )
+        chrome.updateSiblings(nextSiblings, enabled = true)
+        chrome.setControlsEnabled(canRotate = allowRotate, canResetZoom = false, showRotate = allowRotate)
     }
 
     private fun showError(
@@ -906,6 +880,5 @@ internal class ImageViewerPanel(
 
     private companion object {
         const val DEFAULT_ZOOM_PERCENT = 100
-        const val RGBA_BYTES_PER_PIXEL = 4
     }
 }

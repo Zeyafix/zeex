@@ -384,6 +384,14 @@ impl CoreRuntime {
                 path,
                 direction,
             } => self.handle_rotate_image(session_id, &path, direction),
+            CoreCommand::ResolveImageSiblings { session_id, path } => {
+                self.handle_resolve_image_siblings(session_id, &path)
+            }
+            CoreCommand::StepImageSibling {
+                session_id,
+                current_path,
+                direction,
+            } => self.handle_step_image_sibling(session_id, &current_path, direction),
             CoreCommand::UpdatePcAccessTransport {
                 session_id,
                 settings,

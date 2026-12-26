@@ -102,7 +102,7 @@ pub(crate) fn metadata_for_entry_in_dir(
     ))
 }
 
-pub(super) fn cmp_case_insensitive_then_exact(left: &str, right: &str) -> Ordering {
+pub(crate) fn cmp_case_insensitive_then_exact(left: &str, right: &str) -> Ordering {
     let folded = if left.is_ascii() && right.is_ascii() {
         left.bytes()
             .map(|b| b.to_ascii_lowercase())
@@ -123,7 +123,7 @@ fn cmp_entry_metadata(left: &StorageEntryMetadata, right: &StorageEntryMetadata)
         .then_with(|| cmp_case_insensitive_then_exact(&left.name, &right.name))
 }
 
-pub(super) fn visible_name(
+pub(crate) fn visible_name(
     raw: std::ffi::OsString,
     path: &str,
 ) -> Result<Option<String>, ZeexError> {
@@ -134,7 +134,7 @@ pub(super) fn visible_name(
     Ok(Some(name))
 }
 
-pub(super) fn child_path(path: &str, name: &str) -> String {
+pub(crate) fn child_path(path: &str, name: &str) -> String {
     if path.is_empty() {
         name.to_owned()
     } else {

@@ -122,6 +122,9 @@ impl App {
     }
 
     pub(in crate::win32) fn sync_active_tab_view(&mut self, switched: bool) {
+        if !switched {
+            return;
+        }
         let Some((active_tab, active_view)) = self
             .tabs
             .data
@@ -130,12 +133,6 @@ impl App {
         else {
             return;
         };
-        if !switched
-            && matches!(active_view, TabActiveView::Folder)
-            && !self.editors.overlay_active()
-        {
-            return;
-        }
         match active_view {
             TabActiveView::Folder => {
                 if self.editors.text.is_active() || self.editors.image.is_active() {
@@ -200,7 +197,9 @@ impl App {
                 }
             }
             TabActiveView::ImageViewer { path } => {
-                if !self.editors.image.matches_path(&path) {
+                if (switched || !self.editors.image.is_active())
+                    && !self.editors.image.matches_path(&path)
+                {
                     self.editors.text.reset();
                     let saved = self
                         .editors
@@ -208,9 +207,10 @@ impl App {
                         .get_image(&active_tab)
                         .filter(|vp| vp.path == path);
                     self.editors.tab_state.pending_image_restore = saved;
-                    self.editors.image.begin_loading(&path);
+                    let request_id = self.editors.image.begin_loading(&path);
                     let (max_w, max_h) = self.image_preview_dimensions();
                     self.send_input(Input::OpenImage {
+                        request_id,
                         path,
                         max_width: max_w,
                         max_height: max_h,

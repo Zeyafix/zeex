@@ -3,15 +3,17 @@ use std::sync::mpsc;
 use zeex_client::{Client, RemoteFailure};
 use zeex_core::{
     ConflictActualState, CoreEvent, DEFAULT_ANIMATION_FRAME_DELAY_MS, ImageAnimationFrame,
-    OpenedTextDocument, RotationDirection, TextDocumentSaveMode,
+    ImageNavigationDirection, ImageSiblings, OpenedTextDocument, RotationDirection,
+    TextDocumentSaveMode,
 };
 use zeex_ui::{
     ImageViewerMetaView, TextEditorMetaView, close_text_command, entry_name, format_byte_size,
     get_text_document_command, image_error_message, inspect_image_command,
     load_image_animation_command, load_image_preview_command, open_image_view_command,
     open_text_command, operation_error_message, read_text_window_command, redo_text_command,
-    rotate_image_command, save_text_command, text_error_message, undo_text_command,
-    update_text_command, viewer_preview_request,
+    resolve_image_siblings_command, rotate_image_command, save_text_command,
+    step_image_sibling_command, text_error_message, undo_text_command, update_text_command,
+    viewer_preview_request,
 };
 
 use super::{ImageViewUpdate, Input, TextOpenUpdate, TextWindowUpdate, Update};
@@ -241,15 +243,30 @@ pub(super) async fn handle_text_editor(
     }
 }
 
+pub(super) struct ImageLoadParams {
+    pub request_id: u64,
+    pub path: String,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub reduced_motion: bool,
+    pub notice: Option<String>,
+}
+
 async fn load_animated_image_preview(
     client: &Client,
     output: &mpsc::Sender<Update>,
-    path: String,
+    params: ImageLoadParams,
     meta: ImageViewerMetaView,
+    siblings: Option<ImageSiblings>,
     request: zeex_core::PreviewRequest,
-    reduced_motion: bool,
-    notice: Option<String>,
 ) {
+    let ImageLoadParams {
+        request_id,
+        path,
+        reduced_motion,
+        notice,
+        ..
+    } = params;
     let file_name = entry_name(&path).to_owned();
     match client
         .execute(&load_image_animation_command(
@@ -262,8 +279,10 @@ async fn load_animated_image_preview(
     {
         Ok(CoreEvent::ImageAnimationLoaded { animation, .. }) => {
             let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
+                request_id,
                 path,
                 meta,
+                siblings,
                 width: animation.width,
                 height: animation.height,
                 frames: animation.frames,
@@ -276,12 +295,14 @@ async fn load_animated_image_preview(
         }
         Ok(_) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: "Unexpected response while loading animated image.".into(),
             });
         }
         Err(error) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: describe_editor_error(&error),
             });
@@ -292,21 +313,19 @@ async fn load_animated_image_preview(
 pub(super) async fn load_image_preview(
     client: &Client,
     output: &mpsc::Sender<Update>,
-    path: String,
-    max_width: u32,
-    max_height: u32,
-    reduced_motion: bool,
-    notice: Option<String>,
+    params: ImageLoadParams,
 ) {
     let session_id = client.session_id();
-    let file_name = entry_name(&path).to_owned();
+    let request_id = params.request_id;
+    let file_name = entry_name(&params.path).to_owned();
     let metadata = match client
-        .execute(&inspect_image_command(session_id, &path))
+        .execute(&inspect_image_command(session_id, &params.path))
         .await
     {
         Ok(CoreEvent::ImageInspected { metadata, .. }) => metadata,
         Ok(_) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: "Unexpected response while inspecting image.".into(),
             });
@@ -314,6 +333,7 @@ pub(super) async fn load_image_preview(
         }
         Err(error) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: describe_editor_error(&error),
             });
@@ -321,24 +341,36 @@ pub(super) async fn load_image_preview(
         }
     };
     let _ = client
-        .execute(&open_image_view_command(session_id, &path))
+        .execute(&open_image_view_command(session_id, &params.path))
         .await;
-    let request = viewer_preview_request(max_width, max_height);
+    let siblings = match client
+        .execute(&resolve_image_siblings_command(session_id, &params.path))
+        .await
+    {
+        Ok(CoreEvent::ImageSiblingsResolved { siblings, .. }) => Some(siblings),
+        _ => None,
+    };
+    let request = viewer_preview_request(params.max_width, params.max_height);
     let meta = ImageViewerMetaView::from_metadata(&metadata);
     if metadata.is_animated && metadata.format.supports_animation() {
-        load_animated_image_preview(client, output, path, meta, request, reduced_motion, notice)
-            .await;
+        load_animated_image_preview(client, output, params, meta, siblings, request).await;
         return;
     }
 
     match client
-        .execute(&load_image_preview_command(session_id, &path, request))
+        .execute(&load_image_preview_command(
+            session_id,
+            &params.path,
+            request,
+        ))
         .await
     {
         Ok(CoreEvent::ImagePreviewLoaded { preview, .. }) => {
             let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
-                path,
+                request_id,
+                path: params.path,
                 meta,
+                siblings,
                 width: preview.width,
                 height: preview.height,
                 frames: vec![ImageAnimationFrame {
@@ -349,17 +381,19 @@ pub(super) async fn load_image_preview(
                 loop_count: Some(1),
                 truncated: false,
                 static_fallback: false,
-                notice,
+                notice: params.notice,
             })));
         }
         Ok(_) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: "Unexpected response while loading image preview.".into(),
             });
         }
         Err(error) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: describe_editor_error(&error),
             });
@@ -367,9 +401,84 @@ pub(super) async fn load_image_preview(
     }
 }
 
+pub(super) struct ImageStepParams {
+    pub request_id: u64,
+    pub current_path: String,
+    pub direction: ImageNavigationDirection,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub reduced_motion: bool,
+}
+
+pub(super) async fn step_and_load_image(
+    client: &Client,
+    output: &mpsc::Sender<Update>,
+    params: ImageStepParams,
+) -> bool {
+    let ImageStepParams {
+        request_id,
+        current_path,
+        direction,
+        max_width,
+        max_height,
+        reduced_motion,
+    } = params;
+    let cmd = step_image_sibling_command(client.session_id(), &current_path, direction);
+    match client.execute(&cmd).await {
+        Ok(CoreEvent::ImageSiblingStepped {
+            target_path: Some(next_path),
+            ..
+        }) => {
+            load_image_preview(
+                client,
+                output,
+                ImageLoadParams {
+                    request_id,
+                    path: next_path,
+                    max_width,
+                    max_height,
+                    reduced_motion,
+                    notice: None,
+                },
+            )
+            .await;
+            true
+        }
+        Ok(CoreEvent::ImageSiblingStepped {
+            target_path: None,
+            siblings,
+            ..
+        }) => {
+            let _ = output.send(Update::ImageBoundary {
+                request_id,
+                direction,
+                siblings,
+            });
+            false
+        }
+        Ok(_) => {
+            let _ = output.send(Update::ImageError {
+                request_id,
+                file_name: entry_name(&current_path).to_owned(),
+                message: "Unexpected response while navigating images.".into(),
+            });
+            false
+        }
+        Err(error) => {
+            let _ = output.send(Update::ImageError {
+                request_id,
+                file_name: entry_name(&current_path).to_owned(),
+                message: describe_editor_error(&error),
+            });
+            false
+        }
+    }
+}
+
 pub(super) async fn rotate_and_reload_image(
     client: &Client,
     output: &mpsc::Sender<Update>,
+    request_id: u64,
     path: String,
     direction: RotationDirection,
     max_width: u32,
@@ -387,17 +496,21 @@ pub(super) async fn rotate_and_reload_image(
             load_image_preview(
                 client,
                 output,
-                path,
-                max_width,
-                max_height,
-                false,
-                Some(label.to_owned()),
+                ImageLoadParams {
+                    request_id,
+                    path,
+                    max_width,
+                    max_height,
+                    reduced_motion: false,
+                    notice: Some(label.to_owned()),
+                },
             )
             .await;
             EditorRefresh::Folder
         }
         Ok(_) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: "Unexpected response while rotating image.".into(),
             });
@@ -405,6 +518,7 @@ pub(super) async fn rotate_and_reload_image(
         }
         Err(error) => {
             let _ = output.send(Update::ImageError {
+                request_id,
                 file_name,
                 message: describe_editor_error(&error),
             });

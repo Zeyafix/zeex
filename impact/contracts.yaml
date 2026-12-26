@@ -36,6 +36,7 @@ commands:
 - rename_entry
 - reset_pc_access_transport
 - resolve_conflict
+- resolve_image_siblings
 - restore_from_trash
 - revoke_all_pc_sessions
 - revoke_pc_session
@@ -43,6 +44,7 @@ commands:
 - save_text_document
 - session
 - set_clipboard
+- step_image_sibling
 - undo_text_document
 - update_pc_access_transport
 - update_text_document
@@ -64,6 +66,8 @@ events:
 - image_inspected
 - image_preview_loaded
 - image_rotated
+- image_sibling_stepped
+- image_siblings_resolved
 - navigate_up_handled
 - pc_access_transport_updated
 - pc_pairing_approved
@@ -111,8 +115,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: 3df7cce17a067886c0ff2231dd3eceeeca9f64e5d9518dd8958a5ce13e1a169a
-schemas: 96
+schema_sha256: 394e928ccb112f413f261da47b6960b29313a0faba91433d37f38e25ca60f160
+schemas: 98
 version:
   major: 0
   minor: 4

@@ -18,8 +18,8 @@ use crate::fs::{
 };
 use crate::image::{
     EntryThumbnail, ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent,
-    ImageFormat, ImageMetadata, ImagePreview, ImageRotationReport, JpegRotationMode,
-    PreviewRequest, RotationDirection, ThumbnailMediaKind,
+    ImageFormat, ImageMetadata, ImageNavigationDirection, ImagePreview, ImageRotationReport,
+    ImageSiblings, JpegRotationMode, PreviewRequest, RotationDirection, ThumbnailMediaKind,
 };
 use crate::session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
@@ -136,6 +136,11 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<RestoreEntryOutcome>("restore-entry-outcome.schema.json", &mut files)?;
     export_json_schema::<RestoreOutcome>("restore-outcome.schema.json", &mut files)?;
     export_json_schema::<ImageFormat>("image-format.schema.json", &mut files)?;
+    export_json_schema::<ImageNavigationDirection>(
+        "image-navigation-direction.schema.json",
+        &mut files,
+    )?;
+    export_json_schema::<ImageSiblings>("image-siblings.schema.json", &mut files)?;
     export_json_schema::<RotationDirection>("rotation-direction.schema.json", &mut files)?;
     export_json_schema::<ExifOrientation>("exif-orientation.schema.json", &mut files)?;
     export_json_schema::<JpegRotationMode>("jpeg-rotation-mode.schema.json", &mut files)?;

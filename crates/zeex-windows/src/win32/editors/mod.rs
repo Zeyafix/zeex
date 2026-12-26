@@ -19,8 +19,8 @@ use zeex_ui::{
 use super::{App, Input, control, create_owner_button};
 
 pub(super) use image::{
-    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_ZOOM_IN, IMAGE_ZOOM_OUT,
-    IMAGE_ZOOM_RESET, register_image_class,
+    IMAGE_BACK, IMAGE_NEXT, IMAGE_PREV, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_ZOOM_IN,
+    IMAGE_ZOOM_OUT, IMAGE_ZOOM_RESET, register_image_class,
 };
 #[cfg(test)]
 pub(super) use image::{IMAGE_TITLE, IMAGE_VIEW};
@@ -198,12 +198,13 @@ impl App {
         self.close_active_text_remote();
         self.editors.text.reset();
         self.editors.settings.set_open(false);
-        self.editors.image.begin_loading(path);
+        let request_id = self.editors.image.begin_loading(path);
         self.tabs.open = false;
         self.ops.trash_open = false;
         self.list_focused = false;
         let (max_w, max_h) = self.image_preview_dimensions();
         self.send_input(Input::OpenImage {
+            request_id,
             path: path.to_owned(),
             max_width: max_w,
             max_height: max_h,

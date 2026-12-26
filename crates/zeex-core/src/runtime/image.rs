@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use crate::contracts::{CoreEvent, SessionId, ZeexError};
-use crate::image::{PreviewRequest, RotationDirection, VideoThumbnailProvider};
+use crate::image::{
+    ImageNavigationDirection, PreviewRequest, RotationDirection, VideoThumbnailProvider,
+    resolve_image_siblings,
+};
 use crate::runtime::{CoreRuntime, collect_parent_directories};
 use crate::session::FsChangeKind;
 
@@ -117,5 +120,57 @@ impl CoreRuntime {
             parent_dirs,
         );
         Ok(CoreEvent::ImageRotated { session_id, report })
+    }
+
+    pub(super) fn handle_resolve_image_siblings(
+        &mut self,
+        session_id: SessionId,
+        path: &str,
+    ) -> Result<CoreEvent, ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let siblings = resolve_image_siblings(&root, path)?;
+        Ok(CoreEvent::ImageSiblingsResolved {
+            session_id,
+            siblings,
+        })
+    }
+
+    pub(super) fn handle_step_image_sibling(
+        &mut self,
+        session_id: SessionId,
+        current_path: &str,
+        direction: ImageNavigationDirection,
+    ) -> Result<CoreEvent, ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let current = resolve_image_siblings(&root, current_path)?;
+        let candidate = match direction {
+            ImageNavigationDirection::Previous => current.previous_path.clone(),
+            ImageNavigationDirection::Next => current.next_path.clone(),
+        };
+        if let Some(target_path) = candidate {
+            let _ = self.sessions.open_image_view(&session_id, &target_path);
+            let siblings = resolve_image_siblings(&root, &target_path)?;
+            Ok(CoreEvent::ImageSiblingStepped {
+                session_id,
+                target_path: Some(target_path),
+                siblings,
+            })
+        } else {
+            Ok(CoreEvent::ImageSiblingStepped {
+                session_id,
+                target_path: None,
+                siblings: current,
+            })
+        }
     }
 }

@@ -149,6 +149,7 @@ pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::TextConflict { .. }
             | Update::TextError { .. }
             | Update::ImageLoaded(_)
+            | Update::ImageBoundary { .. }
             | Update::ImageError { .. } => return Err("unexpected editor update".into()),
             Update::Rejected => return Err("action rejected".into()),
             Update::Ended(message) => return Err(message.into()),
@@ -1225,85 +1226,84 @@ async fn image_viewer_loads_previews_and_rotates_reversibly_with_autosave() -> R
         "absent.png",
     )?;
 
+    let wait_loaded = |c: &Connection| -> Result<Box<super::connection::ImageViewUpdate>> {
+        loop {
+            if let Update::ImageLoaded(view) = next(c)? {
+                return Ok(view);
+            }
+        }
+    };
+    let wait_err = |c: &Connection| -> Result<(String, String)> {
+        loop {
+            if let Update::ImageError {
+                file_name, message, ..
+            } = next(c)?
+            {
+                return Ok((file_name, message));
+            }
+        }
+    };
+
     client.input.try_send(Input::OpenImage {
+        request_id: 1,
         path: "diagram.png".into(),
         max_width: 800,
         max_height: 600,
         reduced_motion: false,
     })?;
-    loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            assert_eq!(view.path, "diagram.png");
-            assert_eq!(view.meta.file_name, "diagram.png");
-            assert_eq!(view.width, 6);
-            assert_eq!(view.height, 4);
-            assert_eq!(view.frames.len(), 1);
-            assert_eq!(
-                view.frames.first().map(|frame| frame.rgba_bytes.len()),
-                Some(6 * 4 * 4)
-            );
-            break;
-        }
-    }
+    let view = wait_loaded(&client)?;
+    assert_eq!(view.path, "diagram.png");
+    assert_eq!(view.meta.file_name, "diagram.png");
+    assert_eq!((view.width, view.height), (6, 4));
+    assert_eq!(
+        view.frames.first().map(|frame| frame.rgba_bytes.len()),
+        Some(6 * 4 * 4)
+    );
 
     client.input.try_send(Input::RotateImage {
+        request_id: 2,
         path: "diagram.png".into(),
         direction: RotationDirection::Right90,
         max_width: 800,
         max_height: 600,
     })?;
-    loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            assert_eq!(view.width, 4);
-            assert_eq!(view.height, 6);
-            assert!(view.notice.as_deref().is_some_and(|n| n.contains("right")));
-            break;
-        }
-    }
+    let view = wait_loaded(&client)?;
+    assert_eq!((view.width, view.height), (4, 6));
+    assert!(view.notice.as_deref().is_some_and(|n| n.contains("right")));
 
     client.input.try_send(Input::RotateImage {
+        request_id: 3,
         path: "diagram.png".into(),
         direction: RotationDirection::Left90,
         max_width: 800,
         max_height: 600,
     })?;
-    loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            assert_eq!(view.width, 6);
-            assert_eq!(view.height, 4);
-            assert!(view.notice.as_deref().is_some_and(|n| n.contains("left")));
-            break;
-        }
-    }
+    let view = wait_loaded(&client)?;
+    assert_eq!((view.width, view.height), (6, 4));
+    assert!(view.notice.as_deref().is_some_and(|n| n.contains("left")));
 
     client.input.try_send(Input::OpenImage {
+        request_id: 4,
         path: "missing.png".into(),
         max_width: 800,
         max_height: 600,
         reduced_motion: false,
     })?;
-    loop {
-        if let Update::ImageError { file_name, message } = next(&client)? {
-            assert_eq!(file_name, "missing.png");
-            assert_ne!(message, "");
-            break;
-        }
-    }
+    let (file_name, message) = wait_err(&client)?;
+    assert_eq!(file_name, "missing.png");
+    assert_ne!(message, "");
 
     fs::write(storage.join("corrupt.png"), b"not-a-png")?;
     client.input.try_send(Input::OpenImage {
+        request_id: 5,
         path: "corrupt.png".into(),
         max_width: 800,
         max_height: 600,
         reduced_motion: false,
     })?;
-    loop {
-        if let Update::ImageError { file_name, message } = next(&client)? {
-            assert_eq!(file_name, "corrupt.png");
-            assert!(message.contains("damaged or unreadable"));
-            break;
-        }
-    }
+    let (file_name, message) = wait_err(&client)?;
+    assert_eq!(file_name, "corrupt.png");
+    assert!(message.contains("damaged or unreadable"));
 
     client.close();
     server.disable().await;
@@ -1423,6 +1423,7 @@ async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access(
         ("animated.webp", (24, 16), 1, 3, true),
     ] {
         client.input.try_send(Input::OpenImage {
+            request_id: 10,
             path: name.into(),
             max_width: 800,
             max_height: 600,
@@ -1448,7 +1449,9 @@ async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access(
                     }
                     break;
                 }
-                Update::ImageError { file_name, message } => {
+                Update::ImageError {
+                    file_name, message, ..
+                } => {
                     return Err(format!("unexpected ImageError for {file_name}: {message}").into());
                 }
                 _ => {}
