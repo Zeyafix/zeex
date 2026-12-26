@@ -138,16 +138,16 @@ private class FolderKeyboard(
 internal class FolderBrowser(
     private val activity: Activity,
     private var restore: FolderPosition?,
-    onTogglePcAccess: () -> Unit,
+    onOpenPcAccessSettings: () -> Unit,
     private val onOpenFile: (String, String) -> Unit,
     private val onStyleReady: (RowStyle) -> Unit,
 ) : AbsListView.OnScrollListener {
     private val files = activity.findViewById<ListView>(R.id.files)
-    private val location = FolderLocation(activity, ::back, ::navigate)
+    private val location = FolderLocation(activity, ::navigate)
     internal val toolbar =
         RightToolbar(
             activity = activity,
-            onTogglePcAccess = onTogglePcAccess,
+            onOpenPcAccessSettings = onOpenPcAccessSettings,
         ) { actionId ->
             val state = currentToolbar
             if (state != null) {

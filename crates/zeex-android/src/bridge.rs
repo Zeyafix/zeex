@@ -606,6 +606,8 @@ mod tests {
         assert!(style.pointer("/actionIcons/pc_access").is_some());
         assert!(style.pointer("/actionIcons/qr_code").is_some());
         assert!(style.pointer("/actionIcons/key_round").is_some());
+        assert!(style.pointer("/actionIcons/tabs").is_some());
+        assert!(style.pointer("/actionIcons/scissors").is_some());
         assert!(style.pointer("/light/danger").is_some());
         assert!(style.pointer("/dark/danger").is_some());
 
@@ -616,6 +618,14 @@ mod tests {
             Some(&json!(false))
         );
         assert_eq!(initial.pointer("/toolbar/danger"), Some(&json!(null)));
+        assert_eq!(
+            initial.pointer("/toolbar/primaryGroups/0/kind"),
+            Some(&json!("create"))
+        );
+        assert_eq!(
+            initial.pointer("/toolbar/primaryGroups/1/kind"),
+            Some(&json!("selection"))
+        );
 
         let select = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"select_only","path":"Inbox/note.txt"}}});
         let nav_inbox = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"navigate_to","path":"Inbox"}}});
@@ -629,6 +639,14 @@ mod tests {
         assert_eq!(
             sel_page.pointer("/toolbar/danger/id"),
             Some(&json!("delete"))
+        );
+        assert_eq!(
+            sel_page.pointer("/toolbar/primaryGroups/0/kind"),
+            Some(&json!("file_actions"))
+        );
+        assert_eq!(
+            sel_page.pointer("/toolbar/primaryGroups/1/kind"),
+            Some(&json!("selection"))
         );
 
         let copy = json!({"op":"command","command":{"type":"session","sessionId":"android-main","action":{"type":"copy_selected"}}});

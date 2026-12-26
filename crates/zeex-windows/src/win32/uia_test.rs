@@ -29,7 +29,7 @@ use windows::Win32::{
             UIA_TogglePatternId,
         },
         Input::KeyboardAndMouse::{
-            VK_DELETE, VK_DOWN, VK_END, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE,
+            VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE,
         },
         WindowsAndMessaging::{
             GCLP_HBRBACKGROUND, GetClassLongPtrW, GetClientRect, GetDlgItem, IsIconic,
@@ -57,8 +57,9 @@ use super::operations::{
 };
 use super::pairing::{ADDRESS_INPUT, PAIR, PAIR_QR, QR_VIEW, SAS_VIEW, TRANSPORT_LABEL};
 use super::theme::bgr;
+use super::toolbar::{TOOLBAR_DANGER, TOOLBAR_PRIMARY};
 use super::uia::UiaBridge;
-use super::{EXIT, STATUS_LABEL, run_for_test, text};
+use super::{EXIT, PC_STATUS, STATUS_LABEL, run_for_test, text};
 use crate::connection::Input;
 use crate::tests::{
     approve_next_manual_pairing, fixture, make_test_png, wait_pending_manual_pairing,
@@ -303,6 +304,81 @@ async fn verify_selection_and_focus_recovery(
     Ok(())
 }
 
+fn verify_pc_status_toolbar_and_backspace(
+    uia: &IUIAutomation,
+    root_hwnd: HWND,
+    list_hwnd: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    unsafe {
+        let pc_status_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(PC_STATUS)?)?;
+        wait_until("pc_status_visible", Duration::from_secs(5), || {
+            IsWindowVisible(pc_status_hwnd).as_bool().then_some(())
+        })?;
+        let pc_name = uia
+            .ElementFromHandle(pc_status_hwnd)?
+            .CurrentName()?
+            .to_string();
+        assert!(pc_name.contains("PC access: HTTPS"));
+        invoke_dialog_button(uia, root_hwnd, PC_STATUS)?;
+        let settings_summary =
+            GetDlgItem(Some(root_hwnd), i32::try_from(SETTINGS_POLICY_SUMMARY)?)?;
+        wait_until("pc_status_opened_settings", Duration::from_secs(5), || {
+            IsWindowVisible(settings_summary).as_bool().then_some(())
+        })?;
+        invoke_dialog_button(uia, root_hwnd, SETTINGS_BACK)?;
+        wait_until("returned_from_pc_settings", Duration::from_secs(5), || {
+            IsWindowVisible(list_hwnd).as_bool().then_some(())
+        })?;
+
+        let primary_0 = GetDlgItem(Some(root_hwnd), i32::try_from(TOOLBAR_PRIMARY)?)?;
+        wait_until("normal_toolbar_visible", Duration::from_secs(5), || {
+            IsWindowVisible(primary_0).as_bool().then_some(())
+        })?;
+        assert_eq!(
+            uia.ElementFromHandle(primary_0)?.CurrentName()?.to_string(),
+            "Create file"
+        );
+
+        let inside_toggle = wait_until("inside_toggle", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "toggle:Documents/inside.txt")
+        })?;
+        let inside_toggle_pat: IUIAutomationTogglePattern = inside_toggle
+            .GetCurrentPattern(UIA_TogglePatternId)?
+            .cast()?;
+        inside_toggle_pat.Toggle()?;
+        let danger_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(TOOLBAR_DANGER)?)?;
+        wait_until("selection_toolbar_danger", Duration::from_secs(5), || {
+            IsWindowVisible(danger_hwnd).as_bool().then_some(())
+        })?;
+        assert_eq!(
+            uia.ElementFromHandle(danger_hwnd)?
+                .CurrentName()?
+                .to_string(),
+            "Delete"
+        );
+
+        send_key(list_hwnd, VK_BACK.0);
+        wait_until("backspace_clears_selection", Duration::from_secs(5), || {
+            (!IsWindowVisible(danger_hwnd).as_bool()).then_some(())
+        })?;
+        send_key(list_hwnd, VK_BACK.0);
+        wait_until("backspace_navigates_up", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "row:Documents")
+        })?;
+        let docs_again = wait_until("docs_again", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "row:Documents")
+        })?;
+        let invoke_docs_again: IUIAutomationInvokePattern =
+            docs_again.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
+        invoke_docs_again.Invoke()?;
+        wait_until("reopened_docs", Duration::from_secs(5), || {
+            find_by_automation_id(uia, list, "row:Documents/inside.txt")
+        })?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() -> TestResult {
     let _guard = UIA_TEST_LOCK.lock().await;
@@ -385,6 +461,7 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
             })?;
             assert_eq!(inside.CurrentName()?.to_string(), "File, inside.txt");
 
+            verify_pc_status_toolbar_and_backspace(&uia, root_hwnd, list_hwnd, &list)?;
             verify_tab_controls(&uia, root_hwnd, &list)?;
             CoUninitialize();
             Ok(())

@@ -303,43 +303,40 @@ impl App {
     ) {
         let [pad, width, h, button] = area;
         for hidden in [
+            self.pc_status_btn,
             self.settings_btn,
             self.disconnect,
-            self.back,
             self.status,
             self.list,
         ] {
             place(hidden, 0, 0, 1, 1, false);
         }
         self.pairing.hide_controls(place);
-        self.tabs.place(area, |item, _, _, _, _, _| {
-            place(item, 0, 0, 1, 1, false);
-        });
+        self.tabs.hide_all(place);
+        self.toolbar_bar.hide_all(self.ops.trash_btn, place);
         self.volumes.hide_all(place);
+        let overlay_top = h + 2 * pad;
         self.ops.place(
             false,
             false,
             None,
-            [pad, width, h, button, h + 2 * pad],
+            [pad, width, h, button, overlay_top, overlay_top],
             place,
         );
         self.editors
             .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
     }
 
-    fn collect_main_layout(
+    fn place_top_right_controls(
         &self,
         rect: RECT,
         area: [i32; 4],
+        icon_btn: i32,
+        gap: i32,
         connected: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let [pad, width, h, button] = area;
-        let icon_btn = self.scale(40).max(h);
-        let gap = pad / 2;
-        self.editors
-            .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
-
+        let [pad, width, h, _] = area;
         if connected {
             place(
                 self.disconnect,
@@ -357,6 +354,14 @@ impl App {
                 h,
                 true,
             );
+            place(
+                self.pc_status_btn,
+                rect.right - pad - icon_btn * 3 - gap * 2,
+                pad,
+                icon_btn,
+                h,
+                true,
+            );
             self.pairing.hide_controls(place);
         } else {
             place(
@@ -367,23 +372,30 @@ impl App {
                 h,
                 true,
             );
+            place(self.pc_status_btn, 0, 0, 1, 1, false);
             place(self.disconnect, 0, 0, 1, 1, false);
             self.pairing
                 .place(rect, [pad, width, h], self.dpi, self.status, place);
         }
+    }
+
+    fn collect_main_layout(
+        &self,
+        rect: RECT,
+        area: [i32; 4],
+        connected: bool,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
+        let [pad, width, h, button] = area;
+        let icon_btn = self.scale(40).max(h);
+        let gap = pad / 2;
+        self.editors
+            .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
+        self.place_top_right_controls(rect, area, icon_btn, gap, connected, place);
 
         let overlay = self.ops.overlay_active() || self.volumes.open;
-        let top = h + 2 * pad;
-        self.tabs.place([pad, width, h, button], place);
-        place(
-            self.back,
-            pad + button + gap,
-            pad,
-            icon_btn,
-            h,
-            connected && !self.tabs.open && !overlay,
-        );
-        self.volumes.place(
+        let overlay_top = h + 2 * pad;
+        let crumb_right = self.volumes.place(
             connected,
             self.ops.prompt.is_some() || self.ops.conflict.is_some(),
             [pad, width, h, button],
@@ -391,36 +403,55 @@ impl App {
             self.scale(74),
             place,
         );
+        let char_px = self.scale(
+            (i32::from(ROW_STYLE.text) * i32::from(self.font_scale_pct.max(100)) / 100) * 11 / 20,
+        );
+        self.tabs.place(
+            [pad, width, h, button],
+            icon_btn,
+            pad + icon_btn + gap,
+            crumb_right,
+            char_px.max(6),
+            place,
+        );
+
+        let show_toolbar = connected && !self.tabs.open && !overlay;
+        let toolbar_y = h + pad + gap;
+        let after_toolbar_y = self.toolbar_bar.place(
+            show_toolbar,
+            [pad, width, h, button],
+            toolbar_y,
+            icon_btn,
+            self.scale(12),
+            self.scale(200),
+            self.ops.trash_btn,
+            self.status,
+            place,
+        );
+        if connected && !show_toolbar {
+            place(self.status, 0, 0, 1, 1, false);
+        }
+
         self.ops.place(
             connected,
             self.tabs.open || self.volumes.open,
             self.toolbar.as_ref(),
-            [pad, width, h, button, top],
+            [pad, width, h, button, overlay_top, after_toolbar_y],
             place,
         );
-        let has_banner = connected
-            && !self.tabs.open
-            && !overlay
-            && self.ops.banner_visible(self.toolbar.as_ref());
-        let status_y = if has_banner { top + 2 * h } else { top + h };
-        let list_y = status_y + h;
-        if connected {
-            place(
-                self.status,
-                pad,
-                status_y,
-                width,
-                h,
-                !self.tabs.open && !overlay,
-            );
-        }
+        let has_banner = show_toolbar && self.ops.banner_visible(self.toolbar.as_ref());
+        let list_y = if has_banner {
+            after_toolbar_y + h + gap
+        } else {
+            after_toolbar_y
+        };
         place(
             self.list,
             0,
             list_y,
             rect.right,
             rect.bottom - list_y,
-            connected && !self.tabs.open && !overlay,
+            show_toolbar,
         );
     }
 

@@ -1,6 +1,20 @@
 use serde::{Deserialize, Serialize};
 use zeex_core::{CoreCommand, SessionAction, SessionId, SessionSnapshot, TabId, VolumeId};
 
+#[must_use]
+pub fn format_tab_badge(count: usize) -> String {
+    if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
+#[must_use]
+pub fn tabs_accessible_name(count: usize) -> String {
+    format!("Tabs ({count})")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Navigation {

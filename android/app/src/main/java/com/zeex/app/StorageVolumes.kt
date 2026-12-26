@@ -43,6 +43,11 @@ private const val TRIGGER_BAR_H_DP = 3f
 private const val TRIGGER_BAR_GAP_DP = 4f
 private const val TRIGGER_BAR_HEIGHT_FACTOR = 3f
 private const val TRIGGER_MIN_BAR_W_DP = 52f
+private const val TRIGGER_COMPACT_BAR_W_DP = 28f
+private const val TRIGGER_COMPACT_ICON_OFFSET_DP = 4f
+private const val TRIGGER_COMPACT_BAR_OFFSET_DP = 9f
+private const val TRIGGER_EXPANDED_MIN_SCREEN_DP = 520
+private const val TRIGGER_EXPANDED_MAX_FONT_SCALE = 1.3f
 private const val CARD_PAD_X_DP = 16f
 private const val CARD_PAD_Y_DP = 12f
 private const val CARD_ICON_DP = 22f
@@ -315,10 +320,20 @@ private class StorageTriggerView(
         invalidate()
     }
 
+    private fun isCompactMode(): Boolean {
+        val config = resources.configuration
+        return config.screenWidthDp < TRIGGER_EXPANDED_MIN_SCREEN_DP ||
+            config.fontScale > TRIGGER_EXPANDED_MAX_FONT_SCALE
+    }
+
     override fun onMeasure(
         widthMeasureSpec: Int,
         heightMeasureSpec: Int,
     ) {
+        if (isCompactMode()) {
+            setMeasuredDimension(style.target, style.target)
+            return
+        }
         val density = style.density
         val fontScale = resources.configuration.fontScale
         textPaint.textSize = TRIGGER_TEXT_SP * density * fontScale
@@ -350,6 +365,24 @@ private class StorageTriggerView(
             paint.strokeWidth = FOCUS_STROKE_DP * density
             paint.color = style.folderColor
             canvas.drawRoundRect(rect, radius, radius, paint)
+        }
+        if (isCompactMode()) {
+            val iconSpec =
+                VectorIconDraw(
+                    strokes = style.actionIcons[volume.icon].orEmpty(),
+                    cx = width / HALF_DIVISOR,
+                    cy = height / HALF_DIVISOR - TRIGGER_COMPACT_ICON_OFFSET_DP * density,
+                    sizeDp = TRIGGER_ICON_DP,
+                    color = if (volume.highUsage) style.danger else style.folderColor,
+                )
+            drawVectorIcon(canvas, style, paint, iconSpec)
+            val barW = TRIGGER_COMPACT_BAR_W_DP * density
+            val barH = TRIGGER_BAR_H_DP * density
+            val barLeft = (width - barW) / HALF_DIVISOR
+            val barTop = height / HALF_DIVISOR + TRIGGER_COMPACT_BAR_OFFSET_DP * density
+            barRect.set(barLeft, barTop, barLeft + barW, barTop + barH)
+            drawUsageBar(canvas, paint, barRect, style, volume)
+            return
         }
         val iconSpec =
             VectorIconDraw(

@@ -197,26 +197,15 @@ impl OpsPanel {
         connected: bool,
         tabs_open: bool,
         toolbar: Option<&FolderToolbar>,
-        area: [i32; 5],
+        area: [i32; 6],
         place: impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let [pad, width, h, button, top] = area;
-        let icon_btn = (h + 4).max(36);
-        let gap = pad / 2;
-        let show_trash_btn = connected && self.prompt.is_none() && self.conflict.is_none();
-        place(
-            self.trash_btn,
-            pad + width - icon_btn * 3 - gap * 2,
-            pad,
-            icon_btn,
-            h,
-            show_trash_btn,
-        );
+        let [pad, width, h, button, overlay_top, banner_y] = area;
 
         let show_banner =
             connected && !tabs_open && !self.overlay_active() && self.banner_visible(toolbar);
         if show_banner {
-            self.place_banner(toolbar, pad, width, top + h, h, button, &place);
+            self.place_banner(toolbar, pad, width, banner_y, h, button, &place);
         } else {
             place(self.banner_text, 0, 0, 1, 1, false);
             place(self.banner_primary, 0, 0, 1, 1, false);
@@ -227,7 +216,7 @@ impl OpsPanel {
             connected && self.prompt.is_some(),
             pad,
             width,
-            top + h,
+            overlay_top,
             h,
             button,
             &place,
@@ -236,7 +225,7 @@ impl OpsPanel {
             connected && self.conflict.is_some(),
             pad,
             width,
-            top + h,
+            overlay_top,
             h,
             button,
             &place,
@@ -249,7 +238,7 @@ impl OpsPanel {
                 && self.conflict.is_none(),
             pad,
             width,
-            top + h,
+            overlay_top,
             h,
             button,
             &place,
