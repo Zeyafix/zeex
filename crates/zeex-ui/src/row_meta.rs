@@ -1,12 +1,22 @@
 use std::path::Path;
 
-use zeex_core::{CoreCommand, ImageFormat, SessionId, TabId};
+use zeex_core::{CoreCommand, ImageFormat, SessionId, TabId, VideoFormat};
 
 use crate::format_byte_size;
 
 #[must_use]
 pub fn is_inspectable_image_name(name: &str) -> bool {
     ImageFormat::from_path(Path::new(name)).is_some()
+}
+
+#[must_use]
+pub fn is_video_file_name(name: &str) -> bool {
+    VideoFormat::from_path(Path::new(name)).is_some()
+}
+
+#[must_use]
+pub fn is_thumbnailable_name(name: &str) -> bool {
+    is_inspectable_image_name(name) || is_video_file_name(name)
 }
 
 #[must_use]

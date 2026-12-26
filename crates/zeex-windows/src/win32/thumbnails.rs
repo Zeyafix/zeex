@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use zeex_core::DEFAULT_THUMBNAIL_MAX_DIMENSION;
-use zeex_ui::{Row, is_inspectable_image_name};
+use zeex_ui::{Row, is_thumbnailable_name};
 
 use super::{App, Input, invalidate};
 
@@ -187,7 +187,7 @@ impl App {
             let Some(row) = folder.row_at(index) else {
                 continue;
             };
-            if row.folder || !is_inspectable_image_name(&row.name) {
+            if row.folder || !is_thumbnailable_name(&row.name) {
                 continue;
             }
             let key = WinThumbKey::for_row(row);

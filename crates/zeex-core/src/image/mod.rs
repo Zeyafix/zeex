@@ -15,7 +15,7 @@ mod webp_codec;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use cap_std::fs::Metadata as CapMetadata;
@@ -33,9 +33,10 @@ use crate::image::webp_codec::{decode_webp_animation, decode_webp_preview, inspe
 
 pub use cache::{ImagePreviewCache, PreviewCacheKey, PreviewCacheStats};
 pub use thumbnail::{
-    DEFAULT_THUMBNAIL_CACHE_MAX_BYTES, DEFAULT_THUMBNAIL_MAX_DIMENSION, EntryThumbnail,
-    EntryThumbnailJob, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES, MIN_THUMBNAIL_DIMENSION,
-    ThumbnailCache, ThumbnailCacheKey, ThumbnailCacheStats, ThumbnailMediaKind,
+    DEFAULT_THUMBNAIL_CACHE_MAX_BYTES, DEFAULT_THUMBNAIL_MAX_DIMENSION, DecodedVideoThumbnail,
+    EntryThumbnail, EntryThumbnailJob, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES,
+    MIN_THUMBNAIL_DIMENSION, ThumbnailCache, ThumbnailCacheKey, ThumbnailCacheStats,
+    ThumbnailMediaKind, VideoFormat, VideoThumbnailProvider,
 };
 pub(crate) use types::clamp_frame_delay_ms;
 pub use types::{
@@ -56,6 +57,7 @@ pub(super) struct EngineState {
     pub(super) cache: ImagePreviewCache,
     pub(super) thumbnails: ThumbnailCache,
     pub(super) generations: HashMap<(VolumeId, String), u64>,
+    pub(super) video_provider: Option<Arc<dyn VideoThumbnailProvider>>,
 }
 
 #[derive(Debug)]
@@ -92,6 +94,7 @@ impl ImageEngine {
                 cache: ImagePreviewCache::new(config.preview_cache_max_bytes),
                 thumbnails: ThumbnailCache::default(),
                 generations: HashMap::new(),
+                video_provider: None,
             }),
         }
     }

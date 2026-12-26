@@ -900,6 +900,33 @@ style:
   target: 48
   text: 16
   transition_ms: 140
+  video:
+  - - 16
+    - 10
+  - - 21
+    - 7
+  - - 21
+    - 17
+  - - 16
+    - 14
+  - - 16
+    - 17
+  - - 14
+    - 19
+  - - 5
+    - 19
+  - - 3
+    - 17
+  - - 3
+    - 7
+  - - 5
+    - 5
+  - - 14
+    - 5
+  - - 16
+    - 7
+  - - 16
+    - 14
 toolbars:
   folder_clipboard:
     clipboardCount: 1

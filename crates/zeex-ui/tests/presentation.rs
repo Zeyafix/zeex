@@ -390,6 +390,42 @@ fn action_icons_fit_within_the_shared_viewbox() {
     assert_eq!(format_tab_badge(99), "99");
     assert_eq!(format_tab_badge(100), "99+");
     assert_eq!(tabs_accessible_name(3), "Tabs (3)");
+
+    assert!(ROW_STYLE.stroke(IconKind::Video).len() >= 4);
+    for &(x, y) in ROW_STYLE.stroke(IconKind::Video) {
+        assert!(x <= ROW_STYLE.icon && y <= ROW_STYLE.icon);
+    }
+    assert!(zeex_ui::is_video_file_name("clip.mp4"));
+    assert!(zeex_ui::is_video_file_name("MOVIE.MKV"));
+    assert!(zeex_ui::is_thumbnailable_name("clip.webm"));
+    assert!(zeex_ui::is_thumbnailable_name("photo.png"));
+    assert!(!zeex_ui::is_thumbnailable_name("notes.txt"));
+    let video_row = Row {
+        path: "clip.mp4".into(),
+        name: "clip.mp4".into(),
+        folder: false,
+        selected: false,
+        readonly: false,
+        protected: false,
+        hidden: false,
+        size_bytes: 1024,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: Some("1.0 KB".into()),
+    };
+    let cmds = LayoutConfig::new(360, 640, 100, false)
+        .row_geometry(0)
+        .draw_commands(&video_row, None, 0);
+    assert!(cmds.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::StrokeIcon {
+            icon: IconKind::Video,
+            ..
+        }
+    )));
 }
 
 fn make_toolbar_session(

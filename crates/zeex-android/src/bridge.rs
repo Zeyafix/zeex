@@ -458,12 +458,13 @@ fn dispatch(version: i32, input: &[u8]) -> Result<Value, ZeexError> {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_zeex_app_NativeBridge_exchange__I_3B(
-    env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _object: JObject<'_>,
     version: jint,
     bytes: JByteArray<'_>,
 ) -> jbyteArray {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::jni_video::register_from_env(&mut env);
         let input = env.convert_byte_array(bytes).ok()?;
         let payload = dispatch_payload(version, &input)
             .unwrap_or_else(|error| BridgePayload::Json(error_payload(&error)));

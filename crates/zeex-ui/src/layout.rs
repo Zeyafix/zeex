@@ -306,6 +306,8 @@ impl RowGeometry {
             commands.push(DrawCommand::StrokeIcon {
                 icon: if row.folder {
                     IconKind::Folder
+                } else if crate::is_video_file_name(&row.name) {
+                    IconKind::Video
                 } else {
                     IconKind::File
                 },

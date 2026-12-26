@@ -31,6 +31,7 @@ pub enum ColorRole {
 pub enum IconKind {
     Folder,
     File,
+    Video,
     Check,
 }
 
@@ -99,6 +100,7 @@ pub struct RowStyle {
     pub dark: Palette,
     pub folder: Stroke,
     pub file: Stroke,
+    pub video: Stroke,
     pub check: Stroke,
     pub icon: u8,
     pub gutter: u8,
@@ -115,6 +117,7 @@ impl RowStyle {
         match icon {
             IconKind::Folder => self.folder,
             IconKind::File => self.file,
+            IconKind::Video => self.video,
             IconKind::Check => self.check,
         }
     }
@@ -150,6 +153,21 @@ pub const ROW_STYLE: RowStyle = RowStyle {
         (14, 2),
         (14, 7),
         (19, 7),
+    ],
+    video: &[
+        (16, 10),
+        (21, 7),
+        (21, 17),
+        (16, 14),
+        (16, 17),
+        (14, 19),
+        (5, 19),
+        (3, 17),
+        (3, 7),
+        (5, 5),
+        (14, 5),
+        (16, 7),
+        (16, 14),
     ],
     check: &[(4, 12), (10, 18), (21, 6)],
     icon: 24,

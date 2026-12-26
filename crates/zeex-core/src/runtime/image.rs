@@ -1,9 +1,17 @@
+use std::sync::Arc;
+
 use crate::contracts::{CoreEvent, SessionId, ZeexError};
-use crate::image::{PreviewRequest, RotationDirection};
+use crate::image::{PreviewRequest, RotationDirection, VideoThumbnailProvider};
 use crate::runtime::{CoreRuntime, collect_parent_directories};
 use crate::session::FsChangeKind;
 
 impl CoreRuntime {
+    pub fn set_video_thumbnail_provider(
+        &self,
+        provider: Option<Arc<dyn VideoThumbnailProvider>>,
+    ) -> Result<(), ZeexError> {
+        self.image_engine.set_video_thumbnail_provider(provider)
+    }
     pub(super) fn handle_inspect_image(
         &mut self,
         session_id: SessionId,

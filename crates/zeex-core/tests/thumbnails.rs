@@ -1,13 +1,15 @@
 use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeex_core::{
-    CoreCommand, CoreEvent, CoreRuntime, MAX_THUMBNAIL_DIMENSION, MIN_THUMBNAIL_DIMENSION,
-    MountedVolumeSpec, RotationDirection, SessionAction, SessionId, TabId, ThumbnailCache,
-    ThumbnailCacheKey, ThumbnailMediaKind, VolumeId, ZeexError,
+    CoreCommand, CoreEvent, CoreRuntime, DecodedVideoThumbnail, MAX_THUMBNAIL_DIMENSION,
+    MIN_THUMBNAIL_DIMENSION, MountedVolumeSpec, RotationDirection, SessionAction, SessionId, TabId,
+    ThumbnailCache, ThumbnailCacheKey, ThumbnailMediaKind, VideoFormat, VideoThumbnailProvider,
+    VolumeId, ZeexError,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -241,5 +243,186 @@ fn thumbnail_cache_enforces_lru_memory_budget_and_volume_invalidation()
     assert_eq!(runtime.image_engine().thumbnail_cache_stats()?.entries, 1);
     let _ = runtime.sync_volumes(vec![MountedVolumeSpec::primary(&p_dir)])?;
     assert_eq!(runtime.image_engine().thumbnail_cache_stats()?.entries, 0);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct MockVideoProvider {
+    calls: AtomicU64,
+    mode: MockVideoMode,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MockVideoMode {
+    Valid,
+    Oversized,
+    MismatchedBuffer,
+}
+
+impl VideoThumbnailProvider for MockVideoProvider {
+    fn extract_thumbnail(
+        &self,
+        resolved_path: &Path,
+        max_dimension: u32,
+    ) -> Option<DecodedVideoThumbnail> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let bytes = fs::read(resolved_path).ok()?;
+        if bytes.starts_with(b"CORRUPT") {
+            return None;
+        }
+        match self.mode {
+            MockVideoMode::Valid => {
+                let width = max_dimension.min(64);
+                let height = (width / 2).max(1);
+                let rgba_bytes = vec![0x44_u8; usize::try_from(width * height * 4).ok()?];
+                Some(DecodedVideoThumbnail {
+                    width,
+                    height,
+                    rgba_bytes,
+                })
+            }
+            MockVideoMode::Oversized => Some(DecodedVideoThumbnail {
+                width: max_dimension.saturating_add(16),
+                height: 32,
+                rgba_bytes: vec![0_u8; usize::try_from((max_dimension + 16) * 32 * 4).ok()?],
+            }),
+            MockVideoMode::MismatchedBuffer => Some(DecodedVideoThumbnail {
+                width: 32,
+                height: 32,
+                rgba_bytes: vec![0_u8; 16],
+            }),
+        }
+    }
+}
+
+#[test]
+fn video_format_detection_covers_common_extensions_case_insensitively() {
+    for (name, expected) in [
+        ("clip.mp4", Some(VideoFormat::Mp4)),
+        ("MOVIE.MKV", Some(VideoFormat::Mkv)),
+        ("screen.WebM", Some(VideoFormat::Webm)),
+        ("camera.mov", Some(VideoFormat::Mov)),
+        ("legacy.AVI", Some(VideoFormat::Avi)),
+        ("phone.3gp", Some(VideoFormat::ThreeGp)),
+        ("trailer.m4v", Some(VideoFormat::M4v)),
+        ("photo.png", None),
+        ("notes.txt", None),
+        ("no_extension", None),
+    ] {
+        assert_eq!(VideoFormat::from_path(Path::new(name)), expected);
+    }
+}
+
+#[test]
+fn video_thumbnail_extraction_caches_invalidates_and_handles_missing_corrupt_or_empty_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("video")?;
+    fs::write(dir.0.join("sample.mp4"), b"valid-video-payload")?;
+    fs::write(dir.0.join("corrupt.mkv"), b"CORRUPT-stream")?;
+    fs::write(dir.0.join("empty.webm"), b"")?;
+
+    let mut runtime = CoreRuntime::open(&dir.0)?;
+    let session = SessionId::new("video-test")?;
+    let tab_id = active_tab(&mut runtime, &session)?;
+
+    let without_provider = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session.clone(),
+        tab_id: tab_id.clone(),
+        path: "sample.mp4".into(),
+        max_size: 96,
+    });
+    assert!(matches!(
+        without_provider,
+        Err(ZeexError::UnsupportedImageFormat { .. })
+    ));
+
+    let provider = Arc::new(MockVideoProvider {
+        calls: AtomicU64::new(0),
+        mode: MockVideoMode::Valid,
+    });
+    runtime.set_video_thumbnail_provider(Some(Arc::clone(&provider) as _))?;
+
+    let first = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session.clone(),
+        tab_id: tab_id.clone(),
+        path: "sample.mp4".into(),
+        max_size: 96,
+    })?;
+    let CoreEvent::EntryThumbnailLoaded {
+        thumbnail,
+        cache_hit,
+        ..
+    } = first
+    else {
+        return Err("expected EntryThumbnailLoaded for video".into());
+    };
+    assert!(!cache_hit);
+    assert_eq!(thumbnail.media_kind, ThumbnailMediaKind::Video);
+    assert_eq!(thumbnail.width, 64);
+    assert_eq!(thumbnail.height, 32);
+    assert_eq!(thumbnail.rgba_bytes.len(), 64 * 32 * 4);
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+
+    let second = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session.clone(),
+        tab_id: tab_id.clone(),
+        path: "sample.mp4".into(),
+        max_size: 96,
+    })?;
+    assert!(matches!(
+        second,
+        CoreEvent::EntryThumbnailLoaded {
+            cache_hit: true,
+            ..
+        }
+    ));
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+
+    let corrupt = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session.clone(),
+        tab_id: tab_id.clone(),
+        path: "corrupt.mkv".into(),
+        max_size: 96,
+    });
+    assert!(matches!(corrupt, Err(ZeexError::InvalidImageData { .. })));
+
+    let empty = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session.clone(),
+        tab_id: tab_id.clone(),
+        path: "empty.webm".into(),
+        max_size: 96,
+    });
+    assert!(matches!(empty, Err(ZeexError::InvalidImageData { .. })));
+
+    runtime.image_engine().invalidate_path("sample.mp4")?;
+    let reloaded = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session.clone(),
+        tab_id: tab_id.clone(),
+        path: "sample.mp4".into(),
+        max_size: 96,
+    })?;
+    assert!(matches!(
+        reloaded,
+        CoreEvent::EntryThumbnailLoaded {
+            cache_hit: false,
+            ..
+        }
+    ));
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 3);
+
+    for mode in [MockVideoMode::Oversized, MockVideoMode::MismatchedBuffer] {
+        runtime.set_video_thumbnail_provider(Some(Arc::new(MockVideoProvider {
+            calls: AtomicU64::new(0),
+            mode,
+        })))?;
+        runtime.image_engine().invalidate_path("sample.mp4")?;
+        let bad = runtime.execute(CoreCommand::LoadEntryThumbnail {
+            session_id: session.clone(),
+            tab_id: tab_id.clone(),
+            path: "sample.mp4".into(),
+            max_size: 96,
+        });
+        assert!(bad.is_err());
+    }
     Ok(())
 }
