@@ -11,6 +11,7 @@ commands:
 - drain_session_events
 - empty_trash
 - get_contract_version
+- inspect_directory_entries
 - inspect_image
 - list_directory
 - list_directory_range
@@ -49,6 +50,7 @@ events:
 - conflict_cancelled
 - conflict_required
 - contract_version_reported
+- directory_entries_inspected
 - directory_listed
 - directory_range_listed
 - entry_created
@@ -104,8 +106,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: 1345a42c521c3b0463d21f401a9cb64321d4cd6a5cbcebf5193ec60e8e62f925
-schemas: 90
+schema_sha256: 6f6738905bd19d6849611e296666684869c55f57030f5ce10faa4855dc339c0c
+schemas: 92
 version:
   major: 0
   minor: 4

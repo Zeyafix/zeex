@@ -182,6 +182,7 @@ internal class FolderBrowser(
             },
         )
     private val main = Handler(Looper.getMainLooper())
+    private val metadataInspector = RowMetadataInspector(activity)
     private var generation = 0
     private var observing = false
     private var loading = false
@@ -252,6 +253,7 @@ internal class FolderBrowser(
 
     fun stop() {
         generation++
+        metadataInspector.cancelInFlight()
         loading = false
         operations.dismissDialogs()
         observe(false)
@@ -283,6 +285,7 @@ internal class FolderBrowser(
             operations.closeTrash()
         }
         val current = ++generation
+        metadataInspector.cancelInFlight()
         loading = true
         val kind = action.getString("type")
         val first = files.firstVisiblePosition.coerceAtLeast(0)
@@ -362,6 +365,7 @@ internal class FolderBrowser(
         forceReload: Boolean,
     ) {
         val current = ++generation
+        metadataInspector.cancelInFlight()
         loading = true
         val (widthDp, heightDp) = viewportDp(activity, files)
         val visible = maxOf(files.height / rowHeight.coerceAtLeast(1) + 2, MIN_ROWS)
@@ -377,6 +381,7 @@ internal class FolderBrowser(
                 .put("fontScalePct", fontScalePct)
                 .put("reducedMotion", reduced)
                 .put("forceReload", forceReload)
+                .put("tzOffsetSecs", localTzOffsetSecs())
         activity.phone.submit(query) { result ->
             if (current == generation) {
                 loading = false
@@ -407,8 +412,13 @@ internal class FolderBrowser(
         val nextToolbar = window.optJSONObject("toolbar")?.let(ToolbarState::from)
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
-        revision = window.getString("revision")
-        entries?.update(window, reduced)
+        val nextRevision = window.getString("revision")
+        val locationChanged = folder != current || activeTab != tab || activeVolume != volumeId
+        if (nextRevision != revision || locationChanged) {
+            metadataInspector.reset()
+        }
+        revision = nextRevision
+        entries?.update(window, reduced, metadataInspector, nextRevision)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
         val saved = restore
         restore = null
@@ -417,7 +427,7 @@ internal class FolderBrowser(
             saved != null && saved.path == current && saved.revision == revision -> {
                 files.setSelectionFromTop(saved.first, saved.top)
             }
-            folder != current || activeTab != tab || activeVolume != volumeId -> {
+            locationChanged -> {
                 files.setSelection(window.getInt("first"))
             }
             scrollTo != null -> {
@@ -433,6 +443,14 @@ internal class FolderBrowser(
         activity.findViewById<View>(R.id.message).show(window.getInt("total") == 0)
         activity.findViewById<TextView>(R.id.info).setText(R.string.empty)
         activity.findViewById<View>(R.id.resolve).show(false)
+        val visibleCount = maxOf(files.height / rowHeight.coerceAtLeast(1) + 2, MIN_ROWS)
+        metadataInspector.schedule(
+            entries = entries,
+            revision = nextRevision,
+            first = files.firstVisiblePosition.coerceAtLeast(0),
+            visibleCount = visibleCount,
+            currentRevision = { revision },
+        )
     }
 
     override fun onScroll(
@@ -442,8 +460,12 @@ internal class FolderBrowser(
         total: Int,
     ) {
         val expected = revision ?: return
-        if (!loading && visible > 0 && entries?.covers(first, visible + visible / 2) == false) {
-            fetch(first, expected, forceReload = false)
+        if (!loading && visible > 0) {
+            if (entries?.covers(first, visible + visible / 2) == false) {
+                fetch(first, expected, forceReload = false)
+            } else {
+                metadataInspector.schedule(entries, expected, first, visible) { revision }
+            }
         }
     }
 
@@ -465,6 +487,7 @@ internal class FolderBrowser(
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
         revision = null
+        metadataInspector.reset()
         restore = null
         entries = null
         files.adapter = null

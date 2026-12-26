@@ -523,6 +523,11 @@ fn presentation() -> Result<String> {
             readonly: false,
             protected: false,
             hidden: false,
+            size_bytes: if folder { 0 } else { 1024 },
+            modified_unix_secs: None,
+            image_width: None,
+            image_height: None,
+            subtitle: (!folder).then(|| String::from("1.0 KB")),
         })
         .collect();
     let rows: Vec<Value> = entries

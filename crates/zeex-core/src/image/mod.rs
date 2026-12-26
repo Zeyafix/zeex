@@ -213,7 +213,7 @@ impl ImageEngine {
         let readonly = protection != PathProtection::None;
 
         let (stored_width, stored_height, orientation, is_animated, frame_count) =
-            self.inspect_format_header(&mut file, format, canonical_relative)?;
+            inspect_format_header_with_config(self.config, &mut file, format, canonical_relative)?;
         let (display_width, display_height) =
             orientation.oriented_dimensions(stored_width, stored_height);
 
@@ -234,75 +234,6 @@ impl ImageEngine {
             is_vector: format.is_vector(),
             frame_count,
         })
-    }
-
-    fn inspect_format_header<R: Read + Seek>(
-        &self,
-        file: &mut R,
-        format: ImageFormat,
-        canonical_relative: &str,
-    ) -> Result<(u32, u32, ExifOrientation, bool, u32), ZeexError> {
-        match format {
-            ImageFormat::Png => {
-                let header = inspect_png_header(file, canonical_relative)?;
-                Ok((header.width, header.height, header.orientation, false, 1))
-            }
-            ImageFormat::Jpeg => {
-                let header = inspect_jpeg_header(file, canonical_relative)?;
-                Ok((header.width, header.height, header.orientation, false, 1))
-            }
-            ImageFormat::Webp => {
-                let header = inspect_webp_header(
-                    file,
-                    canonical_relative,
-                    self.config.max_webp_decode_bytes,
-                )?;
-                Ok((
-                    header.width,
-                    header.height,
-                    header.orientation,
-                    header.is_animated,
-                    header.frame_count,
-                ))
-            }
-            ImageFormat::Avif | ImageFormat::Heif => {
-                let header = inspect_heif_header(
-                    file,
-                    format,
-                    canonical_relative,
-                    self.config.max_heif_decode_bytes,
-                )?;
-                Ok((
-                    header.width,
-                    header.height,
-                    ExifOrientation::Normal,
-                    false,
-                    1,
-                ))
-            }
-            ImageFormat::Gif => {
-                let header =
-                    inspect_gif_header(file, canonical_relative, self.config.max_gif_decode_bytes)?;
-                Ok((
-                    header.width,
-                    header.height,
-                    ExifOrientation::Normal,
-                    header.is_animated,
-                    header.frame_count,
-                ))
-            }
-            ImageFormat::Svg => {
-                let header =
-                    inspect_svg_header(file, canonical_relative, self.config.max_svg_file_bytes)?;
-                Ok((
-                    header.width,
-                    header.height,
-                    ExifOrientation::Normal,
-                    false,
-                    1,
-                ))
-            }
-        }
     }
 
     pub fn estimate_preview_rgba_bytes(
@@ -898,6 +829,84 @@ impl ImageEngine {
             .copied()
             .unwrap_or(0))
     }
+}
+
+fn inspect_format_header_with_config<R: Read + Seek>(
+    config: ImageEngineConfig,
+    file: &mut R,
+    format: ImageFormat,
+    canonical_relative: &str,
+) -> Result<(u32, u32, ExifOrientation, bool, u32), ZeexError> {
+    match format {
+        ImageFormat::Png => {
+            let header = inspect_png_header(file, canonical_relative)?;
+            Ok((header.width, header.height, header.orientation, false, 1))
+        }
+        ImageFormat::Jpeg => {
+            let header = inspect_jpeg_header(file, canonical_relative)?;
+            Ok((header.width, header.height, header.orientation, false, 1))
+        }
+        ImageFormat::Webp => {
+            let header =
+                inspect_webp_header(file, canonical_relative, config.max_webp_decode_bytes)?;
+            Ok((
+                header.width,
+                header.height,
+                header.orientation,
+                header.is_animated,
+                header.frame_count,
+            ))
+        }
+        ImageFormat::Avif | ImageFormat::Heif => {
+            let header = inspect_heif_header(
+                file,
+                format,
+                canonical_relative,
+                config.max_heif_decode_bytes,
+            )?;
+            Ok((
+                header.width,
+                header.height,
+                ExifOrientation::Normal,
+                false,
+                1,
+            ))
+        }
+        ImageFormat::Gif => {
+            let header = inspect_gif_header(file, canonical_relative, config.max_gif_decode_bytes)?;
+            Ok((
+                header.width,
+                header.height,
+                ExifOrientation::Normal,
+                header.is_animated,
+                header.frame_count,
+            ))
+        }
+        ImageFormat::Svg => {
+            let header = inspect_svg_header(file, canonical_relative, config.max_svg_file_bytes)?;
+            Ok((
+                header.width,
+                header.height,
+                ExifOrientation::Normal,
+                false,
+                1,
+            ))
+        }
+    }
+}
+
+pub(crate) fn inspect_image_dimensions_header_only<R: Read + Seek>(
+    config: ImageEngineConfig,
+    file: &mut R,
+    canonical_relative: &str,
+) -> Option<(u32, u32)> {
+    let format = detect_supported_format(file, canonical_relative).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let (stored_width, stored_height, orientation, _, _) =
+        inspect_format_header_with_config(config, file, format, canonical_relative).ok()?;
+    let (display_width, display_height) =
+        orientation.oriented_dimensions(stored_width, stored_height);
+    (display_width > 0 && display_height > 0).then_some((display_width, display_height))
 }
 
 fn static_preview_as_animation(preview: ImagePreview) -> ImageAnimation {

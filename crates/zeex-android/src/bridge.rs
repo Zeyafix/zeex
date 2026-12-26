@@ -173,6 +173,13 @@ enum Request {
         reduced_motion: Option<bool>,
         #[serde(default, rename = "forceReload")]
         force_reload: bool,
+        #[serde(default, rename = "tzOffsetSecs")]
+        tz_offset_secs: i32,
+    },
+    InspectEntries {
+        paths: Vec<String>,
+        #[serde(default, rename = "tzOffsetSecs")]
+        tz_offset_secs: i32,
     },
     Focus {
         #[serde(default)]
@@ -290,6 +297,7 @@ impl Process {
                 font_scale_pct,
                 reduced_motion,
                 force_reload,
+                tz_offset_secs,
             } => phone
                 .folder(FolderQuery {
                     first,
@@ -300,7 +308,15 @@ impl Process {
                     font_scale_pct,
                     reduced_motion,
                     force_reload,
+                    tz_offset_secs,
                 })
+                .await
+                .map(BridgePayload::Json),
+            Request::InspectEntries {
+                paths,
+                tz_offset_secs,
+            } => phone
+                .inspect_entries(paths, tz_offset_secs)
                 .await
                 .map(BridgePayload::Json),
             Request::Focus { key, path, part } => {
@@ -324,6 +340,15 @@ impl Process {
                 .text_window(path, offset_bytes, max_bytes)
                 .await
                 .map(BridgePayload::Json),
+            other => Self::run_media_or_pc(phone, other).await,
+        }
+    }
+
+    async fn run_media_or_pc(
+        phone: &mut Phone,
+        operation: Request,
+    ) -> Result<BridgePayload, ZeexError> {
+        match operation {
             Request::ImagePreview {
                 path,
                 max_width,
@@ -369,9 +394,7 @@ impl Process {
                 .confirm_qr_pairing(challenge_id, approve)
                 .await
                 .map(BridgePayload::Json),
-            Request::Open { .. } | Request::Close | Request::Style => {
-                Err(internal("unexpected lifecycle operation"))
-            }
+            _ => Err(internal("unexpected lifecycle operation")),
         }
     }
 }
@@ -505,7 +528,11 @@ mod tests {
         )?;
         assert_eq!(first.pointer("/rows/0/entry/selected"), Some(&json!(false)));
         assert_eq!(first.pointer("/actions/selectionActions"), Some(&json!([])));
-        assert_eq!(first.pointer("/metrics/rowHeight"), Some(&json!(53)));
+        assert_eq!(first.pointer("/metrics/rowHeight"), Some(&json!(75)));
+        assert_eq!(
+            first.pointer("/metrics/secondaryTextSize"),
+            Some(&json!(18))
+        );
         assert_eq!(first.pointer("/metrics/transitionMs"), Some(&json!(0)));
         assert_eq!(
             first.pointer("/rows/0/rowId/stableId"),

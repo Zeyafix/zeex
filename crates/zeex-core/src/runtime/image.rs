@@ -99,6 +99,7 @@ impl CoreRuntime {
             .image_engine
             .rotate_image_for_volume(&volume_id, &root, path, direction)?;
         let affected_paths = vec![report.relative_path.clone()];
+        self.invalidate_image_dimensions_for_paths_in_volume(&volume_id, &affected_paths);
         let parent_dirs = collect_parent_directories(&affected_paths);
         self.sessions.publish_fs_change_in_volume(
             &session_id,

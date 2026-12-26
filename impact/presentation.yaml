@@ -160,39 +160,52 @@ layouts:
   desktop_840_100:
     geometry:
       activateRect:
-        height: 48
+        height: 56
         width: 776
         x: 0
         y: 0
       focusStrokeWidth: 2
       iconRect:
-        height: 48
+        height: 56
         width: 48
         x: 8
         y: 0
       labelRect:
-        height: 48
+        height: 56
         width: 712
         x: 56
         y: 0
+      primaryLabelRect:
+        height: 22
+        width: 712
+        x: 56
+        y: 7
       rowRect:
-        height: 48
+        height: 56
         width: 840
         x: 0
         y: 0
+      secondaryLabelRect:
+        height: 17
+        width: 712
+        x: 56
+        y: 31
+      secondaryTextSize: 12
       textSize: 16
       toggleRect:
-        height: 48
+        height: 56
         width: 48
         x: 776
         y: 0
     immediate_selected_progress: 0
     metrics:
       lineHeight: 22
-      rowHeight: 48
+      rowHeight: 56
+      secondaryLineHeight: 17
+      secondaryTextSize: 12
       textSize: 16
       transitionMs: 140
-      visibleRows: 14
+      visibleRows: 12
     semantics:
       containerId: folder-list
       containerName: Files
@@ -201,7 +214,7 @@ layouts:
       focusedNodeId: toggle:Заявка.txt
       nodes:
       - bounds:
-          height: 48
+          height: 56
           width: 776
           x: 0
           y: 0
@@ -225,7 +238,7 @@ layouts:
           type: toggle_selection
         virtualId: 1070154534
       - bounds:
-          height: 48
+          height: 56
           width: 48
           x: 776
           y: 0
@@ -247,13 +260,13 @@ layouts:
           type: toggle_selection
         virtualId: 694778839
       - bounds:
-          height: 48
+          height: 56
           width: 776
           x: 0
-          y: 48
+          y: 56
         focusOrder: 2
         focused: false
-        name: File, Заявка.txt
+        name: File, Заявка.txt, 1.0 KB
         part: row
         path: Заявка.txt
         primaryAction:
@@ -271,10 +284,10 @@ layouts:
           type: toggle_selection
         virtualId: 755124314
       - bounds:
-          height: 48
+          height: 56
           width: 48
           x: 776
-          y: 48
+          y: 56
         focusOrder: 3
         focused: true
         name: Select Заявка.txt
@@ -294,45 +307,58 @@ layouts:
         virtualId: 707425987
       offset: 0
       path: ''
-      rowHeight: 48
+      rowHeight: 56
       selectedCount: 1
       total: 2
   desktop_840_150_reduced:
     geometry:
       activateRect:
-        height: 53
+        height: 75
         width: 776
         x: 0
         y: 0
       focusStrokeWidth: 2
       iconRect:
-        height: 53
+        height: 75
         width: 48
         x: 8
         y: 0
       labelRect:
-        height: 53
+        height: 75
         width: 712
         x: 56
         y: 0
+      primaryLabelRect:
+        height: 33
+        width: 712
+        x: 56
+        y: 7
       rowRect:
-        height: 53
+        height: 75
         width: 840
         x: 0
         y: 0
+      secondaryLabelRect:
+        height: 25
+        width: 712
+        x: 56
+        y: 42
+      secondaryTextSize: 18
       textSize: 24
       toggleRect:
-        height: 53
+        height: 75
         width: 48
         x: 776
         y: 0
     immediate_selected_progress: 1000
     metrics:
       lineHeight: 33
-      rowHeight: 53
+      rowHeight: 75
+      secondaryLineHeight: 25
+      secondaryTextSize: 18
       textSize: 24
       transitionMs: 0
-      visibleRows: 13
+      visibleRows: 9
     semantics:
       containerId: folder-list
       containerName: Files
@@ -341,7 +367,7 @@ layouts:
       focusedNodeId: toggle:Заявка.txt
       nodes:
       - bounds:
-          height: 53
+          height: 75
           width: 776
           x: 0
           y: 0
@@ -365,7 +391,7 @@ layouts:
           type: toggle_selection
         virtualId: 1070154534
       - bounds:
-          height: 53
+          height: 75
           width: 48
           x: 776
           y: 0
@@ -387,13 +413,13 @@ layouts:
           type: toggle_selection
         virtualId: 694778839
       - bounds:
-          height: 53
+          height: 75
           width: 776
           x: 0
-          y: 53
+          y: 75
         focusOrder: 2
         focused: false
-        name: File, Заявка.txt
+        name: File, Заявка.txt, 1.0 KB
         part: row
         path: Заявка.txt
         primaryAction:
@@ -411,10 +437,10 @@ layouts:
           type: toggle_selection
         virtualId: 755124314
       - bounds:
-          height: 53
+          height: 75
           width: 48
           x: 776
-          y: 53
+          y: 75
         focusOrder: 3
         focused: true
         name: Select Заявка.txt
@@ -434,45 +460,58 @@ layouts:
         virtualId: 707425987
       offset: 0
       path: ''
-      rowHeight: 53
+      rowHeight: 75
       selectedCount: 1
       total: 2
   phone_360_100:
     geometry:
       activateRect:
-        height: 48
+        height: 56
         width: 296
         x: 0
         y: 0
       focusStrokeWidth: 2
       iconRect:
-        height: 48
+        height: 56
         width: 48
         x: 8
         y: 0
       labelRect:
-        height: 48
+        height: 56
         width: 232
         x: 56
         y: 0
+      primaryLabelRect:
+        height: 22
+        width: 232
+        x: 56
+        y: 7
       rowRect:
-        height: 48
+        height: 56
         width: 360
         x: 0
         y: 0
+      secondaryLabelRect:
+        height: 17
+        width: 232
+        x: 56
+        y: 31
+      secondaryTextSize: 12
       textSize: 16
       toggleRect:
-        height: 48
+        height: 56
         width: 48
         x: 296
         y: 0
     immediate_selected_progress: 0
     metrics:
       lineHeight: 22
-      rowHeight: 48
+      rowHeight: 56
+      secondaryLineHeight: 17
+      secondaryTextSize: 12
       textSize: 16
       transitionMs: 140
-      visibleRows: 14
+      visibleRows: 12
     semantics:
       containerId: folder-list
       containerName: Files
@@ -481,7 +520,7 @@ layouts:
       focusedNodeId: toggle:Заявка.txt
       nodes:
       - bounds:
-          height: 48
+          height: 56
           width: 296
           x: 0
           y: 0
@@ -505,7 +544,7 @@ layouts:
           type: toggle_selection
         virtualId: 1070154534
       - bounds:
-          height: 48
+          height: 56
           width: 48
           x: 296
           y: 0
@@ -527,13 +566,13 @@ layouts:
           type: toggle_selection
         virtualId: 694778839
       - bounds:
-          height: 48
+          height: 56
           width: 296
           x: 0
-          y: 48
+          y: 56
         focusOrder: 2
         focused: false
-        name: File, Заявка.txt
+        name: File, Заявка.txt, 1.0 KB
         part: row
         path: Заявка.txt
         primaryAction:
@@ -551,10 +590,10 @@ layouts:
           type: toggle_selection
         virtualId: 755124314
       - bounds:
-          height: 48
+          height: 56
           width: 48
           x: 296
-          y: 48
+          y: 56
         focusOrder: 3
         focused: true
         name: Select Заявка.txt
@@ -574,45 +613,58 @@ layouts:
         virtualId: 707425987
       offset: 0
       path: ''
-      rowHeight: 48
+      rowHeight: 56
       selectedCount: 1
       total: 2
   phone_360_200_reduced:
     geometry:
       activateRect:
-        height: 64
+        height: 94
         width: 296
         x: 0
         y: 0
       focusStrokeWidth: 2
       iconRect:
-        height: 64
+        height: 94
         width: 48
         x: 8
         y: 0
       labelRect:
-        height: 64
+        height: 94
         width: 232
         x: 56
         y: 0
+      primaryLabelRect:
+        height: 44
+        width: 232
+        x: 56
+        y: 7
       rowRect:
-        height: 64
+        height: 94
         width: 360
         x: 0
         y: 0
+      secondaryLabelRect:
+        height: 33
+        width: 232
+        x: 56
+        y: 53
+      secondaryTextSize: 24
       textSize: 32
       toggleRect:
-        height: 64
+        height: 94
         width: 48
         x: 296
         y: 0
     immediate_selected_progress: 1000
     metrics:
       lineHeight: 44
-      rowHeight: 64
+      rowHeight: 94
+      secondaryLineHeight: 33
+      secondaryTextSize: 24
       textSize: 32
       transitionMs: 0
-      visibleRows: 10
+      visibleRows: 7
     semantics:
       containerId: folder-list
       containerName: Files
@@ -621,7 +673,7 @@ layouts:
       focusedNodeId: toggle:Заявка.txt
       nodes:
       - bounds:
-          height: 64
+          height: 94
           width: 296
           x: 0
           y: 0
@@ -645,7 +697,7 @@ layouts:
           type: toggle_selection
         virtualId: 1070154534
       - bounds:
-          height: 64
+          height: 94
           width: 48
           x: 296
           y: 0
@@ -667,13 +719,13 @@ layouts:
           type: toggle_selection
         virtualId: 694778839
       - bounds:
-          height: 64
+          height: 94
           width: 296
           x: 0
-          y: 64
+          y: 94
         focusOrder: 2
         focused: false
-        name: File, Заявка.txt
+        name: File, Заявка.txt, 1.0 KB
         part: row
         path: Заявка.txt
         primaryAction:
@@ -691,10 +743,10 @@ layouts:
           type: toggle_selection
         virtualId: 755124314
       - bounds:
-          height: 64
+          height: 94
           width: 48
           x: 296
-          y: 64
+          y: 94
         focusOrder: 3
         focused: true
         name: Select Заявка.txt
@@ -714,7 +766,7 @@ layouts:
         virtualId: 707425987
       offset: 0
       path: ''
-      rowHeight: 64
+      rowHeight: 94
       selectedCount: 1
       total: 2
 ranges:
@@ -742,11 +794,12 @@ rows:
     protected: false
     readonly: false
     selected: false
+    size_bytes: 0
 - actions:
     activate:
       path: Заявка.txt
       type: toggle_selection
-    label: File, Заявка.txt
+    label: File, Заявка.txt, 1.0 KB
     toggle:
       path: Заявка.txt
       type: toggle_selection
@@ -759,6 +812,8 @@ rows:
     protected: false
     readonly: false
     selected: true
+    size_bytes: 1024
+    subtitle: 1.0 KB
 style:
   check:
   - - 4
@@ -838,6 +893,7 @@ style:
     muted: 6842483
     selected: 15462623
     surface: 16777215
+  secondary_text: 12
   target: 48
   text: 16
   transition_ms: 140

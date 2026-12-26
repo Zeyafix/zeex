@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use zeex_core::{PathProtection, SessionAction, SessionContextActions, StorageEntryKind};
+use zeex_core::{
+    DirectoryEntryDetails, PathProtection, SessionAction, SessionContextActions, StorageEntryKind,
+};
 
-use crate::{FolderPage, FolderView};
+use crate::{FolderPage, FolderView, format_file_metadata_subtitle};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +104,7 @@ pub struct RowStyle {
     pub gutter: u8,
     pub target: u8,
     pub text: u8,
+    pub secondary_text: u8,
     pub dot: u8,
     pub transition_ms: u16,
 }
@@ -153,6 +156,7 @@ pub const ROW_STYLE: RowStyle = RowStyle {
     gutter: 16,
     target: 48,
     text: 16,
+    secondary_text: 12,
     dot: 3,
     transition_ms: 140,
 };
@@ -232,6 +236,16 @@ pub struct Row {
     pub protected: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_unix_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
 }
 
 impl Row {
@@ -261,13 +275,54 @@ impl Row {
     }
 
     #[must_use]
+    pub fn image_dimensions(&self) -> Option<(u32, u32)> {
+        let width = self.image_width?;
+        let height = self.image_height?;
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    pub fn refresh_file_subtitle(&mut self, tz_offset_secs: i32) {
+        if !self.folder {
+            self.subtitle = Some(format_file_metadata_subtitle(
+                self.size_bytes,
+                self.modified_unix_secs,
+                self.image_dimensions(),
+                tz_offset_secs,
+            ));
+        }
+    }
+
+    pub fn apply_image_dimensions(
+        &mut self,
+        dimensions: Option<(u32, u32)>,
+        tz_offset_secs: i32,
+    ) -> bool {
+        if self.folder {
+            return false;
+        }
+        let next_w = dimensions.map(|(w, _)| w);
+        let next_h = dimensions.map(|(_, h)| h);
+        let prev_sub = self.subtitle.clone();
+        let dims_changed = self.image_width != next_w || self.image_height != next_h;
+        self.image_width = next_w;
+        self.image_height = next_h;
+        self.refresh_file_subtitle(tz_offset_secs);
+        dims_changed || self.subtitle != prev_sub
+    }
+
+    #[must_use]
     pub fn label(&self) -> String {
         let kind = if self.folder { "Folder" } else { "File" };
-        if self.readonly {
-            format!("{kind}, {}, read-only", self.name)
-        } else {
-            format!("{kind}, {}", self.name)
+        let mut out = format!("{kind}, {}", self.name);
+        if let Some(sub) = self.subtitle.as_deref().filter(|text| !text.is_empty()) {
+            let spoken = sub.replace(" · ", ", ").replace('×', " by ");
+            out.push_str(", ");
+            out.push_str(&spoken);
         }
+        if self.readonly {
+            out.push_str(", read-only");
+        }
+        out
     }
 
     #[must_use]
@@ -345,11 +400,43 @@ impl FolderWindow {
         let end = first.saturating_add(count.max(1)).min(self.total);
         first >= self.offset && end <= self.end_offset()
     }
+
+    pub fn apply_tz_offset(&mut self, tz_offset_secs: i32) {
+        for row in &mut self.rows {
+            row.refresh_file_subtitle(tz_offset_secs);
+        }
+    }
+
+    pub fn apply_entry_details(
+        &mut self,
+        details: &[DirectoryEntryDetails],
+        tz_offset_secs: i32,
+    ) -> bool {
+        let mut changed = false;
+        for detail in details {
+            if let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|row| row.path == detail.relative_path)
+            {
+                let dims = detail.image_dimensions.map(|d| (d.width, d.height));
+                if row.apply_image_dimensions(dims, tz_offset_secs) {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
 }
 
 impl FolderPage<'_> {
     #[must_use]
     pub fn present(self) -> FolderWindow {
+        self.present_with_tz(0)
+    }
+
+    #[must_use]
+    pub fn present_with_tz(self, tz_offset_secs: i32) -> FolderWindow {
         FolderWindow {
             path: self.view.current_path().to_owned(),
             selected: self.view.selection().len(),
@@ -360,14 +447,30 @@ impl FolderPage<'_> {
             total: self.total(),
             rows: self
                 .rows()
-                .map(|row| Row {
-                    path: row.entry.relative_path.clone(),
-                    name: row.entry.name.clone(),
-                    folder: row.entry.kind == StorageEntryKind::Directory,
-                    selected: row.selected(),
-                    readonly: row.entry.readonly,
-                    protected: row.entry.protection != PathProtection::None,
-                    hidden: row.entry.hidden,
+                .map(|row| {
+                    let folder = row.entry.kind == StorageEntryKind::Directory;
+                    let subtitle = (!folder).then(|| {
+                        format_file_metadata_subtitle(
+                            row.entry.size_bytes,
+                            row.entry.modified_unix_secs,
+                            None,
+                            tz_offset_secs,
+                        )
+                    });
+                    Row {
+                        path: row.entry.relative_path.clone(),
+                        name: row.entry.name.clone(),
+                        folder,
+                        selected: row.selected(),
+                        readonly: row.entry.readonly,
+                        protected: row.entry.protection != PathProtection::None,
+                        hidden: row.entry.hidden,
+                        size_bytes: row.entry.size_bytes,
+                        modified_unix_secs: row.entry.modified_unix_secs,
+                        image_width: None,
+                        image_height: None,
+                        subtitle,
+                    }
                 })
                 .collect(),
         }

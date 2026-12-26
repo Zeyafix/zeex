@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use zeex_core::{
-    CoreCommand, CoreEvent, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot, TabId, VolumeId,
-    ZeexError,
+    CoreCommand, CoreEvent, DirectoryEntryDetails, MAX_DIRECTORY_ROWS, SessionAction,
+    SessionSnapshot, TabId, VolumeId, ZeexError,
 };
 
 use crate::{FolderSemantics, FolderView, FolderWindow, LayoutConfig, Row, RowFocusPart};
@@ -120,6 +120,7 @@ pub struct VirtualFolder {
     in_flight: Option<PendingRequest>,
     pending_target_first: Option<u32>,
     stale_retries: u8,
+    tz_offset_secs: i32,
 }
 
 impl VirtualFolder {
@@ -141,6 +142,30 @@ impl VirtualFolder {
     #[must_use]
     pub fn window(&self) -> Option<&FolderWindow> {
         self.window.as_ref()
+    }
+
+    pub fn window_mut(&mut self) -> Option<&mut FolderWindow> {
+        self.window.as_mut()
+    }
+
+    pub fn set_tz_offset_secs(&mut self, tz_offset_secs: i32) {
+        if self.tz_offset_secs != tz_offset_secs {
+            self.tz_offset_secs = tz_offset_secs;
+            if let Some(window) = self.window.as_mut() {
+                window.apply_tz_offset(tz_offset_secs);
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn tz_offset_secs(&self) -> i32 {
+        self.tz_offset_secs
+    }
+
+    pub fn apply_entry_details(&mut self, details: &[DirectoryEntryDetails]) -> bool {
+        self.window
+            .as_mut()
+            .is_some_and(|window| window.apply_entry_details(details, self.tz_offset_secs))
     }
 
     #[must_use]
@@ -286,7 +311,7 @@ impl VirtualFolder {
         let Some(page) = view.page(request, response) else {
             return AcceptOutcome::IgnoredStale;
         };
-        let window = page.present();
+        let window = page.present_with_tz(self.tz_offset_secs);
         self.in_flight = None;
         self.stale_retries = 0;
 

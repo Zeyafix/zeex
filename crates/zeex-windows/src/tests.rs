@@ -124,6 +124,7 @@ fn folder_update(client: &Connection) -> Result<FolderUpdate> {
         match next(client)? {
             Update::Folder(data) => return Ok(*data),
             Update::Connected(_)
+            | Update::EntryDetails { .. }
             | Update::Volumes(_)
             | Update::Notice(_)
             | Update::TransferProgress { .. }

@@ -13,13 +13,17 @@ pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::contracts::{
     ConflictPolicy, ConflictResolution, CoreCommand, CoreEvent, PcAccessTransportSettings,
     SessionId, TabId, ZeexError,
 };
 use crate::fs::cross_volume::{copy_entries_across_volumes, move_entries_across_volumes};
-use crate::fs::{MountedVolumeSpec, StorageRoot, VolumeId, VolumeRegistry, VolumeSyncDiff};
+use crate::fs::{
+    EntryInspectionJob, EntryInspectionResult, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH,
+    MountedVolumeSpec, StorageRoot, VolumeId, VolumeRegistry, VolumeSyncDiff,
+};
 use crate::image::{ImageEngine, ImageEngineConfig};
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
@@ -46,6 +50,7 @@ struct TransferBatchContext {
 pub struct CoreRuntime {
     sessions: SessionManager,
     image_engine: ImageEngine,
+    image_dimensions_cache: Mutex<ImageDimensionsCache>,
     transport_settings: PcAccessTransportSettings,
     pending_conflicts: BTreeMap<String, PendingConflict>,
     next_conflict_sequence: u64,
@@ -94,6 +99,7 @@ impl CoreRuntime {
         Self {
             sessions: SessionManager::with_volumes(volumes),
             image_engine: ImageEngine::with_config(image_config),
+            image_dimensions_cache: Mutex::new(ImageDimensionsCache::default()),
             transport_settings: PcAccessTransportSettings::secure_default(),
             pending_conflicts: BTreeMap::new(),
             next_conflict_sequence: 0,
@@ -122,6 +128,9 @@ impl CoreRuntime {
             let primary_id = self.sessions.volumes().primary_id().clone();
             for removed_id in &diff.removed_ids {
                 let _ = self.image_engine.invalidate_volume(removed_id);
+                if let Ok(mut dims) = self.image_dimensions_cache.lock() {
+                    dims.invalidate_volume(removed_id);
+                }
             }
             self.open_text_documents
                 .retain(|_, doc| !diff.removed_ids.contains(&doc.volume_id));
@@ -335,6 +344,14 @@ impl CoreRuntime {
                 session_id,
                 conflict_id,
             } => self.handle_cancel_conflict(session_id, &conflict_id),
+            CoreCommand::InspectDirectoryEntries {
+                session_id,
+                tab_id,
+                paths,
+            } => {
+                let job = self.begin_entry_inspection(session_id, tab_id, paths)?;
+                self.finish_entry_inspection(job.run(|| false)?)
+            }
             CoreCommand::InspectImage { session_id, path } => {
                 self.handle_inspect_image(session_id, &path)
             }
@@ -369,6 +386,70 @@ impl CoreRuntime {
         self.sessions.ensure_session(session_id, ClientKind::Cli)
     }
 
+    pub fn begin_entry_inspection(
+        &mut self,
+        session_id: SessionId,
+        tab_id: TabId,
+        paths: Vec<String>,
+    ) -> Result<EntryInspectionJob, ZeexError> {
+        self.ensure_session(&session_id)?;
+        if paths.len() > MAX_INSPECT_ENTRIES_BATCH {
+            return Err(ZeexError::ResourceLimitExceeded {
+                resource: String::from("inspect_directory_entries"),
+                limit_bytes: count_as_u64(MAX_INSPECT_ENTRIES_BATCH),
+                reason: format!(
+                    "requested {} paths, maximum is {MAX_INSPECT_ENTRIES_BATCH}",
+                    paths.len()
+                ),
+            });
+        }
+        let volume_id = self.sessions.tab_volume_id(&session_id, &tab_id)?;
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let mut normalized = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let validated = root.resolve_non_root(&raw)?;
+            normalized.push(validated.relative_path().to_owned());
+        }
+        let cached = self.image_dimensions_cache.lock().map_or_else(
+            |_| std::collections::HashMap::new(),
+            |cache| cache.peek_for_paths(&volume_id, &normalized),
+        );
+        Ok(EntryInspectionJob::new(
+            session_id,
+            tab_id,
+            volume_id,
+            root,
+            self.image_engine.config(),
+            normalized,
+            cached,
+        ))
+    }
+
+    pub fn finish_entry_inspection(
+        &mut self,
+        result: EntryInspectionResult,
+    ) -> Result<CoreEvent, ZeexError> {
+        let mut cache = self
+            .image_dimensions_cache
+            .lock()
+            .map_err(|_| ZeexError::Internal {
+                detail: String::from("image dimensions cache lock poisoned"),
+            })?;
+        Ok(result.into_event(&mut cache))
+    }
+
+    pub(super) fn invalidate_image_dimensions_for_paths_in_volume(
+        &self,
+        volume_id: &VolumeId,
+        paths: &[String],
+    ) {
+        if let Ok(mut cache) = self.image_dimensions_cache.lock() {
+            for path in paths {
+                cache.invalidate_path_or_prefix(volume_id, path);
+            }
+        }
+    }
+
     pub(super) fn invalidate_image_cache_for_paths_in_volume(
         &self,
         volume_id: &VolumeId,
@@ -379,6 +460,7 @@ impl CoreRuntime {
                 .image_engine
                 .invalidate_path_or_prefix_in_volume(volume_id, path);
         }
+        self.invalidate_image_dimensions_for_paths_in_volume(volume_id, paths);
     }
 
     fn allocate_conflict_id(&mut self) -> String {

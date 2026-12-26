@@ -9,7 +9,7 @@ use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
 use zeex_core::{ContractVersion, CoreCommand, CoreRuntime, SessionId, ZeexError};
-use zeex_core::{DirectoryRange, DirectoryReadResult, TabId};
+use zeex_core::{DirectoryRange, DirectoryReadResult, EntryInspectionResult, TabId};
 use zeex_protocol::{
     CancelPairingChallengeRequest, ClaimPairingChallengeRequest, CreatePairingChallengeRequest,
     IssueDownloadTokenRequest, MAX_COMMANDS_BODY_BYTES, PAIRING_CANCEL_PATH,
@@ -68,6 +68,34 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let result = read.run(|| tx.is_closed());
             let _ = tx.send(result.map(|page| (page, permit)));
+        });
+        rx.await.map_err(|_| stopped())?
+    }
+
+    pub(super) async fn run_entry_inspection(
+        &self,
+        session: SessionId,
+        tab: TabId,
+        paths: Vec<String>,
+    ) -> Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError> {
+        let job = self
+            .runtime
+            .write()
+            .await
+            .begin_entry_inspection(session, tab, paths)?;
+        let stopped = || ZeexError::Internal {
+            detail: "entry inspection worker stopped".into(),
+        };
+        let permit = self
+            .listing_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| stopped())?;
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = job.run(|| tx.is_closed());
+            let _ = tx.send(result.map(|details| (details, permit)));
         });
         rx.await.map_err(|_| stopped())?
     }
@@ -551,6 +579,44 @@ fn validate_pc_command_policy(
     Ok(())
 }
 
+enum OffloadedCommandResult {
+    Listing(Result<(DirectoryReadResult, OwnedSemaphorePermit), ZeexError>),
+    Inspection(Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError>),
+}
+
+async fn run_offloaded_command(
+    state: &AppState,
+    command: &CoreCommand,
+) -> Option<OffloadedCommandResult> {
+    match command {
+        CoreCommand::ListDirectoryRange {
+            session_id,
+            tab_id,
+            path,
+            range,
+        } => Some(OffloadedCommandResult::Listing(
+            state
+                .run_listing(
+                    session_id.clone(),
+                    tab_id.clone(),
+                    path.clone(),
+                    range.clone(),
+                )
+                .await,
+        )),
+        CoreCommand::InspectDirectoryEntries {
+            session_id,
+            tab_id,
+            paths,
+        } => Some(OffloadedCommandResult::Inspection(
+            state
+                .run_entry_inspection(session_id.clone(), tab_id.clone(), paths.clone())
+                .await,
+        )),
+        _ => None,
+    }
+}
+
 async fn handle_commands(
     State(state): State<AppState>,
     Extension(context): Extension<ConnectionContext>,
@@ -583,24 +649,7 @@ async fn handle_commands(
         return *response;
     }
 
-    let listing = match &command {
-        CoreCommand::ListDirectoryRange {
-            session_id,
-            tab_id,
-            path,
-            range,
-        } => Some(
-            state
-                .run_listing(
-                    session_id.clone(),
-                    tab_id.clone(),
-                    path.clone(),
-                    range.clone(),
-                )
-                .await,
-        ),
-        _ => None,
-    };
+    let offloaded = run_offloaded_command(&state, &command).await;
 
     let (result, reserved_permit) = {
         let coordinator = state.coordinator.read().await;
@@ -635,12 +684,17 @@ async fn handle_commands(
                 Ok(permit) => permit,
                 Err(response) => return *response,
             };
-        let dispatch_result = if let Some(result) = listing {
-            result.and_then(|(page, _permit)| runtime.sessions_mut().finish_directory_read(page))
-        } else {
-            let result = dispatch_runtime_command(&mut runtime, command);
-            state.ws_hub.runtime_changed();
-            result
+        let dispatch_result = match offloaded {
+            Some(OffloadedCommandResult::Listing(result)) => result
+                .and_then(|(page, _permit)| runtime.sessions_mut().finish_directory_read(page)),
+            Some(OffloadedCommandResult::Inspection(result)) => {
+                result.and_then(|(details, _permit)| runtime.finish_entry_inspection(details))
+            }
+            None => {
+                let result = dispatch_runtime_command(&mut runtime, command);
+                state.ws_hub.runtime_changed();
+                result
+            }
         };
         (dispatch_result, reserved_permit)
     };

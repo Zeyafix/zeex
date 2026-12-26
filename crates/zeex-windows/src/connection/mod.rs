@@ -10,8 +10,9 @@ use std::sync::{Arc, mpsc};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use zeex_core::{
-    ConflictResolution, ImageAnimationFrame, ReadOnlyTextDocument, RotationDirection,
-    SessionAction, TextDocumentSaveMode, TextEditorSnapshot, TextWindow, TrashItemId,
+    ConflictResolution, DirectoryEntryDetails, ImageAnimationFrame, ReadOnlyTextDocument,
+    RotationDirection, SessionAction, TextDocumentSaveMode, TextEditorSnapshot, TextWindow,
+    TrashItemId,
 };
 use zeex_ui::{
     ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView, Navigation,
@@ -121,6 +122,11 @@ pub(super) enum Input {
         max_width: u32,
         max_height: u32,
     },
+    InspectEntries {
+        generation: u64,
+        revision: String,
+        paths: Vec<String>,
+    },
 }
 
 pub(super) struct FolderUpdate {
@@ -138,6 +144,11 @@ pub(super) enum Update {
     ManualPending(ManualPendingDisplay),
     Connected(ConnectedPolicy),
     Folder(Box<FolderUpdate>),
+    EntryDetails {
+        generation: u64,
+        revision: String,
+        entries: Vec<DirectoryEntryDetails>,
+    },
     Volumes(Vec<StorageVolumeView>),
     Trash(Vec<TrashEntryView>),
     Conflict(ConflictDialogView),
