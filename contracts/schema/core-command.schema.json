@@ -193,6 +193,42 @@
         },
         "type": {
           "type": "string",
+          "const": "get_clipboard"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "remove_clipboard_entry"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "path"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
           "const": "clear_clipboard"
         }
       },

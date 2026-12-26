@@ -37,6 +37,7 @@ pub(super) struct RowThumbnailDraw<'a> {
     pub(super) height: u32,
     pub(super) bgra_bytes: &'a [u8],
     pub(super) is_video: bool,
+    pub(super) dimmed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -757,7 +758,7 @@ impl Drawing {
             interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
         };
         let xform = D2D1_BRUSH_PROPERTIES {
-            opacity: 1.0,
+            opacity: if thumb.dimmed { 0.52 } else { 1.0 },
             transform: Matrix3x2 {
                 M11: scale,
                 M12: 0.0,

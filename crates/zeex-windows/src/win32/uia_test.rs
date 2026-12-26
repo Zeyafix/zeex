@@ -67,7 +67,7 @@ use crate::tests::{
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-static UIA_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static UIA_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn read_runtime_id(element: &IUIAutomationElement) -> TestResult<Vec<i32>> {
     unsafe {

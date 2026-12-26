@@ -10,6 +10,7 @@ commands:
 - delete_trash_item_permanently
 - drain_session_events
 - empty_trash
+- get_clipboard
 - get_contract_version
 - inspect_directory_entries
 - inspect_image
@@ -30,6 +31,7 @@ commands:
 - read_text_window
 - redo_text_document
 - reject_pc_pairing
+- remove_clipboard_entry
 - rename_entry
 - reset_pc_access_transport
 - resolve_conflict
@@ -108,7 +110,7 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: ef6c33e93f729dd425d6a01883637065a7f7990b06ae7b81e8723a39645730ad
+schema_sha256: d153c5046e1b4d0cae5c577c6c584a8e6e180cff6491eddcffa10222dec380e0
 schemas: 95
 version:
   major: 0

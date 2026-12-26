@@ -280,6 +280,10 @@ impl CoreRuntime {
                 mode,
                 paths,
             } => self.handle_set_clipboard(session_id, mode, &paths),
+            CoreCommand::GetClipboard { session_id } => self.handle_get_clipboard(session_id),
+            CoreCommand::RemoveClipboardEntry { session_id, path } => {
+                self.handle_remove_clipboard_entry(session_id, &path)
+            }
             CoreCommand::ClearClipboard { session_id } => self.handle_clear_clipboard(session_id),
             CoreCommand::CopyEntries {
                 session_id,

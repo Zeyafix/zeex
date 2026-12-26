@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod clipboard;
 mod editors;
 mod icons;
 mod layout;
@@ -11,6 +12,7 @@ mod semantics;
 mod virtualization;
 mod volumes;
 
+pub use clipboard::*;
 pub use editors::*;
 pub use icons::*;
 pub use layout::*;

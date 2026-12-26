@@ -204,9 +204,9 @@ internal class FolderBrowser(
             onOpenStateChanged = { open ->
                 if (open) {
                     location.dismiss()
-                    operations.closeTrash()
+                    operations.closeOverlays()
                 }
-                location.setSwipeBlocked(open || operations.isTrashOpen)
+                location.setSwipeBlocked(open || operations.isOverlayOpen)
             },
         )
     private val main = Handler(Looper.getMainLooper())
@@ -272,7 +272,7 @@ internal class FolderBrowser(
     fun back(): Boolean =
         when {
             volumesPanel.close() -> true
-            operations.closeTrash() -> true
+            operations.closeOverlays() -> true
             location.dismiss() -> true
             else -> {
                 if (location.canBack) navigate(JSONObject().put("type", "back"))
@@ -310,8 +310,8 @@ internal class FolderBrowser(
         if (volumesPanel.isOpen) {
             volumesPanel.close()
         }
-        if (operations.isTrashOpen) {
-            operations.closeTrash()
+        if (operations.isOverlayOpen) {
+            operations.closeOverlays()
         }
         val current = ++generation
         metadataInspector.cancelInFlight()
@@ -450,6 +450,7 @@ internal class FolderBrowser(
         val nextToolbar = window.optJSONObject("toolbar")?.let(ToolbarState::from)
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
+        operations.renderClipboard(current, nextToolbar)
         val nextRevision = window.getString("revision")
         val locationChanged = folder != current || activeTab != tab || activeVolume != volumeId
         if (nextRevision != revision || locationChanged) {
@@ -524,6 +525,7 @@ internal class FolderBrowser(
         val nextToolbar = window?.optJSONObject("toolbar")?.let(ToolbarState::from)
         currentToolbar = nextToolbar
         toolbar.render(nextToolbar)
+        operations.renderClipboard("", nextToolbar)
         revision = null
         metadataInspector.reset()
         thumbnailLoader.reset()

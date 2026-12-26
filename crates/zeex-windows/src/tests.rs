@@ -122,7 +122,7 @@ pub(super) fn next(client: &Connection) -> Result<Update> {
     Ok(client.updates.recv_timeout(Duration::from_secs(10))?)
 }
 
-fn folder_update(client: &Connection) -> Result<FolderUpdate> {
+pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
     loop {
         match next(client)? {
             Update::Folder(data) => return Ok(*data),

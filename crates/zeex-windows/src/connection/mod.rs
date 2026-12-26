@@ -78,6 +78,7 @@ pub(super) enum Input {
         from_path: String,
         new_name: String,
     },
+    RemoveClipboardEntry(String),
     ClearClipboard,
     Paste,
     DeleteSelected,

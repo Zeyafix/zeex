@@ -55,7 +55,9 @@ internal data class ToolbarGroup(
 
 internal data class ToolbarState(
     val selectionMode: Boolean,
+    val readonly: Boolean,
     val selectedPaths: List<String>,
+    val clipboard: ClipboardQueueState?,
     val primaryGroups: List<ToolbarGroup>,
     val primary: List<ToolbarItem>,
     val danger: ToolbarItem?,
@@ -87,9 +89,12 @@ internal data class ToolbarState(
             }
             val danger = data.optJSONObject("danger")?.let(ToolbarItem::from)
             val trash = ToolbarItem.from(data.getJSONObject("trash"))
+            val clipboard = data.optJSONObject("clipboard")?.let(ClipboardQueueState::from)
             return ToolbarState(
                 selectionMode = data.getBoolean("selectionMode"),
+                readonly = data.optBoolean("readonly", false),
                 selectedPaths = paths,
+                clipboard = clipboard,
                 primaryGroups = groups,
                 primary = primary,
                 danger = danger,

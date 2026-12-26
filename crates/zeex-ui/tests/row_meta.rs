@@ -70,6 +70,7 @@ fn row_draw_commands_and_accessibility_label_include_metadata_subtitle() {
         folder_count: None,
         file_count: None,
         subtitle: None,
+        clipboard_state: None,
     };
     row.refresh_file_subtitle(0);
     assert_eq!(row.subtitle.as_deref(), Some("1.8 MB · 25 Dec 2026 14:30"));
@@ -148,6 +149,7 @@ fn folder_counts_formatting_and_row_accessibility_cover_singular_plural_and_empt
         folder_count: None,
         file_count: None,
         subtitle: None,
+        clipboard_state: None,
     };
     assert_eq!(folder_row.label(), "Folder, Archive");
 

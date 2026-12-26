@@ -13,7 +13,7 @@ use zeex_ui::{
     TrashEntryView, VirtualFolder, clear_clipboard_command, create_directory_command,
     create_file_command, delete_trash_item_command, empty_trash_command, inspect_entries_command,
     list_trash_command, list_volumes_command, load_entry_thumbnail_command, move_to_trash_command,
-    paste_command, rename_command, restore_from_trash_command,
+    paste_command, remove_clipboard_entry_command, rename_command, restore_from_trash_command,
 };
 
 use super::editors::{self, EditorRefresh};
@@ -279,6 +279,21 @@ impl BrowseState<'_> {
                 }
                 self.refresh_folder(true).await
             }
+            Input::RemoveClipboardEntry(path) => {
+                if let Err(error) = self
+                    .client
+                    .execute(&remove_clipboard_entry_command(
+                        self.client.session_id(),
+                        &path,
+                    ))
+                    .await
+                {
+                    let _ = self
+                        .output
+                        .send(Update::Notice(describe_operation_error(&error)));
+                }
+                self.refresh_folder(false).await
+            }
             Input::ClearClipboard => {
                 if let Err(error) = self
                     .client
@@ -493,6 +508,7 @@ impl BrowseState<'_> {
             Input::CreateFile(_)
             | Input::CreateFolder(_)
             | Input::Rename { .. }
+            | Input::RemoveClipboardEntry(_)
             | Input::ClearClipboard
             | Input::Paste
             | Input::DeleteSelected => self.handle_mutation(value).await,

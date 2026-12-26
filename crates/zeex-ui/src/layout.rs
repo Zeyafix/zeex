@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zeex_core::MAX_DIRECTORY_ROWS;
+use zeex_core::{ClipboardMode, MAX_DIRECTORY_ROWS};
 
 use crate::{ActionIcon, ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition};
 
@@ -369,8 +369,15 @@ impl RowGeometry {
         } else {
             self.label_rect
         };
-        let badge_space = if row.readonly && primary_box.width > 24 {
-            22
+        let mut badge_count = 0_u32;
+        if row.readonly {
+            badge_count += 1;
+        }
+        if row.clipboard_state.is_some() {
+            badge_count += 1;
+        }
+        let badge_space = if badge_count > 0 && primary_box.width > badge_count * 22 + 4 {
+            badge_count * 22
         } else {
             0
         };
@@ -380,24 +387,47 @@ impl RowGeometry {
             primary_box.width.saturating_sub(badge_space),
             primary_box.height,
         );
+        let title_color = if row.clipboard_state == Some(ClipboardMode::Cut) {
+            ColorRole::Muted
+        } else {
+            ColorRole::Ink
+        };
         commands.push(DrawCommand::DrawText {
             rect: text_rect,
             text: row.name.clone(),
             size: self.text_size,
-            color: ColorRole::Ink,
+            color: title_color,
             ellipsis_middle: true,
         });
         if badge_space > 0 {
-            let badge_x = primary_box.right().saturating_sub(9);
-            commands.push(DrawCommand::StrokeActionIcon {
-                icon: ActionIcon::Lock,
-                center: Point {
-                    x: badge_x,
-                    y: primary_box.center().y,
-                },
-                size: 14,
-                color: ColorRole::Muted,
-            });
+            let mut next_x = primary_box.right().saturating_sub(9);
+            if row.readonly {
+                commands.push(DrawCommand::StrokeActionIcon {
+                    icon: ActionIcon::Lock,
+                    center: Point {
+                        x: next_x,
+                        y: primary_box.center().y,
+                    },
+                    size: 14,
+                    color: ColorRole::Muted,
+                });
+                next_x = next_x.saturating_sub(20);
+            }
+            if let Some(mode) = row.clipboard_state {
+                let (icon, color) = match mode {
+                    ClipboardMode::Cut => (ActionIcon::Scissors, ColorRole::Muted),
+                    ClipboardMode::Copy => (ActionIcon::Copy, ColorRole::Action),
+                };
+                commands.push(DrawCommand::StrokeActionIcon {
+                    icon,
+                    center: Point {
+                        x: next_x,
+                        y: primary_box.center().y,
+                    },
+                    size: 14,
+                    color,
+                });
+            }
         }
         if let Some(sub) = subtitle {
             commands.push(DrawCommand::DrawText {

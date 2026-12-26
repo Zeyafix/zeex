@@ -74,4 +74,29 @@ impl CoreRuntime {
             snapshot: sessions.session_snapshot(id)?,
         })
     }
+
+    pub(super) fn handle_get_clipboard(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let clipboard = self.sessions.clipboard(&session_id)?;
+        Ok(CoreEvent::ClipboardUpdated {
+            session_id,
+            clipboard,
+        })
+    }
+
+    pub(super) fn handle_remove_clipboard_entry(
+        &mut self,
+        session_id: SessionId,
+        path: &str,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let clipboard = self.sessions.remove_clipboard_entry(&session_id, path)?;
+        Ok(CoreEvent::ClipboardUpdated {
+            session_id,
+            clipboard,
+        })
+    }
 }

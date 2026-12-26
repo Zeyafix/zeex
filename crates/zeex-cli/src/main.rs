@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod clipboard;
 mod entries;
 mod pairing;
 mod remote;
 mod session;
+mod storage;
+mod text;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,8 +20,7 @@ use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
     CoreRuntime, MountedVolumeSpec, PcAccessTransportSettings, PreviewRequest, RotationDirection,
-    SessionAction, SessionId, TextDocumentSaveMode, TrashItemId, VolumeId, ZeexError,
-    execute_seed_command,
+    SessionAction, SessionId, VolumeId, ZeexError, execute_seed_command,
 };
 use zeex_protocol::{ApiEnvelope, ApiErrorResponse, health_snapshot};
 
@@ -27,7 +29,7 @@ use crate::remote::{
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliConflictPolicy {
+pub(crate) enum CliConflictPolicy {
     Overwrite,
     Skip,
     Rename,
@@ -44,7 +46,7 @@ impl From<CliConflictPolicy> for ConflictPolicy {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliClipboardMode {
+pub(crate) enum CliClipboardMode {
     Copy,
     Cut,
 }
@@ -163,6 +165,104 @@ impl CommandTargetArgs {
 }
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("session_target").required(true).args(["root", "server_url", "discover"])))]
+struct SessionArgs {
+    #[arg(long)]
+    server_url: Option<String>,
+    #[arg(
+        long,
+        help = "Discover a phone on the local network automatically before pairing."
+    )]
+    discover: bool,
+    #[arg(long, requires = "discover", default_value_t = 1500)]
+    discovery_timeout_ms: u64,
+    #[arg(
+        long,
+        alias = "local",
+        help = "Keep one offline runtime open. Other local commands on this root return local_runtime_busy until EOF."
+    )]
+    root: Option<PathBuf>,
+    #[arg(
+        long = "volume",
+        requires = "root",
+        value_name = "ID[:LABEL]=PATH",
+        help = "Additional local mounted storage volume."
+    )]
+    volumes: Vec<String>,
+    #[arg(
+        long,
+        requires = "root",
+        help = "Local session identity (default cli-session)."
+    )]
+    session_id: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "root",
+        help = "Display a certificate-bound QR code (or emit qrPayload in --json mode) and wait for phone approval."
+    )]
+    qr: bool,
+    #[arg(
+        long,
+        conflicts_with = "root",
+        help = "Optional expected TLS SHA-256 certificate fingerprint to verify during pairing."
+    )]
+    tls_fingerprint: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "root",
+        help = "Include session_update lines. On resync_required, refresh the session snapshot and directory listings."
+    )]
+    events: bool,
+    #[arg(
+        long,
+        conflicts_with = "root",
+        help = "Allow download_file (optional byte offset) and download_folder (Stored ZIP) with path and destination relative to this existing folder. Send cancel_download to stop the current download. --events includes progress."
+    )]
+    download_root: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "root",
+        help = "Allow upload_file, upload_folder, and upload_entries commands with paths relative to this existing folder, destination or destinationDir on the phone, and optional conflict policy (overwrite, skip, rename, applyToAll). Send cancel_upload before the final block to cancel. --events includes progress."
+    )]
+    upload_root: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct DispatchArgs {
+    #[arg(long, alias = "local", conflicts_with = "server_url")]
+    root: Option<PathBuf>,
+    #[arg(
+        long = "volume",
+        requires = "root",
+        value_name = "ID[:LABEL]=PATH",
+        help = "Additional local mounted storage volume."
+    )]
+    volumes: Vec<String>,
+    #[command(flatten)]
+    remote: RemoteArgs,
+    #[arg(long)]
+    command_json: String,
+}
+
+#[derive(Args)]
+struct ListVolumesArgs {
+    #[command(flatten)]
+    target: CommandTargetArgs,
+    #[arg(long)]
+    session_id: Option<String>,
+}
+
+#[derive(Args)]
+struct SwitchVolumeArgs {
+    #[command(flatten)]
+    target: CommandTargetArgs,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    volume_id: String,
+}
+
+#[derive(Args)]
 struct ImageInspectArgs {
     #[command(flatten)]
     target: CommandTargetArgs,
@@ -243,288 +343,39 @@ enum CliCommand {
         timeout_ms: u64,
     },
     #[command(
-        about = "Run JSON commands, one per line. Remote sessions pair via phone confirmation (6-digit visual code by default, or --qr). EOF ends either session. Send {\"type\":\"disconnect\"} to end your remote session without closing stdin.",
-        group(ArgGroup::new("session_target").required(true).args(["root", "server_url", "discover"]))
+        about = "Run JSON commands, one per line. Remote sessions pair via phone confirmation (6-digit visual code by default, or --qr). EOF ends either session. Send {\"type\":\"disconnect\"} to end your remote session without closing stdin."
     )]
-    Session {
-        #[arg(long)]
-        server_url: Option<String>,
-        #[arg(
-            long,
-            help = "Discover a phone on the local network automatically before pairing."
-        )]
-        discover: bool,
-        #[arg(long, requires = "discover", default_value_t = 1500)]
-        discovery_timeout_ms: u64,
-        #[arg(
-            long,
-            alias = "local",
-            help = "Keep one offline runtime open. Other local commands on this root return local_runtime_busy until EOF."
-        )]
-        root: Option<PathBuf>,
-        #[arg(
-            long = "volume",
-            requires = "root",
-            value_name = "ID[:LABEL]=PATH",
-            help = "Additional local mounted storage volume."
-        )]
-        volumes: Vec<String>,
-        #[arg(
-            long,
-            requires = "root",
-            help = "Local session identity (default cli-session)."
-        )]
-        session_id: Option<String>,
-        #[arg(
-            long,
-            conflicts_with = "root",
-            help = "Display a certificate-bound QR code (or emit qrPayload in --json mode) and wait for phone approval."
-        )]
-        qr: bool,
-        #[arg(
-            long,
-            conflicts_with = "root",
-            help = "Optional expected TLS SHA-256 certificate fingerprint to verify during pairing."
-        )]
-        tls_fingerprint: Option<String>,
-        #[arg(
-            long,
-            conflicts_with = "root",
-            help = "Include session_update lines. On resync_required, refresh the session snapshot and directory listings."
-        )]
-        events: bool,
-        #[arg(
-            long,
-            conflicts_with = "root",
-            help = "Allow download_file (optional byte offset) and download_folder (Stored ZIP) with path and destination relative to this existing folder. Send cancel_download to stop the current download. --events includes progress."
-        )]
-        download_root: Option<PathBuf>,
-        #[arg(
-            long,
-            conflicts_with = "root",
-            help = "Allow upload_file, upload_folder, and upload_entries commands with paths relative to this existing folder, destination or destinationDir on the phone, and optional conflict policy (overwrite, skip, rename, applyToAll). Send cancel_upload before the final block to cancel. --events includes progress."
-        )]
-        upload_root: Option<PathBuf>,
-    },
-    Dispatch {
-        #[arg(long, alias = "local", conflicts_with = "server_url")]
-        root: Option<PathBuf>,
-        #[arg(
-            long = "volume",
-            requires = "root",
-            value_name = "ID[:LABEL]=PATH",
-            help = "Additional local mounted storage volume."
-        )]
-        volumes: Vec<String>,
-        #[command(flatten)]
-        remote: RemoteArgs,
-        #[arg(long)]
-        command_json: String,
-    },
-    ListVolumes {
-        #[command(flatten)]
-        target: CommandTargetArgs,
-        #[arg(long)]
-        session_id: Option<String>,
-    },
-    SwitchVolume {
-        #[command(flatten)]
-        target: CommandTargetArgs,
-        #[arg(long)]
-        session_id: Option<String>,
-        #[arg(long)]
-        volume_id: String,
-    },
+    Session(Box<SessionArgs>),
+    Dispatch(Box<DispatchArgs>),
+    ListVolumes(Box<ListVolumesArgs>),
+    SwitchVolume(Box<SwitchVolumeArgs>),
     InspectEntries(Box<entries::InspectEntriesArgs>),
     EntryThumbnail(Box<entries::EntryThumbnailArgs>),
-    Copy {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long = "source", required = true)]
-        sources: Vec<String>,
-        #[arg(long, default_value = "")]
-        destination_dir: String,
-        #[arg(long = "on-conflict", value_enum)]
-        on_conflict: Option<CliConflictPolicy>,
-        #[arg(long, requires = "on_conflict")]
-        apply_to_all: bool,
-    },
-    Move {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long = "source", required = true)]
-        sources: Vec<String>,
-        #[arg(long, default_value = "")]
-        destination_dir: String,
-        #[arg(long = "on-conflict", value_enum)]
-        on_conflict: Option<CliConflictPolicy>,
-        #[arg(long, requires = "on_conflict")]
-        apply_to_all: bool,
-    },
-    Trash {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long = "path", required = true)]
-        paths: Vec<String>,
-    },
-    ListTrash {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-    },
-    RestoreTrash {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long = "item-id", required = true)]
-        item_ids: Vec<String>,
-        #[arg(long = "on-conflict", value_enum)]
-        on_conflict: Option<CliConflictPolicy>,
-        #[arg(long, requires = "on_conflict")]
-        apply_to_all: bool,
-    },
-    DeleteTrashPermanent {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        item_id: String,
-    },
-    EmptyTrash {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-    },
-    SetClipboard {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long, value_enum)]
-        mode: CliClipboardMode,
-        #[arg(long = "path", required = true)]
-        paths: Vec<String>,
-    },
-    ClearClipboard {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-    },
-    Paste {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long, default_value = "")]
-        destination_dir: String,
-        #[arg(long = "on-conflict", value_enum)]
-        on_conflict: Option<CliConflictPolicy>,
-        #[arg(long, requires = "on_conflict")]
-        apply_to_all: bool,
-    },
-    ResolveConflict {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        conflict_id: String,
-        #[arg(long, alias = "on-conflict", value_enum)]
-        policy: CliConflictPolicy,
-        #[arg(long)]
-        apply_to_all: bool,
-    },
-    CancelConflict {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        conflict_id: String,
-    },
+    Copy(Box<storage::TransferEntriesArgs>),
+    Move(Box<storage::TransferEntriesArgs>),
+    Trash(Box<storage::TrashArgs>),
+    ListTrash(Box<storage::TrashSessionArgs>),
+    RestoreTrash(Box<storage::RestoreTrashArgs>),
+    DeleteTrashPermanent(Box<storage::DeleteTrashPermanentArgs>),
+    EmptyTrash(Box<storage::TrashSessionArgs>),
+    SetClipboard(Box<clipboard::SetClipboardArgs>),
+    GetClipboard(Box<clipboard::GetClipboardArgs>),
+    RemoveClipboardEntry(Box<clipboard::RemoveClipboardEntryArgs>),
+    ClearClipboard(Box<clipboard::ClearClipboardArgs>),
+    Paste(Box<clipboard::PasteArgs>),
+    ResolveConflict(Box<clipboard::ResolveConflictArgs>),
+    CancelConflict(Box<clipboard::CancelConflictArgs>),
     ImageInspect(Box<ImageInspectArgs>),
     ImagePreview(Box<ImagePreviewArgs>),
     ImageAnimation(Box<ImageAnimationArgs>),
     ImageRotate(Box<ImageRotateArgs>),
-    TextOpen {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        path: String,
-        #[arg(long)]
-        max_editable_bytes: Option<u64>,
-        #[arg(long)]
-        window_bytes: Option<u64>,
-    },
-    TextWindow {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        path: String,
-        #[arg(long, default_value_t = 0)]
-        offset_bytes: u64,
-        #[arg(long)]
-        max_bytes: Option<u64>,
-    },
-    TextEdit {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        document_id: String,
-        #[arg(long)]
-        content: String,
-    },
-    TextUndo {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        document_id: String,
-    },
-    TextRedo {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        document_id: String,
-    },
-    TextSave {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        document_id: String,
-        #[arg(long)]
-        force: bool,
-    },
-    TextClose {
-        #[arg(long, alias = "local")]
-        root: PathBuf,
-        #[arg(long, default_value = "cli-session")]
-        session_id: String,
-        #[arg(long)]
-        document_id: String,
-    },
+    TextOpen(Box<text::TextOpenArgs>),
+    TextWindow(Box<text::TextWindowArgs>),
+    TextEdit(Box<text::TextEditArgs>),
+    TextUndo(Box<text::TextDocumentArgs>),
+    TextRedo(Box<text::TextDocumentArgs>),
+    TextSave(Box<text::TextSaveArgs>),
+    TextClose(Box<text::TextDocumentArgs>),
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -590,7 +441,11 @@ fn parse_local_volumes(
     Ok(specs)
 }
 
-fn execute_local_command(root: &Path, command: CoreCommand, json_mode: bool) -> Result<(), String> {
+pub(crate) fn execute_local_command(
+    root: &Path,
+    command: CoreCommand,
+    json_mode: bool,
+) -> Result<(), String> {
     execute_local_command_with_volumes(root, &[], command, json_mode)
 }
 
@@ -687,7 +542,7 @@ pub(crate) fn format_remote_failure(failure: &RemoteFailure, json_mode: bool) ->
     }
 }
 
-fn execute_target_session_command(
+pub(crate) fn execute_target_session_command(
     target: &ExecutionTarget,
     session_id: Option<&str>,
     build_command: impl FnOnce(SessionId) -> CoreCommand,
@@ -713,7 +568,7 @@ fn execute_target_session_command(
     }
 }
 
-fn build_conflict_resolution(
+pub(crate) fn build_conflict_resolution(
     on_conflict: Option<CliConflictPolicy>,
     apply_to_all: bool,
 ) -> Option<ConflictResolution> {
@@ -763,13 +618,6 @@ pub(crate) fn parse_session_id(raw: &str, json_mode: bool) -> Result<SessionId, 
     SessionId::new(raw).map_err(|error| format_zeex_error(&error, json_mode))
 }
 
-fn parse_trash_item_ids(raw_ids: Vec<String>, json_mode: bool) -> Result<Vec<TrashItemId>, String> {
-    raw_ids
-        .into_iter()
-        .map(|raw| TrashItemId::new(raw).map_err(|error| format_zeex_error(&error, json_mode)))
-        .collect()
-}
-
 fn run_discover(timeout_ms: u64, json_mode: bool) -> Result<(), String> {
     let phones = remote::discover_phones(Duration::from_millis(timeout_ms.max(50)))
         .map_err(|e| format_remote_failure(&e, json_mode))?;
@@ -786,6 +634,108 @@ fn run_discover(timeout_ms: u64, json_mode: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn run_session(args: SessionArgs, json_mode: bool) -> Result<(), String> {
+    if let Some(root) = args.root {
+        return run_local_session(&root, &args.volumes, args.session_id.as_deref(), json_mode);
+    }
+    let target = if let Some(url) = args.server_url.as_deref() {
+        SessionTarget::Url(url)
+    } else if args.discover {
+        SessionTarget::Discover(Duration::from_millis(args.discovery_timeout_ms.max(50)))
+    } else {
+        return Err(format_cli_error(
+            "invalid_arguments",
+            "missing server URL or --discover",
+            json_mode,
+        ));
+    };
+    remote::run_session(&SessionConnectConfig {
+        target,
+        fingerprint: args.tls_fingerprint.as_deref(),
+        qr: args.qr,
+        json_mode,
+        events: args.events,
+        download_root: args.download_root.as_deref(),
+        upload_root: args.upload_root.as_deref(),
+    })
+    .map_err(|e| format_remote_failure(&e, json_mode))
+}
+
+fn run_dispatch(args: DispatchArgs, json_mode: bool) -> Result<(), String> {
+    let command: CoreCommand = serde_json::from_str(&args.command_json).map_err(|error| {
+        if json_mode {
+            format_cli_error("invalid_command", "expected a JSON command", true)
+        } else {
+            error.to_string()
+        }
+    })?;
+    if let Some(storage_root) = args.root {
+        execute_local_command_with_volumes(&storage_root, &args.volumes, command, json_mode)
+    } else if let Some(remote_config) = args.remote.config(json_mode)? {
+        let event = execute_command_with_session(&remote_config, None, |_| command)
+            .map_err(|e| format_remote_failure(&e, json_mode))?;
+        emit_core_result(Ok(event), json_mode)
+    } else {
+        emit_core_result(execute_seed_command(command), json_mode)
+    }
+}
+
+fn run_image_inspect(args: ImageInspectArgs, json_mode: bool) -> Result<(), String> {
+    let execution_target = args.target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        args.session_id.as_deref(),
+        |session| CoreCommand::InspectImage {
+            session_id: session,
+            path: args.path,
+        },
+        json_mode,
+    )
+}
+
+fn run_image_preview(args: ImagePreviewArgs, json_mode: bool) -> Result<(), String> {
+    let execution_target = args.target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        args.session_id.as_deref(),
+        |session| CoreCommand::LoadImagePreview {
+            session_id: session,
+            path: args.path,
+            request: PreviewRequest::new(args.max_width, args.max_height),
+        },
+        json_mode,
+    )
+}
+
+fn run_image_animation(args: ImageAnimationArgs, json_mode: bool) -> Result<(), String> {
+    let execution_target = args.target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        args.session_id.as_deref(),
+        |session| CoreCommand::LoadImageAnimation {
+            session_id: session,
+            path: args.path,
+            request: PreviewRequest::new(args.max_width, args.max_height),
+            reduced_motion: args.reduced_motion,
+        },
+        json_mode,
+    )
+}
+
+fn run_image_rotate(args: ImageRotateArgs, json_mode: bool) -> Result<(), String> {
+    let execution_target = args.target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        args.session_id.as_deref(),
+        |session| CoreCommand::RotateImage {
+            session_id: session,
+            path: args.path,
+            direction: args.direction.into(),
+        },
+        json_mode,
+    )
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -823,96 +773,26 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         CliCommand::Discover { timeout_ms } => run_discover(timeout_ms, json_mode),
-        CliCommand::Session {
-            root: Some(root),
-            volumes,
-            session_id,
-            ..
-        } => run_local_session(&root, &volumes, session_id.as_deref(), json_mode),
-        CliCommand::Session {
-            server_url,
-            discover,
-            discovery_timeout_ms,
-            qr,
-            tls_fingerprint,
-            events,
-            download_root,
-            upload_root,
-            ..
-        } => {
-            let target = if let Some(url) = server_url.as_deref() {
-                SessionTarget::Url(url)
-            } else if discover {
-                SessionTarget::Discover(Duration::from_millis(discovery_timeout_ms.max(50)))
-            } else {
-                return Err(format_cli_error(
-                    "invalid_arguments",
-                    "missing server URL or --discover",
-                    json_mode,
-                ));
-            };
-            remote::run_session(&SessionConnectConfig {
-                target,
-                fingerprint: tls_fingerprint.as_deref(),
-                qr,
-                json_mode,
-                events,
-                download_root: download_root.as_deref(),
-                upload_root: upload_root.as_deref(),
-            })
-            .map_err(|e| format_remote_failure(&e, json_mode))
-        }
-        CliCommand::Dispatch {
-            root,
-            volumes,
-            remote,
-            command_json,
-        } => {
-            let command: CoreCommand = serde_json::from_str(&command_json).map_err(|error| {
-                if json_mode {
-                    format_cli_error("invalid_command", "expected a JSON command", true)
-                } else {
-                    error.to_string()
-                }
-            })?;
-            if let Some(storage_root) = root {
-                execute_local_command_with_volumes(&storage_root, &volumes, command, json_mode)
-            } else if let Some(remote_config) = remote.config(json_mode)? {
-                let event = execute_command_with_session(&remote_config, None, |_| command)
-                    .map_err(|e| format_remote_failure(&e, json_mode))?;
-                emit_core_result(Ok(event), json_mode)
-            } else {
-                emit_core_result(execute_seed_command(command), json_mode)
-            }
-        }
-        other => run_local_storage_command(other, json_mode),
-    }
-}
-
-fn run_local_storage_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
-    match command {
-        CliCommand::ListVolumes { target, session_id } => {
-            let execution_target = target.into_target(json_mode)?;
+        CliCommand::Session(args) => run_session(*args, json_mode),
+        CliCommand::Dispatch(args) => run_dispatch(*args, json_mode),
+        CliCommand::ListVolumes(args) => {
+            let execution_target = args.target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
-                session_id.as_deref(),
+                args.session_id.as_deref(),
                 |session| CoreCommand::ListVolumes {
                     session_id: session,
                 },
                 json_mode,
             )
         }
-        CliCommand::SwitchVolume {
-            target,
-            session_id,
-            volume_id,
-        } => {
+        CliCommand::SwitchVolume(args) => {
             let parsed_volume =
-                VolumeId::new(volume_id).map_err(|e| format_zeex_error(&e, json_mode))?;
-            let execution_target = target.into_target(json_mode)?;
+                VolumeId::new(args.volume_id).map_err(|e| format_zeex_error(&e, json_mode))?;
+            let execution_target = args.target.into_target(json_mode)?;
             execute_target_session_command(
                 &execution_target,
-                session_id.as_deref(),
+                args.session_id.as_deref(),
                 |session| CoreCommand::Session {
                     session_id: session,
                     action: SessionAction::SwitchVolume {
@@ -924,452 +804,35 @@ fn run_local_storage_command(command: CliCommand, json_mode: bool) -> Result<(),
         }
         CliCommand::InspectEntries(args) => entries::run_inspect_entries(*args, json_mode),
         CliCommand::EntryThumbnail(args) => entries::run_entry_thumbnail(*args, json_mode),
-        CliCommand::Copy {
-            root,
-            session_id,
-            sources,
-            destination_dir,
-            on_conflict,
-            apply_to_all,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            let core_command = CoreCommand::CopyEntries {
-                session_id: session,
-                sources,
-                destination_dir,
-                conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
-            };
-            execute_local_command(&root, core_command, json_mode)
+        CliCommand::Copy(args) => storage::run_copy(*args, json_mode),
+        CliCommand::Move(args) => storage::run_move(*args, json_mode),
+        CliCommand::Trash(args) => storage::run_trash(*args, json_mode),
+        CliCommand::ListTrash(args) => storage::run_list_trash(&args, json_mode),
+        CliCommand::RestoreTrash(args) => storage::run_restore_trash(*args, json_mode),
+        CliCommand::DeleteTrashPermanent(args) => {
+            storage::run_delete_trash_permanent(*args, json_mode)
         }
-        CliCommand::Move {
-            root,
-            session_id,
-            sources,
-            destination_dir,
-            on_conflict,
-            apply_to_all,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            let core_command = CoreCommand::MoveEntries {
-                session_id: session,
-                sources,
-                destination_dir,
-                conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
-            };
-            execute_local_command(&root, core_command, json_mode)
+        CliCommand::EmptyTrash(args) => storage::run_empty_trash(&args, json_mode),
+        CliCommand::SetClipboard(args) => clipboard::run_set_clipboard(*args, json_mode),
+        CliCommand::GetClipboard(args) => clipboard::run_get_clipboard(*args, json_mode),
+        CliCommand::RemoveClipboardEntry(args) => {
+            clipboard::run_remove_clipboard_entry(*args, json_mode)
         }
-        other => run_trash_command(other, json_mode),
-    }
-}
-
-fn run_trash_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
-    match command {
-        CliCommand::Trash {
-            root,
-            session_id,
-            paths,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::MoveToTrash {
-                    session_id: session,
-                    paths,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::ListTrash { root, session_id } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::ListTrash {
-                    session_id: session,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::RestoreTrash {
-            root,
-            session_id,
-            item_ids,
-            on_conflict,
-            apply_to_all,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            let parsed_ids = parse_trash_item_ids(item_ids, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::RestoreFromTrash {
-                    session_id: session,
-                    item_ids: parsed_ids,
-                    conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
-                },
-                json_mode,
-            )
-        }
-        CliCommand::DeleteTrashPermanent {
-            root,
-            session_id,
-            item_id,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            let parsed_id =
-                TrashItemId::new(item_id).map_err(|error| format_zeex_error(&error, json_mode))?;
-            execute_local_command(
-                &root,
-                CoreCommand::DeleteTrashItemPermanently {
-                    session_id: session,
-                    item_id: parsed_id,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::EmptyTrash { root, session_id } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::EmptyTrash {
-                    session_id: session,
-                },
-                json_mode,
-            )
-        }
-        other => run_clipboard_and_conflict_command(other, json_mode),
-    }
-}
-
-fn run_clipboard_and_conflict_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
-    match command {
-        CliCommand::SetClipboard {
-            root,
-            session_id,
-            mode,
-            paths,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::SetClipboard {
-                    session_id: session,
-                    mode: mode.into(),
-                    paths,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::ClearClipboard { root, session_id } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::ClearClipboard {
-                    session_id: session,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::Paste {
-            root,
-            session_id,
-            destination_dir,
-            on_conflict,
-            apply_to_all,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::PasteClipboard {
-                    session_id: session,
-                    destination_dir,
-                    conflict_resolution: build_conflict_resolution(on_conflict, apply_to_all),
-                },
-                json_mode,
-            )
-        }
-        CliCommand::ResolveConflict {
-            root,
-            session_id,
-            conflict_id,
-            policy,
-            apply_to_all,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::ResolveConflict {
-                    session_id: session,
-                    conflict_id,
-                    resolution: ConflictResolution {
-                        policy: policy.into(),
-                        apply_to_all,
-                    },
-                },
-                json_mode,
-            )
-        }
-        CliCommand::CancelConflict {
-            root,
-            session_id,
-            conflict_id,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::CancelConflict {
-                    session_id: session,
-                    conflict_id,
-                },
-                json_mode,
-            )
-        }
-        other => run_image_command(other, json_mode),
-    }
-}
-
-fn run_image_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
-    match command {
-        CliCommand::ImageInspect(args) => {
-            let ImageInspectArgs {
-                target,
-                session_id,
-                path,
-            } = *args;
-            let execution_target = target.into_target(json_mode)?;
-            execute_target_session_command(
-                &execution_target,
-                session_id.as_deref(),
-                |session| CoreCommand::InspectImage {
-                    session_id: session,
-                    path,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::ImagePreview(args) => {
-            let ImagePreviewArgs {
-                target,
-                session_id,
-                path,
-                max_width,
-                max_height,
-            } = *args;
-            let execution_target = target.into_target(json_mode)?;
-            execute_target_session_command(
-                &execution_target,
-                session_id.as_deref(),
-                |session| CoreCommand::LoadImagePreview {
-                    session_id: session,
-                    path,
-                    request: PreviewRequest::new(max_width, max_height),
-                },
-                json_mode,
-            )
-        }
-        CliCommand::ImageAnimation(args) => {
-            let ImageAnimationArgs {
-                target,
-                session_id,
-                path,
-                max_width,
-                max_height,
-                reduced_motion,
-            } = *args;
-            let execution_target = target.into_target(json_mode)?;
-            execute_target_session_command(
-                &execution_target,
-                session_id.as_deref(),
-                |session| CoreCommand::LoadImageAnimation {
-                    session_id: session,
-                    path,
-                    request: PreviewRequest::new(max_width, max_height),
-                    reduced_motion,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::ImageRotate(args) => {
-            let ImageRotateArgs {
-                target,
-                session_id,
-                path,
-                direction,
-            } = *args;
-            let execution_target = target.into_target(json_mode)?;
-            execute_target_session_command(
-                &execution_target,
-                session_id.as_deref(),
-                |session| CoreCommand::RotateImage {
-                    session_id: session,
-                    path,
-                    direction: direction.into(),
-                },
-                json_mode,
-            )
-        }
-        other => run_text_command(other, json_mode),
-    }
-}
-
-fn run_text_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
-    match command {
-        CliCommand::TextOpen {
-            root,
-            session_id,
-            path,
-            max_editable_bytes,
-            window_bytes,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::OpenTextDocument {
-                    session_id: session,
-                    path,
-                    max_editable_bytes,
-                    window_bytes,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::TextWindow {
-            root,
-            session_id,
-            path,
-            offset_bytes,
-            max_bytes,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::ReadTextWindow {
-                    session_id: session,
-                    path,
-                    offset_bytes,
-                    max_bytes,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::TextEdit {
-            root,
-            session_id,
-            document_id,
-            content,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::UpdateTextDocument {
-                    session_id: session,
-                    document_id,
-                    content,
-                },
-                json_mode,
-            )
-        }
-        other => run_text_history_and_save_command(other, json_mode),
-    }
-}
-
-fn run_text_history_and_save_command(command: CliCommand, json_mode: bool) -> Result<(), String> {
-    match command {
-        CliCommand::TextUndo {
-            root,
-            session_id,
-            document_id,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::UndoTextDocument {
-                    session_id: session,
-                    document_id,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::TextRedo {
-            root,
-            session_id,
-            document_id,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::RedoTextDocument {
-                    session_id: session,
-                    document_id,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::TextSave {
-            root,
-            session_id,
-            document_id,
-            force,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            let mode = if force {
-                TextDocumentSaveMode::ForceOverwrite
-            } else {
-                TextDocumentSaveMode::StrictRevision
-            };
-            execute_local_command(
-                &root,
-                CoreCommand::SaveTextDocument {
-                    session_id: session,
-                    document_id,
-                    mode,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::TextClose {
-            root,
-            session_id,
-            document_id,
-        } => {
-            let session = parse_session_id(&session_id, json_mode)?;
-            execute_local_command(
-                &root,
-                CoreCommand::CloseTextDocument {
-                    session_id: session,
-                    document_id,
-                },
-                json_mode,
-            )
-        }
-        CliCommand::ContractVersion
-        | CliCommand::Schema { .. }
-        | CliCommand::TransportDefaults
-        | CliCommand::Health
-        | CliCommand::Discover { .. }
-        | CliCommand::Session { .. }
-        | CliCommand::Dispatch { .. }
-        | CliCommand::ListVolumes { .. }
-        | CliCommand::SwitchVolume { .. }
-        | CliCommand::InspectEntries(_)
-        | CliCommand::EntryThumbnail(_)
-        | CliCommand::Copy { .. }
-        | CliCommand::Move { .. }
-        | CliCommand::Trash { .. }
-        | CliCommand::ListTrash { .. }
-        | CliCommand::RestoreTrash { .. }
-        | CliCommand::DeleteTrashPermanent { .. }
-        | CliCommand::EmptyTrash { .. }
-        | CliCommand::SetClipboard { .. }
-        | CliCommand::ClearClipboard { .. }
-        | CliCommand::Paste { .. }
-        | CliCommand::ResolveConflict { .. }
-        | CliCommand::CancelConflict { .. }
-        | CliCommand::ImageInspect(_)
-        | CliCommand::ImagePreview(_)
-        | CliCommand::ImageAnimation(_)
-        | CliCommand::ImageRotate(_)
-        | CliCommand::TextOpen { .. }
-        | CliCommand::TextWindow { .. }
-        | CliCommand::TextEdit { .. } => Ok(()),
+        CliCommand::ClearClipboard(args) => clipboard::run_clear_clipboard(&args, json_mode),
+        CliCommand::Paste(args) => clipboard::run_paste(*args, json_mode),
+        CliCommand::ResolveConflict(args) => clipboard::run_resolve_conflict(*args, json_mode),
+        CliCommand::CancelConflict(args) => clipboard::run_cancel_conflict(*args, json_mode),
+        CliCommand::ImageInspect(args) => run_image_inspect(*args, json_mode),
+        CliCommand::ImagePreview(args) => run_image_preview(*args, json_mode),
+        CliCommand::ImageAnimation(args) => run_image_animation(*args, json_mode),
+        CliCommand::ImageRotate(args) => run_image_rotate(*args, json_mode),
+        CliCommand::TextOpen(args) => text::run_text_open(*args, json_mode),
+        CliCommand::TextWindow(args) => text::run_text_window(*args, json_mode),
+        CliCommand::TextEdit(args) => text::run_text_edit(*args, json_mode),
+        CliCommand::TextUndo(args) => text::run_text_undo(*args, json_mode),
+        CliCommand::TextRedo(args) => text::run_text_redo(*args, json_mode),
+        CliCommand::TextSave(args) => text::run_text_save(*args, json_mode),
+        CliCommand::TextClose(args) => text::run_text_close(*args, json_mode),
     }
 }
 

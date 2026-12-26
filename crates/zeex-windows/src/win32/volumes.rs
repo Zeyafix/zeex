@@ -179,6 +179,7 @@ impl App {
         if open {
             self.tabs.open = false;
             self.ops.trash_open = false;
+            self.clipboard.open = false;
         }
         self.volumes.open = open;
         self.layout();

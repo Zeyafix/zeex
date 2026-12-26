@@ -315,11 +315,13 @@ impl App {
         self.tabs.hide_all(place);
         self.toolbar_bar.hide_all(self.ops.trash_btn, place);
         self.volumes.hide_all(place);
+        self.clipboard.hide_all(place);
         let overlay_top = h + 2 * pad;
         self.ops.place(
             false,
             false,
             None,
+            self.clipboard.inspect_btn,
             [pad, width, h, button, overlay_top, overlay_top],
             place,
         );
@@ -393,7 +395,7 @@ impl App {
             .place(rect, area, self.dpi, self.font_scale_pct, connected, place);
         self.place_top_right_controls(rect, area, icon_btn, gap, connected, place);
 
-        let overlay = self.ops.overlay_active() || self.volumes.open;
+        let overlay = self.ops.overlay_active() || self.volumes.open || self.clipboard.open;
         let overlay_top = h + 2 * pad;
         let crumb_right = self.volumes.place(
             connected,
@@ -434,9 +436,20 @@ impl App {
 
         self.ops.place(
             connected,
-            self.tabs.open || self.volumes.open,
+            self.tabs.open || self.volumes.open || self.clipboard.open,
             self.toolbar.as_ref(),
+            self.clipboard.inspect_btn,
             [pad, width, h, button, overlay_top, after_toolbar_y],
+            place,
+        );
+        self.clipboard.place_overlay(
+            connected
+                && !self.tabs.open
+                && !self.volumes.open
+                && !self.ops.overlay_active()
+                && self.clipboard.open,
+            self.toolbar.as_ref(),
+            [pad, width, h, button, overlay_top],
             place,
         );
         let has_banner = show_toolbar && self.ops.banner_visible(self.toolbar.as_ref());
