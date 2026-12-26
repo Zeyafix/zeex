@@ -17,8 +17,8 @@ use windows::Win32::{
         },
         Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::{
-            GetClientRect, GetDlgItem, GetWindowTextW, IsWindowVisible, PostMessageW, SendMessageW,
-            WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            GetClientRect, GetDlgItem, GetWindowTextW, IsWindowVisible, PostMessageW, WM_CLOSE,
+            WM_LBUTTONDOWN, WM_LBUTTONUP,
         },
     },
 };
@@ -92,8 +92,8 @@ fn click_canvas_x_fraction(view_hwnd: HWND, frac: f32) {
         let x = ((w as f32) * frac).round() as i32;
         let y = h / 2;
         let lparam = LPARAM(((y & 0xffff) << 16 | (x & 0xffff)) as isize);
-        let _ = SendMessageW(view_hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lparam));
-        let _ = SendMessageW(view_hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam));
+        let _ = PostMessageW(Some(view_hwnd), WM_LBUTTONDOWN, WPARAM(1), lparam);
+        let _ = PostMessageW(Some(view_hwnd), WM_LBUTTONUP, WPARAM(0), lparam);
     }
 }
 
