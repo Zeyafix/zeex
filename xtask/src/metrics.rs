@@ -534,6 +534,7 @@ fn presentation() -> Result<String> {
             } else {
                 Some(String::from("1.0 KB"))
             },
+            clipboard_state: None,
         })
         .collect();
     let rows: Vec<Value> = entries

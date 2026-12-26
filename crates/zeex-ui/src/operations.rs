@@ -5,7 +5,7 @@ use zeex_core::{
     StorageEntryKind, TrashItemId, TrashItemMetadata, TrashReason, VolumeId,
 };
 
-use crate::ActionIcon;
+use crate::{ActionIcon, ClipboardView};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +83,8 @@ pub struct FolderToolbar {
     pub selected_paths: Vec<String>,
     pub clipboard_count: usize,
     pub clipboard_mode: Option<ClipboardMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<ClipboardView>,
     #[serde(default)]
     pub primary_groups: Vec<ToolbarGroup>,
     pub primary: Vec<ToolbarControl>,
@@ -230,11 +232,10 @@ impl FolderToolbar {
         let tab = session.active_tab()?;
         let selected_paths = tab.selection.selected_paths.clone();
         let selection_mode = !selected_paths.is_empty();
-        let (clipboard_count, clipboard_mode) = session
-            .clipboard
+        let clipboard = ClipboardView::from_session(session);
+        let (clipboard_count, clipboard_mode) = clipboard
             .as_ref()
-            .filter(|clip| !clip.is_empty())
-            .map_or((0, None), |clip| (clip.len(), Some(clip.mode)));
+            .map_or((0, None), |view| (view.count, Some(view.mode)));
 
         let (primary_groups, danger) = if selection_mode {
             selection_groups(
@@ -259,6 +260,7 @@ impl FolderToolbar {
             selected_paths,
             clipboard_count,
             clipboard_mode,
+            clipboard,
             primary_groups,
             primary,
             danger,

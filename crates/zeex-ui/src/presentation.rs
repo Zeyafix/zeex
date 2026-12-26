@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zeex_core::{
-    DirectoryEntryDetails, PathProtection, SessionAction, SessionContextActions, StorageEntryKind,
+    ClipboardMode, DirectoryEntryDetails, PathProtection, SessionAction, SessionContextActions,
+    StorageEntryKind, VolumeId,
 };
 
 use crate::{FolderPage, FolderView, format_file_metadata_subtitle, format_folder_counts_subtitle};
@@ -268,6 +269,8 @@ pub struct Row {
     pub file_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_state: Option<ClipboardMode>,
 }
 
 impl Row {
@@ -364,6 +367,11 @@ impl Row {
             let spoken = sub.replace(" · ", ", ").replace('×', " by ");
             out.push_str(", ");
             out.push_str(&spoken);
+        }
+        match self.clipboard_state {
+            Some(ClipboardMode::Cut) => out.push_str(", cut to clipboard"),
+            Some(ClipboardMode::Copy) => out.push_str(", copied to clipboard"),
+            None => {}
         }
         if self.readonly {
             out.push_str(", read-only");
@@ -490,6 +498,11 @@ impl FolderPage<'_> {
 
     #[must_use]
     pub fn present_with_tz(self, tz_offset_secs: i32) -> FolderWindow {
+        let primary_volume = VolumeId::primary();
+        let active_volume = &self.view.active_tab().volume_id;
+        let active_clipboard = self.view.session().clipboard.as_ref().filter(|clip| {
+            !clip.is_empty() && &clip.effective_volume_id(&primary_volume) == active_volume
+        });
         FolderWindow {
             path: self.view.current_path().to_owned(),
             selected: self.view.selection().len(),
@@ -510,6 +523,12 @@ impl FolderPage<'_> {
                             tz_offset_secs,
                         )
                     });
+                    let clipboard_state = active_clipboard.and_then(|clip| {
+                        clip.entries
+                            .iter()
+                            .any(|path| path == &row.entry.relative_path)
+                            .then_some(clip.mode)
+                    });
                     Row {
                         path: row.entry.relative_path.clone(),
                         name: row.entry.name.clone(),
@@ -525,6 +544,7 @@ impl FolderPage<'_> {
                         folder_count: None,
                         file_count: None,
                         subtitle,
+                        clipboard_state,
                     }
                 })
                 .collect(),

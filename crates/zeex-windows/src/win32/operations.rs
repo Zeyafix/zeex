@@ -197,6 +197,7 @@ impl OpsPanel {
         connected: bool,
         tabs_open: bool,
         toolbar: Option<&FolderToolbar>,
+        inspect_btn: HWND,
         area: [i32; 6],
         place: impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
@@ -205,9 +206,19 @@ impl OpsPanel {
         let show_banner =
             connected && !tabs_open && !self.overlay_active() && self.banner_visible(toolbar);
         if show_banner {
-            self.place_banner(toolbar, pad, width, banner_y, h, button, &place);
+            self.place_banner(
+                toolbar,
+                inspect_btn,
+                pad,
+                width,
+                banner_y,
+                h,
+                button,
+                &place,
+            );
         } else {
             place(self.banner_text, 0, 0, 1, 1, false);
+            place(inspect_btn, 0, 0, 1, 1, false);
             place(self.banner_primary, 0, 0, 1, 1, false);
             place(self.banner_secondary, 0, 0, 1, 1, false);
         }
@@ -249,6 +260,7 @@ impl OpsPanel {
     fn place_banner(
         &self,
         toolbar: Option<&FolderToolbar>,
+        inspect_btn: HWND,
         pad: i32,
         width: i32,
         y: i32,
@@ -261,6 +273,7 @@ impl OpsPanel {
             text(self.banner_text, progress);
             text(self.banner_primary, "Cancel transfer");
             set_enabled(self.banner_primary, true);
+            place(inspect_btn, 0, 0, 1, 1, false);
             place(self.banner_text, pad, y, width - btn_w - pad, h, true);
             place(self.banner_primary, pad + width - btn_w, y, btn_w, h, true);
             place(self.banner_secondary, 0, 0, 1, 1, false);
@@ -270,6 +283,7 @@ impl OpsPanel {
             text(self.banner_primary, "Undo");
             set_enabled(self.banner_primary, true);
             text(self.banner_secondary, "Dismiss");
+            place(inspect_btn, 0, 0, 1, 1, false);
             place(
                 self.banner_text,
                 pad,
@@ -295,60 +309,48 @@ impl OpsPanel {
                 true,
             );
         } else if let Some(bar) = toolbar.filter(|b| b.clipboard_count > 0) {
-            let verb = match bar.clipboard_mode {
-                Some(ClipboardMode::Cut) => "ready to move",
-                Some(ClipboardMode::Copy) | None => "copied",
-            };
+            let summary = bar.clipboard.as_ref().map_or_else(
+                || {
+                    let verb = match bar.clipboard_mode {
+                        Some(ClipboardMode::Cut) => "ready to move",
+                        Some(ClipboardMode::Copy) | None => "copied",
+                    };
+                    format!("Clipboard: {} item(s) {verb}", bar.clipboard_count)
+                },
+                |clip| clip.summary.clone(),
+            );
             let label = if bar.readonly {
-                format!(
-                    "Clipboard: {} item(s) {verb} · folder is read-only",
-                    bar.clipboard_count
-                )
+                format!("{summary} · folder is read-only")
             } else {
-                format!("Clipboard: {} item(s) {verb}", bar.clipboard_count)
+                summary
             };
             text(self.banner_text, &label);
+            text(inspect_btn, "View items");
             text(self.banner_primary, "Paste");
             set_enabled(self.banner_primary, !bar.readonly);
             text(self.banner_secondary, "Cancel clipboard");
-            let wide_btn = (btn_w * 5 / 4).min(width / 3);
-            if bar.readonly {
-                place(self.banner_text, pad, y, width - wide_btn - pad, h, true);
-                place(self.banner_primary, 0, 0, 1, 1, false);
-                place(
-                    self.banner_secondary,
-                    pad + width - wide_btn,
-                    y,
-                    wide_btn,
-                    h,
-                    true,
-                );
+            let gap = pad / 2;
+            let inspect_w = btn_w.min(width / 5);
+            let cancel_w = (btn_w * 5 / 4).min(width / 4);
+            let paste_w = if bar.readonly {
+                0
             } else {
-                place(
-                    self.banner_text,
-                    pad,
-                    y,
-                    width - btn_w - wide_btn - 2 * pad,
-                    h,
-                    true,
-                );
-                place(
-                    self.banner_primary,
-                    pad + width - btn_w - wide_btn - pad,
-                    y,
-                    btn_w,
-                    h,
-                    true,
-                );
-                place(
-                    self.banner_secondary,
-                    pad + width - wide_btn,
-                    y,
-                    wide_btn,
-                    h,
-                    true,
-                );
+                btn_w.min(width / 6)
+            };
+            let controls_w =
+                inspect_w + gap + cancel_w + if paste_w > 0 { paste_w + gap } else { 0 };
+            let text_w = (width - controls_w - pad).max(40);
+            let mut cursor_x = pad + width - controls_w;
+            place(self.banner_text, pad, y, text_w, h, true);
+            place(inspect_btn, cursor_x, y, inspect_w, h, true);
+            cursor_x += inspect_w + gap;
+            if bar.readonly {
+                place(self.banner_primary, 0, 0, 1, 1, false);
+            } else {
+                place(self.banner_primary, cursor_x, y, paste_w, h, true);
+                cursor_x += paste_w + gap;
             }
+            place(self.banner_secondary, cursor_x, y, cancel_w, h, true);
         }
     }
 
@@ -530,6 +532,7 @@ impl App {
         if self.folder.is_some()
             && !self.tabs.open
             && !self.volumes.open
+            && !self.clipboard.open
             && !self.ops.overlay_active()
             && !self.editors.overlay_active()
         {
@@ -556,6 +559,7 @@ impl App {
         self.ops.prompt = Some(kind);
         self.tabs.open = false;
         self.volumes.open = false;
+        self.clipboard.open = false;
         self.list_focused = false;
         self.layout();
         unsafe {
@@ -639,6 +643,7 @@ impl App {
         if open {
             self.tabs.open = false;
             self.volumes.open = false;
+            self.clipboard.open = false;
             self.list_focused = false;
             self.send_input(Input::ListTrash);
         }

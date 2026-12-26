@@ -135,3 +135,90 @@ async fn video_thumbnails_stream_over_pc_access_and_fallback_when_provider_absen
     server.disable().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_queue_projects_entries_row_markers_and_supports_item_removal_over_pc_access()
+-> Result {
+    let (root, server, pair) = fixture("clipboard-visibility").await?;
+    let storage = root.0.join("storage");
+    fs::write(storage.join("000-alpha.txt"), b"alpha")?;
+    fs::write(storage.join("001-beta.txt"), b"beta")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    client
+        .input
+        .try_send(Input::Action(zeex_core::SessionAction::SelectMany {
+            paths: vec!["000-alpha.txt".into(), "001-beta.txt".into()],
+        }))?;
+    let _ = folder(&client)?;
+
+    client
+        .input
+        .try_send(Input::Action(zeex_core::SessionAction::CutSelected))?;
+    let after_cut = super::tests::folder_update(&client)?;
+    let clip = after_cut
+        .toolbar
+        .clipboard
+        .as_ref()
+        .ok_or("expected clipboard view after cut")?;
+    assert_eq!(clip.mode, zeex_core::ClipboardMode::Cut);
+    assert_eq!(clip.count, 2);
+    assert_eq!(clip.summary, "Cut 2 items: 000-alpha.txt, 001-beta.txt");
+    assert!(
+        after_cut
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "000-alpha.txt")
+            .is_some_and(|r| r.clipboard_state == Some(zeex_core::ClipboardMode::Cut))
+    );
+
+    client
+        .input
+        .try_send(Input::RemoveClipboardEntry("000-alpha.txt".into()))?;
+    let after_remove_one = super::tests::folder_update(&client)?;
+    let remaining = after_remove_one
+        .toolbar
+        .clipboard
+        .as_ref()
+        .ok_or("expected one clipboard item remaining")?;
+    assert_eq!(remaining.count, 1);
+    assert_eq!(remaining.summary, "Cut: 001-beta.txt");
+    assert!(
+        after_remove_one
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "000-alpha.txt")
+            .is_some_and(|r| r.clipboard_state.is_none())
+    );
+    assert!(
+        after_remove_one
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "001-beta.txt")
+            .is_some_and(|r| r.clipboard_state == Some(zeex_core::ClipboardMode::Cut))
+    );
+
+    client
+        .input
+        .try_send(Input::RemoveClipboardEntry("001-beta.txt".into()))?;
+    let after_remove_last = super::tests::folder_update(&client)?;
+    assert!(after_remove_last.toolbar.clipboard.is_none());
+    assert_eq!(after_remove_last.toolbar.clipboard_count, 0);
+    assert!(
+        after_remove_last
+            .window
+            .rows
+            .iter()
+            .find(|r| r.path == "001-beta.txt")
+            .is_some_and(|r| r.clipboard_state.is_none())
+    );
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}

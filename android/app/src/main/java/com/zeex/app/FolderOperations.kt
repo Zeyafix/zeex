@@ -399,6 +399,31 @@ private class UndoStrip(
     }
 }
 
+private fun submitClearClipboard(
+    activity: Activity,
+    onRefresh: () -> Unit,
+) {
+    activity.phone.submitRaw(command("clear_clipboard")) { response ->
+        if (!showCommandError(activity, response)) {
+            Toast.makeText(activity, R.string.clipboard_cleared, Toast.LENGTH_SHORT).show()
+            onRefresh()
+        }
+    }
+}
+
+private fun submitRemoveClipboardEntry(
+    activity: Activity,
+    path: String,
+    onRefresh: () -> Unit,
+) {
+    val payload = command("remove_clipboard_entry") { put("path", path) }
+    activity.phone.submitRaw(payload) { response ->
+        if (!showCommandError(activity, response)) {
+            onRefresh()
+        }
+    }
+}
+
 internal class FolderOperations(
     private val activity: Activity,
     private val onRefreshFolder: () -> Unit,
@@ -407,6 +432,7 @@ internal class FolderOperations(
 ) {
     private val dialogs = OperationDialogs(activity)
     private val undo = UndoStrip(activity) { payload -> executeTransfer(payload, fromTrash = false) }
+    private var currentDir = ""
     private val trash =
         TrashPanel(
             activity = activity,
@@ -414,22 +440,51 @@ internal class FolderOperations(
             onTransfer = ::executeTransfer,
             onClearUndo = undo::clear,
             onOpenStateChanged = { opened ->
-                onOpenStateChanged(opened)
+                if (opened) clipboard.close()
+                onOpenStateChanged(opened || clipboard.isOpen)
                 if (!opened) onRefreshFolder()
             },
         )
+    private val clipboard: ClipboardController =
+        ClipboardController(
+            activity = activity,
+            onPasteHere = {
+                executeTransfer(
+                    command("paste_clipboard") {
+                        put("destinationDir", currentDir)
+                        put("conflictResolution", JSONObject.NULL)
+                    },
+                    fromTrash = false,
+                )
+            },
+            onRemoveItem = { path -> submitRemoveClipboardEntry(activity, path, onRefreshFolder) },
+            onClear = { submitClearClipboard(activity, onRefreshFolder) },
+            onOpenStateChanged = { opened ->
+                if (opened) trash.close()
+                onOpenStateChanged(opened || trash.isOpen)
+            },
+        )
 
-    val isTrashOpen: Boolean
-        get() = trash.isOpen
+    val isOverlayOpen: Boolean
+        get() = trash.isOpen || clipboard.isOpen
 
     fun applyStyle(style: RowStyle) {
         trash.applyStyle(style)
+        clipboard.applyStyle(style)
         undo.applyStyle(style)
+    }
+
+    fun renderClipboard(
+        dir: String,
+        toolbar: ToolbarState?,
+    ) {
+        currentDir = dir
+        clipboard.render(toolbar?.clipboard, toolbar?.readonly == true)
     }
 
     fun dismissDialogs() = dialogs.dismiss()
 
-    fun closeTrash(): Boolean = trash.close()
+    fun closeOverlays(): Boolean = trash.close() || clipboard.close()
 
     fun dispatch(
         actionId: String,
@@ -449,7 +504,7 @@ internal class FolderOperations(
                     },
                     fromTrash = false,
                 )
-            "cancel_clipboard" -> clearClipboard()
+            "cancel_clipboard" -> submitClearClipboard(activity, onRefreshFolder)
             "open_trash" -> trash.open()
         }
     }
@@ -513,15 +568,6 @@ internal class FolderOperations(
             if (!showCommandError(activity, response)) {
                 val msgRes = if (isCut) R.string.clipboard_cut else R.string.clipboard_copied
                 Toast.makeText(activity, activity.getString(msgRes, count), Toast.LENGTH_SHORT).show()
-                onRefreshFolder()
-            }
-        }
-    }
-
-    private fun clearClipboard() {
-        activity.phone.submitRaw(command("clear_clipboard")) { response ->
-            if (!showCommandError(activity, response)) {
-                Toast.makeText(activity, R.string.clipboard_cleared, Toast.LENGTH_SHORT).show()
                 onRefreshFolder()
             }
         }

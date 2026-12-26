@@ -182,6 +182,50 @@
                         android:orientation="vertical" />
                 </LinearLayout>
             </LinearLayout>
+            <View
+                android:id="@+id/clipboard_banner_divider"
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/divider"
+                android:visibility="gone" />
+            <LinearLayout
+                android:id="@+id/clipboard_banner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@color/selected"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="4dp"
+                android:paddingEnd="@dimen/gap"
+                android:paddingVertical="2dp"
+                android:visibility="gone">
+                <FrameLayout
+                    android:id="@+id/clipboard_mode_icon_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <TextView
+                    android:id="@+id/clipboard_summary"
+                    style="@style/Label"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:minHeight="@dimen/target"
+                    android:paddingHorizontal="4dp"
+                    android:singleLine="true"
+                    android:textSize="14sp" />
+                <FrameLayout
+                    android:id="@+id/clipboard_paste_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <FrameLayout
+                    android:id="@+id/clipboard_clear_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
             <LinearLayout
                 android:id="@+id/undo_banner"
                 android:layout_width="match_parent"
@@ -268,6 +312,56 @@
                     android:textColor="@color/muted"
                     android:visibility="gone" />
             </FrameLayout>
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/clipboard_panel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/surface"
+            android:orientation="vertical"
+            android:paddingHorizontal="@dimen/gap"
+            android:visibility="gone">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <FrameLayout
+                    android:id="@+id/clipboard_back_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <TextView
+                    android:id="@+id/clipboard_panel_title"
+                    style="@style/Label"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingStart="@dimen/gap"
+                    android:textStyle="bold" />
+                <Button
+                    android:id="@+id/clipboard_panel_paste"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/clipboard_paste_here" />
+                <Button
+                    android:id="@+id/clipboard_panel_clear"
+                    style="@style/Action"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/clipboard_clear_action"
+                    android:textColor="@color/muted" />
+            </LinearLayout>
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/divider" />
+            <ListView
+                android:id="@+id/clipboard_list"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:divider="@color/divider"
+                android:dividerHeight="1dp" />
         </LinearLayout>
         <LinearLayout
             android:id="@+id/overview"

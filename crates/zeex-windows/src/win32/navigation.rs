@@ -321,6 +321,7 @@ impl App {
         if open {
             self.volumes.open = false;
             self.ops.trash_open = false;
+            self.clipboard.open = false;
         }
         self.tabs.open = open;
         let index = nav
@@ -446,9 +447,9 @@ impl App {
             }
             return false;
         }
-        let Some(nav) = self.tabs.data.as_ref() else {
+        if self.tabs.data.is_none() {
             return false;
-        };
+        }
         if self.ops.prompt.is_some() {
             if msg.message == WM_KEYDOWN && key == VK_RETURN {
                 self.submit_prompt();
@@ -467,28 +468,18 @@ impl App {
             }
             return false;
         }
-        if msg.message == WM_KEYDOWN && self.volumes.open && key == VK_ESCAPE {
-            self.show_volumes(false);
-            return true;
-        }
-        if msg.message == WM_KEYDOWN && self.ops.trash_open && key == VK_ESCAPE {
-            self.toggle_trash(false);
+        if msg.message == WM_KEYDOWN && key == VK_ESCAPE && self.dismiss_navigation_overlay() {
             return true;
         }
         if msg.message == WM_SYSKEYDOWN && key == VK_LEFT && down(VK_MENU) {
-            if self.volumes.open {
-                self.show_volumes(false);
-            }
-            if self.ops.trash_open {
-                self.toggle_trash(false);
-            }
-            if self.tabs.open {
-                self.show_tabs(false);
-            }
+            self.dismiss_all_navigation_overlays();
             self.submit(zeex_core::SessionAction::NavigateUp);
         } else if msg.message == WM_KEYDOWN && self.tabs.open && key == VK_ESCAPE {
             self.show_tabs(false);
         } else if msg.message == WM_KEYDOWN && down(VK_CONTROL) {
+            let Some(nav) = self.tabs.data.as_ref() else {
+                return false;
+            };
             let action = match key {
                 VK_T if down(VK_SHIFT) && nav.can_restore => Action::Restore,
                 VK_T if !down(VK_SHIFT) => Action::New,
@@ -570,5 +561,36 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn dismiss_navigation_overlay(&mut self) -> bool {
+        if self.volumes.open {
+            self.show_volumes(false);
+            return true;
+        }
+        if self.ops.trash_open {
+            self.toggle_trash(false);
+            return true;
+        }
+        if self.clipboard.open {
+            self.toggle_clipboard(false);
+            return true;
+        }
+        false
+    }
+
+    fn dismiss_all_navigation_overlays(&mut self) {
+        if self.volumes.open {
+            self.show_volumes(false);
+        }
+        if self.ops.trash_open {
+            self.toggle_trash(false);
+        }
+        if self.clipboard.open {
+            self.toggle_clipboard(false);
+        }
+        if self.tabs.open {
+            self.show_tabs(false);
+        }
     }
 }

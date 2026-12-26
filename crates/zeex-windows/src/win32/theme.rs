@@ -5,7 +5,8 @@ use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
 use super::{
-    EXIT, PC_STATUS, bounds, editors, invalidate, navigation, operations, read, toolbar, volumes,
+    EXIT, PC_STATUS, bounds, clipboard, editors, invalidate, navigation, operations, read, toolbar,
+    volumes,
 };
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
@@ -274,6 +275,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
         | operations::TRASH_BACK
+        | clipboard::CLIPBOARD_BACK
         | volumes::VOLUMES_BACK => (Some(ActionIcon::ArrowLeft), true),
         editors::TEXT_UNDO => (Some(ActionIcon::Undo), true),
         editors::TEXT_REDO => (Some(ActionIcon::Redo), true),
@@ -309,10 +311,23 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         }
         editors::SETTINGS_DISCONNECT => (Some(ActionIcon::LogOut), false),
         navigation::NEW => (Some(ActionIcon::FolderPlus), false),
-        navigation::RESTORE | operations::UNDO_BTN => (Some(ActionIcon::Undo), false),
+        navigation::RESTORE => (Some(ActionIcon::Undo), false),
+        operations::UNDO_BTN => {
+            let icon = match raw_text {
+                "Paste" => ActionIcon::ClipboardPaste,
+                "Cancel transfer" => ActionIcon::Clear,
+                _ => ActionIcon::Undo,
+            };
+            (Some(icon), false)
+        }
         operations::TRASH_EMPTY => (Some(ActionIcon::Trash), false),
+        clipboard::CLIPBOARD_PANEL_PASTE => (Some(ActionIcon::ClipboardPaste), false),
+        clipboard::CLIPBOARD_PANEL_CLEAR => (Some(ActionIcon::ClipboardX), false),
         _ if (navigation::CLOSE..operations::TRASH_OPEN).contains(&id)
-            || (operations::TRASH_DELETE..operations::TRASH_DELETE + 10).contains(&id) =>
+            || (operations::TRASH_DELETE..operations::TRASH_DELETE + 10).contains(&id)
+            || (clipboard::CLIPBOARD_REMOVE
+                ..clipboard::CLIPBOARD_REMOVE + clipboard::CLIPBOARD_PAGE)
+                .contains(&id) =>
         {
             (Some(ActionIcon::Clear), true)
         }

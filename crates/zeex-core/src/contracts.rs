@@ -432,6 +432,17 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    GetClipboard {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    RemoveClipboardEntry {
+        session_id: SessionId,
+        path: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
     ClearClipboard {
         session_id: SessionId,
     },
@@ -718,6 +729,8 @@ impl CoreCommand {
             | Self::CreateDirectory { session_id, .. }
             | Self::RenameEntry { session_id, .. }
             | Self::SetClipboard { session_id, .. }
+            | Self::GetClipboard { session_id }
+            | Self::RemoveClipboardEntry { session_id, .. }
             | Self::ClearClipboard { session_id }
             | Self::CopyEntries { session_id, .. }
             | Self::MoveEntries { session_id, .. }
@@ -1136,6 +1149,8 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
         | CoreCommand::CreateDirectory { .. }
         | CoreCommand::RenameEntry { .. }
         | CoreCommand::SetClipboard { .. }
+        | CoreCommand::GetClipboard { .. }
+        | CoreCommand::RemoveClipboardEntry { .. }
         | CoreCommand::ClearClipboard { .. }
         | CoreCommand::CopyEntries { .. }
         | CoreCommand::MoveEntries { .. }

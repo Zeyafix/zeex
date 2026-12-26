@@ -245,6 +245,7 @@ impl App {
             .filter(|_| {
                 !self.tabs.open
                     && !self.volumes.open
+                    && !self.clipboard.open
                     && !self.ops.overlay_active()
                     && !self.editors.overlay_active()
             })
@@ -381,8 +382,8 @@ impl App {
 
     pub(super) fn display(&mut self, mut update: FolderUpdate) {
         let initial = self.folder.is_none();
-        let prev_clip = self.toolbar.as_ref().map_or(0, |bar| bar.clipboard_count);
-        let next_clip = update.toolbar.clipboard_count;
+        let prev_clipboard = self.toolbar.as_ref().and_then(|bar| bar.clipboard.clone());
+        let clipboard_changed = prev_clipboard != update.toolbar.clipboard;
         self.toolbar = Some(update.toolbar);
         let toolbar_changed = self.toolbar_bar.sync(self.toolbar.as_ref());
         let volumes_changed = self.volumes.update(update.volumes);
@@ -391,7 +392,7 @@ impl App {
             .as_ref()
             .is_some_and(|prev| *prev != update.navigation.volume_id);
         let changed = self.tabs.data.as_ref() != Some(&update.navigation)
-            || (prev_clip == 0) != (next_clip == 0)
+            || clipboard_changed
             || toolbar_changed
             || volumes_changed;
         let switched = self.tabs.update(update.navigation) || volume_switched;
@@ -429,17 +430,19 @@ impl App {
             }
         }
 
+        let (total, selected, readonly) = (folder.total, folder.selected, folder.readonly);
         let _ = self.sync_chrome();
-        let summary = if folder.total == 0 {
+        self.sync_clipboard_open();
+        let summary = if total == 0 {
             "Empty folder".to_owned()
-        } else if folder.selected > 0 {
-            format!("{} selected", folder.selected)
-        } else if folder.total == 1 {
+        } else if selected > 0 {
+            format!("{selected} selected")
+        } else if total == 1 {
             "1 item".to_owned()
         } else {
-            format!("{} items", folder.total)
+            format!("{total} items")
         };
-        let status = if folder.readonly {
+        let status = if readonly {
             format!("Read-only · {summary}")
         } else {
             summary
@@ -550,6 +553,7 @@ impl App {
                         height: thumb.height,
                         bgra_bytes: &thumb.bgra_bytes,
                         is_video: thumb.is_video,
+                        dimmed: row.clipboard_state == Some(zeex_core::ClipboardMode::Cut),
                     });
                 } else {
                     commands.extend(row_geom.draw_commands(row, focused_part, progress));

@@ -202,6 +202,7 @@ internal data class BoundRow(
     val folderCount: Long?,
     val fileCount: Long?,
     val subtitle: String?,
+    val clipboardState: String?,
     val inspectableImage: Boolean,
     val inspectableVideo: Boolean,
     val viewerKind: String?,
@@ -242,6 +243,7 @@ internal data class BoundRow(
                 folderCount = entry.optNonNegativeLong("folder_count"),
                 fileCount = entry.optNonNegativeLong("file_count"),
                 subtitle = entry.optNonEmptyString("subtitle"),
+                clipboardState = entry.optNonEmptyString("clipboard_state"),
                 inspectableImage = item.optBoolean("inspectableImage", false),
                 inspectableVideo = item.optBoolean("inspectableVideo", false),
                 viewerKind = item.optNonEmptyString("viewer"),
@@ -284,33 +286,89 @@ private class EllipsizeCache(
 
 private const val LOCK_ICON_DP = 14f
 private const val LOCK_CENTER_INSET_DP = 9f
+private const val BADGE_STEP_DP = 20f
 private const val LOCK_STROKE_WIDTH = 2.2f
 private const val LOCK_HALF_DIVISOR = 2f
+private const val CUT_ALPHA = 132
+private const val FULL_ALPHA = 255
 
-private fun drawLockBadge(
+private data class RowBadgeDraw(
+    val iconName: String,
+    val tint: Int,
+    val centerXDp: Float,
+    val centerYPx: Float,
+)
+
+private fun drawSmallRowBadge(
     canvas: Canvas,
     style: RowStyle,
     paint: Paint,
-    primaryBox: RectDp,
-    density: Float,
+    badge: RowBadgeDraw,
 ) {
-    val strokes = style.actionIcons["lock"].orEmpty()
+    val strokes = style.actionIcons[badge.iconName].orEmpty()
     if (strokes.isEmpty()) return
+    val density = style.density
     val scale = (LOCK_ICON_DP / style.icon) * density
     val half = style.icon / LOCK_HALF_DIVISOR
-    val cx = (primaryBox.x + primaryBox.width - LOCK_CENTER_INSET_DP) * density
-    val cy = primaryBox.centerY(density)
     canvas.save()
-    canvas.translate(cx, cy)
+    canvas.translate(badge.centerXDp * density, badge.centerYPx)
     canvas.scale(scale, scale)
     canvas.translate(-half, -half)
     paint.style = Paint.Style.STROKE
     paint.strokeWidth = LOCK_STROKE_WIDTH
-    paint.color = style.muted
+    paint.color = badge.tint
+    paint.alpha = FULL_ALPHA
     for (stroke in strokes) {
         canvas.drawPath(stroke, paint)
     }
     canvas.restore()
+}
+
+private fun drawRowBadges(
+    canvas: Canvas,
+    style: RowStyle,
+    paint: Paint,
+    item: BoundRow,
+    primaryBox: RectDp,
+) {
+    var nextCenterX = primaryBox.x + primaryBox.width - LOCK_CENTER_INSET_DP
+    val centerY = primaryBox.centerY(style.density)
+    if (item.readonly) {
+        drawSmallRowBadge(canvas, style, paint, RowBadgeDraw("lock", style.muted, nextCenterX, centerY))
+        nextCenterX -= BADGE_STEP_DP
+    }
+    when (item.clipboardState) {
+        "cut" ->
+            drawSmallRowBadge(canvas, style, paint, RowBadgeDraw("scissors", style.muted, nextCenterX, centerY))
+        "copy" ->
+            drawSmallRowBadge(canvas, style, paint, RowBadgeDraw("copy", style.action, nextCenterX, centerY))
+    }
+}
+
+private fun drawSecondaryRowText(
+    canvas: Canvas,
+    subtitle: String,
+    layout: RowGeometry,
+    style: RowStyle,
+    secondary: Pair<TextPaint, EllipsizeCache>,
+) {
+    val (paint, cache) = secondary
+    val density = style.density
+    val subSizePx = layout.secondaryTextSize * density
+    paint.textSize = subSizePx
+    paint.color = style.muted
+    val subClipped = cache.format(subtitle, paint, layout.secondaryLabelRect.width * density, subSizePx)
+    val subMetrics = paint.fontMetrics
+    val subBaseline =
+        layout.secondaryLabelRect.centerY(density) - (subMetrics.ascent + subMetrics.descent) / LOCK_HALF_DIVISOR
+    canvas.drawText(
+        subClipped,
+        0,
+        subClipped.length,
+        layout.secondaryLabelRect.x * density,
+        subBaseline,
+        paint,
+    )
 }
 
 private class EntryView(
@@ -440,9 +498,12 @@ private class EntryView(
         density: Float,
     ) {
         if (layout.iconRect.width < style.icon) return
+        val isCut = item.clipboardState == "cut"
         val thumb = if (!item.folder) thumbnailFor(item) else null
         if (thumb != null) {
+            thumbScratch.bitmapPaint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
             ThumbnailSlotRenderer.drawInSlot(canvas, layout.iconRect, style, thumb, thumbScratch)
+            thumbScratch.bitmapPaint.alpha = FULL_ALPHA
             return
         }
         val half = style.icon / HALF_DIVISOR
@@ -453,6 +514,7 @@ private class EntryView(
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = STROKE_WIDTH
         paint.color = if (item.folder) style.folderColor else style.muted
+        paint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
         val iconPath =
             when {
                 item.folder -> style.folder
@@ -460,6 +522,7 @@ private class EntryView(
                 else -> style.file
             }
         canvas.drawPath(iconPath, paint)
+        paint.alpha = FULL_ALPHA
         canvas.restore()
     }
 
@@ -473,45 +536,26 @@ private class EntryView(
         if (layout.labelRect.width > 0) {
             val subtitle = item.subtitle?.takeIf { it.isNotEmpty() }
             val primaryBox = if (subtitle != null) layout.primaryLabelRect else layout.labelRect
-            val showLock = item.readonly && primaryBox.width > LOCK_MIN_LABEL_DP
+            val badgeCount = (if (item.readonly) 1 else 0) + (if (item.clipboardState != null) 1 else 0)
+            val showBadges = badgeCount > 0 && primaryBox.width > badgeCount * LOCK_BADGE_SPACE_DP + BADGE_GUARD_DP
             val textWidthDp =
-                if (showLock) {
-                    primaryBox.width - LOCK_BADGE_SPACE_DP
+                if (showBadges) {
+                    primaryBox.width - badgeCount * LOCK_BADGE_SPACE_DP
                 } else {
                     primaryBox.width.toFloat()
                 }
             val textSizePx = layout.textSize * density
             textPaint.textSize = textSizePx
-            textPaint.color = style.ink
+            textPaint.color = if (item.clipboardState == "cut") style.muted else style.ink
             val clipped = primaryCache.format(item.name, textPaint, textWidthDp * density, textSizePx)
             val metrics = textPaint.fontMetrics
             val baseline = primaryBox.centerY(density) - (metrics.ascent + metrics.descent) / HALF_DIVISOR
             canvas.drawText(clipped, 0, clipped.length, primaryBox.x * density, baseline, textPaint)
-            if (showLock) {
-                drawLockBadge(canvas, style, paint, primaryBox, density)
+            if (showBadges) {
+                drawRowBadges(canvas, style, paint, item, primaryBox)
             }
             if (subtitle != null) {
-                val subSizePx = layout.secondaryTextSize * density
-                secondaryPaint.textSize = subSizePx
-                secondaryPaint.color = style.muted
-                val subClipped =
-                    secondaryCache.format(
-                        subtitle,
-                        secondaryPaint,
-                        layout.secondaryLabelRect.width * density,
-                        subSizePx,
-                    )
-                val subMetrics = secondaryPaint.fontMetrics
-                val subBaseline =
-                    layout.secondaryLabelRect.centerY(density) - (subMetrics.ascent + subMetrics.descent) / HALF_DIVISOR
-                canvas.drawText(
-                    subClipped,
-                    0,
-                    subClipped.length,
-                    layout.secondaryLabelRect.x * density,
-                    subBaseline,
-                    secondaryPaint,
-                )
+                drawSecondaryRowText(canvas, subtitle, layout, style, secondaryPaint to secondaryCache)
             }
         }
     }
@@ -589,7 +633,7 @@ private class EntryView(
     private companion object {
         const val STROKE_WIDTH = 2f
         const val HALF_DIVISOR = 2f
-        const val LOCK_MIN_LABEL_DP = 24
+        const val BADGE_GUARD_DP = 4
         const val LOCK_BADGE_SPACE_DP = 22f
     }
 }

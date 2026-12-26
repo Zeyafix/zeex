@@ -929,6 +929,18 @@ style:
     - 14
 toolbars:
   folder_clipboard:
+    clipboard:
+      accessibleSummary: 'Clipboard, copy mode, Copied: item-0.txt. View queued items'
+      count: 1
+      entries:
+      - locationLabel: Internal storage
+        name: item-0.txt
+        path: item-0.txt
+        sourceDir: ''
+      mode: copy
+      summary: 'Copied: item-0.txt'
+      volumeId: primary
+      volumeLabel: Internal storage
     clipboardCount: 1
     clipboardMode: copy
     danger: null

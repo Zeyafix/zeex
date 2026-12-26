@@ -95,6 +95,7 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
         folder_count: None,
         file_count: None,
         subtitle: None,
+        clipboard_state: None,
     };
     let nodes = row.semantics();
     assert_eq!(nodes.label, "Folder, Работа");
@@ -198,6 +199,7 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
         folder_count: None,
         file_count: None,
         subtitle: None,
+        clipboard_state: None,
     };
     let geom = LayoutConfig::new(360, 640, 200, true).row_geometry(64);
     let commands = geom.draw_commands(&row, Some(RowFocusPart::Toggle), 1000);
@@ -265,6 +267,7 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
                 folder_count: None,
                 file_count: None,
                 subtitle: None,
+                clipboard_state: None,
             },
             Row {
                 path: "Work/Заявка.txt".into(),
@@ -281,6 +284,7 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
                 folder_count: None,
                 file_count: None,
                 subtitle: None,
+                clipboard_state: None,
             },
         ],
     };
@@ -415,6 +419,7 @@ fn action_icons_fit_within_the_shared_viewbox() {
         folder_count: None,
         file_count: None,
         subtitle: Some("1.0 KB".into()),
+        clipboard_state: None,
     };
     let cmds = LayoutConfig::new(360, 640, 100, false)
         .row_geometry(0)
@@ -423,6 +428,66 @@ fn action_icons_fit_within_the_shared_viewbox() {
         cmd,
         DrawCommand::StrokeIcon {
             icon: IconKind::Video,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn clipboard_row_markers_dim_cut_rows_and_expose_accessibility_state() {
+    let base_row = Row {
+        path: "clip.mp4".into(),
+        name: "clip.mp4".into(),
+        folder: false,
+        selected: false,
+        readonly: false,
+        protected: false,
+        hidden: false,
+        size_bytes: 1024,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: Some("1.0 KB".into()),
+        clipboard_state: None,
+    };
+    let cut_row = Row {
+        clipboard_state: Some(zeex_core::ClipboardMode::Cut),
+        ..base_row.clone()
+    };
+    assert!(cut_row.label().contains("cut to clipboard"));
+    let cut_cmds = LayoutConfig::new(360, 640, 100, false)
+        .row_geometry(0)
+        .draw_commands(&cut_row, None, 0);
+    assert!(cut_cmds.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::DrawText {
+            color: ColorRole::Muted,
+            ..
+        }
+    )));
+    assert!(cut_cmds.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::StrokeActionIcon {
+            icon: ActionIcon::Scissors,
+            ..
+        }
+    )));
+
+    let copy_row = Row {
+        clipboard_state: Some(zeex_core::ClipboardMode::Copy),
+        ..base_row
+    };
+    assert!(copy_row.label().contains("copied to clipboard"));
+    let copy_cmds = LayoutConfig::new(360, 640, 100, false)
+        .row_geometry(0)
+        .draw_commands(&copy_row, None, 0);
+    assert!(copy_cmds.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::StrokeActionIcon {
+            icon: ActionIcon::Copy,
+            color: ColorRole::Action,
             ..
         }
     )));

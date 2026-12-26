@@ -430,6 +430,28 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn remove_clipboard_entry(
+        &mut self,
+        session_id: &SessionId,
+        raw_path: &str,
+    ) -> Result<Option<SessionClipboard>, ZeexError> {
+        let segments = parse_non_root_segments(raw_path)?;
+        let normalized = segments.join("/");
+        let session = self.session_mut(session_id)?;
+        let Some(clip) = session.clipboard.as_mut() else {
+            return Err(ZeexError::NotFound { path: normalized });
+        };
+        let before = clip.entries.len();
+        clip.entries.retain(|entry| entry != &normalized);
+        if clip.entries.len() == before {
+            return Err(ZeexError::NotFound { path: normalized });
+        }
+        if clip.entries.is_empty() {
+            session.clipboard = None;
+        }
+        Ok(session.clipboard.clone())
+    }
+
     pub fn set_clipboard(
         &mut self,
         session_id: &SessionId,

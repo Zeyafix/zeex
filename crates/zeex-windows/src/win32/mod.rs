@@ -1,3 +1,4 @@
+mod clipboard;
 mod drawing;
 mod drawing_panels;
 mod editors;
@@ -13,6 +14,8 @@ mod theme;
 mod thumbnails;
 mod toolbar;
 mod uia;
+#[cfg(test)]
+mod uia_clipboard_test;
 #[cfg(test)]
 mod uia_test;
 mod volumes;
@@ -186,6 +189,7 @@ struct App {
     tabs: navigation::TabBar,
     toolbar_bar: toolbar::ToolbarBar,
     ops: operations::OpsPanel,
+    clipboard: clipboard::ClipboardPanel,
     editors: editors::EditorsPanel,
     volumes: volumes::VolumesPanel,
     layout_state: layout::LayoutState,
@@ -246,6 +250,7 @@ impl App {
             tabs: navigation::TabBar::new(root)?,
             toolbar_bar: toolbar::ToolbarBar::new(root)?,
             ops: operations::OpsPanel::new(root)?,
+            clipboard: clipboard::ClipboardPanel::new(root)?,
             editors: editors::EditorsPanel::new(root)?,
             volumes: volumes::VolumesPanel::new(root)?,
             layout_state: layout::LayoutState::new(),
@@ -369,6 +374,7 @@ impl App {
         self.tabs.reset();
         self.toolbar_bar.reset();
         self.ops.reset();
+        self.clipboard.reset();
         self.volumes.reset();
         self.editors.reset_connected_views();
         self.refresh_settings_copy();
@@ -408,6 +414,7 @@ impl App {
                 if !self.editors_click(id)
                     && !self.volumes_click(id)
                     && !self.toolbar_click(id)
+                    && !self.clipboard_click(id)
                     && !self.ops_click(id)
                 {
                     self.tab_click(id);
@@ -578,6 +585,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 if app.folder.is_some()
                     && !app.tabs.open
                     && !app.volumes.open
+                    && !app.clipboard.open
                     && !app.ops.overlay_active()
                     && !app.editors.overlay_active() =>
             {
