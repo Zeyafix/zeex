@@ -200,4 +200,5 @@
     <string name="image_last_boundary">Last image (%1$d of %2$d)</string>
     <string name="image_single_boundary">Only image in folder</string>
     <string name="image_position_subtitle">%1$d / %2$d · %3$s</string>
+    <string name="editor_scrollbar_description">Document scrollbar, %1$d%%</string>
 </resources>

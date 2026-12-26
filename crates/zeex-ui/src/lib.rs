@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod clipboard;
+mod editor_scroll;
 mod editors;
 mod icons;
 mod image_nav;
@@ -14,6 +15,7 @@ mod virtualization;
 mod volumes;
 
 pub use clipboard::*;
+pub use editor_scroll::*;
 pub use editors::*;
 pub use icons::*;
 pub use image_nav::*;

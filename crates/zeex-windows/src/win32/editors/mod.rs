@@ -25,6 +25,8 @@ pub(super) use image::{
 #[cfg(test)]
 pub(super) use image::{IMAGE_TITLE, IMAGE_VIEW};
 pub(super) use richedit::init_richedit;
+#[cfg(test)]
+pub(super) use richedit::{get_richedit_max_scroll_y, get_richedit_scroll_y};
 pub(super) use settings::{
     SETTINGS_BACK, SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE,
 };
@@ -131,6 +133,22 @@ impl EditorsPanel {
         self.text.reset();
         self.image.reset();
         self.tab_state.clear();
+    }
+
+    pub(super) fn text_input_handle(&self) -> HWND {
+        self.text.input_handle()
+    }
+
+    pub(super) fn cancel_text_scroll(&self) {
+        self.text.cancel_scroll();
+    }
+
+    pub(super) fn scroll_text_page(&self, down: bool) {
+        self.text.scroll_page(down);
+    }
+
+    pub(super) fn scroll_text_edge(&self, bottom: bool) {
+        self.text.scroll_edge(bottom);
     }
 
     pub(super) fn active_focus_handle(&self) -> Option<HWND> {
