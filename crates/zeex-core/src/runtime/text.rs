@@ -10,8 +10,8 @@ use crate::text::{
     DEFAULT_MAX_EDITABLE_TEXT_BYTES, DEFAULT_TEXT_WINDOW_BYTES, MAX_EDITABLE_TEXT_BYTES_LIMIT,
     MAX_TEXT_WINDOW_BYTES, OpenedTextDocument, PersistedTextEditorBuffer, TextDocumentSaveMode,
     TextEditorBuffer, TextError, TextOpenOptions, TextOpenOutcome, check_control_byte_ratio,
-    check_no_nul_bytes, normalize_line_endings_to_lf, open_text_document_with_options,
-    read_text_window, save_text_document,
+    check_no_nul_bytes, check_text_revision, normalize_line_endings_to_lf,
+    open_text_document_with_options, read_text_window, save_text_document,
 };
 
 pub const MAX_OPEN_TEXT_MEMORY_BYTES: usize = 6 * 1024 * 1024;
@@ -520,12 +520,24 @@ impl CoreRuntime {
         document_id: String,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
-        let entry = self.owned_text_document_mut(&session_id, &document_id)?;
-        let snapshot = entry.buffer.snapshot();
+        let (volume_id, snapshot) = {
+            let entry = self.owned_text_document_mut(&session_id, &document_id)?;
+            (entry.volume_id.clone(), entry.buffer.snapshot())
+        };
+        let external_conflict = self
+            .sessions
+            .root_for_volume(&volume_id)
+            .ok()
+            .and_then(|root| {
+                check_text_revision(root, &snapshot.relative_path, &snapshot.revision)
+                    .ok()
+                    .flatten()
+            });
         Ok(CoreEvent::TextDocumentUpdated {
             session_id,
             document_id,
             snapshot,
+            external_conflict,
         })
     }
 
@@ -591,6 +603,7 @@ impl CoreRuntime {
             session_id,
             document_id,
             snapshot,
+            external_conflict: None,
         })
     }
 
@@ -609,6 +622,7 @@ impl CoreRuntime {
             session_id,
             document_id,
             snapshot,
+            external_conflict: None,
         })
     }
 
@@ -627,6 +641,7 @@ impl CoreRuntime {
             session_id,
             document_id,
             snapshot,
+            external_conflict: None,
         })
     }
 

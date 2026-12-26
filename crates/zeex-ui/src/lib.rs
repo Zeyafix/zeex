@@ -14,6 +14,7 @@ mod row_meta;
 mod semantics;
 mod virtualization;
 mod volumes;
+mod workspace_state;
 
 pub use clipboard::*;
 pub use editor_scroll::*;
@@ -29,6 +30,7 @@ pub use row_meta::*;
 pub use semantics::*;
 pub use virtualization::*;
 pub use volumes::*;
+pub use workspace_state::*;
 
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS, SelectionState,

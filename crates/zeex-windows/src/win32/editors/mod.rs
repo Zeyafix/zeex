@@ -109,8 +109,16 @@ impl EditorsPanel {
             image: image::ImageViewerState::new(root)?,
             settings: settings::SettingsState::new(root)?,
             open_with: open_with::OpenWithState::new(root)?,
-            tab_state: tab_state::PerTabEditorState::default(),
+            tab_state: tab_state::PerTabEditorState::load(),
         })
+    }
+
+    pub(super) const fn saved_dark_theme(&self) -> Option<bool> {
+        self.tab_state.saved_dark_theme()
+    }
+
+    pub(super) fn set_dark_theme(&mut self, dark: bool) {
+        self.tab_state.set_dark_theme(dark);
     }
 
     pub(super) fn overlay_active(&self) -> bool {
@@ -148,7 +156,7 @@ impl EditorsPanel {
         self.text.reset();
         self.image.reset();
         self.open_with.reset_connected();
-        self.tab_state.clear();
+        self.tab_state.clear_connected_session_state();
     }
 
     pub(super) fn text_input_handle(&self) -> HWND {

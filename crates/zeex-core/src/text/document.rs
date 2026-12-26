@@ -601,6 +601,19 @@ fn verify_expected_revision(
     Ok(())
 }
 
+pub fn check_text_revision(
+    root: &StorageRoot,
+    relative_path: &str,
+    expected: &TextRevision,
+) -> Result<Option<ConflictActualState>, TextError> {
+    let validated = resolve_text_path(root, relative_path)?;
+    match verify_expected_revision(root, &validated, expected) {
+        Ok(()) => Ok(None),
+        Err(TextError::RevisionConflict { actual, .. }) => Ok(Some(*actual)),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn save_text_document(
     root: &StorageRoot,
     request: &TextSaveRequest,

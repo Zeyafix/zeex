@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +32,7 @@ pub const LOCAL_RUNTIME_STATE_FILE_NAME: &str = "local-runtime-state.json";
 const RUNTIME_STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_RUNTIME_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const LOCAL_RUNTIME_STATE_REPORTED_PATH: &str = ".zeex-temp/local-runtime-state.json";
+static EXTERNAL_STATE_TMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,7 +352,129 @@ fn remove_persisted_state_file(root: &StorageRoot) -> Result<(), ZeexError> {
     }
 }
 
+fn read_external_state_bytes(state_dir: &Path) -> Result<Option<Vec<u8>>, ZeexError> {
+    let state_path = state_dir.join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    let reported = state_path.display().to_string();
+    let meta = match fs::symlink_metadata(&state_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(map_io_error(&reported, &error)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ZeexError::InvalidPath {
+            path: reported,
+            reason: String::from("persisted runtime state path is not a regular file"),
+        });
+    }
+    let file = File::open(&state_path).map_err(|error| map_io_error(&reported, &error))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RUNTIME_STATE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| map_io_error(&reported, &error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_RUNTIME_STATE_BYTES {
+        return Err(ZeexError::Internal {
+            detail: String::from("persisted runtime state exceeds maximum allowed size"),
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn write_external_state_bytes(state_dir: &Path, bytes: &[u8]) -> Result<(), ZeexError> {
+    let reported_dir = state_dir.display().to_string();
+    fs::create_dir_all(state_dir).map_err(|error| map_io_error(&reported_dir, &error))?;
+    let seq = EXTERNAL_STATE_TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{LOCAL_RUNTIME_STATE_FILE_NAME}.tmp.{}-{seq}",
+        std::process::id()
+    );
+    let tmp_path = state_dir.join(tmp_name);
+    let final_path = state_dir.join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    let reported = final_path.display().to_string();
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(map_io_error(&reported, &error));
+    }
+    if let Err(error) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(map_io_error(&reported, &error));
+    }
+    if let Ok(dir_handle) = File::open(state_dir) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
+fn remove_external_state_file(state_dir: &Path) -> Result<(), ZeexError> {
+    let state_path = state_dir.join(LOCAL_RUNTIME_STATE_FILE_NAME);
+    let reported = state_path.display().to_string();
+    match fs::symlink_metadata(&state_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(ZeexError::InvalidPath {
+                    path: reported,
+                    reason: String::from("persisted runtime state path is not a regular file"),
+                });
+            }
+            fs::remove_file(&state_path).map_err(|error| map_io_error(&reported, &error))?;
+            if let Ok(dir_handle) = File::open(state_dir) {
+                let _ = dir_handle.sync_all();
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(map_io_error(&reported, &error)),
+    }
+}
+
 impl CoreRuntime {
+    pub fn open_with_state_dir(
+        storage_root: impl AsRef<Path>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Result<Self, ZeexError> {
+        let mut runtime = Self::open(storage_root)?;
+        runtime.state_dir = Some(state_dir.into());
+        Ok(runtime)
+    }
+
+    pub fn open_volumes_with_state_dir(
+        specs: Vec<MountedVolumeSpec>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Result<Self, ZeexError> {
+        let mut runtime = Self::open_volumes(specs)?;
+        runtime.state_dir = Some(state_dir.into());
+        Ok(runtime)
+    }
+
+    #[must_use]
+    pub const fn has_state_dir(&self) -> bool {
+        self.state_dir.is_some()
+    }
+
+    pub fn persist_if_configured(&self) -> Result<(), ZeexError> {
+        if self.state_dir.is_some() {
+            self.save_persisted_state()?;
+        }
+        Ok(())
+    }
+
+    pub fn load_persisted_state_or_recover(&mut self) -> Result<bool, ZeexError> {
+        if let Ok(loaded) = self.load_persisted_state() {
+            Ok(loaded)
+        } else {
+            let _ = self.clear_persisted_state();
+            Ok(false)
+        }
+    }
+
     pub fn try_open_exclusive(storage_root: impl AsRef<Path>) -> Result<Option<Self>, ZeexError> {
         let mut runtime = Self::open(storage_root)?;
         let dir = runtime.root().ensure_internal_temp_dir_handle()?;
@@ -393,7 +518,11 @@ impl CoreRuntime {
     }
 
     pub fn load_persisted_state(&mut self) -> Result<bool, ZeexError> {
-        let Some(bytes) = read_persisted_state_bytes(self.root())? else {
+        let raw_bytes = match &self.state_dir {
+            Some(dir) => read_external_state_bytes(dir)?,
+            None => read_persisted_state_bytes(self.root())?,
+        };
+        let Some(bytes) = raw_bytes else {
             return Ok(false);
         };
         let parsed: PersistedRuntimeState =
@@ -463,10 +592,16 @@ impl CoreRuntime {
                 ),
             });
         }
-        write_persisted_state_bytes(self.root(), &encoded)
+        match &self.state_dir {
+            Some(dir) => write_external_state_bytes(dir, &encoded),
+            None => write_persisted_state_bytes(self.root(), &encoded),
+        }
     }
 
     pub fn clear_persisted_state(&self) -> Result<(), ZeexError> {
-        remove_persisted_state_file(self.root())
+        match &self.state_dir {
+            Some(dir) => remove_external_state_file(dir),
+            None => remove_persisted_state_file(self.root()),
+        }
     }
 }

@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use zeex_core::{TabActiveView, TabId};
-use zeex_ui::NavigationAction;
+use zeex_ui::{NavigationAction, PersistedImageViewport, PersistedTextViewport, WorkspaceUiState};
 
 use super::super::{App, Input};
 use super::CloseTarget;
+use crate::workspace_store::{load_workspace_ui_state, save_workspace_ui_state};
 
 #[derive(Clone, Default)]
 pub(super) struct SavedTextViewport {
@@ -23,6 +24,7 @@ pub(super) struct SavedImageViewport {
 
 #[derive(Default)]
 pub(super) struct PerTabEditorState {
+    workspace: WorkspaceUiState,
     text: HashMap<TabId, SavedTextViewport>,
     image: HashMap<TabId, SavedImageViewport>,
     pub pending_text_restore: Option<SavedTextViewport>,
@@ -32,17 +34,113 @@ pub(super) struct PerTabEditorState {
 }
 
 impl PerTabEditorState {
-    pub(super) fn clear(&mut self) {
+    pub(super) fn load() -> Self {
+        let workspace = load_workspace_ui_state();
+        let mut text = HashMap::new();
+        let mut image = HashMap::new();
+        for (raw_id, entry) in &workspace.tabs {
+            let Ok(tab_id) = TabId::new(raw_id.as_str()) else {
+                continue;
+            };
+            if let Some(tv) = &entry.text {
+                text.insert(
+                    tab_id.clone(),
+                    SavedTextViewport {
+                        sel_start: tv.selection_start,
+                        sel_end: tv.selection_end,
+                        first_visible_line: tv.scroll_pos,
+                        read_only_history: tv.read_only_history.clone(),
+                    },
+                );
+            }
+            if let Some(iv) = &entry.image {
+                #[allow(clippy::cast_precision_loss)]
+                let pan = (
+                    iv.pan_x_milli as f32 / 1000.0,
+                    iv.pan_y_milli as f32 / 1000.0,
+                );
+                image.insert(
+                    tab_id,
+                    SavedImageViewport {
+                        path: iv.path.clone(),
+                        zoom: (iv.zoom_permille / 10).clamp(100, 800),
+                        pan,
+                    },
+                );
+            }
+        }
+        Self {
+            workspace,
+            text,
+            image,
+            pending_text_restore: None,
+            pending_image_restore: None,
+            pending_readonly_offset: None,
+            pending_close_dirty_tab: None,
+        }
+    }
+
+    pub(super) const fn saved_dark_theme(&self) -> Option<bool> {
+        self.workspace.dark_theme
+    }
+
+    pub(super) fn set_dark_theme(&mut self, dark: bool) {
+        self.workspace.set_dark_theme(dark);
+        save_workspace_ui_state(&self.workspace);
+    }
+
+    pub(super) fn saved_folder_scroll(&self, tab_id: &TabId) -> Option<u32> {
+        self.workspace
+            .folder_scroll(tab_id.as_str())
+            .map(|(first, _)| first)
+            .filter(|&first| first > 0)
+    }
+
+    pub(super) fn set_folder_scroll(&mut self, tab_id: &TabId, first_visible: u32, persist: bool) {
+        self.workspace
+            .set_folder_scroll(tab_id.as_str(), first_visible, 0);
+        if persist {
+            save_workspace_ui_state(&self.workspace);
+        }
+    }
+
+    pub(super) fn retain_live_tabs(&mut self, live_ids: &BTreeSet<String>) {
+        self.text.retain(|id, _| live_ids.contains(id.as_str()));
+        self.image.retain(|id, _| live_ids.contains(id.as_str()));
+        let before = self.workspace.tabs.len();
+        self.workspace.retain_tabs(live_ids);
+        if self.workspace.tabs.len() != before {
+            save_workspace_ui_state(&self.workspace);
+        }
+    }
+
+    pub(super) fn clear_connected_session_state(&mut self) {
         self.text.clear();
         self.image.clear();
         self.pending_text_restore = None;
         self.pending_image_restore = None;
         self.pending_readonly_offset = None;
         self.pending_close_dirty_tab = None;
+        self.workspace.clear_tabs();
+        save_workspace_ui_state(&self.workspace);
+    }
+
+    pub(super) fn persist_now(&self) {
+        save_workspace_ui_state(&self.workspace);
     }
 
     pub(super) fn save_text(&mut self, tab_id: TabId, viewport: SavedTextViewport) {
+        self.workspace.set_text_viewport(
+            tab_id.as_str(),
+            PersistedTextViewport {
+                selection_start: viewport.sel_start,
+                selection_end: viewport.sel_end,
+                scroll_pos: viewport.first_visible_line.max(0),
+                read_only_history: viewport.read_only_history.clone(),
+            },
+        );
         self.text.insert(tab_id, viewport);
+        save_workspace_ui_state(&self.workspace);
     }
 
     pub(super) fn get_text(&self, tab_id: &TabId) -> Option<SavedTextViewport> {
@@ -51,10 +149,26 @@ impl PerTabEditorState {
 
     pub(super) fn forget_text(&mut self, tab_id: &TabId) {
         self.text.remove(tab_id);
+        self.workspace.clear_text_viewport(tab_id.as_str());
+        save_workspace_ui_state(&self.workspace);
     }
 
     pub(super) fn save_image(&mut self, tab_id: TabId, viewport: SavedImageViewport) {
+        #[allow(clippy::cast_possible_truncation)]
+        let pan_x = (viewport.pan.0 * 1000.0).round() as i32;
+        #[allow(clippy::cast_possible_truncation)]
+        let pan_y = (viewport.pan.1 * 1000.0).round() as i32;
+        self.workspace.set_image_viewport(
+            tab_id.as_str(),
+            PersistedImageViewport {
+                path: viewport.path.clone(),
+                zoom_permille: viewport.zoom.saturating_mul(10).clamp(1000, 8000),
+                pan_x_milli: pan_x,
+                pan_y_milli: pan_y,
+            },
+        );
         self.image.insert(tab_id, viewport);
+        save_workspace_ui_state(&self.workspace);
     }
 
     pub(super) fn get_image(&self, tab_id: &TabId) -> Option<SavedImageViewport> {
@@ -63,11 +177,15 @@ impl PerTabEditorState {
 
     pub(super) fn forget_image(&mut self, tab_id: &TabId) {
         self.image.remove(tab_id);
+        self.workspace.clear_image_viewport(tab_id.as_str());
+        save_workspace_ui_state(&self.workspace);
     }
 
     pub(super) fn forget_tab(&mut self, tab_id: &TabId) {
         self.text.remove(tab_id);
         self.image.remove(tab_id);
+        self.workspace.forget_tab(tab_id.as_str());
+        save_workspace_ui_state(&self.workspace);
     }
 }
 
@@ -76,16 +194,62 @@ impl App {
         self.tabs.data.as_ref().map(|nav| nav.active.clone())
     }
 
+    pub(in crate::win32) fn persist_workspace_before_exit(&mut self) {
+        if let Some(tab_id) = self.active_tab_id() {
+            self.editors
+                .tab_state
+                .set_folder_scroll(&tab_id, self.first_visible, false);
+            if self.editors.text.is_active() {
+                self.flush_pending_text_sync(true);
+                let viewport = self.editors.text.capture_viewport();
+                self.editors.tab_state.save_text(tab_id, viewport);
+                return;
+            }
+            if let Some(viewport) = self.editors.image.capture_viewport() {
+                self.editors.tab_state.save_image(tab_id, viewport);
+                return;
+            }
+        }
+        self.editors.tab_state.persist_now();
+    }
+
     pub(in crate::win32) fn save_active_tab_editor_viewport(&mut self) {
         let Some(tab_id) = self.active_tab_id() else {
             return;
         };
+        self.editors
+            .tab_state
+            .set_folder_scroll(&tab_id, self.first_visible, false);
         if self.editors.text.is_active() {
             self.flush_pending_text_sync(true);
             let viewport = self.editors.text.capture_viewport();
             self.editors.tab_state.save_text(tab_id, viewport);
         } else if let Some(viewport) = self.editors.image.capture_viewport() {
             self.editors.tab_state.save_image(tab_id, viewport);
+        } else {
+            self.editors.tab_state.persist_now();
+        }
+    }
+
+    pub(in crate::win32) fn sync_workspace_on_folder_display(
+        &mut self,
+        initial: bool,
+        path_changed: bool,
+        update_first: u32,
+    ) {
+        if let Some(nav) = self.tabs.data.as_ref() {
+            let live_ids: BTreeSet<String> = nav
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str().to_owned())
+                .collect();
+            self.editors.tab_state.retain_live_tabs(&live_ids);
+            if (initial || path_changed)
+                && update_first == 0
+                && let Some(saved_first) = self.editors.tab_state.saved_folder_scroll(&nav.active)
+            {
+                self.first_visible = saved_first;
+            }
         }
     }
 

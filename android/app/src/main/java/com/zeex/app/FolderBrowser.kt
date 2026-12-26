@@ -146,6 +146,30 @@ private data class EnrichmentWindow(
     val visibleCount: Int,
 )
 
+private fun applyListScrollSelection(
+    files: ListView,
+    window: JSONObject,
+    saved: FolderPosition?,
+    persistedScroll: Pair<Int, Int>?,
+    locationChanged: Boolean,
+) {
+    val current = window.getString("path")
+    val rev = window.getString("revision")
+    val scrollTo = if (window.isNull("scrollTo")) null else window.optInt("scrollTo", -1).takeIf { it >= 0 }
+    when {
+        saved != null && saved.path == current && saved.revision == rev -> {
+            files.setSelectionFromTop(saved.first, saved.top)
+        }
+        persistedScroll != null -> {
+            val total = window.getInt("total")
+            val clampedFirst = persistedScroll.first.coerceIn(0, (total - 1).coerceAtLeast(0))
+            files.setSelectionFromTop(clampedFirst, persistedScroll.second)
+        }
+        locationChanged -> files.setSelection(window.getInt("first"))
+        scrollTo != null -> files.setSelection(scrollTo)
+    }
+}
+
 private fun scheduleEnrichment(
     inspector: RowMetadataInspector,
     thumbnails: RowThumbnailLoader,
@@ -230,6 +254,9 @@ internal class FolderBrowser(
     private var currentToolbar: ToolbarState? = null
     private var rowHeight = 1
     private var lastViewportDp: Pair<Int, Int>? = null
+    internal var onInitialNavigation: ((JSONObject) -> Unit)? = null
+    internal var onFolderScrollSettled: ((String, Int, Int) -> Unit)? = null
+    internal var savedFolderScrollFor: ((String) -> Pair<Int, Int>?)? = null
 
     init {
         files.itemsCanFocus = false
@@ -470,21 +497,12 @@ internal class FolderBrowser(
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
         val saved = restore
         restore = null
-        val scrollTo = if (window.isNull("scrollTo")) null else window.optInt("scrollTo", -1).takeIf { it >= 0 }
-        when {
-            saved != null && saved.path == current && saved.revision == revision -> {
-                files.setSelectionFromTop(saved.first, saved.top)
-            }
-            locationChanged -> {
-                files.setSelection(window.getInt("first"))
-            }
-            scrollTo != null -> {
-                files.setSelection(scrollTo)
-            }
-        }
+        val persistedScroll = if (locationChanged) savedFolderScrollFor?.invoke(tab) else null
+        applyListScrollSelection(files, window, saved, persistedScroll, locationChanged)
         folder = current
         activeTab = tab
         activeVolume = volumeId
+        onInitialNavigation?.invoke(nav)
         val isReadOnly = window.optBoolean("readonly", false)
         activity.findViewById<View>(R.id.readonly_banner).show(isReadOnly)
         activity.findViewById<View>(R.id.readonly_banner_divider).show(isReadOnly)
@@ -519,7 +537,14 @@ internal class FolderBrowser(
     override fun onScrollStateChanged(
         view: AbsListView,
         state: Int,
-    ) = Unit
+    ) {
+        if (state == AbsListView.OnScrollListener.SCROLL_STATE_IDLE) {
+            val tabId = activeTab ?: return
+            val first = files.firstVisiblePosition.coerceAtLeast(0)
+            val top = files.getChildAt(0)?.top ?: 0
+            onFolderScrollSettled?.invoke(tabId, first, top)
+        }
+    }
 
     fun message(
         label: Int,

@@ -802,6 +802,30 @@ impl CoreCommand {
                 | Self::RevokeAllPcSessions { .. }
         )
     }
+
+    #[must_use]
+    pub const fn is_state_mutating(&self) -> bool {
+        match self {
+            Self::GetContractVersion
+            | Self::ListVolumes { .. }
+            | Self::DrainSessionEvents { .. }
+            | Self::ListDirectory { .. }
+            | Self::ListDirectoryRange { .. }
+            | Self::InspectDirectoryEntries { .. }
+            | Self::LoadEntryThumbnail { .. }
+            | Self::GetClipboard { .. }
+            | Self::ListTrash { .. }
+            | Self::InspectImage { .. }
+            | Self::LoadImagePreview { .. }
+            | Self::LoadImageAnimation { .. }
+            | Self::ResolveImageSiblings { .. }
+            | Self::GetTextDocument { .. }
+            | Self::ListPendingPcPairings { .. }
+            | Self::ListPcSessions { .. } => false,
+            Self::Session { action, .. } => !matches!(action, SessionAction::GetSnapshot),
+            _ => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -996,6 +1020,8 @@ pub enum CoreEvent {
         session_id: SessionId,
         document_id: String,
         snapshot: TextEditorSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_conflict: Option<ConflictActualState>,
     },
 
     #[serde(rename_all = "camelCase")]

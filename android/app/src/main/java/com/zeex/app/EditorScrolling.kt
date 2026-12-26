@@ -1,6 +1,8 @@
 package com.zeex.app
 
 import android.animation.ValueAnimator
+import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -416,5 +418,55 @@ class EditorScrollbarView(
         val bottom = (centerY + halfHeight).coerceIn(top, height)
         exclusionRect.set(0, top, width, bottom)
         systemGestureExclusionRects = listOf(exclusionRect)
+    }
+}
+
+internal class TextEditorDialogs(
+    private val activity: Activity,
+) {
+    private var active: AlertDialog? = null
+
+    fun dismiss() {
+        active?.dismiss()
+        active = null
+    }
+
+    fun confirmUnsaved(
+        fileName: String,
+        onSave: () -> Unit,
+        onDiscard: () -> Unit,
+    ) {
+        dismiss()
+        active =
+            AlertDialog
+                .Builder(activity)
+                .setTitle(R.string.unsaved_changes_title)
+                .setMessage(activity.getString(R.string.unsaved_changes_body, fileName))
+                .setPositiveButton(R.string.save_file_action) { _, _ -> onSave() }
+                .setNeutralButton(R.string.discard_action) { _, _ -> onDiscard() }
+                .setNegativeButton(R.string.cancel_action, null)
+                .show()
+    }
+
+    fun showExternalConflict(
+        fileName: String,
+        deleted: Boolean,
+        onOverwrite: () -> Unit,
+        onReload: () -> Unit,
+    ) {
+        dismiss()
+        val messageRes =
+            if (deleted) R.string.external_conflict_deleted else R.string.external_conflict_modified
+        val builder =
+            AlertDialog
+                .Builder(activity)
+                .setTitle(R.string.external_conflict_title)
+                .setMessage(activity.getString(messageRes, fileName))
+                .setPositiveButton(R.string.overwrite_file_action) { _, _ -> onOverwrite() }
+                .setNegativeButton(R.string.cancel_action, null)
+        if (!deleted) {
+            builder.setNeutralButton(R.string.reload_file_action) { _, _ -> onReload() }
+        }
+        active = builder.show()
     }
 }

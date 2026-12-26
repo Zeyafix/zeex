@@ -9,6 +9,8 @@ mod qr;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32;
+#[cfg(any(windows, test))]
+mod workspace_store;
 
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {

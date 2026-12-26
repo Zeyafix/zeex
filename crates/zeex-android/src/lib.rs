@@ -5,4 +5,6 @@ mod phone_media;
 mod qr_decode;
 
 #[cfg(test)]
+mod phone_restart_tests;
+#[cfg(test)]
 mod tests;

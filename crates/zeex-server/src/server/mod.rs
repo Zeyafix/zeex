@@ -649,6 +649,11 @@ impl PcAccessServer {
             .await
     }
 
+    pub async fn persist_runtime_state(&self) -> Result<(), ZeexError> {
+        let runtime = self.runtime.read().await;
+        runtime.persist_if_configured()
+    }
+
     pub async fn sweep_expired_sessions(&self) -> Vec<SessionId> {
         let state = self.app_state();
         sweep_and_cleanup_expired(&state, current_unix_secs()).await
@@ -908,6 +913,7 @@ impl PcAccessServer {
         {
             let mut runtime = self.runtime.write().await;
             let _ = runtime.close_sessions_by_kind(ClientKind::PcNative);
+            let _ = runtime.persist_if_configured();
         }
         if let Some(running) = listener_slot.take() {
             running.stop().await;

@@ -30,14 +30,23 @@ async fn get_open_text_file(client: &Client, output: &mpsc::Sender<Update>, docu
         Ok(CoreEvent::TextDocumentUpdated {
             document_id,
             snapshot,
+            external_conflict,
             ..
         }) => {
             let meta = TextEditorMetaView::from_editable(&snapshot);
+            let doc_id = document_id.clone();
             let _ = output.send(Update::TextOpened(Box::new(TextOpenUpdate::Editable {
                 document_id,
                 snapshot,
                 meta,
             })));
+            if let Some(actual) = external_conflict {
+                let _ = output.send(Update::TextConflict {
+                    document_id: doc_id,
+                    deleted: matches!(actual, ConflictActualState::Deleted),
+                    close_after: false,
+                });
+            }
         }
         Ok(_) => {
             let _ = output.send(Update::TextError {
