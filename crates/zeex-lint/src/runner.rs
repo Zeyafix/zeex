@@ -195,12 +195,12 @@ fn run_android_checks(repo_root: &Path) -> Result<(), LintError> {
 
     let gradlew = gradle_program(&android_dir);
     run_command(
-        "android ktlint, detekt, and debug Kotlin compilation",
+        "android ktlint, detekt, and debug unit tests",
         &gradlew,
         &[
             ":app:ktlintCheck",
             ":app:detektDebug",
-            ":app:compileDebugKotlin",
+            ":app:testDebugUnitTest",
             "--no-daemon",
         ],
         &android_dir,

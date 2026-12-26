@@ -63,6 +63,31 @@ internal data class SavedTextViewport(
     val modifiedOnDisk: Boolean,
 )
 
+internal class EditorScrollSaver(
+    private val postDelayed: (Runnable, Long) -> Unit,
+    private val removeCallbacks: (Runnable) -> Unit,
+    private val viewport: () -> SavedTextViewport?,
+) {
+    var onSettled: (SavedTextViewport) -> Unit = {}
+    private val save = Runnable { viewport()?.let(onSettled) }
+
+    fun onScroll() {
+        cancel()
+        postDelayed(save, SCROLL_IDLE_MS)
+    }
+
+    fun captureNow(): SavedTextViewport? {
+        cancel()
+        return viewport()
+    }
+
+    fun cancel() = removeCallbacks(save)
+
+    private companion object {
+        const val SCROLL_IDLE_MS = 250L
+    }
+}
+
 internal data class SavedImageViewport(
     val path: String,
     val zoomFactor: Float,
@@ -256,6 +281,13 @@ internal class TabViewCoordinator(
 
     fun bind(target: FolderLocation) {
         location = target
+        textEditor.scrollSaver.onSettled = { viewport ->
+            val activeId = target.activeTabId
+            if (activeId != null && tabCache.getText(activeId) != viewport) {
+                tabCache.saveText(activeId, viewport)
+                persistCacheToBridge(activity, tabCache)
+            }
+        }
         target.onTabCountChanged = { count ->
             textEditor.tabCount = count
             imageViewer.tabCount = count
@@ -301,10 +333,9 @@ internal class TabViewCoordinator(
             tabCache.saveFolderScroll(activeId, folderPos.first, folderPos.top)
         }
         if (textEditor.isOpen) {
+            val viewport = textEditor.scrollSaver.captureNow()
+            if (activeId != null && viewport != null) tabCache.saveText(activeId, viewport)
             textEditor.flushForTabAction {
-                if (activeId != null) {
-                    textEditor.currentViewport?.let { tabCache.saveText(activeId, it) }
-                }
                 persistCacheToBridge(activity, tabCache, alsoPersistRuntime = true)
             }
         } else {

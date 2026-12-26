@@ -8,8 +8,8 @@ xtask:
   unsafe_exports: 0
 zeex-android:
   rust_files: 16
-  rust_lines_including_tests: 6012
-  test_functions: 28
+  rust_lines_including_tests: 6051
+  test_functions: 29
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0

@@ -23,6 +23,10 @@ plugins {
     alias(libs.plugins.detekt)
 }
 
+dependencies {
+    testImplementation(libs.junit)
+}
+
 abstract class BuildRustAndroidTask : DefaultTask() {
     data class RustAndroidTarget(
         val abi: String,

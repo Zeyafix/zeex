@@ -122,8 +122,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
-      - name: Run ktlint, detekt and assemble ARM APKs
-        run: ./gradlew :app:ktlintCheck :app:detektDebug :app:assembleDebug :app:assembleRelease --no-daemon
+      - name: Run ktlint, detekt, unit tests and assemble ARM APKs
+        run: ./gradlew :app:ktlintCheck :app:detektDebug :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
       - name: Verify JNI signature and packaged libraries
         run: |
           set -euo pipefail

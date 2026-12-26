@@ -115,6 +115,45 @@ async fn phone_persists_tabs_drafts_ui_state_and_surfaces_external_conflicts_acr
 }
 
 #[tokio::test]
+async fn foreground_scroll_replaces_the_background_viewport_without_another_runtime_flush()
+-> TestResult {
+    let temp = TempDir::create("scroll")?;
+    let state = temp.0.join("state");
+    let storage = temp.0.join("storage");
+    fs::create_dir_all(&storage)?;
+    fs::write(storage.join("scroll.txt"), "line\n".repeat(2500))?;
+    let open = || Phone::open_volumes(&state, vec![MountedVolumeSpec::primary(&storage)]);
+    let phone = open()?;
+    let opened = phone.open_text(String::from("scroll.txt")).await?;
+    let tab = opened
+        .pointer("/navigation/active")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing active tab")?;
+    let mut ui = WorkspaceUiState::default();
+    let mut viewport = PersistedTextViewport {
+        scroll_pos: 680,
+        ..Default::default()
+    };
+    ui.set_text_viewport(tab, viewport.clone());
+    phone.save_ui_state(&ui)?;
+    phone.persist_state().await?;
+    drop(phone);
+
+    let resumed = open()?;
+    let mut restored: WorkspaceUiState = serde_json::from_value(resumed.load_ui_state()?)?;
+    assert_eq!(restored.text_viewport(tab), Some(&viewport));
+    viewport.scroll_pos = 320;
+    restored.set_text_viewport(tab, viewport.clone());
+    resumed.save_ui_state(&restored)?;
+    drop(resumed);
+
+    let restarted = open()?;
+    let latest: WorkspaceUiState = serde_json::from_value(restarted.load_ui_state()?)?;
+    assert_eq!(latest.text_viewport(tab), Some(&viewport));
+    Ok(())
+}
+
+#[tokio::test]
 async fn phone_recovers_cleanly_from_corrupt_persisted_state() -> TestResult {
     let temp = TempDir::create("corrupt")?;
     let state = temp.0.join("state");
