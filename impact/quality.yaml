@@ -63,18 +63,18 @@ zeex-server:
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-ui:
-  rust_files: 19
-  rust_lines_including_tests: 6520
-  test_functions: 27
+  rust_files: 21
+  rust_lines_including_tests: 6715
+  test_functions: 30
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-windows:
-  rust_files: 39
-  rust_lines_including_tests: 20606
-  test_functions: 45
+  rust_files: 40
+  rust_lines_including_tests: 21353
+  test_functions: 46
   ignored_tests: 0
-  unsafe_blocks: 212
+  unsafe_blocks: 241
   unsafe_declarations: 0
   unsafe_exports: 0

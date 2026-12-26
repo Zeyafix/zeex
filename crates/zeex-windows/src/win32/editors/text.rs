@@ -7,9 +7,9 @@ use zeex_ui::{Palette, entry_name};
 
 use super::super::{App, Input, set_enabled, text};
 use super::richedit::{
-    apply_richedit_style, create_richedit_input, get_richedit_first_visible_line,
-    get_richedit_selection, read_full_text, scroll_richedit_to_line, set_richedit_content,
-    set_richedit_selection,
+    apply_richedit_style, cancel_richedit_inertia, create_richedit_input,
+    get_richedit_first_visible_line, get_richedit_selection, read_full_text, scroll_richedit_page,
+    scroll_richedit_to_edge, scroll_richedit_to_line, set_richedit_content, set_richedit_selection,
 };
 use super::tab_state::SavedTextViewport;
 use super::{editor_button, editor_header_label, editor_label, focus_control};
@@ -141,6 +141,7 @@ impl TextEditorState {
     }
 
     pub(super) fn reset(&mut self) {
+        cancel_richedit_inertia(self.input);
         self.mode = None;
         self.confirm = None;
         self.pending_sync = None;
@@ -174,6 +175,20 @@ impl TextEditorState {
 
     pub(super) const fn input_handle(&self) -> HWND {
         self.input
+    }
+
+    pub(super) fn cancel_scroll(&self) {
+        cancel_richedit_inertia(self.input);
+    }
+
+    pub(super) fn scroll_page(&self, down: bool) {
+        focus_control(self.input);
+        scroll_richedit_page(self.input, down);
+    }
+
+    pub(super) fn scroll_edge(&self, bottom: bool) {
+        focus_control(self.input);
+        scroll_richedit_to_edge(self.input, bottom);
     }
 
     pub(super) fn capture_viewport(&self) -> SavedTextViewport {

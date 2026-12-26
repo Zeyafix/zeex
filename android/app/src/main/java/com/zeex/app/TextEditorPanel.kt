@@ -11,7 +11,6 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -101,7 +100,8 @@ private class TextEditorChrome(
     val dirty: TextView = activity.findViewById(R.id.editor_dirty)
     val subtitle: TextView = activity.findViewById(R.id.editor_subtitle)
     val readonlyBanner: TextView = activity.findViewById(R.id.editor_readonly_banner)
-    val input: EditText = activity.findViewById(R.id.editor_input)
+    val input: InertialEditText = activity.findViewById(R.id.editor_input)
+    val scrollbar: EditorScrollbarView = activity.findViewById(R.id.editor_scrollbar)
     val errorContainer: View = activity.findViewById(R.id.editor_error_container)
     val errorTitle: TextView = activity.findViewById(R.id.editor_error_title)
     val errorMessage: TextView = activity.findViewById(R.id.editor_error_message)
@@ -122,12 +122,25 @@ private class TextEditorChrome(
 
     init {
         activity.findViewById<Button>(R.id.editor_error_back).setOnClickListener { onBack() }
+        scrollbar.attach(input)
+        val baseInputPaddingEnd = input.paddingEnd
         panel.setOnApplyWindowInsetsListener { view, insets ->
             val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
             val navBottom = insets.getInsets(WindowInsets.Type.systemBars()).bottom
+            val rightGesture = insets.getInsets(WindowInsets.Type.systemGestures()).right
             val bottom = (imeBottom - navBottom).coerceAtLeast(0)
+            val desiredEnd = baseInputPaddingEnd + rightGesture
+            if (input.paddingEnd != desiredEnd) {
+                input.setPaddingRelative(
+                    input.paddingStart,
+                    input.paddingTop,
+                    desiredEnd,
+                    input.paddingBottom,
+                )
+            }
             if (view.paddingBottom != bottom) {
                 view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bottom)
+                input.post { scrollbar.sync() }
             }
             insets
         }
@@ -139,6 +152,7 @@ private class TextEditorChrome(
     }
 
     fun applyStyle(style: RowStyle) {
+        scrollbar.applyStyle(style)
         backSlot.removeAllViews()
         backSlot.addView(
             ActionIconButton(
@@ -220,6 +234,7 @@ private class TextEditorChrome(
         input.inputType = EDITABLE_INPUT_TYPE
         input.setTextIsSelectable(true)
         updateActionState(isDirty, canUndo, canRedo)
+        input.post { scrollbar.sync() }
     }
 
     fun updateActionState(
@@ -255,6 +270,7 @@ private class TextEditorChrome(
         prevWindow.alpha = if (display.hasPrev) 1f else DISABLED_ALPHA
         nextWindow.isEnabled = display.hasNext
         nextWindow.alpha = if (display.hasNext) 1f else DISABLED_ALPHA
+        input.post { scrollbar.sync() }
     }
 
     fun showError(
@@ -268,7 +284,9 @@ private class TextEditorChrome(
         readonlyBanner.show(false)
         pagerDivider.show(false)
         pager.show(false)
+        input.abortFling()
         input.show(false)
+        scrollbar.show(false)
         errorTitle.text = activity.getString(R.string.cannot_open_text, fileName)
         errorMessage.text = detail
         errorContainer.show(true)
@@ -282,7 +300,9 @@ private class TextEditorChrome(
         readonlyBanner.show(false)
         pagerDivider.show(false)
         pager.show(false)
+        input.abortFling()
         input.show(false)
+        scrollbar.show(false)
         errorContainer.show(false)
     }
 
@@ -547,6 +567,7 @@ private class EditableDocumentSession(
         val cursor = if (preserveCursor) prevCursor.coerceAtMost(content.length) else 0
         chrome.input.setSelection(cursor)
         suppressWatch = false
+        chrome.input.post { chrome.scrollbar.sync() }
     }
 
     fun undoOrRedo(commandType: String) {
@@ -701,14 +722,14 @@ private class EditableDocumentSession(
 }
 
 private fun restoreInputViewport(
-    input: EditText,
+    input: InertialEditText,
     saved: SavedTextViewport,
 ) {
     val len = input.text?.length ?: 0
     val start = saved.selectionStart.coerceIn(0, len)
     val end = saved.selectionEnd.coerceIn(start, len)
     input.setSelection(start, end)
-    input.post { input.scrollTo(0, saved.scrollY) }
+    input.post { input.scrollToClamped(saved.scrollY) }
 }
 
 internal class TextEditorPanel(

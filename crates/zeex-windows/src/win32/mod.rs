@@ -17,6 +17,8 @@ mod uia;
 #[cfg(test)]
 mod uia_clipboard_test;
 #[cfg(test)]
+mod uia_editor_scroll_test;
+#[cfg(test)]
 mod uia_image_nav_test;
 #[cfg(test)]
 mod uia_tab_views_test;

@@ -4,10 +4,10 @@ use windows::Win32::{
     Foundation::HWND,
     UI::{
         Input::KeyboardAndMouse::{
-            GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_ESCAPE,
-            VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS,
-            VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB,
-            VK_W, VK_Y, VK_Z,
+            GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END,
+            VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6,
+            VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
+            VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_Y, VK_Z,
         },
         WindowsAndMessaging::{
             BS_OWNERDRAW, MSG, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_TABSTOP,
@@ -587,10 +587,31 @@ impl App {
             }
             return true;
         }
+        let delivered_to_input = msg.hwnd == self.editors.text_input_handle();
+        if !down(VK_CONTROL)
+            && !down(VK_SHIFT)
+            && !down(VK_MENU)
+            && matches!(key, VK_PRIOR | VK_NEXT)
+        {
+            self.editors.cancel_text_scroll();
+            if !delivered_to_input {
+                self.editors.scroll_text_page(key == VK_NEXT);
+                return true;
+            }
+            return false;
+        }
         if !down(VK_CONTROL) {
             return false;
         }
         match key {
+            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) => {
+                self.editors.cancel_text_scroll();
+                if !delivered_to_input {
+                    self.editors.scroll_text_edge(key == VK_END);
+                    return true;
+                }
+                false
+            }
             VK_S => {
                 self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false);
                 true
