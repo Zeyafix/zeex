@@ -703,6 +703,13 @@ internal class TextEditorPanel(
 
     private var currentPath: String? = null
     private var generation = 0
+    private val main = Handler(Looper.getMainLooper())
+    internal val scrollSaver =
+        EditorScrollSaver(
+            postDelayed = main::postDelayed,
+            removeCallbacks = main::removeCallbacks,
+            viewport = { currentViewport },
+        )
     var tabCount: Int = 1
         set(value) {
             field = value
@@ -718,9 +725,9 @@ internal class TextEditorPanel(
     val retainedState: OpenTextState?
         get() = currentPath?.takeIf { isOpen }?.let(editable::captureState)
 
-    val currentViewport: SavedTextViewport?
+    private val currentViewport: SavedTextViewport?
         get() =
-            if (!isOpen) {
+            if (!isOpen || chrome.input.visibility != View.VISIBLE) {
                 null
             } else {
                 SavedTextViewport(
@@ -734,6 +741,9 @@ internal class TextEditorPanel(
 
     init {
         attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
+        chrome.input.setOnScrollChangeListener { _, _, y, _, oldY ->
+            if (y != oldY && chrome.input.isShown) scrollSaver.onScroll()
+        }
         editable =
             EditableDocumentSession(
                 activity = activity,
@@ -759,6 +769,7 @@ internal class TextEditorPanel(
         saved: SavedTextViewport? = null,
         onReady: () -> Unit = {},
     ) {
+        scrollSaver.cancel()
         val current = ++generation
         dialogs.dismiss()
         editable.reset(closeRemote = false)
@@ -795,21 +806,8 @@ internal class TextEditorPanel(
             return
         }
         editable.flush {
-            val saved =
-                SavedTextViewport(
-                    selectionStart = chrome.input.selectionStart.coerceAtLeast(0),
-                    selectionEnd = chrome.input.selectionEnd.coerceAtLeast(0),
-                    scrollY = chrome.input.scrollY.coerceAtLeast(0),
-                    readOnlyHistory = pager.captureHistory(),
-                    modifiedOnDisk = editable.wasModifiedOnDisk,
-                )
-            chrome.hideKeyboard()
-            generation++
-            dialogs.dismiss()
-            editable.reset(closeRemote = false)
-            pager.reset()
-            currentPath = null
-            chrome.panel.show(false)
+            val saved = currentViewport
+            dismissEditor(closeRemote = false)
             onDone(saved)
         }
     }
@@ -822,30 +820,19 @@ internal class TextEditorPanel(
             fileName = fileName,
             onSave = {
                 editable.save(closeAfter = false) {
-                    chrome.hideKeyboard()
-                    generation++
-                    dialogs.dismiss()
-                    editable.reset(closeRemote = false)
-                    pager.reset()
-                    currentPath = null
-                    chrome.panel.show(false)
+                    dismissEditor(closeRemote = false)
                     onComplete()
                 }
             },
             onDiscard = {
-                chrome.hideKeyboard()
-                generation++
-                dialogs.dismiss()
-                editable.reset(closeRemote = false)
-                pager.reset()
-                currentPath = null
-                chrome.panel.show(false)
+                dismissEditor(closeRemote = false)
                 onComplete()
             },
         )
     }
 
     fun restore(state: OpenTextState) {
+        scrollSaver.cancel()
         ++generation
         dialogs.dismiss()
         pager.reset()
@@ -875,6 +862,9 @@ internal class TextEditorPanel(
     }
 
     fun release(closeNativeDocument: Boolean) {
+        scrollSaver.cancel()
+        chrome.input.abortFling()
+        chrome.panel.show(false)
         generation++
         dialogs.dismiss()
         editable.reset(closeRemote = closeNativeDocument)
@@ -939,14 +929,13 @@ internal class TextEditorPanel(
         }
     }
 
-    private fun closeImmediately(refreshFolder: Boolean): Boolean {
+    private fun dismissEditor(closeRemote: Boolean) {
         chrome.hideKeyboard()
-        generation++
-        dialogs.dismiss()
-        editable.reset(closeRemote = true)
-        pager.reset()
-        currentPath = null
-        chrome.panel.show(false)
+        release(closeNativeDocument = closeRemote)
+    }
+
+    private fun closeImmediately(refreshFolder: Boolean): Boolean {
+        dismissEditor(closeRemote = true)
         val returnReq = request("navigate").put("action", JSONObject().put("type", "return_to_folder")).put("first", 0)
         activity.phone.submitRaw(returnReq) { response ->
             response?.optJSONObject("navigation")?.let(onNavigationUpdated)

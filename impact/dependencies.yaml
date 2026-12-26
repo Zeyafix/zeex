@@ -124,4 +124,5 @@ cargo_direct:
   - normal/zeex-core
   - normal/zeex-ui
 platforms:
-  android_library_catalog: []
+  android_library_catalog:
+  - junit:junit
