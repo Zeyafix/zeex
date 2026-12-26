@@ -4,6 +4,7 @@ mod discovery;
 mod download;
 mod socket;
 mod transport;
+pub mod update;
 mod upload;
 
 pub use discovery::{default_discovery_targets, discover_lan_phones, discover_lan_phones_at};

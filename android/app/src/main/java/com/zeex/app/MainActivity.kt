@@ -137,7 +137,12 @@ private class FileOverlays(
     }
 
     fun setLifecycleActive(active: Boolean) {
-        if (active) qrScanner.onResume() else qrScanner.onPause()
+        if (active) {
+            qrScanner.onResume()
+            settings.onResume()
+        } else {
+            qrScanner.onPause()
+        }
         imageViewer.setLifecycleActive(active)
     }
 

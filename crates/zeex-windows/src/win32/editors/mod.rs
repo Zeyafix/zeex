@@ -4,6 +4,7 @@ mod richedit;
 mod settings;
 mod tab_state;
 mod text;
+mod updates;
 
 use windows::Win32::{
     Foundation::{HWND, RECT},
@@ -34,7 +35,8 @@ pub(super) use richedit::init_richedit;
 #[cfg(test)]
 pub(super) use richedit::{get_richedit_max_scroll_y, get_richedit_scroll_y};
 pub(super) use settings::{
-    SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE,
+    SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISCONNECT, SETTINGS_OPEN,
+    SETTINGS_THEME_TOGGLE, SETTINGS_UPDATES,
 };
 #[cfg(test)]
 pub(super) use settings::{SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY};
@@ -45,6 +47,12 @@ pub(super) use text::{
 pub(super) use text::{
     TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_SECONDARY, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL,
     TEXT_NEXT_WINDOW, TEXT_WINDOW_LABEL,
+};
+pub(super) use updates::UPDATES_BACK;
+#[cfg(test)]
+pub(super) use updates::{
+    UPDATES_CHANGELOG, UPDATES_CHECK, UPDATES_META, UPDATES_PRIMARY, UPDATES_SECONDARY,
+    UPDATES_STATUS,
 };
 
 const STATIC_HEADER_STYLE: u32 = 0x0200 | 0x4000;
@@ -98,6 +106,7 @@ pub(super) struct EditorsPanel {
     text: text::TextEditorState,
     image: image::ImageViewerState,
     settings: settings::SettingsState,
+    updates: updates::UpdatesState,
     open_with: open_with::OpenWithState,
     tab_state: tab_state::PerTabEditorState,
 }
@@ -108,6 +117,7 @@ impl EditorsPanel {
             text: text::TextEditorState::new(root)?,
             image: image::ImageViewerState::new(root)?,
             settings: settings::SettingsState::new(root)?,
+            updates: updates::UpdatesState::new(root)?,
             open_with: open_with::OpenWithState::new(root)?,
             tab_state: tab_state::PerTabEditorState::load(),
         })
@@ -125,7 +135,12 @@ impl EditorsPanel {
         self.text.is_active()
             || self.image.is_active()
             || self.settings.is_open()
+            || self.updates.is_open()
             || self.open_with.is_open()
+    }
+
+    pub(super) const fn updates_open(&self) -> bool {
+        self.updates.is_open()
     }
 
     pub(super) const fn open_with_open(&self) -> bool {
@@ -201,7 +216,10 @@ impl EditorsPanel {
         left_inset: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
-        let obscured = self.settings.is_open() || self.open_with.is_open() || tabs_open;
+        let obscured = self.settings.is_open()
+            || self.updates.is_open()
+            || self.open_with.is_open()
+            || tabs_open;
         self.text.place(rect, area, obscured, left_inset, place);
         self.image.place(rect, area, obscured, left_inset, place);
         self.settings.place(
@@ -210,9 +228,12 @@ impl EditorsPanel {
             dpi,
             font_scale_pct,
             connected,
-            self.open_with.is_managing() || self.open_with.is_chooser_open(),
+            self.updates.is_open()
+                || self.open_with.is_managing()
+                || self.open_with.is_chooser_open(),
             place,
         );
+        self.updates.place(rect, area, dpi, font_scale_pct, place);
         self.open_with.place(area, dpi, font_scale_pct, place);
     }
 }
@@ -274,6 +295,7 @@ impl App {
         self.editors.settings.set_open(open);
         if !open {
             let _ = self.editors.open_with.close_manager();
+            let _ = self.editors.updates.close();
         }
         if open {
             self.tabs.open = false;
@@ -364,6 +386,10 @@ impl App {
                 self.open_associations_manager();
                 true
             }
+            SETTINGS_UPDATES => {
+                self.open_updates_panel();
+                true
+            }
             SETTINGS_THEME_TOGGLE => {
                 self.toggle_palette();
                 true
@@ -374,7 +400,8 @@ impl App {
                 true
             }
             _ => {
-                self.open_with_click(id)
+                self.updates_click(id)
+                    || self.open_with_click(id)
                     || self.text_editor_click(id)
                     || self.image_viewer_click(id)
             }

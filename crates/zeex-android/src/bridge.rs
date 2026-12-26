@@ -136,6 +136,22 @@ enum Request {
         first: u32,
     },
     Style,
+    EvaluateUpdateRelease {
+        #[serde(rename = "currentVersion")]
+        current_version: String,
+        #[serde(rename = "releaseJson")]
+        release_json: String,
+        #[serde(default, rename = "allowLocalHttp")]
+        allow_local_http: bool,
+    },
+    VerifyUpdateChecksum {
+        #[serde(rename = "sha256Text")]
+        sha256_text: String,
+        #[serde(rename = "expectedFilename")]
+        expected_filename: String,
+        #[serde(rename = "actualSha256")]
+        actual_sha256: String,
+    },
     Trash,
     PersistState,
     LoadUiState,
@@ -281,6 +297,26 @@ impl Process {
                 }
                 Ok(BridgePayload::Json(value))
             }
+            Request::EvaluateUpdateRelease {
+                current_version,
+                release_json,
+                allow_local_http,
+            } => crate::update_bridge::evaluate_update_release(
+                &current_version,
+                &release_json,
+                allow_local_http,
+            )
+            .map(BridgePayload::Json),
+            Request::VerifyUpdateChecksum {
+                sha256_text,
+                expected_filename,
+                actual_sha256,
+            } => crate::update_bridge::verify_update_checksum(
+                &sha256_text,
+                &expected_filename,
+                &actual_sha256,
+            )
+            .map(BridgePayload::Json),
             operation => {
                 let process = slot.as_mut().ok_or_else(|| internal("phone is closed"))?;
                 process

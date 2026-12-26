@@ -8,6 +8,7 @@ mod remote;
 mod session;
 mod storage;
 mod text;
+mod update;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -331,6 +332,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CliCommand {
+    Version,
+    UpdateCheck(Box<update::UpdateCheckArgs>),
     ContractVersion,
     Schema {
         #[arg(long)]
@@ -744,9 +747,33 @@ fn run_image_rotate(args: ImageRotateArgs, json_mode: bool) -> Result<(), String
     )
 }
 
+fn run_text_or_image(command: CliCommand, json_mode: bool) -> Result<(), String> {
+    match command {
+        CliCommand::ImageInspect(args) => run_image_inspect(*args, json_mode),
+        CliCommand::ImagePreview(args) => run_image_preview(*args, json_mode),
+        CliCommand::ImageAnimation(args) => run_image_animation(*args, json_mode),
+        CliCommand::ImageRotate(args) => run_image_rotate(*args, json_mode),
+        CliCommand::ImageSiblings(args) => image::run_image_siblings(*args, json_mode),
+        CliCommand::ImageStep(args) => image::run_image_step(*args, json_mode),
+        CliCommand::TextOpen(args) => text::run_text_open(*args, json_mode),
+        CliCommand::TextGet(args) => text::run_text_get(*args, json_mode),
+        CliCommand::TextWindow(args) => text::run_text_window(*args, json_mode),
+        CliCommand::TextEdit(args) => text::run_text_edit(*args, json_mode),
+        CliCommand::TextUndo(args) => text::run_text_undo(*args, json_mode),
+        CliCommand::TextRedo(args) => text::run_text_redo(*args, json_mode),
+        CliCommand::TextSave(args) => text::run_text_save(*args, json_mode),
+        CliCommand::TextClose(args) => text::run_text_close(*args, json_mode),
+        CliCommand::OpenImageView(args) => text::run_open_image_view(*args, json_mode),
+        CliCommand::ReturnToFolder(args) => text::run_return_to_folder(*args, json_mode),
+        _ => Ok(()),
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let json_mode = cli.json;
     match cli.command {
+        CliCommand::Version => update::run_version(json_mode),
+        CliCommand::UpdateCheck(args) => update::run_update_check(*args, json_mode),
         CliCommand::ContractVersion => {
             let version = ContractVersion::current();
             if json_mode {
@@ -828,22 +855,7 @@ fn run(cli: Cli) -> Result<(), String> {
         CliCommand::Paste(args) => clipboard::run_paste(*args, json_mode),
         CliCommand::ResolveConflict(args) => clipboard::run_resolve_conflict(*args, json_mode),
         CliCommand::CancelConflict(args) => clipboard::run_cancel_conflict(*args, json_mode),
-        CliCommand::ImageInspect(args) => run_image_inspect(*args, json_mode),
-        CliCommand::ImagePreview(args) => run_image_preview(*args, json_mode),
-        CliCommand::ImageAnimation(args) => run_image_animation(*args, json_mode),
-        CliCommand::ImageRotate(args) => run_image_rotate(*args, json_mode),
-        CliCommand::ImageSiblings(args) => image::run_image_siblings(*args, json_mode),
-        CliCommand::ImageStep(args) => image::run_image_step(*args, json_mode),
-        CliCommand::TextOpen(args) => text::run_text_open(*args, json_mode),
-        CliCommand::TextGet(args) => text::run_text_get(*args, json_mode),
-        CliCommand::TextWindow(args) => text::run_text_window(*args, json_mode),
-        CliCommand::TextEdit(args) => text::run_text_edit(*args, json_mode),
-        CliCommand::TextUndo(args) => text::run_text_undo(*args, json_mode),
-        CliCommand::TextRedo(args) => text::run_text_redo(*args, json_mode),
-        CliCommand::TextSave(args) => text::run_text_save(*args, json_mode),
-        CliCommand::TextClose(args) => text::run_text_close(*args, json_mode),
-        CliCommand::OpenImageView(args) => text::run_open_image_view(*args, json_mode),
-        CliCommand::ReturnToFolder(args) => text::run_return_to_folder(*args, json_mode),
+        other => run_text_or_image(other, json_mode),
     }
 }
 

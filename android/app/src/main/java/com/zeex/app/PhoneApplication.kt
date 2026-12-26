@@ -209,6 +209,11 @@ internal data class Access(
     }
 }
 
+private fun isStatelessOperation(operation: String): Boolean =
+    operation == "style" ||
+        operation == "evaluate_update_release" ||
+        operation == "verify_update_checksum"
+
 class PhoneApplication : Application() {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -347,7 +352,7 @@ class PhoneApplication : Application() {
     ): JSONObject? {
         val operation = input.getString("op")
         return when {
-            operation == "style" ->
+            isStatelessOperation(operation) ->
                 NativeBridge.call(input).takeUnless { !preserveErrors && it.has("error") }
             operation == "close" || !Environment.isExternalStorageManager() -> {
                 if (opened) NativeBridge.call(request("close"))

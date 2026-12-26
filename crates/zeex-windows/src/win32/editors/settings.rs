@@ -22,6 +22,7 @@ pub(in crate::win32) const SETTINGS_POLICY_SUMMARY: usize = 346;
 pub(in crate::win32) const SETTINGS_POLICY_NOTE: usize = 347;
 pub(in crate::win32) const SETTINGS_DISCONNECT: usize = 348;
 pub(in crate::win32) const SETTINGS_ASSOCIATIONS: usize = 349;
+pub(in crate::win32) const SETTINGS_UPDATES: usize = 350;
 
 pub(super) struct SettingsState {
     open: bool,
@@ -30,6 +31,7 @@ pub(super) struct SettingsState {
     theme_label: HWND,
     theme_toggle: HWND,
     associations: HWND,
+    updates: HWND,
     display_info: HWND,
     policy_heading: HWND,
     policy_summary: HWND,
@@ -46,6 +48,7 @@ impl SettingsState {
             theme_label: editor_label(root, SETTINGS_THEME_LABEL, w!("Appearance · Light theme"))?,
             theme_toggle: editor_button(root, SETTINGS_THEME_TOGGLE, w!("Switch to Dark theme"))?,
             associations: editor_button(root, SETTINGS_ASSOCIATIONS, w!("File associations"))?,
+            updates: editor_button(root, SETTINGS_UPDATES, w!("Check for updates"))?,
             display_info: editor_label(root, SETTINGS_DISPLAY_INFO, w!(""))?,
             policy_heading: editor_label(
                 root,
@@ -108,6 +111,8 @@ impl SettingsState {
             format!("File associations ({associations_count})")
         };
         text(self.associations, &assoc_label);
+        let version = crate::updater::current_version_from_env();
+        text(self.updates, &format!("Updates · v{version}"));
         let dpi_pct = u32::from(dpi.max(96)).saturating_mul(100) / 96;
         let motion = if reduced_motion {
             "Reduced motion on"
@@ -116,7 +121,7 @@ impl SettingsState {
         };
         text(
             self.display_info,
-            &format!("Display · {dpi_pct}% DPI · {font_scale_pct}% text scale · {motion}"),
+            &format!("ZeEx v{version} · {dpi_pct}% DPI · {font_scale_pct}% text scale · {motion}"),
         );
         let summary = format_policy_summary(policy);
         text(self.policy_summary, &summary);
@@ -148,78 +153,20 @@ impl SettingsState {
             note_text: &note_text,
         });
 
-        place(
-            self.back,
-            layout.back[0],
-            layout.back[1],
-            layout.back[2],
-            layout.back[3],
-            visible,
-        );
-        place(
-            self.heading,
-            layout.heading[0],
-            layout.heading[1],
-            layout.heading[2],
-            layout.heading[3],
-            visible,
-        );
-        place(
-            self.theme_label,
-            layout.theme_label[0],
-            layout.theme_label[1],
-            layout.theme_label[2],
-            layout.theme_label[3],
-            visible,
-        );
-        place(
-            self.theme_toggle,
-            layout.theme_toggle[0],
-            layout.theme_toggle[1],
-            layout.theme_toggle[2],
-            layout.theme_toggle[3],
-            visible,
-        );
-        place(
-            self.associations,
-            layout.associations[0],
-            layout.associations[1],
-            layout.associations[2],
-            layout.associations[3],
-            visible,
-        );
-        place(
-            self.display_info,
-            layout.display_info[0],
-            layout.display_info[1],
-            layout.display_info[2],
-            layout.display_info[3],
-            visible,
-        );
-        place(
-            self.policy_heading,
-            layout.policy_heading[0],
-            layout.policy_heading[1],
-            layout.policy_heading[2],
-            layout.policy_heading[3],
-            visible,
-        );
-        place(
-            self.policy_summary,
-            layout.policy_summary[0],
-            layout.policy_summary[1],
-            layout.policy_summary[2],
-            layout.policy_summary[3],
-            visible,
-        );
-        place(
-            self.policy_note,
-            layout.policy_note[0],
-            layout.policy_note[1],
-            layout.policy_note[2],
-            layout.policy_note[3],
-            visible,
-        );
+        for (hwnd, r) in [
+            (self.back, layout.back),
+            (self.heading, layout.heading),
+            (self.theme_label, layout.theme_label),
+            (self.theme_toggle, layout.theme_toggle),
+            (self.associations, layout.associations),
+            (self.updates, layout.updates),
+            (self.display_info, layout.display_info),
+            (self.policy_heading, layout.policy_heading),
+            (self.policy_summary, layout.policy_summary),
+            (self.policy_note, layout.policy_note),
+        ] {
+            place(hwnd, r[0], r[1], r[2], r[3], visible);
+        }
         place(
             self.disconnect,
             layout.disconnect[0],
@@ -320,6 +267,7 @@ struct SettingsLayout {
     theme_label: [i32; 4],
     theme_toggle: [i32; 4],
     associations: [i32; 4],
+    updates: [i32; 4],
     display_info: [i32; 4],
     policy_heading: [i32; 4],
     policy_summary: [i32; 4],
@@ -375,11 +323,18 @@ fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
     let mut y = top_y + btn_h + section_gap;
     let theme_label = [left, y, form, label_h];
     y += label_h + tight_gap;
-    let pair_w = ((form - input.pad) / 2).max(120.min(form));
-    let theme_w = toggle_w.min(pair_w);
-    let assoc_w = (form - theme_w - input.pad).min(pair_w).max(120.min(form));
+    let triple_w = ((form - input.pad * 2) / 3).max(80.min(form));
+    let theme_w = triple_w;
+    let assoc_w = triple_w;
+    let updates_w = (form - theme_w - assoc_w - input.pad * 2).max(80.min(form));
     let theme_toggle = [left, y, theme_w, btn_h];
     let associations = [left + theme_w + input.pad, y, assoc_w, btn_h];
+    let updates = [
+        left + theme_w + assoc_w + input.pad * 2,
+        y,
+        updates_w,
+        btn_h,
+    ];
     y += btn_h + item_gap;
     let display_info = [left, y, form, label_h];
     y += label_h + section_gap;
@@ -414,6 +369,7 @@ fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
         theme_label,
         theme_toggle,
         associations,
+        updates,
         display_info,
         policy_heading,
         policy_summary,
