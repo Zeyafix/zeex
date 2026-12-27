@@ -537,11 +537,15 @@ impl App {
                     elapsed_ms,
                     self.reduced_motion,
                 );
+                let thumb_max_size = self.requested_thumbnail_max_size();
                 let loaded_thumb = if row.folder {
                     None
                 } else {
                     self.thumbnails
-                        .get(&super::thumbnails::WinThumbKey::for_row(row))
+                        .get(&super::thumbnails::WinThumbKey::for_row(
+                            row,
+                            thumb_max_size,
+                        ))
                 };
                 if let Some(thumb) = loaded_thumb {
                     commands.extend(
@@ -560,6 +564,7 @@ impl App {
                     );
                     thumbs.push(super::drawing::RowThumbnailDraw {
                         rect: row_geom.icon_rect,
+                        thumbnail_size: row_geom.thumbnail_size,
                         width: thumb.width,
                         height: thumb.height,
                         bgra_bytes: &thumb.bgra_bytes,

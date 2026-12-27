@@ -172,7 +172,8 @@ internal fun measureRowLayout(
         }
     val upperH = maxOf(titleH, topMetaH)
     val contentH = ROW_TOP_PAD_DP + upperH + ROW_SECTION_GAP_DP + subLineH + ROW_BOTTOM_PAD_DP
-    val rowH = maxOf(base.rowRect.height, contentH)
+    val minThumbH = if (item.hasThumbnail) base.thumbnailSize + THUMBNAIL_SLOT_PAD_DP * 2 else 0
+    val rowH = maxOf(base.rowRect.height, contentH, minThumbH)
     val primaryY = base.rowRect.y + ROW_TOP_PAD_DP
     val secondaryY = base.rowRect.y + rowH - ROW_BOTTOM_PAD_DP - subLineH
     val metaSpanW = (metaRight - base.labelRect.x).coerceAtLeast(0)

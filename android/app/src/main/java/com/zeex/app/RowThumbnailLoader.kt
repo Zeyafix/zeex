@@ -20,6 +20,23 @@ import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import kotlin.math.min
 
+internal const val DEFAULT_THUMBNAIL_SLOT_DP = 56
+internal const val THUMBNAIL_SLOT_PAD_DP = 6
+private const val THUMBNAIL_MIN_PX = 128
+private const val THUMBNAIL_MAX_PX = 192
+private const val THUMBNAIL_BUCKET_PX = 32
+private const val MIN_DENSITY = 0.5f
+
+internal fun requestedThumbnailPixels(
+    slotDp: Int,
+    density: Float,
+): Int {
+    val scaled = kotlin.math.ceil(slotDp.coerceAtLeast(1) * density.coerceAtLeast(MIN_DENSITY)).toInt()
+    val floored = maxOf(scaled, THUMBNAIL_MIN_PX)
+    val bucketed = ((floored + THUMBNAIL_BUCKET_PX - 1) / THUMBNAIL_BUCKET_PX) * THUMBNAIL_BUCKET_PX
+    return bucketed.coerceIn(THUMBNAIL_MIN_PX, THUMBNAIL_MAX_PX)
+}
+
 internal data class ThumbnailKey(
     val path: String,
     val sizeBytes: Long,
@@ -135,10 +152,17 @@ internal class RowThumbnailLoader(
     private val failedKeys = HashSet<ThumbnailKey>()
     private var generation = 0
     private var activeRevision: String? = null
+    private var targetSlotDp = DEFAULT_THUMBNAIL_SLOT_DP
     private var onUpdated: (() -> Unit)? = null
 
     fun setOnUpdated(callback: () -> Unit) {
         onUpdated = callback
+    }
+
+    fun setTargetSlotDp(slotDp: Int) {
+        if (slotDp > 0) {
+            targetSlotDp = slotDp
+        }
     }
 
     fun get(row: BoundRow): LoadedRowThumbnail? {
@@ -264,7 +288,7 @@ internal class RowThumbnailLoader(
             path = row.path,
             sizeBytes = row.sizeBytes,
             modifiedUnixSecs = row.modifiedUnixSecs ?: -1L,
-            maxSize = THUMBNAIL_MAX_PX,
+            maxSize = requestedThumbnailPixels(targetSlotDp, activity.resources.displayMetrics.density),
             isVideo = row.inspectableVideo,
         )
 
@@ -278,12 +302,24 @@ internal class RowThumbnailLoader(
     private companion object {
         const val CACHE_SUBDIR = "row_thumbs"
         const val DEFAULT_MEM_CAP_BYTES = 8 * 1024 * 1024
-        const val THUMBNAIL_MAX_PX = 96
         const val MAX_IN_FLIGHT = 2
         const val LOOKAHEAD_ROWS = 4
         const val MAX_FAILED_KEYS = 512
     }
 }
+
+internal data class AspectFitBox(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+)
+
+internal data class ThumbnailDrawTarget(
+    val iconRect: RectDp,
+    val thumbnailSizeDp: Int,
+    val isCut: Boolean,
+)
 
 internal class ThumbnailDrawScratch {
     val bitmapPaint =
@@ -293,22 +329,27 @@ internal class ThumbnailDrawScratch {
     val overlayPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     val clipPath = Path()
     val slotRect = RectF()
+    val dstRect = RectF()
     val srcRect = Rect()
 }
 
 internal object ThumbnailSlotRenderer {
-    private const val CORNER_RADIUS_DP = 6f
-    private const val TARGET_SLOT_DP = 36f
+    private const val CORNER_RADIUS_DP = 8f
     private const val SLOT_MARGIN_DP = 6f
     private const val BORDER_STROKE_DP = 1f
-    private const val BADGE_SIZE_RATIO = 0.42f
+    private const val BADGE_SIZE_RATIO = 0.36f
     private const val BADGE_BG_ALPHA = 170
+    private const val BACKDROP_DIVIDER_BLEND = 0.45f
+    private const val CUT_ALPHA = 132
     private const val HALF = 2f
     private const val TRI_LEFT_RATIO = 0.28f
     private const val TRI_RIGHT_RATIO = 0.34f
     private const val TRI_VERT_RATIO = 0.32f
     private const val RGBA_BYTES = 4
     private const val OPAQUE_ALPHA = 255
+    private const val CHANNEL_MASK = 0xFF
+    private const val RED_SHIFT = 16
+    private const val GREEN_SHIFT = 8
 
     fun decodeRgbaBitmap(
         width: Int,
@@ -329,58 +370,131 @@ internal object ThumbnailSlotRenderer {
         }
     }
 
+    fun computeSlotRect(
+        iconRect: RectDp,
+        thumbnailSizeDp: Int,
+        density: Float,
+        out: RectF,
+    ): Boolean {
+        val maxSideDp = (min(iconRect.width, iconRect.height) - SLOT_MARGIN_DP * HALF).coerceAtLeast(0f)
+        val sidePx = min(thumbnailSizeDp.toFloat(), maxSideDp) * density
+        if (sidePx <= 1f) return false
+        val cx = iconRect.centerX(density)
+        val cy = iconRect.centerY(density)
+        val halfSide = sidePx / HALF
+        out.set(cx - halfSide, cy - halfSide, cx + halfSide, cy + halfSide)
+        return true
+    }
+
+    fun computeAspectFitBox(
+        slot: AspectFitBox,
+        imageWidth: Int,
+        imageHeight: Int,
+    ): AspectFitBox? {
+        val valid = imageWidth > 0 && imageHeight > 0 && slot.width > 0f && slot.height > 0f
+        if (!valid) return null
+        val bw = imageWidth.toFloat()
+        val bh = imageHeight.toFloat()
+        val scale = min(slot.width / bw, slot.height / bh)
+        val drawW = (bw * scale).coerceIn(1f, slot.width)
+        val drawH = (bh * scale).coerceIn(1f, slot.height)
+        val left = slot.left + (slot.width - drawW) / HALF
+        val top = slot.top + (slot.height - drawH) / HALF
+        return AspectFitBox(left = left, top = top, width = drawW, height = drawH)
+    }
+
+    fun computeAspectFitRect(
+        slot: RectF,
+        imageWidth: Int,
+        imageHeight: Int,
+        out: RectF,
+    ): Boolean {
+        val fit =
+            computeAspectFitBox(
+                AspectFitBox(slot.left, slot.top, slot.width(), slot.height()),
+                imageWidth,
+                imageHeight,
+            ) ?: return false
+        out.set(fit.left, fit.top, fit.left + fit.width, fit.top + fit.height)
+        return true
+    }
+
+    fun blendBackdropColor(
+        surface: Int,
+        divider: Int,
+    ): Int {
+        val keep = 1f - BACKDROP_DIVIDER_BLEND
+        val sr = (surface shr RED_SHIFT) and CHANNEL_MASK
+        val sg = (surface shr GREEN_SHIFT) and CHANNEL_MASK
+        val sb = surface and CHANNEL_MASK
+        val dr = (divider shr RED_SHIFT) and CHANNEL_MASK
+        val dg = (divider shr GREEN_SHIFT) and CHANNEL_MASK
+        val db = divider and CHANNEL_MASK
+        val r = (sr * keep + dr * BACKDROP_DIVIDER_BLEND).toInt().coerceIn(0, CHANNEL_MASK)
+        val g = (sg * keep + dg * BACKDROP_DIVIDER_BLEND).toInt().coerceIn(0, CHANNEL_MASK)
+        val b = (sb * keep + db * BACKDROP_DIVIDER_BLEND).toInt().coerceIn(0, CHANNEL_MASK)
+        return Color.rgb(r, g, b)
+    }
+
     fun drawInSlot(
         canvas: Canvas,
-        iconRect: RectDp,
+        target: ThumbnailDrawTarget,
         style: RowStyle,
         thumb: LoadedRowThumbnail,
         scratch: ThumbnailDrawScratch,
     ) {
-        if (thumb.bitmap.isRecycled) return
         val density = style.density
-        val maxSideDp = (min(iconRect.width, iconRect.height) - SLOT_MARGIN_DP * HALF).coerceAtLeast(0f)
-        val sidePx = min(TARGET_SLOT_DP, maxSideDp) * density
-        if (sidePx <= 1f) return
-        val cx = iconRect.centerX(density)
-        val cy = iconRect.centerY(density)
-        val halfSide = sidePx / HALF
-        scratch.slotRect.set(cx - halfSide, cy - halfSide, cx + halfSide, cy + halfSide)
+        val ready =
+            !thumb.bitmap.isRecycled &&
+                computeSlotRect(target.iconRect, target.thumbnailSizeDp, density, scratch.slotRect) &&
+                computeAspectFitRect(scratch.slotRect, thumb.bitmap.width, thumb.bitmap.height, scratch.dstRect)
+        if (!ready) return
+        val bw = thumb.bitmap.width
+        val bh = thumb.bitmap.height
+
         val radius = CORNER_RADIUS_DP * density
         scratch.clipPath.reset()
         scratch.clipPath.addRoundRect(scratch.slotRect, radius, radius, Path.Direction.CW)
+        scratch.srcRect.set(0, 0, bw, bh)
 
-        val bw = thumb.bitmap.width
-        val bh = thumb.bitmap.height
-        val cropSide = min(bw, bh)
-        val cropX = (bw - cropSide) / 2
-        val cropY = (bh - cropSide) / 2
-        scratch.srcRect.set(cropX, cropY, cropX + cropSide, cropY + cropSide)
-
+        val alpha = if (target.isCut) CUT_ALPHA else OPAQUE_ALPHA
         canvas.save()
         canvas.clipPath(scratch.clipPath)
-        canvas.drawBitmap(thumb.bitmap, scratch.srcRect, scratch.slotRect, scratch.bitmapPaint)
+        scratch.overlayPaint.style = Paint.Style.FILL
+        scratch.overlayPaint.color = blendBackdropColor(style.surface, style.divider)
+        scratch.overlayPaint.alpha = alpha
+        canvas.drawRect(scratch.slotRect, scratch.overlayPaint)
+
+        scratch.bitmapPaint.alpha = alpha
+        canvas.drawBitmap(thumb.bitmap, scratch.srcRect, scratch.dstRect, scratch.bitmapPaint)
+        scratch.bitmapPaint.alpha = OPAQUE_ALPHA
         if (thumb.isVideo) {
-            drawVideoPlayBadge(canvas, cx, cy, sidePx, scratch)
+            drawVideoPlayBadge(canvas, scratch.slotRect, target.isCut, scratch)
         }
         canvas.restore()
 
         scratch.overlayPaint.style = Paint.Style.STROKE
         scratch.overlayPaint.strokeWidth = BORDER_STROKE_DP * density
         scratch.overlayPaint.color = style.divider
+        scratch.overlayPaint.alpha = alpha
         canvas.drawRoundRect(scratch.slotRect, radius, radius, scratch.overlayPaint)
+        scratch.overlayPaint.alpha = OPAQUE_ALPHA
     }
 
     private fun drawVideoPlayBadge(
         canvas: Canvas,
-        cx: Float,
-        cy: Float,
-        slotSidePx: Float,
+        slotRect: RectF,
+        isCut: Boolean,
         scratch: ThumbnailDrawScratch,
     ) {
-        val badgeRadius = (slotSidePx * BADGE_SIZE_RATIO) / HALF
+        val cx = slotRect.centerX()
+        val cy = slotRect.centerY()
+        val badgeRadius = (slotRect.width() * BADGE_SIZE_RATIO) / HALF
+        val bgAlpha = if (isCut) (BADGE_BG_ALPHA * CUT_ALPHA) / OPAQUE_ALPHA else BADGE_BG_ALPHA
+        val fgAlpha = if (isCut) CUT_ALPHA else OPAQUE_ALPHA
         scratch.overlayPaint.style = Paint.Style.FILL
         scratch.overlayPaint.color = Color.BLACK
-        scratch.overlayPaint.alpha = BADGE_BG_ALPHA
+        scratch.overlayPaint.alpha = bgAlpha
         canvas.drawCircle(cx, cy, badgeRadius, scratch.overlayPaint)
 
         scratch.clipPath.reset()
@@ -389,7 +503,7 @@ internal object ThumbnailSlotRenderer {
         scratch.clipPath.lineTo(cx - badgeRadius * TRI_LEFT_RATIO, cy + badgeRadius * TRI_VERT_RATIO)
         scratch.clipPath.close()
         scratch.overlayPaint.color = Color.WHITE
-        scratch.overlayPaint.alpha = OPAQUE_ALPHA
+        scratch.overlayPaint.alpha = fgAlpha
         canvas.drawPath(scratch.clipPath, scratch.overlayPaint)
     }
 }

@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 use zeex_core::{ClipboardMode, MAX_DIRECTORY_ROWS};
 
-use crate::{ActionIcon, ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition};
+use crate::{
+    ActionIcon, ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition, THUMBNAIL_SLOT_BASE_DP,
+    THUMBNAIL_SLOT_MAX_DP, THUMBNAIL_SLOT_MIN_DP, THUMBNAIL_SLOT_PAD_DP, estimate_text_width_dp,
+    estimate_wrapped_line_count,
+};
 
 pub const MIN_FONT_SCALE_PCT: u16 = 50;
 pub const MAX_FONT_SCALE_PCT: u16 = 300;
@@ -16,7 +20,6 @@ pub const ROW_META_GAP: u32 = 10;
 pub const FOCUS_STROKE_WIDTH: u16 = 2;
 pub const TOGGLE_HALO_DOT_TENTHS: u16 = 42;
 pub const TOGGLE_HALO_CHECK_TENTHS: u16 = 108;
-const MAX_WRAPPED_LINES: u32 = 16;
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Point {
@@ -110,81 +113,6 @@ pub enum RowFocusPart {
     Toggle,
 }
 
-fn estimate_char_width_hundredths(ch: char) -> u32 {
-    match ch {
-        ' ' => 32,
-        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 34,
-        'f' | 'j' | 'r' | 't' | '-' | '(' | ')' | '[' | ']' | '/' | '\\' => 42,
-        'm' | 'w' | 'M' | 'W' | '@' | '%' | '×' => 84,
-        '_' | 'A'..='Z' => 68,
-        'a'..='z' | '0'..='9' => 56,
-        c if c.is_ascii() => 58,
-        c if ('\u{0400}'..='\u{04FF}').contains(&c) => 64,
-        _ => 92,
-    }
-}
-
-#[must_use]
-pub fn estimate_text_width_dp(text: &str, text_size_dp: u16) -> u32 {
-    if text.is_empty() {
-        return 0;
-    }
-    let units: u32 = text
-        .chars()
-        .map(estimate_char_width_hundredths)
-        .fold(0_u32, u32::saturating_add);
-    units
-        .saturating_mul(u32::from(text_size_dp.max(8)))
-        .div_ceil(100)
-        .saturating_add(4)
-}
-
-fn is_wrap_delimiter(ch: char) -> bool {
-    matches!(ch, ' ' | '_' | '-' | '.' | '/' | '\\')
-}
-
-#[must_use]
-pub fn estimate_wrapped_line_count(text: &str, max_width_dp: u32, text_size_dp: u16) -> u32 {
-    if text.is_empty() || max_width_dp == 0 {
-        return 1;
-    }
-    let scale = u32::from(text_size_dp.max(8));
-    let max_units = max_width_dp.saturating_mul(100).max(scale);
-    let mut lines = 1_u32;
-    let mut line_units = 0_u32;
-    let mut token_units = 0_u32;
-
-    for ch in text.chars() {
-        let ch_units = estimate_char_width_hundredths(ch).saturating_mul(scale);
-        if is_wrap_delimiter(ch) {
-            let with_ch = token_units.saturating_add(ch_units);
-            if line_units > 0 && line_units.saturating_add(with_ch) > max_units {
-                lines = lines.saturating_add(1).min(MAX_WRAPPED_LINES);
-                line_units = with_ch.min(max_units);
-            } else {
-                line_units = line_units.saturating_add(with_ch);
-            }
-            token_units = 0;
-            continue;
-        }
-        token_units = token_units.saturating_add(ch_units);
-        if token_units > max_units {
-            if line_units > 0 {
-                lines = lines.saturating_add(1).min(MAX_WRAPPED_LINES);
-                line_units = 0;
-            }
-            while token_units > max_units {
-                lines = lines.saturating_add(1).min(MAX_WRAPPED_LINES);
-                token_units = token_units.saturating_sub(max_units);
-            }
-        }
-    }
-    if token_units > 0 && line_units > 0 && line_units.saturating_add(token_units) > max_units {
-        lines = lines.saturating_add(1).min(MAX_WRAPPED_LINES);
-    }
-    lines.clamp(1, MAX_WRAPPED_LINES)
-}
-
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LayoutConfig {
@@ -221,6 +149,22 @@ impl LayoutConfig {
         }
     }
 
+    #[must_use]
+    pub fn thumbnail_slot_size(self) -> u32 {
+        let scale = u32::from(
+            self.font_scale_pct
+                .clamp(MIN_FONT_SCALE_PCT, MAX_FONT_SCALE_PCT),
+        );
+        let scaled = THUMBNAIL_SLOT_BASE_DP
+            .saturating_mul(200_u32.saturating_add(scale))
+            .saturating_add(150)
+            / 300;
+        let viewport_cap = (self.viewport_width.saturating_mul(24) / 100).max(32);
+        scaled
+            .clamp(THUMBNAIL_SLOT_MIN_DP, THUMBNAIL_SLOT_MAX_DP)
+            .min(viewport_cap)
+    }
+
     fn lanes(self) -> RowLanes {
         let width = self.viewport_width.max(1);
         let target = u32::from(ROW_STYLE.target);
@@ -235,7 +179,11 @@ impl LayoutConfig {
         let toggle_x = width.saturating_sub(pad_end).saturating_sub(toggle_width);
         let meta_right = toggle_x.saturating_add(toggle_width);
         let icon_x = pad_start.min(toggle_x);
-        let icon_width = target.min(toggle_x.saturating_sub(icon_x));
+        let thumb_col = self
+            .thumbnail_slot_size()
+            .saturating_add(THUMBNAIL_SLOT_PAD_DP.saturating_mul(2))
+            .max(target);
+        let icon_width = thumb_col.min(toggle_x.saturating_sub(icon_x));
         let label_x = icon_x.saturating_add(icon_width);
         let label_end = toggle_x.saturating_sub(ROW_LABEL_GAP).max(label_x);
         let label_width = label_end.saturating_sub(label_x);
@@ -288,6 +236,7 @@ impl LayoutConfig {
             line_height,
             secondary_line_height,
             row_height,
+            thumbnail_size: self.thumbnail_slot_size(),
             visible_rows,
             transition_ms: SelectionTransition::duration_ms(self.reduced_motion),
         }
@@ -385,6 +334,7 @@ impl LayoutConfig {
             text_size: metrics.text_size,
             secondary_text_size: metrics.secondary_text_size,
             focus_stroke_width: FOCUS_STROKE_WIDTH,
+            thumbnail_size: metrics.thumbnail_size,
         }
     }
 
@@ -423,7 +373,14 @@ impl LayoutConfig {
             .saturating_add(ROW_SECTION_GAP)
             .saturating_add(metrics.secondary_line_height)
             .saturating_add(ROW_BOTTOM_PAD);
-        let height = metrics.row_height.max(content_h);
+        let min_thumb_h = if !row.folder && crate::is_thumbnailable_name(&row.name) {
+            metrics
+                .thumbnail_size
+                .saturating_add(THUMBNAIL_SLOT_PAD_DP.saturating_mul(2))
+        } else {
+            0
+        };
+        let height = metrics.row_height.max(content_h).max(min_thumb_h);
         let label_x_i32 = i32::try_from(lanes.label_x).unwrap_or(i32::MAX);
         let primary_y = y.saturating_add_unsigned(ROW_TOP_PAD);
         let secondary_y = y
@@ -458,6 +415,7 @@ impl LayoutConfig {
             text_size: metrics.text_size,
             secondary_text_size: metrics.secondary_text_size,
             focus_stroke_width: FOCUS_STROKE_WIDTH,
+            thumbnail_size: metrics.thumbnail_size,
         }
     }
 
@@ -479,6 +437,7 @@ pub struct RowMetrics {
     pub line_height: u32,
     pub secondary_line_height: u32,
     pub row_height: u32,
+    pub thumbnail_size: u32,
     pub visible_rows: u32,
     pub transition_ms: u16,
 }
@@ -496,6 +455,7 @@ pub struct RowGeometry {
     pub text_size: u16,
     pub secondary_text_size: u16,
     pub focus_stroke_width: u16,
+    pub thumbnail_size: u32,
 }
 
 impl RowGeometry {
@@ -513,6 +473,7 @@ impl RowGeometry {
             text_size: self.text_size,
             secondary_text_size: self.secondary_text_size,
             focus_stroke_width: self.focus_stroke_width,
+            thumbnail_size: self.thumbnail_size,
         }
     }
 

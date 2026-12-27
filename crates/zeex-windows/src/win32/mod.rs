@@ -10,6 +10,7 @@ mod navigation;
 mod operations;
 mod pairing;
 mod row_layout;
+mod row_thumbnail;
 mod shell;
 mod theme;
 mod thumbnails;
@@ -639,6 +640,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     SWP_NOZORDER,
                 );
                 app.resize();
+                app.schedule_visible_thumbnails();
             },
             WM_SETTINGCHANGE => {
                 app.refresh_accessibility_settings();
