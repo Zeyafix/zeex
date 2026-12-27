@@ -78,6 +78,7 @@
     "trash-item-id.schema.json",
     "trash-item-metadata.schema.json",
     "trash-reason.schema.json",
+    "video-details.schema.json",
     "volume-id.schema.json",
     "zeex-error.schema.json"
   ]

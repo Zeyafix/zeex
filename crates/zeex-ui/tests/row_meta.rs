@@ -1,7 +1,8 @@
 use zeex_ui::{
     ColorRole, DrawCommand, LayoutConfig, Row, format_file_metadata_accessible,
     format_file_metadata_subtitle, format_folder_counts_accessible, format_folder_counts_subtitle,
-    format_modified_timestamp, is_inspectable_image_name,
+    format_modified_timestamp, format_video_duration, format_video_duration_accessible,
+    is_inspectable_entry_name, is_inspectable_image_name,
 };
 
 #[test]
@@ -67,6 +68,11 @@ fn row_draw_commands_and_accessibility_label_include_metadata_subtitle() {
         modified_unix_secs: Some(1_798_209_000),
         image_width: None,
         image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
         folder_count: None,
         file_count: None,
         subtitle: None,
@@ -146,6 +152,11 @@ fn folder_counts_formatting_and_row_accessibility_cover_singular_plural_and_empt
         modified_unix_secs: None,
         image_width: None,
         image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
         folder_count: None,
         file_count: None,
         subtitle: None,
@@ -189,4 +200,114 @@ fn folder_counts_formatting_and_row_accessibility_cover_singular_plural_and_empt
     assert!(folder_row.apply_folder_counts(None));
     assert_eq!(folder_row.subtitle, None);
     assert_eq!(folder_row.label(), "Folder, Archive");
+}
+
+#[test]
+fn video_duration_formatting_omits_zero_components_and_exposes_accessible_speech() {
+    assert_eq!(format_video_duration(0), "0s");
+    assert_eq!(format_video_duration(499), "0s");
+    assert_eq!(format_video_duration(500), "1s");
+    assert_eq!(format_video_duration(9_000), "9s");
+    assert_eq!(format_video_duration(42_000), "42s");
+    assert_eq!(format_video_duration(59_400), "59s");
+    assert_eq!(format_video_duration(60_000), "1m");
+    assert_eq!(format_video_duration(120_000), "2m");
+    assert_eq!(format_video_duration(85_000), "1m 25s");
+    assert_eq!(format_video_duration(3_600_000), "1h");
+    assert_eq!(format_video_duration(3_605_000), "1h 5s");
+    assert_eq!(format_video_duration(3_660_000), "1h 1m");
+    assert_eq!(format_video_duration(3_725_000), "1h 2m 5s");
+    assert_eq!(format_video_duration(7_322_000), "2h 2m 2s");
+
+    assert_eq!(format_video_duration_accessible(0), "0 seconds");
+    assert_eq!(format_video_duration_accessible(1_000), "1 second");
+    assert_eq!(format_video_duration_accessible(42_000), "42 seconds");
+    assert_eq!(format_video_duration_accessible(60_000), "1 minute");
+    assert_eq!(format_video_duration_accessible(120_000), "2 minutes");
+    assert_eq!(
+        format_video_duration_accessible(85_000),
+        "1 minute, 25 seconds"
+    );
+    assert_eq!(format_video_duration_accessible(3_600_000), "1 hour");
+    assert_eq!(
+        format_video_duration_accessible(3_725_000),
+        "1 hour, 2 minutes, 5 seconds"
+    );
+    assert!(is_inspectable_entry_name("clip.mp4"));
+    assert!(is_inspectable_entry_name("photo.png"));
+    assert!(!is_inspectable_entry_name("notes.txt"));
+}
+
+#[test]
+fn video_row_places_resolution_top_right_and_duration_below_without_overlap() {
+    let mut row = Row {
+        path: "Videos/clip.mp4".into(),
+        name: "clip.mp4".into(),
+        folder: false,
+        selected: false,
+        readonly: true,
+        protected: false,
+        hidden: false,
+        size_bytes: 2_097_152,
+        modified_unix_secs: Some(1_798_209_000),
+        image_width: None,
+        image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: None,
+        clipboard_state: None,
+    };
+    row.refresh_file_subtitle(0);
+    assert!(row.apply_video_details(Some((1080, 1920)), Some(85_000)));
+    assert_eq!(row.trailing_top_meta.as_deref(), Some("1080×1920"));
+    assert_eq!(row.trailing_bottom_meta.as_deref(), Some("1m 25s"));
+    assert_eq!(
+        row.label(),
+        "File, clip.mp4, 1080 by 1920, 1 minute, 25 seconds, 2.0 MB, 25 Dec 2026 14:30, read-only"
+    );
+
+    for (width, scale) in [(360_u32, 100_u16), (360, 200), (840, 100), (840, 150)] {
+        let geom = LayoutConfig::new(width, 640, scale, false).row_geometry(0);
+        let cmds = geom.draw_commands(&row, None, 0);
+        let texts: Vec<_> = cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::DrawText {
+                    rect,
+                    text,
+                    align_right,
+                    ..
+                } => Some((*rect, text.as_str(), *align_right)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 4);
+        if let [
+            (title_rect, title_text, title_right),
+            (sub_rect, _, sub_right),
+            (res_rect, res_text, res_right),
+            (dur_rect, dur_text, dur_right),
+        ] = texts.as_slice()
+        {
+            assert_eq!(*title_text, "clip.mp4");
+            assert!(!*title_right && !*sub_right);
+            assert_eq!(*res_text, "1080×1920");
+            assert_eq!(*dur_text, "1m 25s");
+            assert!(*res_right && *dur_right);
+            assert!(!title_rect.intersects(*res_rect));
+            assert!(!sub_rect.intersects(*dur_rect));
+            assert!(!res_rect.intersects(*dur_rect));
+            assert_eq!(res_rect.y, geom.primary_label_rect.y);
+            assert_eq!(dur_rect.y, geom.secondary_label_rect.y);
+            assert_eq!(res_rect.right(), geom.label_rect.right());
+            assert_eq!(dur_rect.right(), geom.label_rect.right());
+            assert!(!res_rect.intersects(geom.toggle_rect));
+            assert!(!dur_rect.intersects(geom.toggle_rect));
+        }
+    }
 }

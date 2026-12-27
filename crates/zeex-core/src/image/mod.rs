@@ -14,6 +14,7 @@ mod svg_codec;
 mod thumbnail;
 mod transform;
 mod types;
+pub(crate) mod video_meta;
 mod webp_codec;
 
 use std::collections::HashMap;
@@ -114,6 +115,12 @@ impl ImageEngine {
     #[must_use]
     pub const fn config(&self) -> ImageEngineConfig {
         self.config
+    }
+
+    pub(crate) fn video_thumbnail_provider(&self) -> Option<Arc<dyn VideoThumbnailProvider>> {
+        self.lock_state()
+            .ok()
+            .and_then(|guard| guard.video_provider.clone())
     }
 
     pub fn cache_stats(&self) -> Result<PreviewCacheStats, ZeexError> {

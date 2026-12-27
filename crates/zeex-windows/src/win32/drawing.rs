@@ -18,8 +18,8 @@ use windows::Win32::Graphics::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+        DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
         DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
     },
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -64,6 +64,7 @@ pub(super) struct Drawing {
     pub(super) dc: ID2D1DCRenderTarget,
     pub(super) write: IDWriteFactory,
     fonts: BTreeMap<u16, IDWriteTextFormat>,
+    right_fonts: BTreeMap<u16, IDWriteTextFormat>,
     pub(super) brush: ID2D1SolidColorBrush,
     pub(super) round_stroke: ID2D1StrokeStyle,
 }
@@ -78,7 +79,7 @@ pub(super) fn color(rgb: u32) -> D2D1_COLOR_F {
     }
 }
 
-fn create_font(write: &IDWriteFactory, size: u16) -> Result<IDWriteTextFormat> {
+fn create_font(write: &IDWriteFactory, size: u16, align_right: bool) -> Result<IDWriteTextFormat> {
     unsafe {
         let font = write.CreateTextFormat(
             w!("Segoe UI"),
@@ -91,6 +92,9 @@ fn create_font(write: &IDWriteFactory, size: u16) -> Result<IDWriteTextFormat> {
         )?;
         font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        if align_right {
+            font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        }
         let ellipsis = write.CreateEllipsisTrimmingSign(&font)?;
         font.SetTrimming(
             &DWRITE_TRIMMING {
@@ -142,11 +146,12 @@ impl Drawing {
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let font_size = u16::from(ROW_STYLE.text);
             let mut fonts = BTreeMap::new();
-            fonts.insert(font_size, create_font(&write, font_size)?);
+            fonts.insert(font_size, create_font(&write, font_size, false)?);
             Ok(Self {
                 dc,
                 write,
                 fonts,
+                right_fonts: BTreeMap::new(),
                 brush,
                 round_stroke,
             })
@@ -154,12 +159,21 @@ impl Drawing {
     }
 
     fn ensure_font(&mut self, size: u16) -> Result<IDWriteTextFormat> {
+        self.ensure_aligned_font(size, false)
+    }
+
+    fn ensure_aligned_font(&mut self, size: u16, align_right: bool) -> Result<IDWriteTextFormat> {
         let size = size.max(8);
-        if let Some(existing) = self.fonts.get(&size) {
+        let cache = if align_right {
+            &mut self.right_fonts
+        } else {
+            &mut self.fonts
+        };
+        if let Some(existing) = cache.get(&size) {
             return Ok(existing.clone());
         }
-        let created = create_font(&self.write, size)?;
-        self.fonts.insert(size, created.clone());
+        let created = create_font(&self.write, size, align_right)?;
+        cache.insert(size, created.clone());
         Ok(created)
     }
 
@@ -694,9 +708,15 @@ impl Drawing {
                     text,
                     size,
                     color: role,
+                    align_right,
                     ..
                 } => {
-                    let Some(font) = self.fonts.get(&(*size).max(8)) else {
+                    let cache = if *align_right {
+                        &self.right_fonts
+                    } else {
+                        &self.fonts
+                    };
+                    let Some(font) = cache.get(&(*size).max(8)) else {
                         return;
                     };
                     self.brush.SetColor(&color(palette.resolve(*role)));
@@ -847,8 +867,11 @@ impl Drawing {
         thumbnails: &[RowThumbnailDraw<'_>],
     ) -> Result<()> {
         for command in commands {
-            if let DrawCommand::DrawText { size, .. } = command {
-                self.ensure_font(*size)?;
+            if let DrawCommand::DrawText {
+                size, align_right, ..
+            } = command
+            {
+                self.ensure_aligned_font(*size, *align_right)?;
             }
         }
         let dpi_f = f32::from(dpi.max(1));

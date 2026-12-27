@@ -611,3 +611,108 @@ async fn get_open_text_surfaces_external_conflict_when_file_changed_while_away()
     server.disable().await;
     Ok(())
 }
+
+fn put_bytes(buf: &mut [u8], start: usize, bytes: &[u8]) {
+    if let Some(slot) = buf.get_mut(start..start + bytes.len()) {
+        slot.copy_from_slice(bytes);
+    }
+}
+
+fn mp4_box(fourcc: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(8 + payload.len()).unwrap_or(8);
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(&fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn make_rotated_mp4(width: u32, height: u32, duration_ms: u32) -> Vec<u8> {
+    let ftyp = mp4_box(*b"ftyp", b"isom\0\0\x02\0isom");
+    let mut mvhd_payload = vec![0_u8; 100];
+    put_bytes(&mut mvhd_payload, 12, &1000_u32.to_be_bytes());
+    put_bytes(&mut mvhd_payload, 16, &duration_ms.to_be_bytes());
+    let mvhd = mp4_box(*b"mvhd", &mvhd_payload);
+
+    let mut tkhd_payload = vec![0_u8; 84];
+    put_bytes(&mut tkhd_payload, 40, &0_i32.to_be_bytes());
+    put_bytes(&mut tkhd_payload, 44, &0x0001_0000_i32.to_be_bytes());
+    put_bytes(&mut tkhd_payload, 52, &(-0x0001_0000_i32).to_be_bytes());
+    put_bytes(&mut tkhd_payload, 56, &0_i32.to_be_bytes());
+    put_bytes(&mut tkhd_payload, 76, &(width << 16).to_be_bytes());
+    put_bytes(&mut tkhd_payload, 80, &(height << 16).to_be_bytes());
+    let tkhd = mp4_box(*b"tkhd", &tkhd_payload);
+
+    let mut hdlr_payload = vec![0_u8; 24];
+    put_bytes(&mut hdlr_payload, 8, b"vide");
+    let mdia = mp4_box(*b"mdia", &mp4_box(*b"hdlr", &hdlr_payload));
+    let mut trak_payload = tkhd;
+    trak_payload.extend_from_slice(&mdia);
+    let trak = mp4_box(*b"trak", &trak_payload);
+
+    let mut moov_payload = mvhd;
+    moov_payload.extend_from_slice(&trak);
+    let moov = mp4_box(*b"moov", &moov_payload);
+
+    let mut out = ftyp;
+    out.extend_from_slice(&moov);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_metadata_inspects_over_pc_access_with_orientation_and_omits_corrupt() -> Result {
+    let (root, server, pair) = fixture("video-details-pc").await?;
+    let storage = root.0.join("storage");
+    fs::write(
+        storage.join("portrait.mp4"),
+        make_rotated_mp4(1920, 1080, 42_000),
+    )?;
+    fs::write(storage.join("broken.mp4"), b"not-a-valid-video")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let win = folder(&client)?;
+    let rev = win.revision.clone();
+
+    client.input.try_send(Input::InspectEntries {
+        generation: 1,
+        revision: rev.clone(),
+        paths: vec!["portrait.mp4".into(), "broken.mp4".into()],
+    })?;
+
+    let entries = loop {
+        if let Update::EntryDetails {
+            generation,
+            revision,
+            entries,
+        } = next(&client)?
+        {
+            assert_eq!(generation, 1);
+            assert_eq!(revision, rev);
+            break entries;
+        }
+    };
+
+    let portrait = entries
+        .iter()
+        .find(|entry| entry.relative_path == "portrait.mp4")
+        .ok_or("missing portrait.mp4 detail")?;
+    let details = portrait.video_details.ok_or("expected video_details")?;
+    assert_eq!(
+        details.dimensions,
+        Some(zeex_core::ImageDimensions {
+            width: 1080,
+            height: 1920,
+        })
+    );
+    assert_eq!(details.duration_ms, Some(42_000));
+
+    let broken = entries
+        .iter()
+        .find(|entry| entry.relative_path == "broken.mp4")
+        .ok_or("missing broken.mp4 detail")?;
+    assert!(broken.video_details.is_none());
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}

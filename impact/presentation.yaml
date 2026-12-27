@@ -817,6 +817,30 @@ rows:
     selected: true
     size_bytes: 1024
     subtitle: 1.0 KB
+- actions:
+    activate:
+      path: clip.mp4
+      type: toggle_selection
+    label: File, clip.mp4, 1920 by 1080, 1 minute, 25 seconds, 2.0 MB
+    toggle:
+      path: clip.mp4
+      type: toggle_selection
+    toggleLabel: Select clip.mp4
+  entry:
+    folder: false
+    hidden: false
+    name: clip.mp4
+    path: clip.mp4
+    protected: false
+    readonly: false
+    selected: false
+    size_bytes: 2097152
+    subtitle: 2.0 MB
+    trailing_bottom_meta: 1m 25s
+    trailing_top_meta: 1920×1080
+    video_duration_ms: 85000
+    video_height: 1080
+    video_width: 1920
 style:
   check:
   - - 4

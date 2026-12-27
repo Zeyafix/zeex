@@ -27,8 +27,8 @@ pub use fs::{
     ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH, MountedVolumeSpec, MoveReport,
     PRIMARY_VOLUME_ID, PathProtection, STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES,
     StorageEntryMetadata, StorageRoot, StorageVolumeInfo, TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath,
-    VolumeCapacity, VolumeId, VolumeRegistry, VolumeSyncDiff, default_primary_volume_label,
-    is_protected_internal_path, validate_entry_name,
+    VideoDetails, VolumeCapacity, VolumeId, VolumeRegistry, VolumeSyncDiff,
+    default_primary_volume_label, is_protected_internal_path, validate_entry_name,
 };
 pub use image::{
     DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_PREVIEW_CACHE_MAX_BYTES,
