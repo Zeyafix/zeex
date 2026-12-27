@@ -95,6 +95,9 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
         video_width: None,
         video_height: None,
         video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
         trailing_top_meta: None,
         trailing_bottom_meta: None,
         folder_count: None,
@@ -204,6 +207,9 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
         video_width: None,
         video_height: None,
         video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
         trailing_top_meta: None,
         trailing_bottom_meta: None,
         folder_count: None,
@@ -229,16 +235,19 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
             ..
         }
     )));
-    assert!(
-        !commands
-            .iter()
-            .any(|cmd| matches!(cmd, DrawCommand::FillCircle { .. }))
-    );
+    assert!(!commands.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::FillCircle {
+            color: ColorRole::Muted,
+            ..
+        }
+    )));
     assert!(commands.iter().any(|cmd| matches!(
         cmd,
         DrawCommand::DrawText {
             size: 32,
-            ellipsis_middle: true,
+            ellipsis_middle: false,
+            wrap: true,
             ..
         }
     )));
@@ -264,6 +273,9 @@ fn simple_row(path: &str, name: &str, folder: bool, selected: bool) -> Row {
         video_width: None,
         video_height: None,
         video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
         trailing_top_meta: None,
         trailing_bottom_meta: None,
         folder_count: None,
@@ -422,6 +434,9 @@ fn action_icons_fit_within_the_shared_viewbox() {
         video_width: None,
         video_height: None,
         video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
         trailing_top_meta: None,
         trailing_bottom_meta: None,
         folder_count: None,
@@ -458,6 +473,9 @@ fn clipboard_row_markers_dim_cut_rows_and_expose_accessibility_state() {
         video_width: None,
         video_height: None,
         video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
         trailing_top_meta: None,
         trailing_bottom_meta: None,
         folder_count: None,

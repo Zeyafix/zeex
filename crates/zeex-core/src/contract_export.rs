@@ -13,8 +13,8 @@ use crate::contracts::{
 };
 use crate::contracts::{DirectoryPage, DirectoryRange, SessionAction};
 use crate::fs::{
-    CopyReport, DirectoryChildCounts, DirectoryEntryDetails, ImageDimensions, MoveReport,
-    PathProtection, StorageEntryMetadata, StorageVolumeInfo, VideoDetails, VolumeId,
+    AudioDetails, CopyReport, DirectoryChildCounts, DirectoryEntryDetails, ImageDimensions,
+    MoveReport, PathProtection, StorageEntryMetadata, StorageVolumeInfo, VideoDetails, VolumeId,
 };
 use crate::image::{
     EntryThumbnail, ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent,
@@ -146,6 +146,7 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<DirectoryPage>("directory-page.schema.json", &mut files)?;
     export_json_schema::<ImageDimensions>("image-dimensions.schema.json", &mut files)?;
     export_json_schema::<VideoDetails>("video-details.schema.json", &mut files)?;
+    export_json_schema::<AudioDetails>("audio-details.schema.json", &mut files)?;
     export_json_schema::<DirectoryChildCounts>("directory-child-counts.schema.json", &mut files)?;
     export_json_schema::<DirectoryEntryDetails>("directory-entry-details.schema.json", &mut files)?;
     export_json_schema::<CopyReport>("copy-report.schema.json", &mut files)?;

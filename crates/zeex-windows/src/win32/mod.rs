@@ -9,6 +9,7 @@ mod list;
 mod navigation;
 mod operations;
 mod pairing;
+mod row_layout;
 mod shell;
 mod theme;
 mod thumbnails;

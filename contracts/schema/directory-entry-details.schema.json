@@ -3,6 +3,16 @@
   "title": "DirectoryEntryDetails",
   "type": "object",
   "properties": {
+    "audioDetails": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AudioDetails"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "folderCounts": {
       "anyOf": [
         {
@@ -41,6 +51,19 @@
     "relativePath"
   ],
   "$defs": {
+    "AudioDetails": {
+      "type": "object",
+      "properties": {
+        "bitrateKbps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
     "DirectoryChildCounts": {
       "type": "object",
       "properties": {

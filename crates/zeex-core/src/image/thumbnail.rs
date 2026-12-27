@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{CoreEvent, SessionId, TabId, ZeexError};
-use crate::fs::{StorageRoot, ValidatedPath, VideoDetails, VolumeId};
+use crate::fs::{AudioDetails, StorageRoot, ValidatedPath, VideoDetails, VolumeId};
 use crate::image::detect::{detect_supported_format, map_fs_error};
 use crate::image::{ImageEngine, PreviewRequest};
 
@@ -74,6 +74,10 @@ pub trait VideoThumbnailProvider: Send + Sync + std::fmt::Debug {
     ) -> Option<DecodedVideoThumbnail>;
 
     fn extract_metadata(&self, _resolved_path: &Path) -> Option<VideoDetails> {
+        None
+    }
+
+    fn extract_audio_metadata(&self, _resolved_path: &Path) -> Option<AudioDetails> {
         None
     }
 }

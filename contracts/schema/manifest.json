@@ -5,6 +5,7 @@
     "patch": 0
   },
   "schemas": [
+    "audio-details.schema.json",
     "back-action-outcome.schema.json",
     "breadcrumb-segment.schema.json",
     "client-kind.schema.json",
