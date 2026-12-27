@@ -252,7 +252,7 @@ impl App {
             pairing: pairing::PairingPanel::new(root)?,
             pc_status_btn: create_owner_button(
                 root,
-                w!("PC access: connected. Open settings"),
+                w!("PC access: connected. Open PC access settings"),
                 PC_STATUS,
             )?,
             settings_btn: create_owner_button(root, w!("Settings"), editors::SETTINGS_OPEN)?,
@@ -431,7 +431,7 @@ impl App {
                     self.end("Disconnected. Pair again to reconnect.");
                 }
             }
-            PC_STATUS => self.toggle_settings(!self.editors.settings_open()),
+            PC_STATUS => self.toggle_pc_access(!self.editors.pc_access_open()),
             _ => {
                 if !self.editors_click(id)
                     && !self.volumes_click(id)
@@ -451,9 +451,11 @@ impl App {
             Update::ManualPending(display) => self.show_manual_pending(&display),
             Update::Connected(policy) => {
                 let pc_label = match policy.transport {
-                    TransportMode::TrustedHttp => "PC access: Trusted HTTP. Open settings",
+                    TransportMode::TrustedHttp => {
+                        "PC access: Trusted HTTP. Open PC access settings"
+                    }
                     TransportMode::Https | TransportMode::Invalid => {
-                        "PC access: HTTPS. Open settings"
+                        "PC access: HTTPS. Open PC access settings"
                     }
                 };
                 text(self.pc_status_btn, pc_label);

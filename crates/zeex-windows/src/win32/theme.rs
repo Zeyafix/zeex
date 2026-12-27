@@ -17,8 +17,8 @@ use windows::Win32::{
     UI::{
         Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
         WindowsAndMessaging::{
-            MINMAXINFO, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM,
-            WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_PRINTCLIENT,
+            GetDlgCtrlID, MINMAXINFO, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+            WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_PRINTCLIENT,
         },
     },
 };
@@ -274,6 +274,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_BACK
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
+        | editors::PC_ACCESS_BACK
         | editors::UPDATES_BACK
         | editors::OPEN_WITH_CANCEL
         | editors::ASSOC_BACK
@@ -368,11 +369,15 @@ fn button_colors(
         || id == editors::TEXT_SAVE
         || id == editors::TEXT_CONFIRM_PRIMARY;
     let secondary_accent = id == PAIR_QR || id == editors::SETTINGS_THEME_TOGGLE;
-    let outlined = id == PAIR_DISCOVER || id == PAIR_MANUAL;
+    let outlined = id == PAIR_DISCOVER
+        || id == PAIR_MANUAL
+        || id == editors::SETTINGS_ASSOCIATIONS
+        || id == editors::SETTINGS_UPDATES;
     let neutral_icon = id == editors::SETTINGS_OPEN
         || id == editors::TEXT_BACK
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
+        || id == editors::PC_ACCESS_BACK
         || id == editors::UPDATES_BACK
         || id == operations::TRASH_BACK
         || id == operations::TRASH_OPEN
@@ -542,6 +547,24 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     });
 }
 
+fn static_control_color(ctrl_id: usize, chrome: ChromeState) -> u32 {
+    match ctrl_id {
+        editors::SETTINGS_HEADING
+        | editors::PC_ACCESS_HEADING
+        | editors::SETTINGS_POLICY_SUMMARY
+        | editors::SETTINGS_UPDATES_INFO => chrome.palette.ink,
+        editors::SETTINGS_APPEARANCE_HEADING
+        | editors::SETTINGS_FILES_HEADING
+        | editors::SETTINGS_UPDATES_HEADING
+        | editors::PC_ACCESS_CONNECTION_HEADING
+        | editors::PC_ACCESS_POLICY_HEADING => chrome.palette.folder,
+        editors::SETTINGS_DISPLAY_INFO
+        | editors::SETTINGS_FILES_DESC
+        | editors::SETTINGS_POLICY_NOTE => chrome.palette.muted,
+        _ => chrome.static_text_color(),
+    }
+}
+
 pub(super) fn handle_chrome_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     let chrome = current_chrome();
     let palette = chrome.palette;
@@ -574,7 +597,13 @@ pub(super) fn handle_chrome_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_CTLCOLORSTATIC => {
             let dc = HDC(w.0 as *mut _);
-            let brush = configure_control_brush(dc, palette.surface, chrome.static_text_color());
+            let ctrl_id = if l.0 != 0 {
+                usize::try_from(unsafe { GetDlgCtrlID(HWND(l.0 as *mut _)) }).unwrap_or(0)
+            } else {
+                0
+            };
+            let brush =
+                configure_control_brush(dc, palette.surface, static_control_color(ctrl_id, chrome));
             Some(LRESULT(brush.0 as isize))
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
