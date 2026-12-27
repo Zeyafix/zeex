@@ -15,10 +15,10 @@ use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, LayoutConfig, PendingRequest,
     RecoveryAction, RowFocusPart, StorageVolumeView, TextEditorMetaView, TrashEntryView,
-    VirtualFolder, WorkspaceUiState, file_viewer_kind, format_byte_size, get_text_document_command,
-    inspect_entries_command, is_inspectable_image_name, is_video_file_name,
-    load_entry_thumbnail_command, open_text_command, read_text_window_command, stable_node_id,
-    virtual_node_id,
+    VirtualFolder, WorkspaceUiState, entry_name, file_viewer_kind, format_byte_size,
+    get_text_document_command, inspect_entries_command, is_inspectable_image_name,
+    is_video_file_name, load_entry_thumbnail_command, open_text_command, read_text_window_command,
+    rename_selection_range, stable_node_id, virtual_node_id,
 };
 
 use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
@@ -65,6 +65,28 @@ pub(crate) fn internal(error: &str) -> ZeexError {
     ZeexError::Internal {
         detail: error.to_owned(),
     }
+}
+
+#[derive(Clone, Copy)]
+struct FolderResponseMeta {
+    metrics: zeex_ui::RowMetrics,
+    geometry: zeex_ui::RowGeometry,
+    scroll_to: Option<u32>,
+    rename_selection: Option<(usize, usize)>,
+}
+
+fn serialize_toolbar_with_rename(
+    toolbar: &FolderToolbar,
+    rename_selection: Option<(usize, usize)>,
+) -> Result<Value, ZeexError> {
+    let mut value = serde_json::to_value(toolbar).map_err(|e| internal(&e.to_string()))?;
+    if let (Some((start, end)), Some(map)) = (rename_selection, value.as_object_mut()) {
+        map.insert(
+            "renameSelection".into(),
+            json!({ "start": start, "end": end }),
+        );
+    }
+    Ok(value)
 }
 
 impl Phone {
@@ -267,9 +289,7 @@ impl Phone {
         snapshot: &SessionSnapshot,
         navigation: &zeex_ui::Navigation,
         volumes: &[StorageVolumeView],
-        metrics: zeex_ui::RowMetrics,
-        geometry: zeex_ui::RowGeometry,
-        scroll_to: Option<u32>,
+        meta: FolderResponseMeta,
     ) -> Result<Value, ZeexError> {
         let window = self
             .folder
@@ -277,6 +297,7 @@ impl Phone {
             .ok_or_else(|| internal("missing folder window"))?;
         let toolbar = FolderToolbar::from_session(snapshot, window.total)
             .ok_or_else(|| internal("missing active tab"))?;
+        let toolbar_json = serialize_toolbar_with_rename(&toolbar, meta.rename_selection)?;
         let focus = self.folder.focus();
         let rows = window
             .rows
@@ -310,7 +331,7 @@ impl Phone {
             "navigation": navigation,
             "volumes": volumes,
             "activeVolumeId": navigation.volume_id,
-            "toolbar": toolbar,
+            "toolbar": toolbar_json,
             "first": self.folder.first_visible(),
             "path": window.path,
             "readonly": window.readonly,
@@ -319,10 +340,10 @@ impl Phone {
             "offset": window.offset,
             "selected": window.selected,
             "actions": window.actions,
-            "metrics": metrics,
-            "geometry": geometry,
+            "metrics": meta.metrics,
+            "geometry": meta.geometry,
             "focus": focus,
-            "scrollTo": scroll_to,
+            "scrollTo": meta.scroll_to,
             "rows": rows,
         }))
     }
@@ -564,13 +585,22 @@ impl Phone {
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
         self.folder.set_tz_offset_secs(query.tz_offset_secs);
-        let (snapshot, volumes, active_volume_id) = self
+        let (snapshot, volumes, active_volume_id, rename_selection) = self
             .server
             .with_runtime(|core| {
                 let snap = core.sessions().session_snapshot(&self.session)?;
                 let active_vol = core.sessions().active_volume_id(&self.session)?;
                 let vols = StorageVolumeView::from_list(&core.volumes().list_infos(), &active_vol);
-                Ok::<_, ZeexError>((snap, vols, active_vol))
+                let rename_sel = snap
+                    .active_tab()
+                    .filter(|tab| tab.selection.len() == 1)
+                    .and_then(|tab| tab.selection.selected_paths.first())
+                    .and_then(|path| {
+                        let root = core.volumes().require_root(&active_vol).ok()?;
+                        let entry = root.entry_metadata(path).ok()?;
+                        Some(rename_selection_range(entry_name(path), entry.kind))
+                    });
+                Ok::<_, ZeexError>((snap, vols, active_vol, rename_sel))
             })
             .await?;
         let navigation = zeex_ui::Navigation::from_session(&snapshot)
@@ -614,9 +644,12 @@ impl Phone {
             &snapshot,
             &navigation,
             &volumes,
-            metrics,
-            geometry,
-            scroll_to,
+            FolderResponseMeta {
+                metrics,
+                geometry,
+                scroll_to,
+                rename_selection,
+            },
         )
     }
 

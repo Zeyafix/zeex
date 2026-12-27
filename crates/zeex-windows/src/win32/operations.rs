@@ -2,22 +2,22 @@ use windows::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::ClientToScreen,
     UI::{
-        Controls::EM_SETLIMITTEXT,
+        Controls::{EM_SETLIMITTEXT, EM_SETSEL},
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOHSCROLL, WINDOW_STYLE,
-            WS_BORDER, WS_TABSTOP,
+            BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOHSCROLL, ES_NOHIDESEL,
+            WINDOW_STYLE, WS_BORDER, WS_TABSTOP,
         },
     },
 };
 use windows::core::{Result, w};
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, FolderContextAction, SelectionContextAction,
-    SessionAction, TrashItemId,
+    SessionAction, StorageEntryKind, TrashItemId,
 };
 use zeex_ui::{
     ConflictDialogView, FileViewerKind, FolderToolbar, TrashEntryView, entry_name,
-    file_viewer_kind, format_byte_size,
+    file_viewer_kind, format_byte_size, rename_selection_range,
 };
 
 use super::shell::{
@@ -122,7 +122,9 @@ impl OpsPanel {
             w!("EDIT"),
             w!(""),
             PROMPT_INPUT,
-            WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL.unsigned_abs()),
+            WS_TABSTOP
+                | WS_BORDER
+                | WINDOW_STYLE(ES_AUTOHSCROLL.unsigned_abs() | ES_NOHIDESEL.unsigned_abs()),
         )?;
         send(prompt_input, EM_SETLIMITTEXT, 255, 0);
         let conflict_apply_all = control(
@@ -545,12 +547,67 @@ impl App {
         }
     }
 
+    pub(super) fn sync_selected_entry_kind(&mut self) {
+        let Some(folder) = self.folder.as_ref() else {
+            self.selected_entry_kind = None;
+            return;
+        };
+        self.selected_entry_kind = self
+            .toolbar
+            .as_ref()
+            .filter(|bar| bar.selected_paths.len() == 1)
+            .and_then(|bar| bar.selected_paths.first())
+            .and_then(|path| {
+                folder
+                    .rows
+                    .iter()
+                    .find(|row| row.path == *path)
+                    .map(|row| {
+                        let kind = if row.folder {
+                            StorageEntryKind::Directory
+                        } else {
+                            StorageEntryKind::File
+                        };
+                        (path.clone(), kind)
+                    })
+                    .or_else(|| {
+                        self.selected_entry_kind
+                            .as_ref()
+                            .filter(|(prev, _)| prev == path)
+                            .cloned()
+                    })
+            });
+    }
+
+    fn resolve_entry_kind(&self, path: &str) -> StorageEntryKind {
+        self.folder
+            .as_ref()
+            .and_then(|window| window.rows.iter().find(|row| row.path == path))
+            .map(|row| {
+                if row.folder {
+                    StorageEntryKind::Directory
+                } else {
+                    StorageEntryKind::File
+                }
+            })
+            .or_else(|| {
+                self.selected_entry_kind
+                    .as_ref()
+                    .filter(|(prev, _)| prev == path)
+                    .map(|(_, kind)| *kind)
+            })
+            .unwrap_or(StorageEntryKind::File)
+    }
+
     pub(super) fn open_prompt(&mut self, kind: PromptKind) {
-        let (title, initial, ok_label) = match &kind {
-            PromptKind::CreateFile => ("Create file", String::new(), "Create"),
-            PromptKind::CreateFolder => ("Create folder", String::new(), "Create"),
+        let (title, initial, ok_label, selection) = match &kind {
+            PromptKind::CreateFile => ("Create file", String::new(), "Create", (0, 0)),
+            PromptKind::CreateFolder => ("Create folder", String::new(), "Create", (0, 0)),
             PromptKind::Rename { from_path } => {
-                ("Rename item", entry_name(from_path).to_owned(), "Rename")
+                let current_name = entry_name(from_path).to_owned();
+                let range =
+                    rename_selection_range(&current_name, self.resolve_entry_kind(from_path));
+                ("Rename item", current_name, "Rename", range)
             }
         };
         text(self.ops.prompt_title, title);
@@ -565,6 +622,12 @@ impl App {
         unsafe {
             let _ = SetFocus(Some(self.ops.prompt_input));
         }
+        send(
+            self.ops.prompt_input,
+            EM_SETSEL,
+            selection.0,
+            isize::try_from(selection.1).unwrap_or(isize::MAX),
+        );
     }
 
     pub(super) fn submit_prompt(&mut self) {

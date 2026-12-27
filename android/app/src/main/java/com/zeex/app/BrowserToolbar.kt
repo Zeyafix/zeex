@@ -57,6 +57,7 @@ internal data class ToolbarState(
     val selectionMode: Boolean,
     val readonly: Boolean,
     val selectedPaths: List<String>,
+    val renameSelection: Pair<Int, Int>?,
     val clipboard: ClipboardQueueState?,
     val primaryGroups: List<ToolbarGroup>,
     val primary: List<ToolbarItem>,
@@ -70,6 +71,10 @@ internal data class ToolbarState(
             for (i in 0 until pathsArray.length()) {
                 paths.add(pathsArray.getString(i))
             }
+            val renameSelection =
+                data.optJSONObject("renameSelection")?.let { range ->
+                    range.optInt("start", 0) to range.optInt("end", 0)
+                }
             val primaryArray = data.getJSONArray("primary")
             val primary = ArrayList<ToolbarItem>(primaryArray.length())
             for (i in 0 until primaryArray.length()) {
@@ -94,6 +99,7 @@ internal data class ToolbarState(
                 selectionMode = data.getBoolean("selectionMode"),
                 readonly = data.optBoolean("readonly", false),
                 selectedPaths = paths,
+                renameSelection = renameSelection,
                 clipboard = clipboard,
                 primaryGroups = groups,
                 primary = primary,

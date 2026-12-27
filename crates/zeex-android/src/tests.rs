@@ -842,3 +842,54 @@ async fn phone_image_viewer_supports_webp_avif_heif_gif_svg_and_bounded_animatio
 
     Ok(())
 }
+
+#[tokio::test]
+async fn folder_reports_shared_rename_selection_range_for_files_folders_and_unicode() -> Result {
+    let fixture = Fixture::new("rename-selection")?;
+    let mut phone = fixture.phone().await?;
+    let storage = fixture.0.join("storage");
+    fs::write(storage.join("photo.jpg"), b"x")?;
+    fs::write(storage.join("archive.tar.gz"), b"x")?;
+    fs::write(storage.join(".gitignore"), b"x")?;
+    fs::write(storage.join("README"), b"x")?;
+    fs::write(storage.join("фото_🎉.png"), b"x")?;
+    fs::create_dir_all(storage.join("Release v0.2.0"))?;
+
+    let initial = phone.folder(FolderQuery::simple(0, 32)).await?;
+    assert_eq!(initial.pointer("/toolbar/renameSelection"), None);
+
+    for (path, expected_start, expected_end) in [
+        ("photo.jpg", 0_u64, 5_u64),
+        ("archive.tar.gz", 0, 11),
+        (".gitignore", 0, 10),
+        ("README", 0, 6),
+        ("фото_🎉.png", 0, 7),
+        ("Release v0.2.0", 0, 14),
+    ] {
+        phone
+            .execute(CoreCommand::Session {
+                session_id: phone.session.clone(),
+                action: zeex_core::SessionAction::SelectOnly { path: path.into() },
+            })
+            .await?;
+        let page = phone.folder(FolderQuery::simple(0, 32)).await?;
+        assert_eq!(
+            page.pointer("/toolbar/renameSelection"),
+            Some(&json!({ "start": expected_start, "end": expected_end })),
+            "unexpected renameSelection for {path}"
+        );
+    }
+
+    phone
+        .execute(CoreCommand::Session {
+            session_id: phone.session.clone(),
+            action: zeex_core::SessionAction::SelectMany {
+                paths: vec!["photo.jpg".into(), "README".into()],
+            },
+        })
+        .await?;
+    let multi = phone.folder(FolderQuery::simple(0, 32)).await?;
+    assert_eq!(multi.pointer("/toolbar/renameSelection"), None);
+
+    Ok(())
+}
