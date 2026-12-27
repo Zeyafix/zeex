@@ -13,6 +13,7 @@ import android.text.TextUtils
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.BaseAdapter
 import org.json.JSONArray
@@ -180,6 +181,7 @@ internal class RowStyle(
     val video = data.getJSONArray("video").stroke()
     val check = data.getJSONArray("check").stroke()
     val actionIcons = data.optJSONObject("actionIcons")?.iconStrokes().orEmpty()
+    val edgeFeedback = EdgeTapFeedbackTokens.from(data.optJSONObject("edgeFeedback"))
     val dot = data.getInt("dot").toFloat()
     val target = (data.getInt("target") * density).roundToInt()
     val icon = data.getInt("icon").toFloat()
@@ -430,6 +432,8 @@ private class EntryView(
         reducedMotion: Boolean,
     ) {
         val previousHeight = geometry?.rowRect?.height
+        val accessibilityChanged =
+            row?.path != item?.path || row?.label != item?.label || row?.selected != item?.selected
         if (row?.path != item?.path || geometry != layout) pressedPart = null
         updateSelectionProgress(item, reducedMotion)
         row = item
@@ -439,6 +443,9 @@ private class EntryView(
             requestLayout()
         }
         invalidate()
+        if (accessibilityChanged && isAttachedToWindow) {
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        }
     }
 
     private fun updateSelectionProgress(

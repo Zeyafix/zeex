@@ -1,4 +1,5 @@
 mod image;
+mod image_feedback;
 mod open_with;
 mod pc_access;
 mod richedit;

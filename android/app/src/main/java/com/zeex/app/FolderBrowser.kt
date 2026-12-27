@@ -155,18 +155,20 @@ private fun applyListScrollSelection(
 ) {
     val current = window.getString("path")
     val rev = window.getString("revision")
+    val total = window.getInt("total")
     val scrollTo = if (window.isNull("scrollTo")) null else window.optInt("scrollTo", -1).takeIf { it >= 0 }
     when {
         saved != null && saved.path == current && saved.revision == rev -> {
             files.setSelectionFromTop(saved.first, saved.top)
         }
         persistedScroll != null -> {
-            val total = window.getInt("total")
             val clampedFirst = persistedScroll.first.coerceIn(0, (total - 1).coerceAtLeast(0))
             files.setSelectionFromTop(clampedFirst, persistedScroll.second)
         }
         locationChanged -> files.setSelection(window.getInt("first"))
-        scrollTo != null -> files.setSelection(scrollTo)
+        scrollTo != null && (!files.isInTouchMode || files.firstVisiblePosition >= total) -> {
+            files.setSelection(scrollTo)
+        }
     }
 }
 
@@ -327,10 +329,28 @@ internal class FolderBrowser(
         observe(false)
     }
 
-    fun observe(enabled: Boolean) {
-        observing = enabled
-        main.removeCallbacksAndMessages(null)
-        if (enabled) poll()
+    fun observe(
+        enabled: Boolean,
+        immediate: Boolean = true,
+    ) {
+        if (!enabled) {
+            observing = false
+            main.removeCallbacksAndMessages(null)
+            return
+        }
+        val wasObserving = observing
+        observing = true
+        if (!wasObserving) {
+            main.removeCallbacksAndMessages(null)
+            if (immediate) {
+                poll()
+            } else {
+                main.postDelayed(::poll, REFRESH_INTERVAL)
+            }
+        } else if (!immediate) {
+            main.removeCallbacksAndMessages(null)
+            main.postDelayed(::poll, REFRESH_INTERVAL)
+        }
     }
 
     private fun poll() {

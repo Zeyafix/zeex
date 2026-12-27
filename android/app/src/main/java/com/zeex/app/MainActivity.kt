@@ -353,6 +353,7 @@ private class PendingPairingPrompter(
 
 class MainActivity : Activity() {
     private val permissions = Permissions(this)
+    private val refreshCoordinator = FolderRefreshCoordinator()
     private lateinit var browser: FolderBrowser
     private lateinit var overlays: FileOverlays
     private lateinit var pairingPrompter: PendingPairingPrompter
@@ -388,10 +389,17 @@ class MainActivity : Activity() {
                 permissions = permissions,
                 onTogglePcAccess = { togglePcAccessService(this, service, permissions) },
             ) { open, refreshFolder ->
-                browser.observe(!open && Environment.isExternalStorageManager() && phone.access != null)
-                if (!open && refreshFolder && Environment.isExternalStorageManager()) {
-                    browser.load()
-                }
+                applyFolderRefresh(
+                    activity = this,
+                    browser = browser,
+                    transition =
+                        refreshCoordinator.onOverlayChanged(
+                            open = open,
+                            refreshFolder = refreshFolder,
+                            storageAllowed = Environment.isExternalStorageManager(),
+                            pcAccessEnabled = phone.access != null,
+                        ),
+                )
             }
         browser =
             FolderBrowser(
@@ -454,6 +462,7 @@ class MainActivity : Activity() {
             }
         } else {
             mediaReceiver.unregister(this)
+            refreshCoordinator.reset()
             overlays.release(closeNativeDocument = true)
             stopService(service)
             phone.submit(request("close"))
@@ -514,7 +523,16 @@ class MainActivity : Activity() {
         browser.toolbar.renderPcAccess(allowed, value)
         overlays.renderAccess(allowed, value, phone.transportSettings)
         pairingPrompter.sync(allowed, value, overlays.isQrScannerOpen)
-        browser.observe(allowed && value != null && !overlays.isOpen)
+        applyFolderRefresh(
+            activity = this,
+            browser = browser,
+            transition =
+                refreshCoordinator.onAccessChanged(
+                    overlayOpen = overlays.isOpen,
+                    storageAllowed = allowed,
+                    pcAccessEnabled = value != null,
+                ),
+        )
     }
 
     override fun onRequestPermissionsResult(
