@@ -6,6 +6,9 @@ import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -118,6 +121,14 @@ private fun extractOverwrittenTrashIds(entries: JSONArray?): List<String> {
     return ids
 }
 
+private data class NamePromptSpec(
+    val titleRes: Int,
+    val hintRes: Int,
+    val initial: String,
+    val selection: Pair<Int, Int>,
+    val confirmRes: Int,
+)
+
 private class OperationDialogs(
     private val activity: Activity,
 ) {
@@ -129,21 +140,22 @@ private class OperationDialogs(
     }
 
     fun showNamePrompt(
-        titleRes: Int,
-        hintRes: Int,
-        initial: String,
-        confirmRes: Int,
+        spec: NamePromptSpec,
         onConfirm: (String) -> Unit,
     ) {
         dismiss()
         val pad = activity.resources.getDimensionPixelSize(R.dimen.gutter)
+        val start = spec.selection.first.coerceIn(0, spec.initial.length)
+        val end = spec.selection.second.coerceIn(start, spec.initial.length)
         val input =
             EditText(activity).apply {
                 inputType = InputType.TYPE_CLASS_TEXT
-                setHint(hintRes)
-                setText(initial)
-                setSelection(initial.length)
+                setHint(spec.hintRes)
+                setText(spec.initial)
+                setSelection(start, end)
                 isSingleLine = true
+                isFocusable = true
+                isFocusableInTouchMode = true
             }
         val wrapper =
             LinearLayout(activity).apply {
@@ -151,12 +163,12 @@ private class OperationDialogs(
                 setPadding(pad, pad / 2, pad, 0)
                 addView(input)
             }
-        active =
+        val dialog =
             AlertDialog
                 .Builder(activity)
-                .setTitle(titleRes)
+                .setTitle(spec.titleRes)
                 .setView(wrapper)
-                .setPositiveButton(confirmRes) { _, _ ->
+                .setPositiveButton(spec.confirmRes) { _, _ ->
                     val name = input.text.toString().trim()
                     if (name.isEmpty() || name.contains('/') || name.contains('\\')) {
                         Toast.makeText(activity, R.string.invalid_name, Toast.LENGTH_SHORT).show()
@@ -164,7 +176,23 @@ private class OperationDialogs(
                         onConfirm(name)
                     }
                 }.setNegativeButton(R.string.cancel_action, null)
-                .show()
+                .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+        dialog.setOnShowListener {
+            input.requestFocus()
+            input.setSelection(start, end)
+            input.post {
+                if (!dialog.isShowing || !input.isAttachedToWindow) return@post
+                input.requestFocus()
+                input.setSelection(start, end)
+                input.windowInsetsController?.show(WindowInsets.Type.ime())
+                activity
+                    .getSystemService(InputMethodManager::class.java)
+                    ?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        active = dialog
+        dialog.show()
     }
 
     fun showConfirm(
@@ -490,9 +518,10 @@ internal class FolderOperations(
         actionId: String,
         currentDir: String,
         selectedPaths: List<String>,
+        renameSelection: Pair<Int, Int>?,
         onNavigate: (JSONObject) -> Unit,
     ) {
-        if (dispatchSelection(actionId, selectedPaths, onNavigate)) return
+        if (dispatchSelection(actionId, selectedPaths, renameSelection, onNavigate)) return
         when (actionId) {
             "create_file" -> promptCreate(currentDir, isDirectory = false)
             "create_folder" -> promptCreate(currentDir, isDirectory = true)
@@ -512,12 +541,13 @@ internal class FolderOperations(
     private fun dispatchSelection(
         actionId: String,
         selectedPaths: List<String>,
+        renameSelection: Pair<Int, Int>?,
         onNavigate: (JSONObject) -> Unit,
     ): Boolean =
         when (actionId) {
             "copy" -> copyOrCut(isCut = false, count = selectedPaths.size)
             "cut" -> copyOrCut(isCut = true, count = selectedPaths.size)
-            "rename" -> selectedPaths.firstOrNull()?.let(::promptRename)
+            "rename" -> selectedPaths.firstOrNull()?.let { promptRename(it, renameSelection) }
             "delete" -> moveToTrash(selectedPaths)
             "select_all" -> onNavigate(JSONObject().put("type", "select_all"))
             "clear_selection" -> onNavigate(JSONObject().put("type", "clear_selection"))
@@ -533,7 +563,15 @@ internal class FolderOperations(
         val titleRes = if (isDirectory) R.string.create_folder_title else R.string.create_file_title
         val hintRes = if (isDirectory) R.string.folder_name_hint else R.string.file_name_hint
         val cmdType = if (isDirectory) "create_directory" else "create_file"
-        dialogs.showNamePrompt(titleRes, hintRes, "", R.string.create_action) { name ->
+        dialogs.showNamePrompt(
+            NamePromptSpec(
+                titleRes = titleRes,
+                hintRes = hintRes,
+                initial = "",
+                selection = 0 to 0,
+                confirmRes = R.string.create_action,
+            ),
+        ) { name ->
             val payload = command(cmdType) { put("path", joinChildPath(parentDir, name)) }
             activity.phone.submitRaw(payload) { response ->
                 if (!showCommandError(activity, response)) onRefreshFolder()
@@ -541,10 +579,22 @@ internal class FolderOperations(
         }
     }
 
-    private fun promptRename(fromPath: String) {
+    private fun promptRename(
+        fromPath: String,
+        renameSelection: Pair<Int, Int>?,
+    ) {
         val currentName = fromPath.substringAfterLast('/')
         val parentDir = fromPath.substringBeforeLast('/', "")
-        dialogs.showNamePrompt(R.string.rename_title, R.string.new_name_hint, currentName, R.string.rename_action) {
+        val selection = renameSelection ?: (0 to currentName.length)
+        dialogs.showNamePrompt(
+            NamePromptSpec(
+                titleRes = R.string.rename_title,
+                hintRes = R.string.new_name_hint,
+                initial = currentName,
+                selection = selection,
+                confirmRes = R.string.rename_action,
+            ),
+        ) {
             if (it != currentName) {
                 val payload =
                     command("rename_entry") {

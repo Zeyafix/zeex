@@ -403,16 +403,18 @@ impl App {
             return;
         };
         let path_changed = switched || previous.as_ref().is_none_or(|old| old.path != folder.path);
+        let total_rows = folder.total;
         if path_changed {
             self.selection_anchor = None;
+            self.selected_entry_kind = None;
         }
+        self.sync_selected_entry_kind();
         self.requested = false;
         if path_changed {
             self.first_visible = update.first;
         } else if let Some(target) = update.scroll_to {
             self.first_visible = target;
         }
-        let total_rows = folder.total;
         self.sync_workspace_on_folder_display(initial, path_changed, update.first);
         let Some(folder) = self.folder.as_ref() else {
             return;
@@ -728,6 +730,12 @@ impl App {
                     }
                     window.actions.selection_actions = actions;
                 }
+                let row_kind = if row.folder {
+                    zeex_core::StorageEntryKind::Directory
+                } else {
+                    zeex_core::StorageEntryKind::File
+                };
+                self.selected_entry_kind = Some((row.path.clone(), row_kind));
                 if let Some(bar) = self.toolbar.as_mut() {
                     bar.selected_paths = vec![row.path];
                 }

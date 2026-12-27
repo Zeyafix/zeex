@@ -23,6 +23,8 @@ mod uia_image_nav_test;
 #[cfg(test)]
 mod uia_open_with_test;
 #[cfg(test)]
+mod uia_rename_test;
+#[cfg(test)]
 mod uia_tab_views_test;
 #[cfg(test)]
 mod uia_test;
@@ -214,6 +216,7 @@ struct App {
     connected_policy: Option<ConnectedPolicy>,
     folder: Option<FolderWindow>,
     toolbar: Option<FolderToolbar>,
+    selected_entry_kind: Option<(String, zeex_core::StorageEntryKind)>,
     selection_anchor: Option<u32>,
     first_visible: u32,
     focus: Option<FocusTarget>,
@@ -281,6 +284,7 @@ impl App {
             connected_policy: None,
             folder: None,
             toolbar: None,
+            selected_entry_kind: None,
             selection_anchor: None,
             first_visible: 0,
             focus: None,

@@ -431,6 +431,20 @@ pub fn entry_name(path: &str) -> &str {
 }
 
 #[must_use]
+pub fn rename_selection_range(name: &str, kind: StorageEntryKind) -> (usize, usize) {
+    let selected = match kind {
+        StorageEntryKind::Directory | StorageEntryKind::Symlink => name,
+        StorageEntryKind::File => name
+            .rfind('.')
+            .filter(|&dot| dot > 0 && dot + 1 < name.len())
+            .and_then(|dot| name.get(..dot))
+            .filter(|stem| !stem.bytes().all(|byte| byte == b'.'))
+            .unwrap_or(name),
+    };
+    (0, selected.encode_utf16().count())
+}
+
+#[must_use]
 pub fn create_file_command(session_id: &SessionId, dir: &str, name: &str) -> CoreCommand {
     CoreCommand::CreateFile {
         session_id: session_id.clone(),

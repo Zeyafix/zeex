@@ -208,7 +208,13 @@ internal class FolderBrowser(
         ) { actionId ->
             val state = currentToolbar
             if (state != null) {
-                operations.dispatch(actionId, folder.orEmpty(), state.selectedPaths, ::navigate)
+                operations.dispatch(
+                    actionId = actionId,
+                    currentDir = folder.orEmpty(),
+                    selectedPaths = state.selectedPaths,
+                    renameSelection = state.renameSelection,
+                    onNavigate = ::navigate,
+                )
             }
         }
     private val operations: FolderOperations =
