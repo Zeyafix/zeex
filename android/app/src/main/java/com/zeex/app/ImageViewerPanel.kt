@@ -182,8 +182,9 @@ class ImageCanvasView(
     attrs: AttributeSet,
 ) : View(context, attrs) {
     internal var onZoomChanged: ((Int) -> Unit)? = null
-    internal var onEdgeTap: ((String) -> Unit)? = null
+    internal var onEdgeTap: ((String, Float) -> Unit)? = null
     internal var gestureInsets: Pair<Int, Int> = 0 to 0
+    internal val edgeFeedback = EdgeTapFeedbackHost(this)
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val transform = CanvasTransform()
@@ -199,6 +200,7 @@ class ImageCanvasView(
             context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    edgeFeedback.clear()
                     transform.scale(detector.scaleFactor, detector.focusX, detector.focusY, bitmap)
                     notifyZoom()
                     invalidate()
@@ -246,6 +248,9 @@ class ImageCanvasView(
     internal fun setBitmap(next: Bitmap?) {
         val previous = bitmap
         bitmap = next
+        if (next == null) {
+            edgeFeedback.clear()
+        }
         if (previous != null && previous !== next && !previous.isRecycled) {
             previous.recycle()
         }
@@ -266,6 +271,7 @@ class ImageCanvasView(
     }
 
     internal fun resetZoom() {
+        edgeFeedback.clear()
         transform.reset(bitmap)
         notifyZoom()
         invalidate()
@@ -294,6 +300,7 @@ class ImageCanvasView(
         val current = bitmap ?: return
         if (current.isRecycled) return
         canvas.drawBitmap(current, transform.drawMatrix, bitmapPaint)
+        edgeFeedback.draw(canvas, gestureInsets)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -304,7 +311,7 @@ class ImageCanvasView(
             cancelGestureDetector(gestureDetector, event)
             dragging = false
             performClick()
-            onEdgeTap?.invoke(edgeDirection)
+            onEdgeTap?.invoke(edgeDirection, event.y)
             true
         } else {
             val gestureHandled = gestureDetector.onTouchEvent(event)
@@ -371,6 +378,7 @@ class ImageCanvasView(
 
     private fun handleDragMove(event: MotionEvent): Boolean {
         if (scaleDetector.isInProgress || !dragging || event.pointerCount != 1) return false
+        edgeFeedback.clear()
         transform.translate(event.x - lastTouchX, event.y - lastTouchY, bitmap)
         invalidate()
         lastTouchX = event.x
@@ -438,6 +446,7 @@ private class ImageViewerChrome(
     }
 
     fun applyStyle(style: RowStyle) {
+        canvas.edgeFeedback.style = style
         backSlot.removeAllViews()
         backSlot.addView(
             ActionIconButton(
@@ -622,7 +631,11 @@ internal class ImageViewerPanel(
 
     init {
         attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
-        chrome.canvas.onEdgeTap = { direction -> step(direction) }
+        chrome.canvas.onEdgeTap = { direction, tapY ->
+            val kind = resolveEdgeTapFeedbackKind(siblings, direction, stepCoalescer.hasPending)
+            chrome.canvas.edgeFeedback.show(direction, kind, tapY)
+            step(direction)
+        }
         chrome.canvas.onZoomChanged = { percent ->
             zoomPercent = percent
             updateSubtitleAndDescription()
@@ -717,6 +730,7 @@ internal class ImageViewerPanel(
                 val latest = ImageSiblingState.from(json.optJSONObject("siblings"))
                 siblings = latest
                 chrome.updateSiblings(latest, enabled = true)
+                chrome.canvas.edgeFeedback.show(effectiveDirection, EdgeTapFeedbackKind.BOUNDARY, null)
                 if (latest != null) {
                     chrome.status.text = formatBoundaryMessage(activity, effectiveDirection, latest)
                     chrome.status.show(true)

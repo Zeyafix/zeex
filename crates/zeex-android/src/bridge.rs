@@ -301,6 +301,10 @@ impl Process {
                     .map_err(|e| internal(&e.to_string()))?;
                 if let Some(map) = value.as_object_mut() {
                     map.insert("actionIcons".into(), json!(zeex_ui::ACTION_ICONS));
+                    map.insert(
+                        "edgeFeedback".into(),
+                        json!(zeex_ui::IMAGE_EDGE_FEEDBACK_STYLE),
+                    );
                 }
                 Ok(BridgePayload::Json(value))
             }

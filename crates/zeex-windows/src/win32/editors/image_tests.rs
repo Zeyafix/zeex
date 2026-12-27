@@ -36,6 +36,7 @@ fn fake_image_state(readonly: bool, can_rotate: bool) -> ImageViewerState {
         press_origin: None,
         drag_moved: false,
         drag_last: None,
+        edge_feedback: ImageEdgeFeedbackTrack::default(),
         focused: false,
         back: fake_hwnd(1),
         title: fake_hwnd(2),
@@ -272,4 +273,72 @@ fn coalesced_rapid_step_tracks_signed_steps_and_cancels_round_trip() {
         None
     );
     assert_eq!(state.active_request_id(), 7);
+}
+
+#[test]
+fn edge_tap_feedback_tracks_step_boundary_reduced_motion_and_clears_on_zoom_or_expiry() {
+    let mut state = fake_image_state(false, true);
+    state.siblings = Some(ImageSiblings {
+        current_path: "a.png".to_owned(),
+        parent_directory: String::new(),
+        previous_path: None,
+        next_path: Some("b.png".to_owned()),
+        position: 1,
+        total: 2,
+    });
+    assert_eq!(
+        ImageEdgeFeedbackTrack::classify(
+            state.siblings.as_ref(),
+            ImageNavigationDirection::Previous,
+            0
+        ),
+        ImageEdgeFeedbackKind::Boundary
+    );
+    assert_eq!(
+        ImageEdgeFeedbackTrack::classify(
+            state.siblings.as_ref(),
+            ImageNavigationDirection::Next,
+            0
+        ),
+        ImageEdgeFeedbackKind::Step
+    );
+
+    let start = Instant::now();
+    state.edge_feedback.trigger(
+        ImageNavigationDirection::Next,
+        ImageEdgeFeedbackKind::Step,
+        Some(240),
+        start,
+    );
+    assert!(state.tick_animation(start + Duration::from_millis(40), false));
+    assert!(state.edge_feedback.is_active());
+    assert!(state.tick_animation(start + Duration::from_millis(260), false));
+    assert!(!state.edge_feedback.is_active());
+    assert!(!state.tick_animation(start + Duration::from_millis(300), false));
+
+    state.edge_feedback.trigger(
+        ImageNavigationDirection::Previous,
+        ImageEdgeFeedbackKind::Boundary,
+        Some(300),
+        start,
+    );
+    let reduced = state
+        .edge_feedback
+        .evaluate(start + Duration::from_millis(80), true);
+    assert!(matches!(
+        reduced,
+        Some((frame, Some(300)))
+            if frame.kind == ImageEdgeFeedbackKind::Boundary && frame.icon_offset_dp_tenths == 0
+    ));
+    assert!(state.tick_animation(start + Duration::from_millis(180), true));
+    assert!(!state.edge_feedback.is_active());
+
+    state.edge_feedback.trigger(
+        ImageNavigationDirection::Next,
+        ImageEdgeFeedbackKind::Step,
+        Some(200),
+        start,
+    );
+    state.apply_zoom_step(true);
+    assert!(!state.edge_feedback.is_active());
 }

@@ -1,9 +1,13 @@
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::{
     Direct2D::{
-        Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
+        Common::{
+            D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+            D2D1_PIXEL_FORMAT,
+        },
         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        D2D1_ROUNDED_RECT,
+        D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
     },
     DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -11,11 +15,27 @@ use windows::Win32::Graphics::{
 };
 use windows::core::{Result, w};
 use windows_numerics::Vector2;
-use zeex_ui::{Palette, StorageVolumeView};
+use zeex_core::ImageNavigationDirection;
+use zeex_ui::{
+    ActionIcon, IMAGE_EDGE_FEEDBACK_STYLE, ImageEdgeFeedbackFrame, ImageEdgeFeedbackKind, Palette,
+    ROW_STYLE, StorageVolumeView, compute_image_edge_feedback_geometry,
+};
 
 use crate::qr::QrCode;
 
 use super::drawing::{Drawing, VolumeVisualState, color};
+
+#[derive(Clone, Copy)]
+pub(super) struct ImageEdgeFeedbackDraw {
+    pub(super) frame: ImageEdgeFeedbackFrame,
+    pub(super) tap_y_dip: Option<f32>,
+}
+
+fn color_with_alpha(rgb: u32, alpha_permille: u16) -> D2D1_COLOR_F {
+    let mut c = color(rgb);
+    c.a = f32::from(alpha_permille.min(1000)) / 1000.0;
+    c
+}
 
 impl Drawing {
     pub(super) fn render_qr(
@@ -485,6 +505,7 @@ impl Drawing {
         zoom_pct: u32,
         pan_dip: (f32, f32),
         focused: bool,
+        edge_feedback: Option<ImageEdgeFeedbackDraw>,
     ) -> Result<()> {
         let dpi_f = f32::from(dpi.max(1));
         let view_w =
@@ -555,6 +576,9 @@ impl Drawing {
                     );
                 }
             }
+            if let Some(feedback) = edge_feedback {
+                self.draw_image_edge_feedback(view_w, view_h, palette, feedback);
+            }
             if focused {
                 self.brush.SetColor(&color(palette.folder));
                 let focus_rect = D2D_RECT_F {
@@ -567,6 +591,156 @@ impl Drawing {
                     .DrawRectangle(&raw const focus_rect, &self.brush, 2.0, None);
             }
             self.dc.EndDraw(None, None)
+        }
+    }
+
+    fn draw_image_edge_feedback(
+        &self,
+        view_w: f32,
+        view_h: f32,
+        palette: Palette,
+        draw: ImageEdgeFeedbackDraw,
+    ) {
+        let style = IMAGE_EDGE_FEEDBACK_STYLE;
+        let Some(geometry) = compute_image_edge_feedback_geometry(
+            view_w,
+            view_h,
+            0.0,
+            0.0,
+            f32::from(ROW_STYLE.target),
+            draw.tap_y_dip,
+            f32::from(style.badge_size_dp),
+            draw.frame.direction,
+        ) else {
+            return;
+        };
+        let edge_rgb = palette.resolve(draw.frame.edge_role);
+        let backing_rgb = palette.resolve(draw.frame.backing_role);
+        self.draw_edge_feedback_wash(view_h, &geometry, draw.frame, edge_rgb);
+        self.draw_edge_feedback_badge(&geometry, draw.frame, edge_rgb, backing_rgb);
+    }
+
+    fn draw_edge_feedback_wash(
+        &self,
+        view_h: f32,
+        geometry: &zeex_ui::ImageEdgeFeedbackGeometry,
+        frame: ImageEdgeFeedbackFrame,
+        edge_rgb: u32,
+    ) {
+        let (start_x, end_x) = match frame.direction {
+            ImageNavigationDirection::Previous => (geometry.band_left, geometry.band_right),
+            ImageNavigationDirection::Next => (geometry.band_right, geometry.band_left),
+        };
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color_with_alpha(edge_rgb, frame.wash_alpha_permille),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: color_with_alpha(edge_rgb, 0),
+            },
+        ];
+        unsafe {
+            if let Ok(collection) =
+                self.dc
+                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: start_x, Y: 0.0 },
+                    endPoint: Vector2 { X: end_x, Y: 0.0 },
+                };
+                if let Ok(grad_brush) =
+                    self.dc
+                        .CreateLinearGradientBrush(&raw const props, None, &collection)
+                {
+                    let band = D2D_RECT_F {
+                        left: geometry.band_left,
+                        top: 0.0,
+                        right: geometry.band_right,
+                        bottom: view_h,
+                    };
+                    self.dc.FillRectangle(&raw const band, &grad_brush);
+                }
+            }
+        }
+    }
+
+    fn draw_edge_feedback_badge(
+        &self,
+        geometry: &zeex_ui::ImageEdgeFeedbackGeometry,
+        frame: ImageEdgeFeedbackFrame,
+        edge_rgb: u32,
+        backing_rgb: u32,
+    ) {
+        let style = IMAGE_EDGE_FEEDBACK_STYLE;
+        let surface_alpha = u16::try_from(
+            u32::from(style.badge_surface_alpha_permille)
+                .saturating_mul(u32::from(frame.badge_alpha_permille))
+                / 1000,
+        )
+        .unwrap_or(0);
+        let border_alpha = u16::try_from(
+            u32::from(style.badge_border_alpha_permille)
+                .saturating_mul(u32::from(frame.badge_alpha_permille))
+                / 1000,
+        )
+        .unwrap_or(0);
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 {
+                X: geometry.badge_center_x,
+                Y: geometry.badge_center_y,
+            },
+            radiusX: geometry.badge_radius,
+            radiusY: geometry.badge_radius,
+        };
+        let icon = match frame.direction {
+            ImageNavigationDirection::Previous => ActionIcon::ChevronLeft,
+            ImageNavigationDirection::Next => ActionIcon::ChevronRight,
+        };
+        let scale = f32::from(style.icon_size_dp) / f32::from(ROW_STYLE.icon);
+        let half = f32::from(ROW_STYLE.icon) / 2.0;
+        let cx = geometry.badge_center_x + f32::from(frame.icon_offset_dp_tenths) / 10.0;
+        let cy = geometry.badge_center_y;
+        let map_point = |x: f32, y: f32| Vector2 {
+            X: cx + (x - half) * scale,
+            Y: cy + (y - half) * scale,
+        };
+        let stroke_w = 2.2 * scale.max(0.5);
+        unsafe {
+            self.brush
+                .SetColor(&color_with_alpha(backing_rgb, surface_alpha));
+            self.dc.FillEllipse(&raw const ellipse, &self.brush);
+            self.brush
+                .SetColor(&color_with_alpha(edge_rgb, border_alpha));
+            self.dc
+                .DrawEllipse(&raw const ellipse, &self.brush, 1.5, None);
+            self.brush
+                .SetColor(&color_with_alpha(edge_rgb, frame.badge_alpha_permille));
+            for stroke in icon.strokes() {
+                for (&a, &b) in stroke.iter().zip(stroke.iter().skip(1)) {
+                    self.dc.DrawLine(
+                        map_point(f32::from(a.0), f32::from(a.1)),
+                        map_point(f32::from(b.0), f32::from(b.1)),
+                        &self.brush,
+                        stroke_w,
+                        &self.round_stroke,
+                    );
+                }
+            }
+            if frame.kind == ImageEdgeFeedbackKind::Boundary {
+                let bar_x = match frame.direction {
+                    ImageNavigationDirection::Previous => 6.0,
+                    ImageNavigationDirection::Next => 18.0,
+                };
+                self.dc.DrawLine(
+                    map_point(bar_x, 6.0),
+                    map_point(bar_x, 18.0),
+                    &self.brush,
+                    stroke_w,
+                    &self.round_stroke,
+                );
+            }
         }
     }
 }

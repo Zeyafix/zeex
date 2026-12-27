@@ -180,6 +180,7 @@ internal class RowStyle(
     val video = data.getJSONArray("video").stroke()
     val check = data.getJSONArray("check").stroke()
     val actionIcons = data.optJSONObject("actionIcons")?.iconStrokes().orEmpty()
+    val edgeFeedback = EdgeTapFeedbackTokens.from(data.optJSONObject("edgeFeedback"))
     val dot = data.getInt("dot").toFloat()
     val target = (data.getInt("target") * density).roundToInt()
     val icon = data.getInt("icon").toFloat()

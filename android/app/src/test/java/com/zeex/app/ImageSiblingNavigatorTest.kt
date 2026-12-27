@@ -1,7 +1,9 @@
 package com.zeex.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ImageSiblingNavigatorTest {
@@ -63,10 +65,81 @@ class ImageSiblingNavigatorTest {
         assertNull(coalescer.enqueue(null, "next"))
     }
 
+    @Test
+    fun edgeFeedbackEvaluatesStepBoundaryReducedMotionAndGeometrySafely() {
+        val tokens = EdgeTapFeedbackTokens()
+        val controller = EdgeTapFeedbackController()
+
+        controller.trigger(
+            direction = "next",
+            kind = EdgeTapFeedbackKind.STEP,
+            startedAtMs = START_MS,
+            tapY = MID_Y,
+            reducedMotion = false,
+        )
+        val peak = controller.evaluate(START_MS + tokens.peakMs, tokens)
+        assertNotNull(peak)
+        assertEquals(tokens.stepWashAlphaPermille, peak?.washAlphaPermille)
+        assertEquals(PERMILLE_FULL, peak?.badgeAlphaPermille)
+        assertTrue((peak?.iconOffsetDpTenths ?: 0) > 0)
+        assertNull(controller.evaluate(START_MS + tokens.durationMs, tokens))
+
+        controller.trigger(
+            direction = "previous",
+            kind = EdgeTapFeedbackKind.BOUNDARY,
+            startedAtMs = START_MS,
+            tapY = MID_Y,
+            reducedMotion = true,
+        )
+        val reduced = controller.evaluate(START_MS + REDUCED_MID_MS, tokens)
+        assertNotNull(reduced)
+        assertEquals(tokens.boundaryWashAlphaPermille, reduced?.washAlphaPermille)
+        assertEquals(0, reduced?.iconOffsetDpTenths)
+        assertNull(controller.evaluate(START_MS + tokens.reducedMotionDurationMs, tokens))
+
+        val viewport =
+            EdgeTapFeedbackViewport(
+                width = VIEWPORT_WIDTH.toFloat(),
+                height = VIEWPORT_HEIGHT,
+                leftInset = GESTURE_INSET.toFloat(),
+                rightInset = GESTURE_INSET.toFloat(),
+                minZonePx = MIN_ZONE_PX,
+                badgeSizePx = BADGE_SIZE_PX,
+            )
+        val leftGeom = computeEdgeTapFeedbackGeometry(viewport, "previous", CLAMP_TOP_Y)
+        assertNotNull(leftGeom)
+        assertTrue((leftGeom?.bandLeft ?: 0f) >= GESTURE_INSET.toFloat())
+        assertTrue((leftGeom?.badgeCenterY ?: 0f) >= (leftGeom?.badgeRadius ?: 0f))
+
+        val firstOnly =
+            ImageSiblingState(
+                currentPath = "a.png",
+                previousPath = null,
+                nextPath = "b.png",
+                position = STEP_ONE,
+                total = STEP_TWO,
+            )
+        assertEquals(
+            EdgeTapFeedbackKind.BOUNDARY,
+            resolveEdgeTapFeedbackKind(firstOnly, "previous", hasPendingSteps = false),
+        )
+        assertEquals(
+            EdgeTapFeedbackKind.STEP,
+            resolveEdgeTapFeedbackKind(firstOnly, "next", hasPendingSteps = false),
+        )
+        assertEquals(
+            EdgeTapFeedbackKind.STEP,
+            resolveEdgeTapFeedbackKind(firstOnly, "previous", hasPendingSteps = true),
+        )
+    }
+
     private companion object {
         const val VIEWPORT_WIDTH = 1080
+        const val VIEWPORT_HEIGHT = 2000f
         const val GESTURE_INSET = 48
         const val MIN_ZONE_PX = 48f
+        const val BADGE_SIZE_PX = 132f
+        const val CLAMP_TOP_Y = 12f
         const val RIGHT_EDGE_X = 960f
         const val LEFT_EDGE_X = 120f
         const val CENTER_X = 540f
@@ -79,5 +152,8 @@ class ImageSiblingNavigatorTest {
         const val STEP_ONE = 1
         const val STEP_TWO = 2
         const val STEP_THREE = 3
+        const val START_MS = 1000L
+        const val REDUCED_MID_MS = 80L
+        const val PERMILLE_FULL = 1000
     }
 }
