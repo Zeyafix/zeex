@@ -48,12 +48,14 @@ cargo_direct:
   - normal/http-body-util
   - normal/hyper
   - normal/hyper-util
+  - normal/if-addrs
   - normal/rustls
   - normal/rustls-pki-types
   - normal/rustls-rustcrypto
   - normal/serde
   - normal/serde_json
   - normal/sha2
+  - normal/socket2
   - normal/tokio
   - normal/tokio-rustls
   - normal/tokio-tungstenite
