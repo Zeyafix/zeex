@@ -142,6 +142,9 @@ internal class RapidStepCoalescer {
     private var anchorPath: String? = null
     private var pendingDelta = 0
 
+    val hasPending: Boolean
+        get() = pendingDelta != 0
+
     fun enqueue(
         currentPath: String?,
         direction: String,
