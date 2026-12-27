@@ -178,6 +178,7 @@ fn cli_local_image_commands_cover_webp_avif_heif_gif_svg_animation_and_errors() 
         fs::copy(src.join(name), photos.join(name))?;
     }
     fs::copy(src.join("valid.avif"), photos.join("wrong.heic"))?;
+    fs::write(photos.join("corrupt.heic"), b"not-a-valid-image")?;
     fs::write(
         photos.join("xxe.svg"),
         br#"<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg"/>"#,
@@ -216,15 +217,23 @@ fn cli_local_image_commands_cover_webp_avif_heif_gif_svg_animation_and_errors() 
         assert_local_animation_format(&root_arg, name, expected_fmt)?;
     }
 
-    let mismatch_err = run_cli_json_err(&[
+    assert_local_still_format(
+        &root_arg,
+        "photos/wrong.heic",
+        ImageFormat::Avif,
+        (32, 16),
+        false,
+    )?;
+
+    let corrupt_err = run_cli_json_err(&[
         "--json",
         "image-inspect",
         "--local",
         &root_arg,
         "--path",
-        "photos/wrong.heic",
+        "photos/corrupt.heic",
     ])?;
-    assert_eq!(data_str(&mismatch_err, "code"), Some("invalid_image_data"));
+    assert_eq!(data_str(&corrupt_err, "code"), Some("invalid_image_data"));
 
     let xxe_err = run_cli_json_err(&[
         "--json",
@@ -390,5 +399,30 @@ async fn cli_remote_https_image_commands_support_webp_avif_heif_gif_svg_and_anim
     assert_eq!(animation.frames.len(), 3);
 
     let _ = server.disable().await;
+    Ok(())
+}
+
+#[test]
+fn cli_local_image_commands_detect_misnamed_jpg_by_file_bytes() -> TestResult {
+    let dir = TempTestDir::create("cli-misnamed-jpg")?;
+    let src = fixtures_dir()?;
+    fs::copy(src.join("valid.webp"), dir.path().join("misnamed_webp.jpg"))?;
+    fs::copy(src.join("valid.gif"), dir.path().join("misnamed_gif.jpg"))?;
+    let root_arg = dir.path().to_str().ok_or("non-utf8 temp dir")?.to_owned();
+
+    assert_local_still_format(
+        &root_arg,
+        "misnamed_webp.jpg",
+        ImageFormat::Webp,
+        (32, 16),
+        false,
+    )?;
+    assert_local_still_format(
+        &root_arg,
+        "misnamed_gif.jpg",
+        ImageFormat::Gif,
+        (32, 16),
+        false,
+    )?;
     Ok(())
 }

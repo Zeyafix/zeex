@@ -385,3 +385,50 @@ fn inspect_directory_entries_enforces_batch_limit_traversal_and_volume_isolation
     );
     Ok(())
 }
+
+#[test]
+fn inspect_directory_entries_reads_dimensions_for_misnamed_jpg_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("misnamed-jpg")?;
+    let fixture_webp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("missing workspace root")?
+        .join("tests/fixtures/images/valid.webp");
+    fs::write(dir.0.join("webp_as.jpg"), fs::read(fixture_webp)?)?;
+    fs::write(dir.0.join("png_as.jpg"), make_png(200, 110)?)?;
+    fs::write(dir.0.join("html_as.jpg"), b"<html>not an image</html>")?;
+
+    let mut runtime = CoreRuntime::open(&dir.0)?;
+    let session = SessionId::new("inspect-misnamed")?;
+    let tab_id = active_tab(&mut runtime, &session)?;
+
+    let event = runtime.execute(CoreCommand::InspectDirectoryEntries {
+        session_id: session,
+        tab_id,
+        paths: vec![
+            "webp_as.jpg".into(),
+            "png_as.jpg".into(),
+            "html_as.jpg".into(),
+        ],
+    })?;
+    let CoreEvent::DirectoryEntriesInspected { entries, .. } = event else {
+        return Err("expected DirectoryEntriesInspected".into());
+    };
+    assert_eq!(
+        entries.first().and_then(|e| e.image_dimensions),
+        Some(ImageDimensions {
+            width: 32,
+            height: 16
+        })
+    );
+    assert_eq!(
+        entries.get(1).and_then(|e| e.image_dimensions),
+        Some(ImageDimensions {
+            width: 200,
+            height: 110
+        })
+    );
+    assert_eq!(entries.get(2).and_then(|e| e.image_dimensions), None);
+    Ok(())
+}
