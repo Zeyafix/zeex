@@ -356,12 +356,11 @@ fn refine_nonzero_coeff(
         masks
             .get(block_idx)
             .is_some_and(|&bits| (bits & (1_u64 << zz)) != 0)
-    } else if compact != 255 {
-        coeffs
-            .get(base + usize::from(compact))
-            .is_some_and(|&v| v != 0)
     } else {
-        false
+        compact != 255
+            && coeffs
+                .get(base + usize::from(compact))
+                .is_some_and(|&v| v != 0)
     };
     if !was_nonzero {
         return Ok(false);
