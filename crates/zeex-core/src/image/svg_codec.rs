@@ -154,6 +154,35 @@ pub(crate) fn validate_svg_prefix(magic: &[u8], reported_path: &str) -> Result<(
     Ok(())
 }
 
+pub(crate) fn is_svg_signature(magic: &[u8]) -> bool {
+    if magic.is_empty() || magic.contains(&0) {
+        return false;
+    }
+    let stripped = magic.strip_prefix(&UTF8_BOM).unwrap_or(magic);
+    let trimmed_start = stripped
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(stripped.len());
+    let rest = stripped.get(trimmed_start..).unwrap_or(&[]);
+    if rest
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"<svg"))
+    {
+        return rest
+            .get(4)
+            .is_none_or(|&b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/' | b':'));
+    }
+    if rest
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"<?xml"))
+    {
+        return rest
+            .get(5)
+            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'?');
+    }
+    false
+}
+
 fn read_bounded_svg_bytes<R: Read>(
     source: R,
     reported_path: &str,

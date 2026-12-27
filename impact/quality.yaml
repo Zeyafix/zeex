@@ -16,8 +16,8 @@ zeex-android:
   unsafe_exports: 1
 zeex-cli:
   rust_files: 34
-  rust_lines_including_tests: 9451
-  test_functions: 43
+  rust_lines_including_tests: 9485
+  test_functions: 44
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
@@ -32,8 +32,8 @@ zeex-client:
   unsafe_exports: 0
 zeex-core:
   rust_files: 110
-  rust_lines_including_tests: 44052
-  test_functions: 196
+  rust_lines_including_tests: 44274
+  test_functions: 199
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0

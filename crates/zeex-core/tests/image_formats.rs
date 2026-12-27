@@ -283,7 +283,7 @@ fn animated_gif_and_webp_support_bounded_playback_and_reduced_motion_fallback() 
 }
 
 #[test]
-fn malformed_mismatched_and_non_rotatable_files_fail_cleanly() -> TestResult {
+fn malformed_and_non_rotatable_files_fail_cleanly() -> TestResult {
     let temp = TempDir::create("negative-matrix")?;
     let valid_webp = fixture_bytes("valid.webp")?;
     let valid_avif = fixture_bytes("valid.avif")?;
@@ -306,17 +306,20 @@ fn malformed_mismatched_and_non_rotatable_files_fail_cleanly() -> TestResult {
     )?;
     fs::write(temp.path.join("bad.gif"), b"GIF89a\x00\x00\x00\x00")?;
     fs::write(temp.path.join("bad.svg"), b"<svg><broken")?;
-
-    fs::write(temp.path.join("gif_as.webp"), &valid_gif)?;
-    fs::write(temp.path.join("webp_as.gif"), &valid_webp)?;
-    fs::write(temp.path.join("heic_as.avif"), &valid_heic)?;
-    fs::write(temp.path.join("avif_as.heic"), &valid_avif)?;
-    fs::write(temp.path.join("avif_as.heif"), &valid_avif)?;
-    fs::write(temp.path.join("webp_as.svg"), &valid_webp)?;
     fs::write(
         temp.path.join("html_as.svg"),
         b"<html><body>nope</body></html>",
     )?;
+    fs::write(
+        temp.path.join("html_as.jpg"),
+        b"<html><body>404 not found</body></html>",
+    )?;
+    fs::write(
+        temp.path.join("mp4_as.jpg"),
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42",
+    )?;
+    fs::write(temp.path.join("random_as.jpg"), b"not-an-image-payload")?;
+    fs::write(temp.path.join("webp_as.bin"), &valid_webp)?;
 
     for (name, bytes) in [
         ("rot.webp", valid_webp.as_slice()),
@@ -332,7 +335,16 @@ fn malformed_mismatched_and_non_rotatable_files_fail_cleanly() -> TestResult {
     let engine = ImageEngine::new();
 
     for malformed in [
-        "bad.webp", "bad.avif", "bad.heic", "bad.heif", "bad.gif", "bad.svg",
+        "bad.webp",
+        "bad.avif",
+        "bad.heic",
+        "bad.heif",
+        "bad.gif",
+        "bad.svg",
+        "html_as.svg",
+        "html_as.jpg",
+        "mp4_as.jpg",
+        "random_as.jpg",
     ] {
         assert!(matches!(
             engine.inspect_image(&root, malformed),
@@ -344,20 +356,10 @@ fn malformed_mismatched_and_non_rotatable_files_fail_cleanly() -> TestResult {
         ));
     }
 
-    for mismatched in [
-        "gif_as.webp",
-        "webp_as.gif",
-        "heic_as.avif",
-        "avif_as.heic",
-        "avif_as.heif",
-        "webp_as.svg",
-        "html_as.svg",
-    ] {
-        assert!(matches!(
-            engine.inspect_image(&root, mismatched),
-            Err(ZeexError::InvalidImageData { .. })
-        ));
-    }
+    assert!(matches!(
+        engine.inspect_image(&root, "webp_as.bin"),
+        Err(ZeexError::UnsupportedImageFormat { .. })
+    ));
 
     for (name, original) in [
         ("rot.webp", valid_webp.as_slice()),
@@ -372,6 +374,116 @@ fn malformed_mismatched_and_non_rotatable_files_fail_cleanly() -> TestResult {
         ));
         assert_eq!(fs::read(temp.path.join(name))?, original);
     }
+
+    Ok(())
+}
+
+#[test]
+fn misnamed_image_extensions_detect_actual_content_format_and_guard_rotation() -> TestResult {
+    let temp = TempDir::create("misnamed-extensions")?;
+    let valid_webp = fixture_bytes("valid.webp")?;
+    let animated_webp = fixture_bytes("animated.webp")?;
+    let valid_avif = fixture_bytes("valid.avif")?;
+    let valid_heic = fixture_bytes("valid.heic")?;
+    let valid_gif = fixture_bytes("valid.gif")?;
+    let valid_svg = fixture_bytes("valid.svg")?;
+
+    let mut valid_png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(std::io::Cursor::new(&mut valid_png), 24, 12);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&vec![180_u8; 24 * 12 * 3])?;
+    }
+
+    let mut valid_jpeg = Vec::new();
+    {
+        let encoder = jpeg_encoder::Encoder::new(&mut valid_jpeg, 90);
+        encoder.encode(
+            &vec![90_u8; 32 * 16 * 3],
+            32,
+            16,
+            jpeg_encoder::ColorType::Rgb,
+        )?;
+    }
+
+    let non_rotatable_cases: &[(&str, &[u8], ImageFormat)] = &[
+        ("webp_as.jpg", &valid_webp, ImageFormat::Webp),
+        ("gif_as.jpg", &valid_gif, ImageFormat::Gif),
+        ("avif_as.jpg", &valid_avif, ImageFormat::Avif),
+        ("heic_as.jpg", &valid_heic, ImageFormat::Heif),
+        ("svg_as.jpg", &valid_svg, ImageFormat::Svg),
+        ("gif_as.webp", &valid_gif, ImageFormat::Gif),
+        ("webp_as.gif", &valid_webp, ImageFormat::Webp),
+        ("heic_as.avif", &valid_heic, ImageFormat::Heif),
+        ("avif_as.heic", &valid_avif, ImageFormat::Avif),
+        ("avif_as.heif", &valid_avif, ImageFormat::Avif),
+        ("webp_as.svg", &valid_webp, ImageFormat::Webp),
+    ];
+
+    for &(name, bytes, _) in non_rotatable_cases {
+        fs::write(temp.path.join(name), bytes)?;
+    }
+    fs::write(temp.path.join("animated_webp_as.jpg"), &animated_webp)?;
+    fs::write(temp.path.join("png_as.jpg"), &valid_png)?;
+    fs::write(temp.path.join("jpg_as.png"), &valid_jpeg)?;
+
+    let root = StorageRoot::new(&temp.path)?;
+    let engine = ImageEngine::new();
+
+    for &(name, original, expected_format) in non_rotatable_cases {
+        let meta = engine.inspect_image(&root, name)?;
+        assert_eq!(meta.format, expected_format);
+        assert!(!meta.supports_lossless_rotation);
+        assert!(meta.display_width > 0 && meta.display_height > 0);
+
+        let preview = engine.decode_preview(&root, name, PreviewRequest::new(64, 64))?;
+        assert_eq!(preview.format, expected_format);
+        assert_ne!(preview.rgba_bytes.len(), 0);
+
+        assert!(matches!(
+            engine.rotate_image(&root, name, RotationDirection::Right90),
+            Err(ZeexError::UnsupportedImageFormat { .. })
+        ));
+        assert_eq!(fs::read(temp.path.join(name))?, original);
+    }
+
+    let anim = engine.decode_animation(
+        &root,
+        "animated_webp_as.jpg",
+        PreviewRequest::new(64, 64),
+        false,
+    )?;
+    assert_eq!(anim.format, ImageFormat::Webp);
+    assert_eq!(anim.frames.len(), 3);
+
+    let png_meta = engine.inspect_image(&root, "png_as.jpg")?;
+    assert_eq!(png_meta.format, ImageFormat::Png);
+    assert!(png_meta.supports_lossless_rotation);
+    assert_eq!((png_meta.display_width, png_meta.display_height), (24, 12));
+    let png_rotated = engine.rotate_image(&root, "png_as.jpg", RotationDirection::Right90)?;
+    assert_eq!(png_rotated.format, ImageFormat::Png);
+    assert_eq!(png_rotated.jpeg_rotation_mode, None);
+    assert_eq!((png_rotated.width, png_rotated.height), (12, 24));
+    assert!(temp.path.join("png_as.jpg").exists());
+    let rotated_png_bytes = fs::read(temp.path.join("png_as.jpg"))?;
+    assert_eq!(
+        rotated_png_bytes.get(..8),
+        Some(b"\x89PNG\r\n\x1a\n".as_slice())
+    );
+
+    let jpg_meta = engine.inspect_image(&root, "jpg_as.png")?;
+    assert_eq!(jpg_meta.format, ImageFormat::Jpeg);
+    assert!(jpg_meta.supports_lossless_rotation);
+    assert_eq!((jpg_meta.display_width, jpg_meta.display_height), (32, 16));
+    let jpg_rotated = engine.rotate_image(&root, "jpg_as.png", RotationDirection::Right90)?;
+    assert_eq!(jpg_rotated.format, ImageFormat::Jpeg);
+    assert!(jpg_rotated.jpeg_rotation_mode.is_some());
+    assert_eq!((jpg_rotated.width, jpg_rotated.height), (16, 32));
+    assert!(temp.path.join("jpg_as.png").exists());
+    let rotated_jpg_bytes = fs::read(temp.path.join("jpg_as.png"))?;
+    assert_eq!(rotated_jpg_bytes.get(..2), Some([0xFF_u8, 0xD8].as_slice()));
 
     Ok(())
 }

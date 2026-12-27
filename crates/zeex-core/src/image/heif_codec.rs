@@ -60,11 +60,11 @@ fn is_explicit_hevc_brand(brand: [u8; 4]) -> bool {
     )
 }
 
-pub(crate) fn validate_isobmff_brand<R: Read + Seek>(
+pub(crate) fn detect_isobmff_format<R: Read + Seek>(
     reader: &mut R,
     expected: ImageFormat,
     reported_path: &str,
-) -> Result<(), ZeexError> {
+) -> Result<ImageFormat, ZeexError> {
     let _ = reader
         .seek(SeekFrom::Start(0))
         .map_err(|error| map_fs_error(reported_path, &error))?;
@@ -83,14 +83,9 @@ pub(crate) fn validate_isobmff_brand<R: Read + Seek>(
         }
     }
     if read_total < 12 || prefix.get(4..8) != Some(b"ftyp") {
-        let label = if expected == ImageFormat::Avif {
-            "AVIF"
-        } else {
-            "HEIF"
-        };
         return Err(heif_error(
             reported_path,
-            format!("file content does not match {label} ISOBMFF signature"),
+            "file content does not match ISOBMFF ftyp signature",
         ));
     }
 
@@ -143,23 +138,30 @@ pub(crate) fn validate_isobmff_brand<R: Read + Seek>(
     let has_heif = brands.iter().copied().any(is_heif_brand);
     let has_explicit_hevc = brands.iter().copied().any(is_explicit_hevc_brand);
 
-    match expected {
-        ImageFormat::Avif if !has_avif => {
-            return Err(heif_error(
-                reported_path,
-                "file content does not match AVIF container brand",
-            ));
-        }
-        ImageFormat::Heif if !has_heif || (has_avif && !has_explicit_hevc) => {
-            return Err(heif_error(
-                reported_path,
-                "file content does not match HEIF/HEIC container brand",
-            ));
-        }
-        _ => {}
+    if is_avif_brand(major) {
+        return Ok(ImageFormat::Avif);
+    }
+    if is_explicit_hevc_brand(major) {
+        return Ok(ImageFormat::Heif);
+    }
+    if has_avif && !has_explicit_hevc {
+        return Ok(ImageFormat::Avif);
+    }
+    if has_heif && !has_avif {
+        return Ok(ImageFormat::Heif);
+    }
+    if has_avif && has_explicit_hevc {
+        return Ok(if expected == ImageFormat::Heif {
+            ImageFormat::Heif
+        } else {
+            ImageFormat::Avif
+        });
     }
 
-    Ok(())
+    Err(heif_error(
+        reported_path,
+        "file content does not match a supported AVIF or HEIF container brand",
+    ))
 }
 
 fn map_heifer_read_error(
