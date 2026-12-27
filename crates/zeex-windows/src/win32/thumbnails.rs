@@ -177,6 +177,7 @@ impl App {
     }
 
     pub(super) fn schedule_visible_thumbnails(&mut self) {
+        self.schedule_visible_app_icons();
         let max_size = self.requested_thumbnail_max_size();
         let visible = self.layout_config().metrics().visible_rows.max(1);
         let (Some(folder), Some(connection)) = (&self.folder, &self.connection) else {

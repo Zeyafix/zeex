@@ -14,6 +14,7 @@ use windows::Win32::Graphics::{
 use windows_numerics::{Matrix3x2, Vector2};
 use zeex_ui::{Palette, Rect, THUMBNAIL_CORNER_RADIUS_DP, aspect_fit_rect, thumbnail_slot_rect};
 
+use super::app_icons::AppIconBitmap;
 use super::drawing::{Drawing, color};
 
 const CUT_OPACITY: f32 = 0.52;
@@ -30,6 +31,18 @@ pub(super) struct RowThumbnailDraw<'a> {
     pub(super) dimmed: bool,
 }
 
+pub(super) struct RowAppIconDraw<'a> {
+    pub(super) rect: Rect,
+    pub(super) thumbnail_size: u32,
+    pub(super) icon: &'a AppIconBitmap,
+    pub(super) dimmed: bool,
+}
+
+pub(super) struct RowOverlayDraws<'a> {
+    pub(super) thumbnails: &'a [RowThumbnailDraw<'a>],
+    pub(super) app_icons: &'a [RowAppIconDraw<'a>],
+}
+
 pub(super) fn thumbnail_backdrop_color(palette: Palette, dimmed: bool) -> D2D1_COLOR_F {
     let surface = color(palette.surface);
     let divider = color(palette.divider);
@@ -43,6 +56,67 @@ pub(super) fn thumbnail_backdrop_color(palette: Palette, dimmed: bool) -> D2D1_C
 }
 
 impl Drawing {
+    pub(super) fn draw_bgra_icon(&self, icon: &AppIconBitmap, dest: D2D_RECT_F, opacity: f32) {
+        if icon.width == 0 || icon.height == 0 || icon.bgra_bytes.is_empty() {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            let Ok(bitmap) = self.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: icon.width,
+                    height: icon.height,
+                },
+                Some(icon.bgra_bytes.as_ptr().cast()),
+                icon.width.saturating_mul(4),
+                &raw const props,
+            ) else {
+                return;
+            };
+            self.dc.DrawBitmap(
+                &bitmap,
+                Some(&raw const dest),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+
+    pub(super) fn draw_row_app_icon(&self, item: &RowAppIconDraw<'_>) {
+        let icon_side_u32 = item
+            .thumbnail_size
+            .saturating_mul(4)
+            .saturating_div(7)
+            .clamp(24, 44);
+        let max_side = item.rect.width.min(item.rect.height).saturating_sub(12);
+        let side_u32 = icon_side_u32.min(max_side);
+        if side_u32 <= 4 {
+            return;
+        }
+        let side = f32::from(u16::try_from(side_u32).unwrap_or(32));
+        let cx = f32::from(i16::try_from(item.rect.x).unwrap_or(0))
+            + f32::from(u16::try_from(item.rect.width).unwrap_or(0)) * 0.5;
+        let cy = f32::from(i16::try_from(item.rect.y).unwrap_or(0))
+            + f32::from(u16::try_from(item.rect.height).unwrap_or(0)) * 0.5;
+        let half = side * 0.5;
+        let dest = D2D_RECT_F {
+            left: cx - half,
+            top: cy - half,
+            right: cx + half,
+            bottom: cy + half,
+        };
+        let opacity = if item.dimmed { CUT_OPACITY } else { 1.0 };
+        self.draw_bgra_icon(item.icon, dest, opacity);
+    }
+
     pub(super) fn draw_row_thumbnail(&self, palette: Palette, thumb: &RowThumbnailDraw<'_>) {
         let Some(slot) = thumbnail_slot_rect(thumb.rect, thumb.thumbnail_size) else {
             return;

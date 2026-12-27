@@ -28,7 +28,8 @@ use zeex_ui::{
     ActionIcon, DrawCommand, IconKind, Palette, Point, ROW_STYLE, Rect, Stroke, format_tab_badge,
 };
 
-pub(super) use super::row_thumbnail::RowThumbnailDraw;
+pub(super) use super::app_icons::AppIconBitmap;
+pub(super) use super::row_thumbnail::{RowAppIconDraw, RowOverlayDraws, RowThumbnailDraw};
 
 #[derive(Clone, Copy)]
 pub(super) struct VolumeVisualState {
@@ -45,6 +46,7 @@ pub(super) struct ButtonVisual<'a> {
     pub(super) border: Option<u32>,
     pub(super) focus_color: Option<u32>,
     pub(super) icon: Option<ActionIcon>,
+    pub(super) bitmap_icon: Option<&'a AppIconBitmap>,
     pub(super) label: Option<&'a str>,
     pub(super) align_left: bool,
     pub(super) font_size: u16,
@@ -583,6 +585,62 @@ impl Drawing {
         self.finish_icon_button(view_w, view_h, radius, visual.focus_color)
     }
 
+    fn draw_button_bitmap_content(
+        &self,
+        view_w: f32,
+        view_h: f32,
+        visual: &ButtonVisual<'_>,
+        bmp: &AppIconBitmap,
+        caption: &str,
+        font: &IDWriteTextFormat,
+    ) -> Result<()> {
+        let pad_x = 8.0_f32;
+        let gap = 8.0_f32;
+        let icon_size = (view_h * 0.56).clamp(16.0, 24.0);
+        let avail_text = (view_w - pad_x * 2.0 - icon_size - gap).max(1.0);
+        let wide: Vec<u16> = caption.encode_utf16().collect();
+        unsafe {
+            let layout = self
+                .write
+                .CreateTextLayout(&wide, font, avail_text, view_h)?;
+            let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let text_w = if layout.GetMetrics(&raw mut metrics).is_ok() {
+                metrics.width.min(avail_text)
+            } else {
+                avail_text
+            };
+            let total_w = icon_size + gap + text_w;
+            let start_x = if visual.align_left {
+                pad_x
+            } else {
+                ((view_w - total_w) * 0.5).max(pad_x)
+            };
+            let top = (view_h - icon_size) * 0.5;
+            self.draw_bgra_icon(
+                bmp,
+                D2D_RECT_F {
+                    left: start_x,
+                    top,
+                    right: start_x + icon_size,
+                    bottom: top + icon_size,
+                },
+                1.0,
+            );
+            self.brush.SetColor(&color(visual.foreground));
+            self.dc.DrawTextLayout(
+                Vector2 {
+                    X: start_x + icon_size + gap,
+                    Y: 0.0,
+                },
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+        Ok(())
+    }
+
     fn draw_button_content(
         &self,
         view_w: f32,
@@ -592,7 +650,11 @@ impl Drawing {
     ) -> Result<()> {
         let pad_x = 8.0_f32;
         let gap = 6.0_f32;
-        match (visual.icon, visual.label.filter(|text| !text.is_empty())) {
+        let caption = visual.label.filter(|text| !text.is_empty());
+        if let (Some(bmp), Some(caption)) = (visual.bitmap_icon, caption) {
+            return self.draw_button_bitmap_content(view_w, view_h, visual, bmp, caption, font);
+        }
+        match (visual.icon, caption) {
             (Some(icon), None) => {
                 let icon_size = (view_h * 0.56)
                     .clamp(16.0, 20.0)
@@ -788,14 +850,14 @@ impl Drawing {
         }
     }
 
-    pub(super) fn render_frame_with_thumbnails(
+    pub(super) fn render_frame_with_overlays(
         &mut self,
         hdc: HDC,
         bounds: &RECT,
         dpi: u16,
         palette: Palette,
         commands: &[DrawCommand],
-        thumbnails: &[RowThumbnailDraw<'_>],
+        overlays: &RowOverlayDraws<'_>,
     ) -> Result<()> {
         for command in commands {
             if let DrawCommand::DrawText {
@@ -821,8 +883,11 @@ impl Drawing {
             for command in commands {
                 self.draw_command(palette, command);
             }
-            for thumb in thumbnails {
+            for thumb in overlays.thumbnails {
                 self.draw_row_thumbnail(palette, thumb);
+            }
+            for app_icon in overlays.app_icons {
+                self.draw_row_app_icon(app_icon);
             }
             self.dc.EndDraw(None, None)
         }

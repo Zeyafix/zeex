@@ -7,7 +7,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.MimeTypeMap
+import android.widget.ArrayAdapter
+import android.widget.ImageView
+import android.widget.RadioButton
+import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 
@@ -236,13 +243,58 @@ internal class FileOpenPreferencesStore(
         }
 }
 
+private data class HandlerChoiceItem(
+    val label: String,
+    val handler: SavedOpenHandler,
+)
+
+private class HandlerOptionAdapter(
+    context: Context,
+    private val items: List<HandlerChoiceItem>,
+    private val appIcons: AppIconCache,
+    initialSelection: Int,
+) : ArrayAdapter<HandlerChoiceItem>(context, R.layout.open_with_option_item, items) {
+    private val inflater = LayoutInflater.from(context)
+    private var selectedIndex = initialSelection
+
+    fun select(index: Int) {
+        selectedIndex = index
+        notifyDataSetChanged()
+    }
+
+    override fun getView(
+        position: Int,
+        convertView: View?,
+        parent: ViewGroup,
+    ): View {
+        val view = convertView ?: inflater.inflate(R.layout.open_with_option_item, parent, false)
+        val item = items[position]
+        view.findViewById<RadioButton>(R.id.open_with_option_radio).isChecked = position == selectedIndex
+        view.findViewById<TextView>(R.id.open_with_option_label).text = item.label
+        val iconView = view.findViewById<ImageView>(R.id.open_with_option_icon)
+        val key = iconKeyForSavedHandler(item.handler)
+        val bitmap = appIcons.getOrSchedule(key) { notifyDataSetChanged() }
+        if (bitmap != null) {
+            iconView.setImageBitmap(bitmap)
+        } else {
+            iconView.setImageResource(android.R.drawable.sym_def_app_icon)
+        }
+        return view
+    }
+}
+
 internal class FileOpenCoordinator(
     private val activity: Activity,
+    internal val appIcons: AppIconCache,
     private val onOpenTextEditor: (String) -> Unit,
     private val onAssociationsChanged: () -> Unit,
 ) {
     internal val store = FileOpenPreferencesStore(activity)
     private var dialog: AlertDialog? = null
+
+    fun notifyAssociationsChanged() {
+        onAssociationsChanged()
+    }
 
     fun openUnknownFile(
         volumeId: String?,
@@ -269,14 +321,16 @@ internal class FileOpenCoordinator(
         val options = buildHandlerOptions(external)
         val current = store.getForKey(typeKey)
         var selected = findSelectedIndex(options, current)
-        val labels = options.map { it.first }.toTypedArray()
+        val adapter = HandlerOptionAdapter(activity, options, appIcons, selected)
         dialog =
             AlertDialog
                 .Builder(activity)
                 .setTitle(activity.getString(R.string.change_association_title, typeKey))
-                .setSingleChoiceItems(labels, selected) { _, which -> selected = which }
-                .setPositiveButton(R.string.save_association_action) { _, _ ->
-                    val chosen = options.getOrNull(selected)?.second ?: return@setPositiveButton
+                .setSingleChoiceItems(adapter, selected) { _, which ->
+                    selected = which
+                    adapter.select(which)
+                }.setPositiveButton(R.string.save_association_action) { _, _ ->
+                    val chosen = options.getOrNull(selected)?.handler ?: return@setPositiveButton
                     store.set(typeKey, chosen)
                     onAssociationsChanged()
                 }.setNegativeButton(R.string.cancel_action, null)
@@ -297,40 +351,52 @@ internal class FileOpenCoordinator(
         val uri = ZeExFileProvider.buildUri(activity, volumeId, relativePath)
         val external = queryExternalViewHandlers(activity, fileName, uri)
         val options = buildHandlerOptions(external)
-        val labels = options.map { it.first }.toTypedArray()
         val typeKey = androidFileTypeKey(fileName)
         var selected = 0
+        val adapter = HandlerOptionAdapter(activity, options, appIcons, selected)
         dialog =
             AlertDialog
                 .Builder(activity)
                 .setTitle(activity.getString(R.string.open_with_title, fileName))
-                .setSingleChoiceItems(labels, selected) { _, which -> selected = which }
-                .setPositiveButton(R.string.open_with_always) { _, _ ->
-                    val chosen = options.getOrNull(selected)?.second ?: return@setPositiveButton
+                .setSingleChoiceItems(adapter, selected) { _, which ->
+                    selected = which
+                    adapter.select(which)
+                }.setPositiveButton(R.string.open_with_always) { _, _ ->
+                    val chosen = options.getOrNull(selected)?.handler ?: return@setPositiveButton
                     store.set(typeKey, chosen)
                     onAssociationsChanged()
                     dispatchChosen(chosen, volumeId, relativePath, fileName)
                 }.setNeutralButton(R.string.open_with_just_once) { _, _ ->
-                    val chosen = options.getOrNull(selected)?.second ?: return@setNeutralButton
+                    val chosen = options.getOrNull(selected)?.handler ?: return@setNeutralButton
                     dispatchChosen(chosen, volumeId, relativePath, fileName)
                 }.setNegativeButton(R.string.cancel_action, null)
                 .show()
     }
 
-    private fun buildHandlerOptions(external: List<ExternalHandlerOption>): List<Pair<String, SavedOpenHandler>> {
-        val options = ArrayList<Pair<String, SavedOpenHandler>>(external.size + 1)
-        options.add(activity.getString(R.string.zeex_text_editor_name) to SavedOpenHandler.ZeexTextEditor)
+    private fun buildHandlerOptions(external: List<ExternalHandlerOption>): List<HandlerChoiceItem> {
+        val options = ArrayList<HandlerChoiceItem>(external.size + 1)
+        options.add(
+            HandlerChoiceItem(
+                label = activity.getString(R.string.zeex_text_editor_name),
+                handler = SavedOpenHandler.ZeexTextEditor,
+            ),
+        )
         for (item in external) {
-            options.add(item.displayName to SavedOpenHandler.ExternalApp(item.component, item.displayName))
+            options.add(
+                HandlerChoiceItem(
+                    label = item.displayName,
+                    handler = SavedOpenHandler.ExternalApp(item.component, item.displayName),
+                ),
+            )
         }
         return options
     }
 
     private fun findSelectedIndex(
-        options: List<Pair<String, SavedOpenHandler>>,
+        options: List<HandlerChoiceItem>,
         current: SavedOpenHandler?,
     ): Int {
-        val index = options.indexOfFirst { it.second == current }
+        val index = options.indexOfFirst { it.handler == current }
         return if (index >= 0) index else 0
     }
 

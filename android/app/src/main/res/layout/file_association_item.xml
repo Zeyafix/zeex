@@ -7,6 +7,15 @@
     android:orientation="horizontal"
     android:paddingVertical="6dp">
 
+    <ImageView
+        android:id="@+id/assoc_handler_icon"
+        android:layout_width="28dp"
+        android:layout_height="28dp"
+        android:layout_marginEnd="12dp"
+        android:contentDescription="@null"
+        android:importantForAccessibility="no"
+        android:scaleType="fitCenter" />
+
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"

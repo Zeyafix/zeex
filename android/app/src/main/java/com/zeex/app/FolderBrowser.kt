@@ -2,6 +2,7 @@ package com.zeex.app
 
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
@@ -265,6 +266,8 @@ internal class FolderBrowser(
     internal var onInitialNavigation: ((JSONObject) -> Unit)? = null
     internal var onFolderScrollSettled: ((String, Int, Int) -> Unit)? = null
     internal var savedFolderScrollFor: ((String) -> Pair<Int, Int>?)? = null
+    internal var rowAppIconFor: ((BoundRow, () -> Unit) -> Bitmap?)? = null
+    internal val refreshRowIcons: () -> Unit = { entries?.notifyDataSetChanged() }
 
     init {
         files.itemsCanFocus = false
@@ -422,7 +425,13 @@ internal class FolderBrowser(
                         entries =
                             Entries(
                                 style = style,
-                                thumbnailFor = thumbnailLoader::get,
+                                media =
+                                    RowMediaProviders(
+                                        thumbnailFor = thumbnailLoader::get,
+                                        appIconFor = { row ->
+                                            rowAppIconFor?.invoke(row) { entries?.notifyDataSetChanged() }
+                                        },
+                                    ),
                                 onAction = { item, part, action ->
                                     activity.phone.submit(request("focus").put("path", item.path).put("part", part)) {
                                         entries?.updateFocus(RowFocus.from(it?.optJSONObject("focus")))

@@ -506,6 +506,18 @@ impl App {
         self.request_viewport_if_needed();
     }
 
+    fn resolve_row_app_icon<'a>(
+        &'a self,
+        row: &zeex_ui::Row,
+    ) -> Option<&'a super::drawing::AppIconBitmap> {
+        if row.folder || zeex_ui::is_thumbnailable_name(&row.name) {
+            return None;
+        }
+        let saved = self.editors.saved_handler_for(&row.name);
+        super::app_icons::resolve_row_icon_key(&row.name, saved.as_ref())
+            .and_then(|key| self.handler_icons.get(&key))
+    }
+
     fn paint_list(&self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
@@ -513,8 +525,10 @@ impl App {
         let config = self.layout_config();
         let mut commands = Vec::new();
         let mut thumbs = Vec::new();
+        let mut app_icons = Vec::new();
 
         if let Some(folder) = self.folder.as_ref() {
+            let thumb_max_size = self.requested_thumbnail_max_size();
             for item in layout_visible_rows(config, folder, self.first_visible) {
                 let Some(row) = folder.row_at(item.index) else {
                     continue;
@@ -537,31 +551,36 @@ impl App {
                     elapsed_ms,
                     self.reduced_motion,
                 );
-                let thumb_max_size = self.requested_thumbnail_max_size();
-                let loaded_thumb = if row.folder {
+                let dimmed = row.clipboard_state == Some(zeex_core::ClipboardMode::Cut);
+                let loaded_thumb = (!row.folder)
+                    .then(|| {
+                        self.thumbnails
+                            .get(&super::thumbnails::WinThumbKey::for_row(
+                                row,
+                                thumb_max_size,
+                            ))
+                    })
+                    .flatten();
+                let row_app_icon = if loaded_thumb.is_some() {
                     None
                 } else {
-                    self.thumbnails
-                        .get(&super::thumbnails::WinThumbKey::for_row(
-                            row,
-                            thumb_max_size,
-                        ))
+                    self.resolve_row_app_icon(row)
                 };
+                let raw_cmds = row_geom.draw_commands(row, focused_part, progress);
+                if loaded_thumb.is_some() || row_app_icon.is_some() {
+                    commands.extend(raw_cmds.into_iter().filter(|cmd| {
+                        !matches!(
+                            cmd,
+                            zeex_ui::DrawCommand::StrokeIcon {
+                                icon: zeex_ui::IconKind::File | zeex_ui::IconKind::Video,
+                                ..
+                            }
+                        )
+                    }));
+                } else {
+                    commands.extend(raw_cmds);
+                }
                 if let Some(thumb) = loaded_thumb {
-                    commands.extend(
-                        row_geom
-                            .draw_commands(row, focused_part, progress)
-                            .into_iter()
-                            .filter(|cmd| {
-                                !matches!(
-                                    cmd,
-                                    zeex_ui::DrawCommand::StrokeIcon {
-                                        icon: zeex_ui::IconKind::File | zeex_ui::IconKind::Video,
-                                        ..
-                                    }
-                                )
-                            }),
-                    );
                     thumbs.push(super::drawing::RowThumbnailDraw {
                         rect: row_geom.icon_rect,
                         thumbnail_size: row_geom.thumbnail_size,
@@ -569,18 +588,27 @@ impl App {
                         height: thumb.height,
                         bgra_bytes: &thumb.bgra_bytes,
                         is_video: thumb.is_video,
-                        dimmed: row.clipboard_state == Some(zeex_core::ClipboardMode::Cut),
+                        dimmed,
                     });
-                } else {
-                    commands.extend(row_geom.draw_commands(row, focused_part, progress));
+                } else if let Some(icon) = row_app_icon {
+                    app_icons.push(super::drawing::RowAppIconDraw {
+                        rect: row_geom.icon_rect,
+                        thumbnail_size: row_geom.thumbnail_size,
+                        icon,
+                        dimmed,
+                    });
                 }
             }
         }
 
         let dpi = self.dpi;
         let palette = self.palette;
+        let overlays = super::drawing::RowOverlayDraws {
+            thumbnails: &thumbs,
+            app_icons: &app_icons,
+        };
         theme::with_renderer(|drawing| {
-            drawing.render_frame_with_thumbnails(hdc, &rect, dpi, palette, &commands, &thumbs)
+            drawing.render_frame_with_overlays(hdc, &rect, dpi, palette, &commands, &overlays)
         });
         unsafe {
             let _ = EndPaint(hwnd, &raw const ps);
