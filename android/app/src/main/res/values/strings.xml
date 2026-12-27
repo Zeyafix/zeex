@@ -119,7 +119,9 @@
     <string name="image_canvas_description">Image preview of %1$s, zoom %2$d%%</string>
     <string name="viewer_subtitle_zoom">%1$s · %2$d%%</string>
     <string name="settings_title">Settings</string>
+    <string name="pc_access_settings_title">PC access settings</string>
     <string name="settings_appearance">Appearance</string>
+    <string name="settings_files_section">Files &amp; associations</string>
     <string name="settings_pc_section">PC access</string>
     <string name="settings_transport_section">Transport security</string>
     <string name="settings_sessions_section">Active PC sessions</string>
@@ -141,7 +143,7 @@
     <string name="pairing_notification_pending">Pairing request from %1$s — tap to review</string>
     <string name="scan_qr_code">Scan QR code</string>
     <string name="qr_scanner_title">Scan QR code</string>
-    <string name="qr_scanner_back">Back to settings</string>
+    <string name="qr_scanner_back">Back to PC access settings</string>
     <string name="qr_status_point">Point the camera at the QR code shown on your PC.</string>
     <string name="qr_status_detected">Pairing request found. Confirm on screen.</string>
     <string name="qr_status_invalid">Not a ZeEx pairing QR code.</string>
@@ -219,7 +221,7 @@
     <string name="reset_all_associations_confirm">Reset all %1$d remembered file-open defaults?</string>
     <string name="association_reset_done">Default reset for %1$s</string>
     <string name="all_associations_reset_done">All file associations reset</string>
-    <string name="settings_updates_section">App version &amp; updates</string>
+    <string name="settings_updates_section">Updates &amp; about</string>
     <string name="settings_version_value">ZeEx v%1$s</string>
     <string name="check_for_updates">Check for updates</string>
     <string name="update_idle_status">Check GitHub Releases for newer stable versions.</string>
