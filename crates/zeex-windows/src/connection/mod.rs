@@ -1,5 +1,6 @@
 mod browse;
 mod editors;
+mod image_cache;
 mod pairing;
 mod transfers;
 
@@ -130,6 +131,7 @@ pub(super) enum Input {
         request_id: u64,
         current_path: String,
         direction: ImageNavigationDirection,
+        steps: u32,
         max_width: u32,
         max_height: u32,
         reduced_motion: bool,

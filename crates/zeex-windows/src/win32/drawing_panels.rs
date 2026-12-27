@@ -473,7 +473,7 @@ impl Drawing {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_image(
+    pub(super) fn render_image_bgra(
         &self,
         hdc: HDC,
         bounds: &RECT,
@@ -481,7 +481,7 @@ impl Drawing {
         palette: Palette,
         width: u32,
         height: u32,
-        rgba_bytes: &[u8],
+        bgra_bytes: Option<&[u8]>,
         zoom_pct: u32,
         pan_dip: (f32, f32),
         focused: bool,
@@ -499,17 +499,15 @@ impl Drawing {
             .ok()
             .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
             .and_then(|px| px.checked_mul(4));
-
-        let bgra = expected_len
-            .filter(|&len| len > 0 && rgba_bytes.len() == len)
-            .map(|len| composite_rgba_to_bgra(rgba_bytes, palette.surface, len));
+        let valid_bgra = bgra_bytes
+            .filter(|bytes| expected_len.is_some_and(|len| len > 0 && bytes.len() == len));
 
         unsafe {
             self.dc.BindDC(hdc, bounds)?;
             self.dc.SetDpi(dpi_f, dpi_f);
             self.dc.BeginDraw();
             self.dc.Clear(Some(&color(palette.surface)));
-            if let Some(bgra_bytes) = bgra {
+            if let Some(bgra_bytes) = valid_bgra {
                 let props = D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -590,22 +588,25 @@ fn volume_card_title(volume: &StorageVolumeView) -> String {
     }
 }
 
-fn composite_rgba_to_bgra(rgba: &[u8], surface_rgb: u32, len: usize) -> Vec<u8> {
+pub(super) fn composite_rgba_to_bgra(rgba: &[u8], surface_rgb: u32, len: usize) -> Vec<u8> {
     let [_, sr, sg, sb] = surface_rgb.to_be_bytes();
-    let mut out = Vec::with_capacity(len);
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        let r = u16::from(r);
-        let g = u16::from(g);
-        let b = u16::from(b);
-        let a = u16::from(a);
-        let inv = 255_u16.saturating_sub(a);
-        let out_b = u8::try_from((b * a + u16::from(sb) * inv) / 255).unwrap_or(0);
-        let out_g = u8::try_from((g * a + u16::from(sg) * inv) / 255).unwrap_or(0);
-        let out_r = u8::try_from((r * a + u16::from(sr) * inv) / 255).unwrap_or(0);
-        out.push(out_b);
-        out.push(out_g);
-        out.push(out_r);
-        out.push(255);
+    let mut out = vec![0_u8; len];
+    let (dst_pixels, _) = out.as_chunks_mut::<4>();
+    let (src_pixels, _) = rgba.as_chunks::<4>();
+    for (dst, &[r, g, b, a]) in dst_pixels.iter_mut().zip(src_pixels.iter()) {
+        if a == 255 {
+            *dst = [b, g, r, 255];
+        } else {
+            let r = u16::from(r);
+            let g = u16::from(g);
+            let b = u16::from(b);
+            let a = u16::from(a);
+            let inv = 255_u16.saturating_sub(a);
+            let out_b = u8::try_from((b * a + u16::from(sb) * inv) / 255).unwrap_or(0);
+            let out_g = u8::try_from((g * a + u16::from(sg) * inv) / 255).unwrap_or(0);
+            let out_r = u8::try_from((r * a + u16::from(sr) * inv) / 255).unwrap_or(0);
+            *dst = [out_b, out_g, out_r, 255];
+        }
     }
     out
 }

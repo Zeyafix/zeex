@@ -17,6 +17,7 @@ use zeex_ui::{
 };
 
 use super::editors::{self, EditorRefresh};
+use super::image_cache::ClientImagePreviewCache;
 use super::transfers::{
     TransferContext, TransferQueue, TransferRefresh, describe_operation_error, run_download,
     run_stage_external_open,
@@ -121,9 +122,21 @@ struct BrowseState<'a> {
     thumbnail_tasks: JoinSet<()>,
     thumbnail_revision: String,
     image_task: Option<AbortHandle>,
+    image_cache: Arc<ClientImagePreviewCache>,
 }
 
 impl BrowseState<'_> {
+    fn active_volume_id(&self) -> VolumeId {
+        self.snapshot
+            .active_tab()
+            .map_or_else(VolumeId::primary, |tab| tab.volume_id.clone())
+    }
+
+    fn cancel_image_task(&mut self) {
+        if let Some(prev) = self.image_task.take() {
+            prev.abort();
+        }
+    }
     fn transfer_context(&self) -> TransferContext<'_> {
         TransferContext {
             client: self.client.as_ref(),
@@ -282,6 +295,8 @@ impl BrowseState<'_> {
                 from_path,
                 new_name,
             } => {
+                let vol = self.active_volume_id();
+                self.image_cache.invalidate_path(&vol, &from_path);
                 let cmd = rename_command(self.client.session_id(), &from_path, &new_name);
                 if let Err(error) = self.client.execute(&cmd).await {
                     let _ = self
@@ -322,6 +337,7 @@ impl BrowseState<'_> {
                 self.refresh_folder(false).await
             }
             Input::Paste => {
+                self.image_cache.clear();
                 let cmd = paste_command(self.client.session_id(), &self.active_path(), None);
                 match self.client.execute(&cmd).await {
                     Ok(event) => {
@@ -352,6 +368,8 @@ impl BrowseState<'_> {
         if paths.is_empty() {
             return Ok(());
         }
+        let vol = self.active_volume_id();
+        self.image_cache.invalidate_paths(&vol, &paths);
         let cmd = move_to_trash_command(self.client.session_id(), paths);
         match self.client.execute(&cmd).await {
             Ok(CoreEvent::TrashItemsMoved { items, .. }) if !items.is_empty() => {
@@ -460,9 +478,7 @@ impl BrowseState<'_> {
                 self.send_pending(pending).await
             }
             Input::Navigate(action, first) => {
-                if let Some(task) = self.image_task.take() {
-                    task.abort();
-                }
+                self.cancel_image_task();
                 self.folder.remember_position(first);
                 let next = self
                     .client
@@ -533,6 +549,7 @@ impl BrowseState<'_> {
             | Input::ResolveConflict(_)
             | Input::CancelConflict => self.handle_trash_or_conflict(value).await,
             Input::UploadPaths(paths) => {
+                self.image_cache.clear();
                 let destination_dir = self.active_path();
                 let ctx = TransferContext {
                     client: self.client.as_ref(),
@@ -568,18 +585,33 @@ impl BrowseState<'_> {
     }
 
     fn spawn_image_load(&mut self, params: editors::ImageLoadParams) {
-        if let Some(prev) = self.image_task.take() {
-            prev.abort();
-        }
+        self.cancel_image_task();
         let client = Arc::clone(&self.client);
+        let cache = Arc::clone(&self.image_cache);
         let output = self.output.clone();
+        let volume_id = params.volume_id.clone();
+        let max_width = params.max_width;
+        let max_height = params.max_height;
         self.image_task = Some(
             tokio::spawn(async move {
-                editors::load_image_preview(client.as_ref(), &output, params).await;
+                let siblings =
+                    editors::load_image_preview(client.as_ref(), &cache, &output, params).await;
                 if let Ok(next) = session(client.as_ref(), SessionAction::GetSnapshot).await
                     && let Some(navigation) = Navigation::from_session(&next)
                 {
                     let _ = output.send(Update::Navigation(Box::new(navigation)));
+                }
+                if let Some(siblings) = siblings {
+                    editors::prefetch_adjacent_siblings(
+                        client.as_ref(),
+                        &cache,
+                        &volume_id,
+                        &siblings,
+                        zeex_core::ImageNavigationDirection::Next,
+                        max_width,
+                        max_height,
+                    )
+                    .await;
                 }
             })
             .abort_handle(),
@@ -587,19 +619,29 @@ impl BrowseState<'_> {
     }
 
     fn spawn_image_step(&mut self, params: editors::ImageStepParams) {
-        if let Some(prev) = self.image_task.take() {
-            prev.abort();
-        }
+        self.cancel_image_task();
         let client = Arc::clone(&self.client);
+        let cache = Arc::clone(&self.image_cache);
         let output = self.output.clone();
+        let volume_id = params.volume_id.clone();
+        let direction = params.direction;
+        let max_width = params.max_width;
+        let max_height = params.max_height;
         self.image_task = Some(
             tokio::spawn(async move {
-                let stepped = editors::step_and_load_image(client.as_ref(), &output, params).await;
-                if stepped
-                    && let Ok(next) = session(client.as_ref(), SessionAction::GetSnapshot).await
-                    && let Some(navigation) = Navigation::from_session(&next)
-                {
-                    let _ = output.send(Update::Navigation(Box::new(navigation)));
+                let siblings =
+                    editors::step_and_load_image(client.as_ref(), &cache, &output, params).await;
+                if let Some(siblings) = siblings {
+                    editors::prefetch_adjacent_siblings(
+                        client.as_ref(),
+                        &cache,
+                        &volume_id,
+                        &siblings,
+                        direction,
+                        max_width,
+                        max_height,
+                    )
+                    .await;
                 }
             })
             .abort_handle(),
@@ -616,66 +658,15 @@ impl BrowseState<'_> {
             | Input::RedoText(_)
             | Input::SaveText { .. }
             | Input::CloseText(_) => {
+                if matches!(value, Input::OpenText(_)) {
+                    self.cancel_image_task();
+                }
                 let refresh =
                     editors::handle_text_editor(self.client.as_ref(), self.output, value).await;
                 self.apply_editor_refresh(refresh).await
             }
-            Input::OpenImage {
-                request_id,
-                path,
-                max_width,
-                max_height,
-                reduced_motion,
-            } => {
-                self.spawn_image_load(editors::ImageLoadParams {
-                    request_id,
-                    path,
-                    max_width,
-                    max_height,
-                    reduced_motion,
-                    notice: None,
-                });
-                Ok(())
-            }
-            Input::StepImage {
-                request_id,
-                current_path,
-                direction,
-                max_width,
-                max_height,
-                reduced_motion,
-            } => {
-                self.spawn_image_step(editors::ImageStepParams {
-                    request_id,
-                    current_path,
-                    direction,
-                    max_width,
-                    max_height,
-                    reduced_motion,
-                });
-                Ok(())
-            }
-            Input::RotateImage {
-                request_id,
-                path,
-                direction,
-                max_width,
-                max_height,
-            } => {
-                if let Some(prev) = self.image_task.take() {
-                    prev.abort();
-                }
-                let refresh = editors::rotate_and_reload_image(
-                    self.client.as_ref(),
-                    self.output,
-                    request_id,
-                    path,
-                    direction,
-                    max_width,
-                    max_height,
-                )
-                .await;
-                self.apply_editor_refresh(refresh).await
+            Input::OpenImage { .. } | Input::StepImage { .. } | Input::RotateImage { .. } => {
+                self.handle_image_input(value).await
             }
             Input::InspectEntries {
                 generation,
@@ -693,6 +684,78 @@ impl BrowseState<'_> {
             } => {
                 self.spawn_thumbnail_fetch(generation, revision, path, max_size);
                 Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn handle_image_input(&mut self, value: Input) -> Result<(), String> {
+        match value {
+            Input::OpenImage {
+                request_id,
+                path,
+                max_width,
+                max_height,
+                reduced_motion,
+            } => {
+                let volume_id = self.active_volume_id();
+                self.spawn_image_load(editors::ImageLoadParams {
+                    request_id,
+                    volume_id,
+                    path,
+                    known_siblings: None,
+                    skip_open_view: false,
+                    max_width,
+                    max_height,
+                    reduced_motion,
+                    notice: None,
+                });
+                Ok(())
+            }
+            Input::StepImage {
+                request_id,
+                current_path,
+                direction,
+                steps,
+                max_width,
+                max_height,
+                reduced_motion,
+            } => {
+                let volume_id = self.active_volume_id();
+                self.spawn_image_step(editors::ImageStepParams {
+                    request_id,
+                    volume_id,
+                    current_path,
+                    direction,
+                    steps,
+                    max_width,
+                    max_height,
+                    reduced_motion,
+                });
+                Ok(())
+            }
+            Input::RotateImage {
+                request_id,
+                path,
+                direction,
+                max_width,
+                max_height,
+            } => {
+                self.cancel_image_task();
+                let volume_id = self.active_volume_id();
+                let refresh = editors::rotate_and_reload_image(
+                    self.client.as_ref(),
+                    &self.image_cache,
+                    self.output,
+                    volume_id,
+                    request_id,
+                    path,
+                    direction,
+                    max_width,
+                    max_height,
+                )
+                .await;
+                self.apply_editor_refresh(refresh).await
             }
             _ => Ok(()),
         }
@@ -800,6 +863,7 @@ pub(super) async fn browse(
         thumbnail_tasks: JoinSet::new(),
         thumbnail_revision: String::new(),
         image_task: None,
+        image_cache: Arc::new(ClientImagePreviewCache::with_default_budget()),
     };
     let initial = state
         .folder
@@ -821,8 +885,33 @@ pub(super) async fn browse(
             update = updates.recv() => {
                 let event = update.map_err(|_| "Session ended on the phone. Pair again to reconnect.")?;
                 match event {
-                    SessionUpdate::FsChanged { own_change: true, .. } => {}
+                    SessionUpdate::FsChanged {
+                        own_change: true,
+                        affected_paths,
+                        ..
+                    } => {
+                        let vol = state.active_volume_id();
+                        if affected_paths.is_empty() {
+                            state.image_cache.clear();
+                        } else {
+                            state.image_cache.invalidate_paths(&vol, &affected_paths);
+                        }
+                    }
+                    SessionUpdate::FsChanged {
+                        own_change: false,
+                        affected_paths,
+                        ..
+                    } => {
+                        let vol = state.active_volume_id();
+                        if affected_paths.is_empty() {
+                            state.image_cache.clear();
+                        } else {
+                            state.image_cache.invalidate_paths(&vol, &affected_paths);
+                        }
+                        state.refresh_folder(true).await?;
+                    }
                     SessionUpdate::VolumesChanged { volumes } => {
+                        state.image_cache.clear();
                         let active_vol = state
                             .snapshot
                             .active_tab()

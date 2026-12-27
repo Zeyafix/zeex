@@ -9,6 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 internal class NativeBinaryResponse(
     val json: JSONObject,
@@ -302,11 +303,18 @@ class PhoneApplication : Application() {
 
     internal fun submitBinary(
         input: JSONObject,
+        latestSeq: AtomicLong? = null,
+        expectedSeq: Long = 0L,
         complete: (NativeBinaryResponse?) -> Unit = {},
     ) {
         worker.execute {
+            if (latestSeq != null && latestSeq.get() != expectedSeq) {
+                return@execute
+            }
             val result = runCatching { executeBinary(input) }
-            main.post { complete(result.getOrNull()) }
+            if (latestSeq == null || latestSeq.get() == expectedSeq) {
+                main.post { complete(result.getOrNull()) }
+            }
         }
     }
 

@@ -7,7 +7,9 @@ mod upload;
 
 pub use upload::UploadOutcome;
 
-pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
+pub use persistence::{
+    LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES, PersistedStateWrite,
+};
 pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 
 use std::cmp::Reverse;
@@ -162,6 +164,11 @@ impl CoreRuntime {
     #[must_use]
     pub fn image_engine(&self) -> &ImageEngine {
         &self.image_engine
+    }
+
+    #[must_use]
+    pub fn image_engine_arc(&self) -> Arc<ImageEngine> {
+        Arc::clone(&self.image_engine)
     }
 
     #[must_use]

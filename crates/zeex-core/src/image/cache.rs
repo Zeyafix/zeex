@@ -137,6 +137,11 @@ impl ImagePreviewCache {
         }
     }
 
+    #[must_use]
+    pub fn contains_key(&self, key: &PreviewCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
     pub fn get(&mut self, key: &PreviewCacheKey) -> Option<ImagePreview> {
         let Some(entry) = self.entries.get_mut(key) else {
             self.misses = self.misses.saturating_add(1);
