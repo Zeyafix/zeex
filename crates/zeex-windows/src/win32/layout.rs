@@ -313,7 +313,9 @@ impl App {
         }
         self.pairing.hide_controls(place);
         let icon_btn = self.scale(40).max(h);
-        let show_editor_tabs = !self.editors.settings_open() && self.tabs.data.is_some();
+        let show_editor_tabs = !self.editors.settings_open()
+            && !self.editors.pc_access_open()
+            && self.tabs.data.is_some();
         if show_editor_tabs {
             self.tabs.place_in_editor(area, icon_btn, place);
         } else {

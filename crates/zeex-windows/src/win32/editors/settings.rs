@@ -1,42 +1,39 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::core::{Result, w};
-use zeex_ui::{DEFAULT_FONT_SCALE_PCT, Palette, ROW_STYLE};
+use zeex_ui::{DEFAULT_FONT_SCALE_PCT, Palette};
 
 use super::super::{App, read, text};
 use super::{
     editor_button, editor_header_label, editor_label, scale_dpi, scaled_control_height,
-    scaled_line_height,
+    scaled_line_height, wrapped_line_count,
 };
-use crate::connection::{ConnectedPolicy, TransportMode};
 
 pub(in crate::win32) const SETTINGS_OPEN: usize = 103;
 pub(in crate::win32) const SETTINGS_BACK: usize = 340;
-const SETTINGS_HEADING: usize = 341;
-const SETTINGS_THEME_LABEL: usize = 342;
+pub(in crate::win32) const SETTINGS_HEADING: usize = 341;
+pub(in crate::win32) const SETTINGS_APPEARANCE_HEADING: usize = 342;
 pub(in crate::win32) const SETTINGS_THEME_TOGGLE: usize = 343;
-const SETTINGS_DISPLAY_INFO: usize = 344;
-const SETTINGS_POLICY_HEADING: usize = 345;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::win32) const SETTINGS_POLICY_SUMMARY: usize = 346;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::win32) const SETTINGS_POLICY_NOTE: usize = 347;
-pub(in crate::win32) const SETTINGS_DISCONNECT: usize = 348;
+pub(in crate::win32) const SETTINGS_DISPLAY_INFO: usize = 344;
+pub(in crate::win32) const SETTINGS_FILES_HEADING: usize = 345;
 pub(in crate::win32) const SETTINGS_ASSOCIATIONS: usize = 349;
 pub(in crate::win32) const SETTINGS_UPDATES: usize = 350;
+pub(in crate::win32) const SETTINGS_FILES_DESC: usize = 351;
+pub(in crate::win32) const SETTINGS_UPDATES_HEADING: usize = 352;
+pub(in crate::win32) const SETTINGS_UPDATES_INFO: usize = 353;
 
 pub(super) struct SettingsState {
     open: bool,
     back: HWND,
     heading: HWND,
-    theme_label: HWND,
+    appearance_heading: HWND,
     theme_toggle: HWND,
-    associations: HWND,
-    updates: HWND,
     display_info: HWND,
-    policy_heading: HWND,
-    policy_summary: HWND,
-    policy_note: HWND,
-    disconnect: HWND,
+    files_heading: HWND,
+    files_desc: HWND,
+    associations: HWND,
+    updates_heading: HWND,
+    updates_info: HWND,
+    updates: HWND,
 }
 
 impl SettingsState {
@@ -45,25 +42,19 @@ impl SettingsState {
             open: false,
             back: editor_button(root, SETTINGS_BACK, w!("Back"))?,
             heading: editor_header_label(root, SETTINGS_HEADING, w!("Settings"))?,
-            theme_label: editor_label(root, SETTINGS_THEME_LABEL, w!("Appearance · Light theme"))?,
+            appearance_heading: editor_label(root, SETTINGS_APPEARANCE_HEADING, w!("Appearance"))?,
             theme_toggle: editor_button(root, SETTINGS_THEME_TOGGLE, w!("Switch to Dark theme"))?,
-            associations: editor_button(root, SETTINGS_ASSOCIATIONS, w!("File associations"))?,
-            updates: editor_button(root, SETTINGS_UPDATES, w!("Check for updates"))?,
             display_info: editor_label(root, SETTINGS_DISPLAY_INFO, w!(""))?,
-            policy_heading: editor_label(
+            files_heading: editor_label(root, SETTINGS_FILES_HEADING, w!("Files & associations"))?,
+            files_desc: editor_label(
                 root,
-                SETTINGS_POLICY_HEADING,
-                w!("PC access policy (read-only)"),
+                SETTINGS_FILES_DESC,
+                w!("No remembered file-open defaults yet."),
             )?,
-            policy_summary: editor_label(root, SETTINGS_POLICY_SUMMARY, w!("Not connected"))?,
-            policy_note: editor_label(
-                root,
-                SETTINGS_POLICY_NOTE,
-                w!(
-                    "Transport security (TLS or Trusted HTTP), automatic TLS reset rules, and revoking other PC sessions are managed exclusively on the phone."
-                ),
-            )?,
-            disconnect: editor_button(root, SETTINGS_DISCONNECT, w!("Disconnect session"))?,
+            associations: editor_button(root, SETTINGS_ASSOCIATIONS, w!("File associations"))?,
+            updates_heading: editor_label(root, SETTINGS_UPDATES_HEADING, w!("Updates & about"))?,
+            updates_info: editor_label(root, SETTINGS_UPDATES_INFO, w!(""))?,
+            updates: editor_button(root, SETTINGS_UPDATES, w!("Check for updates"))?,
         })
     }
 
@@ -85,18 +76,10 @@ impl SettingsState {
         dpi: u16,
         font_scale_pct: u16,
         reduced_motion: bool,
-        policy: Option<&ConnectedPolicy>,
         associations_count: usize,
     ) {
         let is_dark = palette == Palette::DARK;
-        text(
-            self.theme_label,
-            if is_dark {
-                "Appearance · Dark theme"
-            } else {
-                "Appearance · Light theme"
-            },
-        );
+        let theme_name = if is_dark { "Dark theme" } else { "Light theme" };
         text(
             self.theme_toggle,
             if is_dark {
@@ -105,14 +88,6 @@ impl SettingsState {
                 "Switch to Dark theme"
             },
         );
-        let assoc_label = if associations_count == 0 {
-            "File associations".to_owned()
-        } else {
-            format!("File associations ({associations_count})")
-        };
-        text(self.associations, &assoc_label);
-        let version = crate::updater::current_version_from_env();
-        text(self.updates, &format!("Updates · v{version}"));
         let dpi_pct = u32::from(dpi.max(96)).saturating_mul(100) / 96;
         let motion = if reduced_motion {
             "Reduced motion on"
@@ -121,10 +96,26 @@ impl SettingsState {
         };
         text(
             self.display_info,
-            &format!("ZeEx v{version} · {dpi_pct}% DPI · {font_scale_pct}% text scale · {motion}"),
+            &format!("{theme_name} · {dpi_pct}% DPI · {font_scale_pct}% text scale · {motion}"),
         );
-        let summary = format_policy_summary(policy);
-        text(self.policy_summary, &summary);
+        let files_desc = match associations_count {
+            0 => "No remembered file-open defaults yet.".to_owned(),
+            1 => "1 remembered file-open default.".to_owned(),
+            n => format!("{n} remembered file-open defaults."),
+        };
+        text(self.files_desc, &files_desc);
+        let assoc_label = if associations_count == 0 {
+            "File associations".to_owned()
+        } else {
+            format!("File associations ({associations_count})")
+        };
+        text(self.associations, &assoc_label);
+        let version = crate::updater::current_version_from_env();
+        text(
+            self.updates_info,
+            &format!("ZeEx v{version} · Check GitHub Releases for newer stable versions."),
+        );
+        text(self.updates, &format!("Check for updates · v{version}"));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -134,14 +125,14 @@ impl SettingsState {
         area: [i32; 4],
         dpi: u16,
         font_scale_pct: u16,
-        connected: bool,
         obscured: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let visible = self.open && !obscured;
         let [pad, width, _h, button] = area;
-        let summary_text = read(self.policy_summary);
-        let note_text = read(self.policy_note);
+        let display_text = read(self.display_info);
+        let files_text = read(self.files_desc);
+        let updates_text = read(self.updates_info);
         let layout = compute_settings_layout(&SettingsLayoutInput {
             client_height: rect.bottom,
             width,
@@ -149,32 +140,26 @@ impl SettingsState {
             button,
             dpi,
             font_scale_pct,
-            summary_text: &summary_text,
-            note_text: &note_text,
+            display_text: &display_text,
+            files_text: &files_text,
+            updates_text: &updates_text,
         });
 
         for (hwnd, r) in [
             (self.back, layout.back),
             (self.heading, layout.heading),
-            (self.theme_label, layout.theme_label),
+            (self.appearance_heading, layout.appearance_heading),
             (self.theme_toggle, layout.theme_toggle),
-            (self.associations, layout.associations),
-            (self.updates, layout.updates),
             (self.display_info, layout.display_info),
-            (self.policy_heading, layout.policy_heading),
-            (self.policy_summary, layout.policy_summary),
-            (self.policy_note, layout.policy_note),
+            (self.files_heading, layout.files_heading),
+            (self.files_desc, layout.files_desc),
+            (self.associations, layout.associations),
+            (self.updates_heading, layout.updates_heading),
+            (self.updates_info, layout.updates_info),
+            (self.updates, layout.updates),
         ] {
             place(hwnd, r[0], r[1], r[2], r[3], visible);
         }
-        place(
-            self.disconnect,
-            layout.disconnect[0],
-            layout.disconnect[1],
-            layout.disconnect[2],
-            layout.disconnect[3],
-            visible && connected,
-        );
     }
 }
 
@@ -185,9 +170,9 @@ impl App {
             self.dpi,
             self.font_scale_pct,
             self.reduced_motion,
-            self.connected_policy.as_ref(),
             self.editors.open_with.associations_count(),
         );
+        self.refresh_pc_access_copy();
     }
 
     pub(super) fn toggle_palette(&mut self) {
@@ -205,50 +190,6 @@ impl App {
     }
 }
 
-fn format_policy_summary(policy: Option<&ConnectedPolicy>) -> String {
-    let Some(policy) = policy else {
-        return "Status: Not connected\r\nPair with your phone via LAN QR discovery or manual address confirmation to view live session details.".to_owned();
-    };
-    let transport = match policy.transport {
-        TransportMode::Https => "HTTPS (pinned SHA-256 certificate)",
-        TransportMode::TrustedHttp => "Trusted HTTP (unencrypted — enabled on phone)",
-        TransportMode::Invalid => "Unknown",
-    };
-    let mut lines = vec![
-        format!("Status: Connected · Session {}", policy.session_id),
-        format!("Phone address: {}", policy.url),
-        format!("Transport: {transport}"),
-    ];
-    if let Some(fingerprint) = &policy.fingerprint {
-        lines.push("Pinned TLS SHA-256:".to_owned());
-        if fingerprint.len() > 48
-            && let (Some(first), Some(second)) = (fingerprint.get(..48), fingerprint.get(48..))
-        {
-            lines.push(first.to_owned());
-            lines.push(second.to_owned());
-        } else {
-            lines.push(fingerprint.clone());
-        }
-    }
-    lines.join("\r\n")
-}
-
-fn wrapped_line_count(text: &str, max_width_px: i32, dpi: u16, font_scale_pct: u16) -> i32 {
-    let text_dip =
-        i32::from(ROW_STYLE.text) * i32::from(font_scale_pct.max(DEFAULT_FONT_SCALE_PCT)) / 100;
-    let avg_char_dip = (text_dip * 11 + 15) / 20;
-    let avg_char_px = scale_dpi(avg_char_dip, dpi).max(1);
-    let chars_per_line = (max_width_px / avg_char_px).max(12);
-    let mut total = 0_i32;
-    for raw in text.split('\n') {
-        let chars = i32::try_from(raw.trim_end_matches('\r').chars().count())
-            .unwrap_or(1)
-            .max(1);
-        total += (chars + chars_per_line - 1) / chars_per_line;
-    }
-    total.max(1)
-}
-
 struct SettingsLayoutInput<'a> {
     client_height: i32,
     width: i32,
@@ -256,148 +197,196 @@ struct SettingsLayoutInput<'a> {
     button: i32,
     dpi: u16,
     font_scale_pct: u16,
-    summary_text: &'a str,
-    note_text: &'a str,
+    display_text: &'a str,
+    files_text: &'a str,
+    updates_text: &'a str,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct SettingsLayout {
     back: [i32; 4],
     heading: [i32; 4],
-    theme_label: [i32; 4],
+    appearance_heading: [i32; 4],
     theme_toggle: [i32; 4],
-    associations: [i32; 4],
-    updates: [i32; 4],
     display_info: [i32; 4],
-    policy_heading: [i32; 4],
-    policy_summary: [i32; 4],
-    policy_note: [i32; 4],
-    disconnect: [i32; 4],
-    disconnect_in_header: bool,
+    files_heading: [i32; 4],
+    files_desc: [i32; 4],
+    associations: [i32; 4],
+    updates_heading: [i32; 4],
+    updates_info: [i32; 4],
+    updates: [i32; 4],
+    inline_actions: bool,
+}
+
+struct InlineLayoutParams {
+    pad: i32,
+    top_y: i32,
+    left: i32,
+    form: i32,
+    icon_btn: i32,
+    heading_w: i32,
+    heading_h: i32,
+    line_h: i32,
+    btn_h: i32,
+    dpi: u16,
+}
+
+fn compute_inline_settings_layout(p: &InlineLayoutParams) -> SettingsLayout {
+    let split_gap = p.pad / 2;
+    let inline_btn_w = (p.form * 44 / 100).max(scale_dpi(120, p.dpi).min(p.form / 2));
+    let inline_text_w = (p.form - inline_btn_w - split_gap).max(80);
+    let row_gap = (p.pad / 3).max(2);
+    let cat_gap = (p.pad / 2).max(4);
+    let row_h = p.btn_h.max(p.line_h);
+    let mut y = p.top_y + p.btn_h + cat_gap;
+
+    let appearance_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + row_gap;
+    let display_info = [p.left, y, inline_text_w, row_h];
+    let theme_toggle = [p.left + inline_text_w + split_gap, y, inline_btn_w, p.btn_h];
+    y += row_h + cat_gap;
+
+    let files_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + row_gap;
+    let files_desc = [p.left, y, inline_text_w, row_h];
+    let associations = [p.left + inline_text_w + split_gap, y, inline_btn_w, p.btn_h];
+    y += row_h + cat_gap;
+
+    let updates_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + row_gap;
+    let updates_info = [p.left, y, inline_text_w, row_h];
+    let updates = [p.left + inline_text_w + split_gap, y, inline_btn_w, p.btn_h];
+
+    SettingsLayout {
+        back: [p.pad, p.top_y, p.icon_btn, p.btn_h],
+        heading: [p.pad + p.icon_btn + p.pad, p.top_y, p.heading_w, p.btn_h],
+        appearance_heading,
+        theme_toggle,
+        display_info,
+        files_heading,
+        files_desc,
+        associations,
+        updates_heading,
+        updates_info,
+        updates,
+        inline_actions: true,
+    }
 }
 
 fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
-    let scale = i32::from(input.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT));
+    let width_scale = i32::from(input.font_scale_pct.max(DEFAULT_FONT_SCALE_PCT));
     let line_h = scaled_line_height(input.dpi, input.font_scale_pct);
     let btn_h = scaled_control_height(input.dpi, input.font_scale_pct);
-    let label_h = if scale > 100 { line_h } else { btn_h };
-    let compact = scale > 100;
+    let compact = input.font_scale_pct > DEFAULT_FONT_SCALE_PCT;
+    let heading_h = if compact {
+        line_h
+    } else {
+        btn_h.min(line_h + scale_dpi(6, input.dpi))
+    };
     let top_y = if compact {
         (input.pad * 5) / 8
     } else {
         input.pad
     };
     let section_gap = if compact {
-        (input.pad * 3) / 8
+        input.pad / 2
     } else {
         input.pad * 2
     };
-    let item_gap = if compact { input.pad / 4 } else { input.pad };
-    let tight_gap = if compact { scale_dpi(2, input.dpi) } else { 0 };
-    let scaled_form = scale_dpi(640, input.dpi) * scale / 100;
+    let item_gap = if compact {
+        input.pad / 4
+    } else {
+        scale_dpi(6, input.dpi)
+    };
+    let scaled_form = scale_dpi(640, input.dpi) * width_scale / 100;
     let form = input
         .width
         .min(scaled_form)
         .max(scale_dpi(260, input.dpi).min(input.width));
     let left = input.pad + (input.width - form) / 2;
     let icon_btn = (btn_h + scale_dpi(4, input.dpi)).max(scale_dpi(36, input.dpi));
-    let toggle_w = ((input.button * 2 + scale_dpi(24, input.dpi)) * scale / 100)
+    let action_w = ((input.button * 2 + scale_dpi(32, input.dpi)) * width_scale / 100)
         .min(form)
-        .max(scale_dpi(200, input.dpi).min(form));
-
-    let summary_lines =
-        wrapped_line_count(input.summary_text, form, input.dpi, input.font_scale_pct);
-    let note_lines = wrapped_line_count(input.note_text, form, input.dpi, input.font_scale_pct);
+        .max(scale_dpi(220, input.dpi).min(form));
     let block_pad = scale_dpi(4, input.dpi);
-    let summary_h = if compact {
-        summary_lines * line_h + block_pad
-    } else {
-        (summary_lines * line_h + block_pad).max(btn_h * 5)
-    };
-    let note_h = if compact {
-        note_lines * line_h + block_pad
-    } else {
-        (note_lines * line_h + block_pad).max(btn_h * 2)
-    };
+
+    let display_h = wrapped_line_count(input.display_text, form, input.dpi, input.font_scale_pct)
+        * line_h
+        + block_pad;
+    let files_h = wrapped_line_count(input.files_text, form, input.dpi, input.font_scale_pct)
+        * line_h
+        + block_pad;
+    let updates_h = wrapped_line_count(input.updates_text, form, input.dpi, input.font_scale_pct)
+        * line_h
+        + block_pad;
+
+    let stacked_end = top_y
+        + btn_h
+        + section_gap * 3
+        + heading_h * 3
+        + item_gap * 6
+        + btn_h * 3
+        + display_h
+        + files_h
+        + updates_h;
+    let heading_w = (input.width - icon_btn - input.pad).max(60);
+
+    if stacked_end > input.client_height - (input.pad / 4) {
+        return compute_inline_settings_layout(&InlineLayoutParams {
+            pad: input.pad,
+            top_y,
+            left,
+            form,
+            icon_btn,
+            heading_w,
+            heading_h,
+            line_h,
+            btn_h,
+            dpi: input.dpi,
+        });
+    }
 
     let mut y = top_y + btn_h + section_gap;
-    let theme_label = [left, y, form, label_h];
-    y += label_h + tight_gap;
-    let triple_w = ((form - input.pad * 2) / 3).max(80.min(form));
-    let theme_w = triple_w;
-    let assoc_w = triple_w;
-    let updates_w = (form - theme_w - assoc_w - input.pad * 2).max(80.min(form));
-    let theme_toggle = [left, y, theme_w, btn_h];
-    let associations = [left + theme_w + input.pad, y, assoc_w, btn_h];
-    let updates = [
-        left + theme_w + assoc_w + input.pad * 2,
-        y,
-        updates_w,
-        btn_h,
-    ];
+    let appearance_heading = [left, y, form, heading_h];
+    y += heading_h + item_gap;
+    let theme_toggle = [left, y, action_w, btn_h];
     y += btn_h + item_gap;
-    let display_info = [left, y, form, label_h];
-    y += label_h + section_gap;
-    let policy_heading = [left, y, form, label_h];
-    y += label_h + tight_gap;
-    let policy_summary = [left, y, form, summary_h];
-    y += summary_h + item_gap;
-    let policy_note = [left, y, form, note_h];
-    let disconnect_y = y + note_h + item_gap;
+    let display_info = [left, y, form, display_h];
+    y += display_h + section_gap;
 
-    let disconnect_in_header = disconnect_y + btn_h > input.client_height - (input.pad / 4);
-    let header_disconnect_w = toggle_w.min((input.width - icon_btn - input.pad * 3).max(80));
-    let heading_w = if disconnect_in_header {
-        (input.width - icon_btn - input.pad * 2 - header_disconnect_w).max(60)
-    } else {
-        (input.width - icon_btn - input.pad).max(60)
-    };
-    let disconnect = if disconnect_in_header {
-        [
-            input.pad + input.width - header_disconnect_w,
-            top_y,
-            header_disconnect_w,
-            btn_h,
-        ]
-    } else {
-        [left, disconnect_y, toggle_w, btn_h]
-    };
+    let files_heading = [left, y, form, heading_h];
+    y += heading_h + item_gap;
+    let files_desc = [left, y, form, files_h];
+    y += files_h + item_gap;
+    let associations = [left, y, action_w, btn_h];
+    y += btn_h + section_gap;
+
+    let updates_heading = [left, y, form, heading_h];
+    y += heading_h + item_gap;
+    let updates_info = [left, y, form, updates_h];
+    y += updates_h + item_gap;
+    let updates = [left, y, action_w, btn_h];
 
     SettingsLayout {
         back: [input.pad, top_y, icon_btn, btn_h],
         heading: [input.pad + icon_btn + input.pad, top_y, heading_w, btn_h],
-        theme_label,
+        appearance_heading,
         theme_toggle,
-        associations,
-        updates,
         display_info,
-        policy_heading,
-        policy_summary,
-        policy_note,
-        disconnect,
-        disconnect_in_header,
+        files_heading,
+        files_desc,
+        associations,
+        updates_heading,
+        updates_info,
+        updates,
+        inline_actions: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn connected_policy_summary() -> String {
-        format_policy_summary(Some(&ConnectedPolicy {
-            url: "https://192.168.1.73:8443".to_owned(),
-            transport: TransportMode::Https,
-            fingerprint: Some(
-                "91:AA:99:BD:54:AC:88:E8:48:CC:A6:2A:A9:0A:96:2F:6E:A9:E2:6F:F4:E7:CC:D4:14:7E:13:B9:2A:2B:3F:EF"
-                    .to_owned(),
-            ),
-            session_id: "pc-91fa511bcd0440dd00e17232ada77ac7".to_owned(),
-        }))
-    }
-
-    fn policy_note_text() -> &'static str {
-        "Transport security (TLS or Trusted HTTP), automatic TLS reset rules, and revoking other PC sessions are managed exclusively on the phone."
-    }
+    use zeex_ui::ROW_STYLE;
 
     fn assert_vertical_stack_non_overlapping(rects: &[[i32; 4]]) {
         for pair in rects.windows(2) {
@@ -411,15 +400,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_layout_fits_connected_tls_summary_and_note_at_100_150_and_200_scale() {
-        let summary = connected_policy_summary();
-        let note = policy_note_text();
+    fn settings_layout_stays_clean_and_non_overlapping_across_50_to_300_scale() {
+        let display_text = "Light theme · 100% DPI · 100% text scale · Animations on";
+        let files_text = "No remembered file-open defaults yet.";
+        let updates_text = "ZeEx v0.2.0 · Check GitHub Releases for newer stable versions.";
 
-        for (client_w, client_h, dpi, font_scale_pct, expect_header_disconnect) in [
-            (824, 611, 96_u16, 100_u16, false),
-            (824, 611, 96_u16, 150_u16, false),
-            (1236, 916, 144_u16, 100_u16, false),
-            (824, 611, 96_u16, 200_u16, true),
+        for (client_w, client_h, dpi, font_scale_pct) in [
+            (824, 611, 96_u16, 50_u16),
+            (824, 611, 96_u16, 100_u16),
+            (824, 611, 96_u16, 150_u16),
+            (1236, 916, 144_u16, 100_u16),
+            (824, 611, 96_u16, 200_u16),
+            (824, 611, 96_u16, 250_u16),
+            (1280, 800, 96_u16, 300_u16),
         ] {
             let pad = scale_dpi(i32::from(ROW_STYLE.gutter), dpi);
             let width = client_w - pad * 2;
@@ -433,58 +426,39 @@ mod tests {
                 button,
                 dpi,
                 font_scale_pct,
-                summary_text: &summary,
-                note_text: note,
+                display_text,
+                files_text,
+                updates_text,
             });
-            let line_h = scaled_line_height(dpi, font_scale_pct);
-            let summary_lines =
-                wrapped_line_count(&summary, layout.policy_summary[2], dpi, font_scale_pct);
-            let note_lines = wrapped_line_count(note, layout.policy_note[2], dpi, font_scale_pct);
 
-            assert!(layout.policy_summary[3] >= summary_lines * line_h);
-            assert!(layout.policy_note[3] >= note_lines * line_h);
-            assert_eq!(layout.disconnect_in_header, expect_header_disconnect);
-            assert!(layout.disconnect[1] + layout.disconnect[3] <= client_h);
-
-            if layout.disconnect_in_header {
-                assert!(layout.heading[0] + layout.heading[2] <= layout.disconnect[0]);
+            assert!(layout.updates[1] + layout.updates[3] <= client_h);
+            if layout.inline_actions {
+                assert!(layout.display_info[0] + layout.display_info[2] <= layout.theme_toggle[0]);
+                assert!(layout.files_desc[0] + layout.files_desc[2] <= layout.associations[0]);
+                assert!(layout.updates_info[0] + layout.updates_info[2] <= layout.updates[0]);
                 assert_vertical_stack_non_overlapping(&[
                     layout.heading,
-                    layout.theme_label,
+                    layout.appearance_heading,
                     layout.theme_toggle,
-                    layout.display_info,
-                    layout.policy_heading,
-                    layout.policy_summary,
-                    layout.policy_note,
+                    layout.files_heading,
+                    layout.associations,
+                    layout.updates_heading,
+                    layout.updates,
                 ]);
             } else {
                 assert_vertical_stack_non_overlapping(&[
                     layout.heading,
-                    layout.theme_label,
+                    layout.appearance_heading,
                     layout.theme_toggle,
                     layout.display_info,
-                    layout.policy_heading,
-                    layout.policy_summary,
-                    layout.policy_note,
-                    layout.disconnect,
+                    layout.files_heading,
+                    layout.files_desc,
+                    layout.associations,
+                    layout.updates_heading,
+                    layout.updates_info,
+                    layout.updates,
                 ]);
             }
         }
-    }
-
-    #[test]
-    fn policy_summary_formats_disconnected_https_and_trusted_http_states() {
-        assert!(format_policy_summary(None).contains("Status: Not connected"));
-        let https = connected_policy_summary();
-        assert!(https.contains("HTTPS (pinned SHA-256 certificate)"));
-        assert!(https.contains("Pinned TLS SHA-256:"));
-        let http = format_policy_summary(Some(&ConnectedPolicy {
-            url: "http://192.168.1.73:8080".to_owned(),
-            transport: TransportMode::TrustedHttp,
-            fingerprint: None,
-            session_id: "pc-http".to_owned(),
-        }));
-        assert!(http.contains("Trusted HTTP"));
-        assert!(!http.contains("Pinned TLS SHA-256:"));
     }
 }

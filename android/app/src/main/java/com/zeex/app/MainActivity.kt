@@ -16,9 +16,29 @@ private data class RetainedState(
     val folder: FolderPosition?,
     val openText: OpenTextState?,
     val openImagePath: String?,
-    val settingsOpen: Boolean,
-    val qrScannerOpen: Boolean,
+    val settings: SettingsOverlaySnapshot,
 )
+
+private fun consumeOpenPcAccessIntent(intent: Intent?): Boolean {
+    if (intent == null) return false
+    val open = intent.getBooleanExtra(PcAccessService.EXTRA_OPEN_PC_ACCESS, false)
+    if (open) {
+        intent.removeExtra(PcAccessService.EXTRA_OPEN_PC_ACCESS)
+    }
+    return open
+}
+
+private fun togglePcAccessService(
+    activity: Activity,
+    service: Intent,
+    permissions: Permissions,
+) {
+    when {
+        activity.phone.access != null -> activity.stopService(service)
+        !activity.permitted(Manifest.permission.POST_NOTIFICATIONS) -> permissions.notifications()
+        else -> activity.startForegroundService(service.setAction(PcAccessService.START))
+    }
+}
 
 private class FileOverlays(
     activity: Activity,
@@ -29,6 +49,7 @@ private class FileOverlays(
     private val onVisibility: (Boolean, Boolean) -> Unit,
 ) {
     internal lateinit var coordinator: TabViewCoordinator
+    private val router = SettingsOverlayRouter()
     private val textEditor =
         TextEditorPanel(
             activity = activity,
@@ -46,6 +67,7 @@ private class FileOverlays(
             onTabSwipe = { coordinator.handleHeaderSwipe(it) },
         )
     private lateinit var settings: SettingsPanel
+    private lateinit var pcAccess: PcAccessPanel
     private lateinit var qrScanner: QrScannerPanel
     internal val fileOpen =
         FileOpenCoordinator(
@@ -57,8 +79,7 @@ private class FileOverlays(
         )
     private var pendingText: OpenTextState? = retained?.openText
     private var pendingImage: String? = retained?.openImagePath
-    private var pendingSettings: Boolean = retained?.settingsOpen == true
-    private var pendingQrScanner: Boolean = retained?.qrScannerOpen == true
+    private var pendingOverlay: SettingsOverlaySnapshot = retained?.settings ?: SettingsOverlaySnapshot()
 
     init {
         coordinator = TabViewCoordinator(activity, textEditor, imageViewer, ::onChanged)
@@ -66,47 +87,64 @@ private class FileOverlays(
             SettingsPanel(
                 activity = activity,
                 fileOpen = fileOpen,
+                onVisibilityChanged = { visible ->
+                    val closedAll = if (visible) false else router.markClosed(SettingsScreenKind.Settings)
+                    onChanged(isOpen, closedAll)
+                },
+            )
+        pcAccess =
+            PcAccessPanel(
+                activity = activity,
                 onTogglePcAccess = onTogglePcAccess,
-                onOpenQrScanner = { qrScanner.open() },
-                onVisibilityChanged = { onChanged(isOpen, false) },
+                onOpenQrScanner = {
+                    router.openQrScanner()
+                    qrScanner.open()
+                },
+                onVisibilityChanged = { visible ->
+                    val closedAll = if (visible) false else router.markClosed(SettingsScreenKind.PcAccess)
+                    onChanged(isOpen, closedAll)
+                },
             )
         qrScanner =
             QrScannerPanel(
                 activity = activity,
                 onRequestCameraPermission = permissions::camera,
                 onOpenAppSettings = permissions::settings,
-                onPairingChanged = { settings.refreshAfterPairing() },
-                onVisibilityChanged = { onChanged(isOpen, false) },
+                onPairingChanged = { pcAccess.refreshAfterPairing() },
+                onVisibilityChanged = { visible ->
+                    val closedAll = if (visible) false else router.markClosed(SettingsScreenKind.QrScanner)
+                    onChanged(isOpen, closedAll)
+                },
             )
     }
 
     val isOpen: Boolean
-        get() = textEditor.isOpen || imageViewer.isOpen || settings.isOpen || qrScanner.isOpen
+        get() = textEditor.isOpen || imageViewer.isOpen || router.anyOpen
 
     val isQrScannerOpen: Boolean
         get() = qrScanner.isOpen
-
-    fun bindLocation(target: FolderLocation) {
-        coordinator.bind(target)
-    }
 
     fun applyStyle(style: RowStyle) {
         textEditor.applyStyle(style)
         imageViewer.applyStyle(style)
         settings.applyStyle(style)
+        pcAccess.applyStyle(style)
         qrScanner.applyStyle(style)
         val savedText = pendingText
         val savedImage = pendingImage
-        val reopenSettings = pendingSettings
-        val reopenQr = pendingQrScanner
+        val savedOverlay = pendingOverlay
         pendingText = null
         pendingImage = null
-        pendingSettings = false
-        pendingQrScanner = false
+        pendingOverlay = SettingsOverlaySnapshot()
         when {
-            reopenSettings -> {
+            savedOverlay.pcAccessOpen || savedOverlay.qrScannerOpen -> {
+                router.restore(savedOverlay)
+                pcAccess.open()
+                if (savedOverlay.qrScannerOpen) qrScanner.open()
+            }
+            savedOverlay.settingsOpen -> {
+                router.restore(savedOverlay)
                 settings.open()
-                if (reopenQr) qrScanner.open()
             }
             savedText != null -> textEditor.restore(savedText)
             savedImage != null -> imageViewer.open(savedImage)
@@ -123,8 +161,20 @@ private class FileOverlays(
         }
     }
 
-    fun openSettings(focusPcAccess: Boolean = false) {
-        settings.open(focusPcAccess = focusPcAccess)
+    fun openSettings(destination: SettingsDestination = SettingsDestination.General) {
+        router.open(destination)
+        when (destination) {
+            SettingsDestination.General -> {
+                if (qrScanner.isOpen) qrScanner.release()
+                pcAccess.closeSilently()
+                settings.open()
+            }
+            SettingsDestination.PcAccess -> {
+                if (qrScanner.isOpen) qrScanner.release()
+                settings.closeSilently()
+                pcAccess.open()
+            }
+        }
     }
 
     fun renderAccess(
@@ -133,7 +183,7 @@ private class FileOverlays(
         transportSettings: TransportSettings,
     ) {
         qrScanner.renderAccess(allowed, access)
-        settings.renderAccess(allowed, access, transportSettings)
+        pcAccess.renderAccess(allowed, access, transportSettings)
     }
 
     fun setLifecycleActive(active: Boolean) {
@@ -151,21 +201,26 @@ private class FileOverlays(
     }
 
     fun handleBack(): Boolean =
-        qrScanner.handleBack() || settings.handleBack() || textEditor.handleBack() || imageViewer.handleBack()
+        qrScanner.handleBack() ||
+            pcAccess.handleBack() ||
+            settings.handleBack() ||
+            textEditor.handleBack() ||
+            imageViewer.handleBack()
 
     fun capture(folder: FolderPosition?): RetainedState =
         RetainedState(
             folder = folder,
             openText = textEditor.retainedState,
             openImagePath = imageViewer.activePath,
-            settingsOpen = settings.isOpen,
-            qrScannerOpen = qrScanner.isOpen,
+            settings = router.snapshot(),
         )
 
     fun release(closeNativeDocument: Boolean) {
         fileOpen.dismiss()
         coordinator.tabCache.clear()
+        router.clear()
         qrScanner.release()
+        pcAccess.release()
         settings.release()
         textEditor.release(closeNativeDocument)
         imageViewer.release()
@@ -177,7 +232,7 @@ private class FileOverlays(
         refreshFolder: Boolean,
     ) {
         browserRoot.show(!open)
-        settings.obscured = qrScanner.isOpen
+        pcAccess.obscured = router.pcAccessObscured || qrScanner.isOpen
         onVisibility(open, refreshFolder)
     }
 }
@@ -298,6 +353,7 @@ private class PendingPairingPrompter(
 
 class MainActivity : Activity() {
     private val permissions = Permissions(this)
+    private val refreshCoordinator = FolderRefreshCoordinator()
     private lateinit var browser: FolderBrowser
     private lateinit var overlays: FileOverlays
     private lateinit var pairingPrompter: PendingPairingPrompter
@@ -308,6 +364,7 @@ class MainActivity : Activity() {
         StorageMediaReceiver { browser.volumesPanel.sync(browser.activeVolume, browser::load) }
     }
     private var styleApplied = false
+    private var pendingOpenPcAccess = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -322,6 +379,7 @@ class MainActivity : Activity() {
             insets
         }
         val retained = lastNonConfigurationInstance as? RetainedState
+        pendingOpenPcAccess = retained == null && consumeOpenPcAccessIntent(intent)
         pairingPrompter = PendingPairingPrompter(this) { phone.refreshStatus() }
         overlays =
             FileOverlays(
@@ -329,23 +387,30 @@ class MainActivity : Activity() {
                 browserRoot = findViewById(R.id.browser_root),
                 retained = retained,
                 permissions = permissions,
-                onTogglePcAccess = ::toggleAccess,
+                onTogglePcAccess = { togglePcAccessService(this, service, permissions) },
             ) { open, refreshFolder ->
-                browser.observe(!open && Environment.isExternalStorageManager() && phone.access != null)
-                if (!open && refreshFolder && Environment.isExternalStorageManager()) {
-                    browser.load()
-                }
+                applyFolderRefresh(
+                    activity = this,
+                    browser = browser,
+                    transition =
+                        refreshCoordinator.onOverlayChanged(
+                            open = open,
+                            refreshFolder = refreshFolder,
+                            storageAllowed = Environment.isExternalStorageManager(),
+                            pcAccessEnabled = phone.access != null,
+                        ),
+                )
             }
         browser =
             FolderBrowser(
                 activity = this,
                 restore = retained?.folder,
-                onOpenPcAccessSettings = { overlays.openSettings(focusPcAccess = true) },
+                onOpenPcAccessSettings = { overlays.openSettings(SettingsDestination.PcAccess) },
                 onOpenFile = overlays::open,
                 onOpenUnknownFile = overlays.fileOpen::openUnknownFile,
                 onStyleReady = ::applyStyle,
             )
-        overlays.bindLocation(browser.location)
+        overlays.coordinator.bind(browser.location)
         browser.savedFolderScrollFor = overlays.coordinator.tabCache::getFolderScroll
         browser.onFolderScrollSettled = { tabId, first, top ->
             overlays.coordinator.tabCache.saveFolderScroll(tabId, first, top)
@@ -359,6 +424,18 @@ class MainActivity : Activity() {
         }
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
             if (!browser.location.dismiss() && !overlays.handleBack() && !browser.back()) moveTaskToBack(true)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (consumeOpenPcAccessIntent(intent)) {
+            if (styleApplied) {
+                overlays.openSettings(SettingsDestination.PcAccess)
+            } else {
+                pendingOpenPcAccess = true
+            }
         }
     }
 
@@ -385,11 +462,18 @@ class MainActivity : Activity() {
             }
         } else {
             mediaReceiver.unregister(this)
+            refreshCoordinator.reset()
             overlays.release(closeNativeDocument = true)
             stopService(service)
             phone.submit(request("close"))
             browser.message(R.string.storage_info, R.string.allow, permissions::storage)
-            ensureHeaderStyle()
+            if (!styleApplied) {
+                phone.submit(request("style")) { data ->
+                    if (!styleApplied && data != null) {
+                        applyStyle(RowStyle(this, data))
+                    }
+                }
+            }
         }
         renderAccess(phone.access)
     }
@@ -413,15 +497,6 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
-    private fun ensureHeaderStyle() {
-        if (styleApplied) return
-        phone.submit(request("style")) { data ->
-            if (!styleApplied && data != null) {
-                applyStyle(RowStyle(this, data))
-            }
-        }
-    }
-
     private fun applyStyle(style: RowStyle) {
         styleApplied = true
         settingsSlot.removeAllViews()
@@ -432,10 +507,14 @@ class MainActivity : Activity() {
                 strokes = style.actionIcons["settings"].orEmpty(),
                 tintColor = style.ink,
                 label = getString(R.string.settings_title),
-                onPress = { overlays.openSettings() },
+                onPress = { overlays.openSettings(SettingsDestination.General) },
             ),
         )
         overlays.applyStyle(style)
+        if (pendingOpenPcAccess) {
+            pendingOpenPcAccess = false
+            overlays.openSettings(SettingsDestination.PcAccess)
+        }
         renderAccess(phone.access)
     }
 
@@ -444,15 +523,16 @@ class MainActivity : Activity() {
         browser.toolbar.renderPcAccess(allowed, value)
         overlays.renderAccess(allowed, value, phone.transportSettings)
         pairingPrompter.sync(allowed, value, overlays.isQrScannerOpen)
-        browser.observe(allowed && value != null && !overlays.isOpen)
-    }
-
-    private fun toggleAccess() {
-        when {
-            phone.access != null -> stopService(service)
-            !permitted(Manifest.permission.POST_NOTIFICATIONS) -> permissions.notifications()
-            else -> startForegroundService(service.setAction(PcAccessService.START))
-        }
+        applyFolderRefresh(
+            activity = this,
+            browser = browser,
+            transition =
+                refreshCoordinator.onAccessChanged(
+                    overlayOpen = overlays.isOpen,
+                    storageAllowed = allowed,
+                    pcAccessEnabled = value != null,
+                ),
+        )
     }
 
     override fun onRequestPermissionsResult(
@@ -464,7 +544,7 @@ class MainActivity : Activity() {
         when (requestCode) {
             Permissions.NOTIFICATIONS ->
                 if (permitted(Manifest.permission.POST_NOTIFICATIONS)) {
-                    toggleAccess()
+                    togglePcAccessService(this, service, this.permissions)
                 } else {
                     AlertDialog
                         .Builder(this)

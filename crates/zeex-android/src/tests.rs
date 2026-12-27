@@ -893,3 +893,100 @@ async fn folder_reports_shared_rename_selection_range_for_files_folders_and_unic
 
     Ok(())
 }
+
+#[tokio::test]
+async fn pc_upload_remains_visible_in_current_folder_after_disconnect_and_disable() -> Result {
+    let fixture = Fixture::new("pc-upload-return")?;
+    let mut phone = fixture.phone().await?;
+    let storage = fixture.0.join("storage");
+    let inbox = storage.join("Inbox");
+    fs::create_dir(&inbox)?;
+    for idx in 1..=5_u32 {
+        fs::write(inbox.join(format!("item-{idx:02}.txt")), format!("v{idx}"))?;
+    }
+
+    let id = phone.session.clone();
+    phone
+        .execute(CoreCommand::Session {
+            session_id: id.clone(),
+            action: SessionAction::NavigateTo {
+                path: "Inbox".into(),
+            },
+        })
+        .await?;
+    phone
+        .execute(CoreCommand::Session {
+            session_id: id.clone(),
+            action: SessionAction::SelectOnly {
+                path: "Inbox/item-02.txt".into(),
+            },
+        })
+        .await?;
+    let before = phone.folder(FolderQuery::simple(0, 16)).await?;
+    assert_eq!(before.get("path"), Some(&json!("Inbox")));
+    assert_eq!(before.get("total"), Some(&json!(5)));
+    let _ = phone.changed().await?;
+
+    phone.network("wifi".into(), addresses(), None).await?;
+    let client = pair(&phone).await?;
+
+    let pc_dir = fixture.0.join("pc-local");
+    fs::create_dir(&pc_dir)?;
+    let payload: Vec<u8> = (0..14_800_usize)
+        .map(|i| b'a' + u8::try_from(i % 26).unwrap_or(0))
+        .collect();
+    fs::write(pc_dir.join("upload-06.txt"), &payload)?;
+    let pc_root = zeex_core::StorageRoot::new(&pc_dir)?;
+    let outcome = client
+        .upload_file(
+            &pc_root,
+            "upload-06.txt",
+            "Inbox/upload-06.txt",
+            None,
+            |_| Ok(()),
+        )
+        .await?;
+    assert!(matches!(
+        outcome,
+        zeex_core::UploadOutcome::Stored { ref path, .. } if path == "Inbox/upload-06.txt"
+    ));
+
+    client
+        .download_file(
+            "Inbox/upload-06.txt",
+            &pc_root,
+            "roundtrip-06.txt",
+            None,
+            |_| Ok(()),
+        )
+        .await?;
+    assert_eq!(fs::read(pc_dir.join("roundtrip-06.txt"))?, payload);
+
+    drop(client);
+    phone.disable().await;
+
+    assert!(phone.changed().await?);
+    let mut reload = FolderQuery::simple(0, 16);
+    reload.force_reload = true;
+    let after = phone.folder(reload).await?;
+    assert_eq!(after.get("path"), Some(&json!("Inbox")));
+    assert_eq!(after.get("total"), Some(&json!(6)));
+    let rows = after
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing rows")?;
+    assert_eq!(rows.len(), 6);
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.pointer("/entry/name") == Some(&json!("item-02.txt")))
+            .and_then(|row| row.pointer("/entry/selected")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.pointer("/entry/name") == Some(&json!("upload-06.txt")))
+            .and_then(|row| row.pointer("/entry/selected")),
+        Some(&json!(false))
+    );
+    Ok(())
+}

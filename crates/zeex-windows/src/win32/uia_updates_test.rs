@@ -23,11 +23,11 @@ use windows::Win32::{
 };
 
 use super::editors::{
-    SETTINGS_UPDATES, UPDATES_BACK, UPDATES_CHANGELOG, UPDATES_CHECK, UPDATES_META,
+    SETTINGS_OPEN, SETTINGS_UPDATES, UPDATES_BACK, UPDATES_CHANGELOG, UPDATES_CHECK, UPDATES_META,
     UPDATES_PRIMARY, UPDATES_SECONDARY, UPDATES_STATUS,
 };
+use super::run_for_test;
 use super::uia_test::UIA_TEST_LOCK;
-use super::{PC_STATUS, run_for_test};
 use crate::tests::{approve_next_manual_pairing, fixture};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -198,7 +198,7 @@ fn verify_updates_panel_flow(
     root: HWND,
     server: &MockUpdateServer,
 ) -> TestResult {
-    invoke_btn(uia, root, PC_STATUS)?;
+    invoke_btn(uia, root, SETTINGS_OPEN)?;
     let updates_btn = wait_for("settings_updates_btn", Duration::from_secs(5), || unsafe {
         let h = GetDlgItem(Some(root), i32::try_from(SETTINGS_UPDATES).ok()?).ok()?;
         IsWindowVisible(h).as_bool().then_some(h)
