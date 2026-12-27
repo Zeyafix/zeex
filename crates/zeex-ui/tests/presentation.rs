@@ -853,6 +853,18 @@ fn thumbnail_slot_scales_cleanly_and_aspect_fit_never_crops() {
 
         assert!(zeex_ui::aspect_fit_rect(slot, 0, 100).is_none());
         assert!(zeex_ui::aspect_fit_rect(slot, 100, 0).is_none());
+
+        let badge = zeex_ui::thumbnail_badge_rect(slot);
+        assert!(badge.is_some());
+        if let Some(badge) = badge {
+            assert!(badge.x >= slot.x && badge.x + badge.width <= slot.x + slot.width);
+            assert!(badge.y >= slot.y && badge.y + badge.height <= slot.y + slot.height);
+            let area_ratio = (badge.width * badge.height) / (slot.width * slot.height);
+            assert!(area_ratio < 0.20);
+            let dx = (badge.x + badge.width * 0.5) - (slot.x + slot.width * 0.5);
+            let dy = (badge.y + badge.height * 0.5) - (slot.y + slot.height * 0.5);
+            assert!(dx.hypot(dy) >= badge.width * 0.9);
+        }
     }
 
     assert_eq!(zeex_ui::requested_thumbnail_pixels(56, 100), 128);
