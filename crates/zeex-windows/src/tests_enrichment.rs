@@ -716,3 +716,54 @@ async fn video_metadata_inspects_over_pc_access_with_orientation_and_omits_corru
     server.disable().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_bitrate_inspects_over_pc_access_and_omits_corrupt() -> Result {
+    let (root, server, pair) = fixture("audio-details-pc").await?;
+    let storage = root.0.join("storage");
+    let mut mp3 = Vec::with_capacity(2100);
+    for _ in 0..2 {
+        mp3.extend_from_slice(&[0xFF, 0xFB, 0xE0, 0x00]);
+        mp3.resize(mp3.len() + 1040, 0);
+    }
+    fs::write(storage.join("track.mp3"), mp3)?;
+    fs::write(storage.join("broken.mp3"), b"not-valid-audio")?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let win = folder(&client)?;
+    let rev = win.revision.clone();
+
+    client.input.try_send(Input::InspectEntries {
+        generation: 2,
+        revision: rev.clone(),
+        paths: vec!["track.mp3".into(), "broken.mp3".into()],
+    })?;
+
+    let entries = loop {
+        if let Update::EntryDetails {
+            generation,
+            revision,
+            entries,
+        } = next(&client)?
+        {
+            assert_eq!(generation, 2);
+            assert_eq!(revision, rev);
+            break entries;
+        }
+    };
+
+    let track = entries
+        .iter()
+        .find(|entry| entry.relative_path == "track.mp3")
+        .ok_or("missing track.mp3 detail")?;
+    assert_eq!(track.audio_details.and_then(|a| a.bitrate_kbps), Some(320));
+    let broken = entries
+        .iter()
+        .find(|entry| entry.relative_path == "broken.mp3")
+        .ok_or("missing broken.mp3 detail")?;
+    assert!(broken.audio_details.is_none());
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}

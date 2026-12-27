@@ -189,7 +189,7 @@ layouts:
         height: 17
         width: 712
         x: 56
-        y: 31
+        y: 32
       secondaryTextSize: 12
       textSize: 16
       toggleRect:
@@ -342,7 +342,7 @@ layouts:
         height: 25
         width: 712
         x: 56
-        y: 42
+        y: 43
       secondaryTextSize: 18
       textSize: 24
       toggleRect:
@@ -495,7 +495,7 @@ layouts:
         height: 17
         width: 232
         x: 56
-        y: 31
+        y: 32
       secondaryTextSize: 12
       textSize: 16
       toggleRect:
@@ -648,7 +648,7 @@ layouts:
         height: 33
         width: 232
         x: 56
-        y: 53
+        y: 54
       secondaryTextSize: 24
       textSize: 32
       toggleRect:
@@ -816,7 +816,7 @@ rows:
     readonly: false
     selected: true
     size_bytes: 1024
-    subtitle: 1.0 KB
+    size_meta: 1.0 KB
 - actions:
     activate:
       path: clip.mp4
@@ -835,12 +835,33 @@ rows:
     readonly: false
     selected: false
     size_bytes: 2097152
-    subtitle: 2.0 MB
+    size_meta: 2.0 MB
     trailing_bottom_meta: 1m 25s
     trailing_top_meta: 1920×1080
     video_duration_ms: 85000
     video_height: 1080
     video_width: 1920
+- actions:
+    activate:
+      path: track.mp3
+      type: toggle_selection
+    label: File, track.mp3, 320 kbps, 4.0 MB
+    toggle:
+      path: track.mp3
+      type: toggle_selection
+    toggleLabel: Select track.mp3
+  entry:
+    audio_bitrate_kbps: 320
+    folder: false
+    hidden: false
+    name: track.mp3
+    path: track.mp3
+    protected: false
+    readonly: false
+    selected: false
+    size_bytes: 4194304
+    size_meta: 4.0 MB
+    trailing_top_meta: 320 kbps
 style:
   check:
   - - 4

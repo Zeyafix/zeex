@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use jni::objects::{GlobalRef, JByteArray, JClass, JLongArray, JValue, JValueOwned};
 use jni::{JNIEnv, JavaVM};
 use zeex_core::{
-    DecodedVideoThumbnail, ImageDimensions, MAX_THUMBNAIL_RGBA_BYTES, VideoDetails,
+    AudioDetails, DecodedVideoThumbnail, ImageDimensions, MAX_THUMBNAIL_RGBA_BYTES, VideoDetails,
     VideoThumbnailProvider,
 };
 
@@ -14,6 +14,8 @@ const EXTRACTOR_METHOD_NAME: &str = "extractPacked";
 const EXTRACTOR_METHOD_SIG: &str = "(Ljava/lang/String;I)[B";
 const METADATA_METHOD_NAME: &str = "extractMetadata";
 const METADATA_METHOD_SIG: &str = "(Ljava/lang/String;)[J";
+const AUDIO_BITRATE_METHOD_NAME: &str = "extractAudioBitrateKbps";
+const AUDIO_BITRATE_METHOD_SIG: &str = "(Ljava/lang/String;)J";
 const PACKED_HEADER_BYTES: usize = 8;
 
 static VIDEO_PROVIDER: OnceLock<Arc<dyn VideoThumbnailProvider>> = OnceLock::new();
@@ -101,6 +103,27 @@ impl VideoThumbnailProvider for JniVideoThumbnailProvider {
         }
         parse_packed_video_metadata(&raw)
     }
+
+    fn extract_audio_metadata(&self, resolved_path: &Path) -> Option<AudioDetails> {
+        let path_str = resolved_path.to_str()?;
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let jpath = env.new_string(path_str).ok()?;
+        let class: &JClass<'_> = self.extractor_class.as_obj().into();
+        let result = env.call_static_method(
+            class,
+            AUDIO_BITRATE_METHOD_NAME,
+            AUDIO_BITRATE_METHOD_SIG,
+            &[JValue::Object(&jpath)],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        let JValueOwned::Long(raw_kbps) = result.ok()? else {
+            return None;
+        };
+        parse_audio_bitrate_kbps(raw_kbps)
+    }
 }
 
 pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
@@ -162,6 +185,13 @@ pub(crate) fn parse_packed_video_thumbnail(
     })
 }
 
+pub(crate) fn parse_audio_bitrate_kbps(raw_kbps: i64) -> Option<AudioDetails> {
+    let kbps = u32::try_from(raw_kbps).ok().filter(|&v| v > 0)?;
+    Some(AudioDetails {
+        bitrate_kbps: Some(kbps),
+    })
+}
+
 pub(crate) fn parse_packed_video_metadata(values: &[i64]) -> Option<VideoDetails> {
     let raw_w = *values.first()?;
     let raw_h = *values.get(1)?;
@@ -181,8 +211,22 @@ pub(crate) fn parse_packed_video_metadata(values: &[i64]) -> Option<VideoDetails
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_packed_video_metadata, parse_packed_video_thumbnail};
-    use zeex_core::{ImageDimensions, VideoDetails};
+    use super::{
+        parse_audio_bitrate_kbps, parse_packed_video_metadata, parse_packed_video_thumbnail,
+    };
+    use zeex_core::{AudioDetails, ImageDimensions, VideoDetails};
+
+    #[test]
+    fn parses_audio_bitrate_kbps_and_rejects_non_positive_values() {
+        assert_eq!(
+            parse_audio_bitrate_kbps(320),
+            Some(AudioDetails {
+                bitrate_kbps: Some(320),
+            })
+        );
+        assert_eq!(parse_audio_bitrate_kbps(0), None);
+        assert_eq!(parse_audio_bitrate_kbps(-1), None);
+    }
 
     #[test]
     fn parses_packed_video_metadata_and_handles_missing_fields() {

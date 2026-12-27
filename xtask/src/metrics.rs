@@ -528,15 +528,14 @@ fn presentation_sample_rows() -> (Vec<zeex_ui::Row>, Vec<Value>) {
             video_width: None,
             video_height: None,
             video_duration_ms: None,
+            audio_bitrate_kbps: None,
+            size_meta: (!folder).then(|| String::from("1.0 KB")),
+            modified_meta: None,
             trailing_top_meta: None,
             trailing_bottom_meta: None,
             folder_count: folder.then_some(2),
             file_count: folder.then_some(5),
-            subtitle: if folder {
-                Some(zeex_ui::format_folder_counts_subtitle(2, 5))
-            } else {
-                Some(String::from("1.0 KB"))
-            },
+            subtitle: folder.then(|| zeex_ui::format_folder_counts_subtitle(2, 5)),
             clipboard_state: None,
         })
         .collect();
@@ -559,15 +558,45 @@ fn presentation_sample_rows() -> (Vec<zeex_ui::Row>, Vec<Value>) {
         video_width: None,
         video_height: None,
         video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: Some(String::from("2.0 MB")),
+        modified_meta: None,
         trailing_top_meta: None,
         trailing_bottom_meta: None,
         folder_count: None,
         file_count: None,
-        subtitle: Some(String::from("2.0 MB")),
+        subtitle: None,
         clipboard_state: None,
     };
     let _ = video_sample.apply_video_details(Some((1920, 1080)), Some(85_000));
     rows.push(json!({"entry": video_sample, "actions": video_sample.semantics()}));
+    let mut audio_sample = Row {
+        path: "track.mp3".into(),
+        name: "track.mp3".into(),
+        folder: false,
+        selected: false,
+        readonly: false,
+        protected: false,
+        hidden: false,
+        size_bytes: 4_194_304,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: Some(String::from("4.0 MB")),
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: None,
+        clipboard_state: None,
+    };
+    let _ = audio_sample.apply_audio_details(Some(320));
+    rows.push(json!({"entry": audio_sample, "actions": audio_sample.semantics()}));
     (entries, rows)
 }
 

@@ -271,3 +271,53 @@ fn cli_inspect_entries_reports_oriented_video_resolution_and_duration_and_omits_
     assert_eq!(entries.get(1).and_then(|e| e.get("videoDetails")), None);
     Ok(())
 }
+
+fn make_cbr_mp3_320() -> Vec<u8> {
+    let mut out = Vec::with_capacity(2100);
+    let hdr = [0xFF, 0xFB, 0xE0, 0x00];
+    for _ in 0..2 {
+        out.extend_from_slice(&hdr);
+        out.resize(out.len() + 1040, 0);
+    }
+    out
+}
+
+#[test]
+fn cli_inspect_entries_reports_audio_bitrate_kbps_and_omits_corrupt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("audio")?;
+    fs::write(dir.0.join("track.mp3"), make_cbr_mp3_320())?;
+    fs::write(dir.0.join("broken.mp3"), b"not-valid-mp3")?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zeex-cli"))
+        .args([
+            "--json",
+            "inspect-entries",
+            "--root",
+            &dir.0.to_string_lossy(),
+            "--path",
+            "track.mp3",
+            "--path",
+            "broken.mp3",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout)?;
+    let entries = parsed
+        .pointer("/data/entries")
+        .and_then(Value::as_array)
+        .ok_or("missing entries array")?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries
+            .first()
+            .and_then(|e| e.pointer("/audioDetails/bitrateKbps")),
+        Some(&Value::from(320))
+    );
+    assert_eq!(entries.get(1).and_then(|e| e.get("audioDetails")), None);
+    Ok(())
+}

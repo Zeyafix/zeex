@@ -17,10 +17,12 @@ use windows::Win32::Graphics::{
     DirectWrite::{
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-        DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-        DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+        DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
+        IDWriteFactory, IDWriteTextFormat,
     },
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
     Gdi::HDC,
@@ -65,6 +67,7 @@ pub(super) struct Drawing {
     pub(super) write: IDWriteFactory,
     fonts: BTreeMap<u16, IDWriteTextFormat>,
     right_fonts: BTreeMap<u16, IDWriteTextFormat>,
+    wrap_fonts: BTreeMap<u16, IDWriteTextFormat>,
     pub(super) brush: ID2D1SolidColorBrush,
     pub(super) round_stroke: ID2D1StrokeStyle,
 }
@@ -103,6 +106,24 @@ fn create_font(write: &IDWriteFactory, size: u16, align_right: bool) -> Result<I
             },
             &ellipsis,
         )?;
+        Ok(font)
+    }
+}
+
+fn create_wrap_font(write: &IDWriteFactory, size: u16) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let font = write.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            f32::from(size.max(8)),
+            w!("en-US"),
+        )?;
+        font.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+        font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         Ok(font)
     }
 }
@@ -152,6 +173,7 @@ impl Drawing {
                 write,
                 fonts,
                 right_fonts: BTreeMap::new(),
+                wrap_fonts: BTreeMap::new(),
                 brush,
                 round_stroke,
             })
@@ -160,6 +182,35 @@ impl Drawing {
 
     fn ensure_font(&mut self, size: u16) -> Result<IDWriteTextFormat> {
         self.ensure_aligned_font(size, false)
+    }
+
+    fn ensure_wrap_font(&mut self, size: u16) -> Result<IDWriteTextFormat> {
+        let size = size.max(8);
+        if let Some(existing) = self.wrap_fonts.get(&size) {
+            return Ok(existing.clone());
+        }
+        let created = create_wrap_font(&self.write, size)?;
+        self.wrap_fonts.insert(size, created.clone());
+        Ok(created)
+    }
+
+    pub(super) fn measure_wrapped_title_height(
+        &mut self,
+        text: &str,
+        size: u16,
+        max_width_dip: u32,
+    ) -> Result<u32> {
+        let font = self.ensure_wrap_font(size)?;
+        let width_f = f32::from(u16::try_from(max_width_dip.max(1)).unwrap_or(u16::MAX));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = self.write.CreateTextLayout(&wide, &font, width_f, 4096.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&raw mut metrics)?;
+            let height_f = metrics.height.ceil().clamp(1.0, 4096.0);
+            let rounded = format!("{height_f:.0}").parse::<u32>().unwrap_or(1);
+            Ok(rounded.max(1))
+        }
     }
 
     fn ensure_aligned_font(&mut self, size: u16, align_right: bool) -> Result<IDWriteTextFormat> {
@@ -633,6 +684,43 @@ impl Drawing {
         Ok(())
     }
 
+    fn draw_text_command(&self, palette: Palette, command: &DrawCommand) {
+        let DrawCommand::DrawText {
+            rect,
+            text,
+            size,
+            color: role,
+            align_right,
+            wrap,
+            ..
+        } = command
+        else {
+            return;
+        };
+        let cache = if *wrap {
+            &self.wrap_fonts
+        } else if *align_right {
+            &self.right_fonts
+        } else {
+            &self.fonts
+        };
+        let Some(font) = cache.get(&(*size).max(8)) else {
+            return;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            self.brush.SetColor(&color(palette.resolve(*role)));
+            self.dc.DrawText(
+                &wide,
+                font,
+                &to_d2d_rect(*rect),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     fn draw_command(&self, palette: Palette, command: &DrawCommand) {
         unsafe {
             match command {
@@ -703,32 +791,8 @@ impl Drawing {
                         &self.brush,
                     );
                 }
-                DrawCommand::DrawText {
-                    rect,
-                    text,
-                    size,
-                    color: role,
-                    align_right,
-                    ..
-                } => {
-                    let cache = if *align_right {
-                        &self.right_fonts
-                    } else {
-                        &self.fonts
-                    };
-                    let Some(font) = cache.get(&(*size).max(8)) else {
-                        return;
-                    };
-                    self.brush.SetColor(&color(palette.resolve(*role)));
-                    let wide: Vec<u16> = text.encode_utf16().collect();
-                    self.dc.DrawText(
-                        &wide,
-                        font,
-                        &to_d2d_rect(*rect),
-                        &self.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                DrawCommand::DrawText { .. } => {
+                    self.draw_text_command(palette, command);
                 }
             }
         }
@@ -868,10 +932,17 @@ impl Drawing {
     ) -> Result<()> {
         for command in commands {
             if let DrawCommand::DrawText {
-                size, align_right, ..
+                size,
+                align_right,
+                wrap,
+                ..
             } = command
             {
-                self.ensure_aligned_font(*size, *align_right)?;
+                if *wrap {
+                    self.ensure_wrap_font(*size)?;
+                } else {
+                    self.ensure_aligned_font(*size, *align_right)?;
+                }
             }
         }
         let dpi_f = f32::from(dpi.max(1));

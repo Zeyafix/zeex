@@ -16,9 +16,9 @@ use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, LayoutConfig, PendingRequest,
     RecoveryAction, RowFocusPart, StorageVolumeView, TextEditorMetaView, TrashEntryView,
     VirtualFolder, WorkspaceUiState, entry_name, file_viewer_kind, format_byte_size,
-    get_text_document_command, inspect_entries_command, is_inspectable_image_name,
-    is_video_file_name, load_entry_thumbnail_command, open_text_command, read_text_window_command,
-    rename_selection_range, stable_node_id, virtual_node_id,
+    get_text_document_command, inspect_entries_command, is_audio_file_name,
+    is_inspectable_image_name, is_video_file_name, load_entry_thumbnail_command, open_text_command,
+    read_text_window_command, rename_selection_range, stable_node_id, virtual_node_id,
 };
 
 use crate::phone_media::ImagePrefetchController;
@@ -321,6 +321,7 @@ impl Phone {
                     "viewer": (!row.folder).then(|| file_viewer_kind(&row.name)).flatten(),
                     "inspectableImage": !row.folder && is_inspectable_image_name(&row.name),
                     "inspectableVideo": !row.folder && is_video_file_name(&row.name),
+                    "inspectableAudio": !row.folder && is_audio_file_name(&row.name),
                     "actions": row.semantics(),
                     "rowId": {
                         "stableId": stable_node_id(&row.path, RowFocusPart::Row),
@@ -541,6 +542,9 @@ impl Phone {
                     "videoWidth": detail.video_details.and_then(|v| v.dimensions).map(|d| d.width),
                     "videoHeight": detail.video_details.and_then(|v| v.dimensions).map(|d| d.height),
                     "videoDurationMs": detail.video_details.and_then(|v| v.duration_ms),
+                    "audioBitrateKbps": detail.audio_details.and_then(|a| a.bitrate_kbps),
+                    "sizeMeta": row.and_then(|r| r.size_meta.clone()),
+                    "modifiedMeta": row.and_then(|r| r.modified_meta.clone()),
                     "trailingTopMeta": row.and_then(|r| r.trailing_top_meta.clone()),
                     "trailingBottomMeta": row.and_then(|r| r.trailing_bottom_meta.clone()),
                     "folderCount": detail.folder_counts.map(|c| c.folder_count),

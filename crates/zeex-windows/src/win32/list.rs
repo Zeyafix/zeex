@@ -30,6 +30,10 @@ use zeex_ui::{
     reconcile_focus,
 };
 
+use super::row_layout::{
+    hit_test_visible_rows, layout_visible_rows, measure_row_title_height_dip,
+    visible_row_count_from,
+};
 use super::theme;
 use super::uia::{WM_APP_UIA_FOCUS, WM_APP_UIA_OPEN_FILE};
 use super::{APP, App, FolderUpdate, Input, bounds, invalidate, text};
@@ -239,6 +243,7 @@ impl App {
     }
 
     pub(super) fn sync_uia(&self) {
+        let config = self.layout_config();
         let semantics = self
             .folder
             .as_ref()
@@ -250,11 +255,12 @@ impl App {
                     && !self.editors.overlay_active()
             })
             .map(|folder| {
-                FolderSemantics::from_window(
+                FolderSemantics::from_window_with_heights(
                     folder,
-                    self.layout_config(),
+                    config,
                     self.first_visible,
                     self.focus.as_ref(),
+                    |row| measure_row_title_height_dip(config, row),
                 )
             });
         self.uia.update(self.dpi, self.list_focused, semantics);
@@ -310,7 +316,11 @@ impl App {
     }
 
     fn ensure_index_visible(&mut self, index: u32) {
-        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let config = self.layout_config();
+        let visible = self.folder.as_ref().map_or_else(
+            || config.metrics().visible_rows.max(1),
+            |folder| visible_row_count_from(config, folder, self.first_visible),
+        );
         let end = self.first_visible.saturating_add(visible);
         if index < self.first_visible {
             self.set_first_visible(index);
@@ -501,22 +511,15 @@ impl App {
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
         let config = self.layout_config();
-        let metrics = config.metrics();
-        let base_geom = config.row_geometry(0);
         let mut commands = Vec::new();
         let mut thumbs = Vec::new();
 
         if let Some(folder) = self.folder.as_ref() {
-            let count = metrics
-                .visible_rows
-                .min(folder.total.saturating_sub(self.first_visible));
-            for slot in 0..count {
-                let index = self.first_visible.saturating_add(slot);
-                let Some(row) = folder.row_at(index) else {
+            for item in layout_visible_rows(config, folder, self.first_visible) {
+                let Some(row) = folder.row_at(item.index) else {
                     continue;
                 };
-                let y = i32::try_from(slot.saturating_mul(metrics.row_height)).unwrap_or(i32::MAX);
-                let row_geom = base_geom.at_y(y);
+                let row_geom = item.geometry;
                 let focused_part = self
                     .focus
                     .as_ref()
@@ -623,19 +626,14 @@ impl App {
         let dpi = i32::from(self.dpi.max(1));
         let x_dip = x_px.saturating_mul(96) / dpi;
         let y_dip = y_px.saturating_mul(96) / dpi;
-        if y_dip < 0 {
-            return None;
-        }
-        let config = self.layout_config();
-        let row_height = i32::try_from(config.metrics().row_height)
-            .unwrap_or(48)
-            .max(1);
-        let slot = u32::try_from(y_dip / row_height).unwrap_or(0);
-        let local_y = y_dip % row_height;
-        let index = self.first_visible.saturating_add(slot);
-        let part = config.row_geometry(0).hit_test(x_dip, local_y)?;
-        let row = self.folder.as_ref()?.row_at(index)?.clone();
-        Some((index, row, part))
+        let folder = self.folder.as_ref()?;
+        hit_test_visible_rows(
+            self.layout_config(),
+            folder,
+            self.first_visible,
+            x_dip,
+            y_dip,
+        )
     }
 
     fn on_pointer(&mut self, l: LPARAM, double_click: bool) {

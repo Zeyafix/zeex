@@ -7,6 +7,7 @@ pub(super) struct CachedRowDetails {
     pub(super) image_dimensions: Option<(u32, u32)>,
     pub(super) video_dimensions: Option<(u32, u32)>,
     pub(super) video_duration_ms: Option<u64>,
+    pub(super) audio_bitrate_kbps: Option<u32>,
     pub(super) folder_counts: Option<(u64, u64)>,
 }
 
@@ -37,6 +38,7 @@ impl App {
                 row.image_width.is_none()
                     && row.video_width.is_none()
                     && row.video_duration_ms.is_none()
+                    && row.audio_bitrate_kbps.is_none()
                     && is_inspectable_entry_name(&row.name)
             };
             if !needs_inspect {
@@ -100,6 +102,7 @@ impl App {
                         .and_then(|v| v.dimensions)
                         .map(|d| (d.width, d.height)),
                     video_duration_ms: detail.video_details.and_then(|v| v.duration_ms),
+                    audio_bitrate_kbps: detail.audio_details.and_then(|a| a.bitrate_kbps),
                     folder_counts: detail.folder_counts.map(|c| (c.folder_count, c.file_count)),
                 },
             );
@@ -135,13 +138,19 @@ impl App {
                 if row.folder && row.folder_count.is_none() {
                     let _ = row.apply_folder_counts(cached.folder_counts);
                 } else if !row.folder {
-                    if row.image_width.is_none() {
+                    if row.image_width.is_none() && cached.image_dimensions.is_some() {
                         let _ = row
                             .apply_image_dimensions(cached.image_dimensions, self.tz_offset_secs);
                     }
-                    if row.video_width.is_none() && row.video_duration_ms.is_none() {
+                    if row.video_width.is_none()
+                        && row.video_duration_ms.is_none()
+                        && (cached.video_dimensions.is_some() || cached.video_duration_ms.is_some())
+                    {
                         let _ = row
                             .apply_video_details(cached.video_dimensions, cached.video_duration_ms);
+                    }
+                    if row.audio_bitrate_kbps.is_none() && cached.audio_bitrate_kbps.is_some() {
+                        let _ = row.apply_audio_details(cached.audio_bitrate_kbps);
                     }
                 }
             }

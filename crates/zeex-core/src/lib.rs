@@ -21,17 +21,18 @@ pub use fs::listing::{
     MAX_DIRECTORY_INDEX_BYTES,
 };
 pub use fs::{
-    CopyReport, DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY, DEFAULT_PRIMARY_VOLUME_LABEL,
-    DirectoryChildCounts, DirectoryEntryDetails, EntryDetailsCache, EntryInspectionJob,
-    EntryInspectionResult, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME, ImageDimensions,
-    ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH, MountedVolumeSpec, MoveReport,
-    PRIMARY_VOLUME_ID, PathProtection, STAGING_COORD_LOCK_FILE_NAME, STREAM_COPY_BUFFER_BYTES,
-    StorageEntryMetadata, StorageRoot, StorageVolumeInfo, TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath,
-    VideoDetails, VolumeCapacity, VolumeId, VolumeRegistry, VolumeSyncDiff,
-    default_primary_volume_label, is_protected_internal_path, validate_entry_name,
+    AudioDetails, CopyReport, DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY,
+    DEFAULT_PRIMARY_VOLUME_LABEL, DirectoryChildCounts, DirectoryEntryDetails, EntryDetailsCache,
+    EntryInspectionJob, EntryInspectionResult, INTERNAL_TEMP_DIR_NAME, INTERNAL_TRASH_DIR_NAME,
+    ImageDimensions, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH, MountedVolumeSpec,
+    MoveReport, PRIMARY_VOLUME_ID, PathProtection, STAGING_COORD_LOCK_FILE_NAME,
+    STREAM_COPY_BUFFER_BYTES, StorageEntryMetadata, StorageRoot, StorageVolumeInfo,
+    TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath, VideoDetails, VolumeCapacity, VolumeId,
+    VolumeRegistry, VolumeSyncDiff, default_primary_volume_label, is_protected_internal_path,
+    validate_entry_name,
 };
 pub use image::{
-    DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_PREVIEW_CACHE_MAX_BYTES,
+    AudioFormat, DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_PREVIEW_CACHE_MAX_BYTES,
     DEFAULT_THUMBNAIL_CACHE_MAX_BYTES, DEFAULT_THUMBNAIL_MAX_DIMENSION, DecodedVideoThumbnail,
     EntryThumbnail, EntryThumbnailJob, ExifOrientation, ImageAnimation, ImageAnimationFrame,
     ImageAnimationJob, ImageChangeEvent, ImageEngine, ImageEngineConfig, ImageFormat,

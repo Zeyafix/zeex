@@ -17,6 +17,29 @@ object AndroidVideoThumbnailExtractor {
     private const val REPRESENTATIVE_TIME_US = -1L
     private const val RIGHT_ANGLE_DEG = 90
     private const val STRAIGHT_ANGLE_DEG = 180
+    private const val BITS_PER_KILOBIT = 1000L
+    private const val BITRATE_ROUND_HALF = 500L
+
+    @JvmStatic
+    fun extractAudioBitrateKbps(path: String): Long {
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0L) return -1L
+        return runCatching {
+            MediaMetadataRetriever().use { retriever ->
+                retriever.setDataSource(file.absolutePath)
+                val rawBps =
+                    retriever
+                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0L }
+                if (rawBps != null) {
+                    ((rawBps + BITRATE_ROUND_HALF) / BITS_PER_KILOBIT).coerceAtLeast(1L)
+                } else {
+                    -1L
+                }
+            }
+        }.getOrDefault(-1L)
+    }
 
     @JvmStatic
     fun extractMetadata(path: String): LongArray? {

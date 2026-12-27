@@ -1,3 +1,4 @@
+pub(crate) mod audio_meta;
 mod base64_serde;
 mod cache;
 mod detect;
@@ -35,6 +36,7 @@ use crate::image::png_codec::{decode_png_preview, inspect_png_header, rotate_png
 use crate::image::svg_codec::{decode_svg_preview, inspect_svg_header};
 use crate::image::webp_codec::{decode_webp_animation, decode_webp_preview, inspect_webp_header};
 
+pub use audio_meta::AudioFormat;
 pub use cache::{ImagePreviewCache, PreviewCacheKey, PreviewCacheStats};
 pub use preview_job::{ImageAnimationJob, ImagePreviewJob};
 pub use siblings::{

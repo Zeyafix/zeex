@@ -5,8 +5,10 @@ use zeex_core::{
 };
 
 use crate::{
-    FolderPage, FolderView, format_file_metadata_subtitle, format_folder_counts_subtitle,
-    format_image_dimensions, format_video_duration, format_video_duration_accessible,
+    FolderPage, FolderView, format_audio_bitrate, format_byte_size, format_folder_counts_subtitle,
+    format_image_dimensions, format_modified_timestamp, format_video_duration,
+    format_video_duration_accessible, is_audio_file_name, is_inspectable_image_name,
+    is_video_file_name,
 };
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -273,6 +275,12 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_top_meta: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_bottom_meta: Option<String>,
@@ -328,12 +336,11 @@ impl Row {
 
     pub fn refresh_file_subtitle(&mut self, tz_offset_secs: i32) {
         if !self.folder {
-            self.subtitle = Some(format_file_metadata_subtitle(
-                self.size_bytes,
-                self.modified_unix_secs,
-                self.image_dimensions(),
-                tz_offset_secs,
-            ));
+            self.size_meta = Some(format_byte_size(self.size_bytes));
+            self.modified_meta = self
+                .modified_unix_secs
+                .and_then(|secs| format_modified_timestamp(secs, tz_offset_secs));
+            self.subtitle = None;
         }
     }
 
@@ -345,14 +352,20 @@ impl Row {
         if self.folder {
             return false;
         }
-        let next_w = dimensions.map(|(w, _)| w);
-        let next_h = dimensions.map(|(_, h)| h);
-        let prev_sub = self.subtitle.clone();
-        let dims_changed = self.image_width != next_w || self.image_height != next_h;
+        let clean_dims = dimensions.filter(|&(w, h)| w > 0 && h > 0);
+        let next_w = clean_dims.map(|(w, _)| w);
+        let next_h = clean_dims.map(|(_, h)| h);
+        let next_top = clean_dims.map(|(w, h)| format_image_dimensions(w, h));
+        let prev_size = self.size_meta.clone();
+        let prev_mod = self.modified_meta.clone();
+        let changed = self.image_width != next_w
+            || self.image_height != next_h
+            || self.trailing_top_meta != next_top;
         self.image_width = next_w;
         self.image_height = next_h;
+        self.trailing_top_meta = next_top;
         self.refresh_file_subtitle(tz_offset_secs);
-        dims_changed || self.subtitle != prev_sub
+        changed || self.size_meta != prev_size || self.modified_meta != prev_mod
     }
 
     pub fn apply_video_details(
@@ -378,6 +391,21 @@ impl Row {
         self.video_duration_ms = duration_ms;
         self.trailing_top_meta = next_top;
         self.trailing_bottom_meta = next_bottom;
+        changed
+    }
+
+    pub fn apply_audio_details(&mut self, bitrate_kbps: Option<u32>) -> bool {
+        if self.folder {
+            return false;
+        }
+        let clean = bitrate_kbps.filter(|&kbps| kbps > 0);
+        let next_top = clean.map(format_audio_bitrate);
+        let changed = self.audio_bitrate_kbps != clean
+            || self.trailing_top_meta != next_top
+            || self.trailing_bottom_meta.is_some();
+        self.audio_bitrate_kbps = clean;
+        self.trailing_top_meta = next_top;
+        self.trailing_bottom_meta = None;
         changed
     }
 
@@ -411,14 +439,29 @@ impl Row {
 
         let kind = if self.folder { "Folder" } else { "File" };
         let mut out = format!("{kind}, {}", self.name);
-        if let Some((width, height)) = self.video_dimensions() {
+        if let Some((width, height)) = self.image_dimensions().or_else(|| self.video_dimensions()) {
             let _ = write!(out, ", {width} by {height}");
+        } else if let Some(kbps) = self.audio_bitrate_kbps.filter(|&v| v > 0) {
+            let _ = write!(out, ", {kbps} kbps");
         }
         if let Some(duration_ms) = self.video_duration_ms {
             out.push_str(", ");
             out.push_str(&format_video_duration_accessible(duration_ms));
         }
-        if let Some(sub) = self.subtitle.as_deref().filter(|text| !text.is_empty()) {
+        if !self.folder && (self.size_meta.is_some() || self.modified_meta.is_some()) {
+            if let Some(size) = self.size_meta.as_deref().filter(|text| !text.is_empty()) {
+                out.push_str(", ");
+                out.push_str(size);
+            }
+            if let Some(modified) = self
+                .modified_meta
+                .as_deref()
+                .filter(|text| !text.is_empty())
+            {
+                out.push_str(", ");
+                out.push_str(modified);
+            }
+        } else if let Some(sub) = self.subtitle.as_deref().filter(|text| !text.is_empty()) {
             let spoken = sub.replace(" · ", ", ").replace('×', " by ");
             out.push_str(", ");
             out.push_str(&spoken);
@@ -533,17 +576,24 @@ impl FolderWindow {
                     if row.apply_folder_counts(counts) {
                         changed = true;
                     }
-                } else {
+                } else if detail.image_dimensions.is_some() || is_inspectable_image_name(&row.name)
+                {
                     let dims = detail.image_dimensions.map(|d| (d.width, d.height));
                     if row.apply_image_dimensions(dims, tz_offset_secs) {
                         changed = true;
                     }
+                } else if detail.video_details.is_some() || is_video_file_name(&row.name) {
                     let video_dims = detail
                         .video_details
                         .and_then(|v| v.dimensions)
                         .map(|d| (d.width, d.height));
                     let video_dur = detail.video_details.and_then(|v| v.duration_ms);
                     if row.apply_video_details(video_dims, video_dur) {
+                        changed = true;
+                    }
+                } else if detail.audio_details.is_some() || is_audio_file_name(&row.name) {
+                    let kbps = detail.audio_details.and_then(|a| a.bitrate_kbps);
+                    if row.apply_audio_details(kbps) {
                         changed = true;
                     }
                 }
@@ -578,14 +628,14 @@ impl FolderPage<'_> {
                 .rows()
                 .map(|row| {
                     let folder = row.entry.kind == StorageEntryKind::Directory;
-                    let subtitle = (!folder).then(|| {
-                        format_file_metadata_subtitle(
-                            row.entry.size_bytes,
-                            row.entry.modified_unix_secs,
-                            None,
-                            tz_offset_secs,
-                        )
-                    });
+                    let size_meta = (!folder).then(|| format_byte_size(row.entry.size_bytes));
+                    let modified_meta = (!folder)
+                        .then(|| {
+                            row.entry
+                                .modified_unix_secs
+                                .and_then(|secs| format_modified_timestamp(secs, tz_offset_secs))
+                        })
+                        .flatten();
                     let clipboard_state = active_clipboard.and_then(|clip| {
                         clip.entries
                             .iter()
@@ -607,11 +657,14 @@ impl FolderPage<'_> {
                         video_width: None,
                         video_height: None,
                         video_duration_ms: None,
+                        audio_bitrate_kbps: None,
+                        size_meta,
+                        modified_meta,
                         trailing_top_meta: None,
                         trailing_bottom_meta: None,
                         folder_count: None,
                         file_count: None,
-                        subtitle,
+                        subtitle: None,
                         clipboard_state,
                     }
                 })
