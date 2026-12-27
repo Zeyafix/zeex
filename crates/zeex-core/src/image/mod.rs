@@ -6,6 +6,7 @@ mod gif_codec;
 mod heif_codec;
 mod jpeg_codec;
 mod jpeg_dct;
+mod jpeg_progressive;
 mod png_codec;
 mod siblings;
 mod svg_codec;
