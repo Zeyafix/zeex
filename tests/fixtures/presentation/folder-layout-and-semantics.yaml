@@ -24,7 +24,7 @@ cases:
       secondary_text_size: 12
       visible_rows: 12
       transition_ms: 140
-      label_width: 232
+      label_width: 212
       toggle_x: 296
       toggle_width: 48
       safe_right_gutter: 16
@@ -41,7 +41,7 @@ cases:
       secondary_text_size: 24
       visible_rows: 7
       transition_ms: 0
-      label_width: 232
+      label_width: 193
       toggle_x: 296
       toggle_width: 48
       safe_right_gutter: 16
@@ -58,7 +58,7 @@ cases:
       secondary_text_size: 12
       visible_rows: 12
       transition_ms: 140
-      label_width: 712
+      label_width: 692
       toggle_x: 776
       toggle_width: 48
       safe_right_gutter: 16
@@ -75,7 +75,7 @@ cases:
       secondary_text_size: 18
       visible_rows: 9
       transition_ms: 0
-      label_width: 712
+      label_width: 683
       toggle_x: 776
       toggle_width: 48
       safe_right_gutter: 16

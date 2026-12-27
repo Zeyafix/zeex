@@ -105,6 +105,7 @@ internal data class RowGeometry(
     val textSize: Float,
     val secondaryTextSize: Float,
     val focusStrokeWidth: Float,
+    val thumbnailSize: Int,
 ) {
     fun hitTest(
         dipX: Float,
@@ -139,6 +140,7 @@ internal data class RowGeometry(
                 textSize = textSize,
                 secondaryTextSize = secondaryTextSize,
                 focusStrokeWidth = data.getInt("focusStrokeWidth").toFloat(),
+                thumbnailSize = data.optInt("thumbnailSize", DEFAULT_THUMBNAIL_SLOT_DP),
             )
         }
     }
@@ -446,9 +448,8 @@ private class EntryView(
         val isCut = item.clipboardState == "cut"
         val thumb = if (!item.folder) thumbnailFor(item) else null
         if (thumb != null) {
-            thumbScratch.bitmapPaint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
-            ThumbnailSlotRenderer.drawInSlot(canvas, layout.iconRect, style, thumb, thumbScratch)
-            thumbScratch.bitmapPaint.alpha = FULL_ALPHA
+            val target = ThumbnailDrawTarget(layout.iconRect, layout.thumbnailSize, isCut)
+            ThumbnailSlotRenderer.drawInSlot(canvas, target, style, thumb, thumbScratch)
             return
         }
         val half = style.icon / HALF_DIVISOR
@@ -559,6 +560,9 @@ internal class Entries(
                 style.target
             }
         }
+
+    val thumbnailSizeDp: Int
+        get() = geometry?.thumbnailSize ?: DEFAULT_THUMBNAIL_SLOT_DP
 
     fun update(
         window: JSONObject,

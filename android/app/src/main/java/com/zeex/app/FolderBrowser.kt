@@ -521,6 +521,7 @@ internal class FolderBrowser(
         revision = nextRevision
         entries?.update(window, reduced, metadataInspector, nextRevision)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
+        entries?.thumbnailSizeDp?.let { thumbnailLoader.setTargetSlotDp(it) }
         val saved = restore
         restore = null
         val persistedScroll = if (locationChanged) savedFolderScrollFor?.invoke(tab) else null

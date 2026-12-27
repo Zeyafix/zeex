@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use zeex_core::DEFAULT_THUMBNAIL_MAX_DIMENSION;
-use zeex_ui::{Row, is_thumbnailable_name};
+use zeex_ui::{Row, is_thumbnailable_name, requested_thumbnail_pixels};
 
 use super::{App, Input, invalidate};
 
@@ -14,14 +13,16 @@ pub(super) struct WinThumbKey {
     pub(super) path: String,
     pub(super) size_bytes: u64,
     pub(super) modified_unix_secs: Option<u64>,
+    pub(super) max_size: u32,
 }
 
 impl WinThumbKey {
-    pub(super) fn for_row(row: &Row) -> Self {
+    pub(super) fn for_row(row: &Row, max_size: u32) -> Self {
         Self {
             path: row.path.clone(),
             size_bytes: row.size_bytes,
             modified_unix_secs: row.modified_unix_secs,
+            max_size,
         }
     }
 }
@@ -169,14 +170,21 @@ pub(super) struct ThumbnailLoadedPayload<'a> {
 }
 
 impl App {
+    pub(super) fn requested_thumbnail_max_size(&self) -> u32 {
+        let slot_dp = self.layout_config().thumbnail_slot_size();
+        let dpi_scale = u32::from(self.dpi.max(96)).saturating_mul(100) / 96;
+        requested_thumbnail_pixels(slot_dp, dpi_scale)
+    }
+
     pub(super) fn schedule_visible_thumbnails(&mut self) {
+        let max_size = self.requested_thumbnail_max_size();
+        let visible = self.layout_config().metrics().visible_rows.max(1);
         let (Some(folder), Some(connection)) = (&self.folder, &self.connection) else {
             return;
         };
         if folder.total == 0 {
             return;
         }
-        let visible = self.layout_config().metrics().visible_rows.max(1);
         let end = self
             .first_visible
             .saturating_add(visible)
@@ -190,7 +198,7 @@ impl App {
             if row.folder || !is_thumbnailable_name(&row.name) {
                 continue;
             }
-            let key = WinThumbKey::for_row(row);
+            let key = WinThumbKey::for_row(row, max_size);
             if !self.thumbnails.should_request(&key) {
                 continue;
             }
@@ -210,7 +218,7 @@ impl App {
                 generation,
                 revision: revision.clone(),
                 path: path.clone(),
-                max_size: DEFAULT_THUMBNAIL_MAX_DIMENSION,
+                max_size,
             };
             if connection.input.try_send(request).is_err() {
                 self.thumbnails.in_flight.remove(&path);
@@ -221,6 +229,7 @@ impl App {
 
     pub(super) fn apply_thumbnail_loaded(&mut self, payload: ThumbnailLoadedPayload<'_>) {
         self.thumbnails.in_flight.remove(payload.path);
+        let max_size = self.requested_thumbnail_max_size();
         let Some(folder) = self.folder.as_ref() else {
             return;
         };
@@ -230,7 +239,7 @@ impl App {
         let Some(row) = folder.rows.iter().find(|r| r.path == payload.path) else {
             return;
         };
-        let key = WinThumbKey::for_row(row);
+        let key = WinThumbKey::for_row(row, max_size);
         self.thumbnails.insert_rgba(
             key,
             payload.width,
@@ -243,6 +252,7 @@ impl App {
 
     pub(super) fn apply_thumbnail_failed(&mut self, generation: u64, revision: &str, path: &str) {
         self.thumbnails.in_flight.remove(path);
+        let max_size = self.requested_thumbnail_max_size();
         let Some(folder) = self.folder.as_ref() else {
             return;
         };
@@ -250,7 +260,47 @@ impl App {
             return;
         }
         if let Some(row) = folder.rows.iter().find(|r| r.path == path) {
-            self.thumbnails.failed.insert(WinThumbKey::for_row(row));
+            self.thumbnails
+                .failed
+                .insert(WinThumbKey::for_row(row, max_size));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WinThumbKey, WinThumbnailStore};
+
+    #[test]
+    fn thumbnail_store_separates_keys_by_max_size_and_enforces_byte_budget() {
+        let mut store = WinThumbnailStore::new(64);
+        let key_128 = WinThumbKey {
+            path: "photo.jpg".into(),
+            size_bytes: 1024,
+            modified_unix_secs: Some(100),
+            max_size: 128,
+        };
+        let key_160 = WinThumbKey {
+            path: "photo.jpg".into(),
+            size_bytes: 1024,
+            modified_unix_secs: Some(100),
+            max_size: 160,
+        };
+        let key_192 = WinThumbKey {
+            path: "other.jpg".into(),
+            size_bytes: 2048,
+            modified_unix_secs: Some(200),
+            max_size: 192,
+        };
+        let rgba = vec![255_u8; 32];
+        store.insert_rgba(key_128.clone(), 4, 2, false, &rgba);
+        store.insert_rgba(key_160.clone(), 4, 2, false, &rgba);
+        assert!(store.get(&key_128).is_some());
+        assert!(store.get(&key_160).is_some());
+
+        store.insert_rgba(key_192.clone(), 4, 2, true, &rgba);
+        assert!(store.get(&key_128).is_none());
+        assert!(store.get(&key_160).is_some());
+        assert!(store.get(&key_192).is_some());
     }
 }

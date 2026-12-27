@@ -11,7 +11,7 @@ use crate::fs::{AudioDetails, StorageRoot, ValidatedPath, VideoDetails, VolumeId
 use crate::image::detect::{detect_supported_format, map_fs_error};
 use crate::image::{ImageEngine, PreviewRequest};
 
-pub const DEFAULT_THUMBNAIL_MAX_DIMENSION: u32 = 96;
+pub const DEFAULT_THUMBNAIL_MAX_DIMENSION: u32 = 160;
 pub const MIN_THUMBNAIL_DIMENSION: u32 = 32;
 pub const MAX_THUMBNAIL_DIMENSION: u32 = 192;
 pub const MAX_THUMBNAIL_RGBA_BYTES: usize =
