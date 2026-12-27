@@ -65,7 +65,7 @@ pub(super) struct Drawing {
     pub(super) write: IDWriteFactory,
     fonts: BTreeMap<u16, IDWriteTextFormat>,
     pub(super) brush: ID2D1SolidColorBrush,
-    round_stroke: ID2D1StrokeStyle,
+    pub(super) round_stroke: ID2D1StrokeStyle,
 }
 
 pub(super) fn color(rgb: u32) -> D2D1_COLOR_F {
