@@ -510,16 +510,12 @@ private class EntryView(
         if (layout.iconRect.width < style.icon) return
         val isCut = item.clipboardState == "cut"
         val thumb = if (!item.folder) media.thumbnailFor(item) else null
-        val appIcon =
-            if (thumb == null && !item.folder && !item.hasThumbnail) {
-                media.appIconFor(item)?.takeUnless { it.isRecycled }
-            } else {
-                null
-            }
-        val target = ThumbnailDrawTarget(layout.iconRect, layout.thumbnailSize, isCut)
+        val resolvedAppIcon = if (!item.folder) media.appIconFor(item)?.takeUnless { it.isRecycled } else null
+        val rowIcon = if (thumb == null && !item.hasThumbnail) resolvedAppIcon else null
+        val target = ThumbnailDrawTarget(layout.iconRect, layout.thumbnailSize, isCut, badgeIcon = resolvedAppIcon)
         when {
             thumb != null -> ThumbnailSlotRenderer.drawInSlot(canvas, target, style, thumb, thumbScratch)
-            appIcon != null -> drawRowAppIconBitmap(canvas, target, style, appIcon, thumbScratch)
+            rowIcon != null -> drawRowAppIconBitmap(canvas, target, style, rowIcon, thumbScratch)
             else -> drawFallbackRowIcon(canvas, item, layout, style, paint)
         }
     }

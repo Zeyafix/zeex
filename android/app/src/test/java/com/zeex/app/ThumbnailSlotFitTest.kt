@@ -45,6 +45,17 @@ class ThumbnailSlotFitTest {
         assertEquals(192, requestedThumbnailPixels(84, 3.0f))
     }
 
+    @Test
+    fun cornerBadgeFitsBottomRightWithoutObscuringCenterPlayIndicator() {
+        val slot = AspectFitBox(10f, 20f, 56f, 56f)
+        val badge = requireNotNull(ThumbnailSlotRenderer.computeCornerBadgeBox(slot))
+        assertTrue(badge.left >= slot.left && badge.left + badge.width <= slot.left + slot.width)
+        assertTrue(badge.top >= slot.top && badge.top + badge.height <= slot.top + slot.height)
+        assertTrue(badge.width in 18f..28f)
+        assertTrue((badge.width * badge.height) / (slot.width * slot.height) < 0.20f)
+        assertNull(ThumbnailSlotRenderer.computeCornerBadgeBox(AspectFitBox(0f, 0f, 16f, 16f)))
+    }
+
     private companion object {
         const val EPSILON = 0.05f
     }

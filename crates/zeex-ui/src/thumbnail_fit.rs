@@ -71,3 +71,19 @@ pub fn aspect_fit_rect(
         height: draw_h as f32,
     })
 }
+
+#[must_use]
+pub fn thumbnail_badge_rect(slot: ThumbnailFitRect) -> Option<ThumbnailFitRect> {
+    let min_side = slot.width.min(slot.height);
+    if min_side < 24.0 {
+        return None;
+    }
+    let size = (min_side * 0.36).clamp(18.0, 28.0).min(min_side * 0.48);
+    let inset = 2.0_f32;
+    Some(ThumbnailFitRect {
+        x: slot.x + slot.width - size - inset,
+        y: slot.y + slot.height - size - inset,
+        width: size,
+        height: size,
+    })
+}

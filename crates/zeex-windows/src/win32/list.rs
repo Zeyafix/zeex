@@ -506,16 +506,26 @@ impl App {
         self.request_viewport_if_needed();
     }
 
-    fn resolve_row_app_icon<'a>(
+    fn resolve_handler_icon<'a>(
         &'a self,
         row: &zeex_ui::Row,
     ) -> Option<&'a super::drawing::AppIconBitmap> {
-        if row.folder || zeex_ui::is_thumbnailable_name(&row.name) {
+        if row.folder {
             return None;
         }
         let saved = self.editors.saved_handler_for(&row.name);
         super::app_icons::resolve_row_icon_key(&row.name, saved.as_ref())
             .and_then(|key| self.handler_icons.get(&key))
+    }
+
+    fn resolve_row_app_icon<'a>(
+        &'a self,
+        row: &zeex_ui::Row,
+    ) -> Option<&'a super::drawing::AppIconBitmap> {
+        if zeex_ui::is_thumbnailable_name(&row.name) {
+            return None;
+        }
+        self.resolve_handler_icon(row)
     }
 
     fn paint_list(&self, hwnd: HWND) {
@@ -589,6 +599,7 @@ impl App {
                         bgra_bytes: &thumb.bgra_bytes,
                         is_video: thumb.is_video,
                         dimmed,
+                        badge_icon: self.resolve_handler_icon(row),
                     });
                 } else if let Some(icon) = row_app_icon {
                     app_icons.push(super::drawing::RowAppIconDraw {

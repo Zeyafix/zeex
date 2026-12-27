@@ -319,6 +319,7 @@ internal data class ThumbnailDrawTarget(
     val iconRect: RectDp,
     val thumbnailSizeDp: Int,
     val isCut: Boolean,
+    val badgeIcon: Bitmap? = null,
 )
 
 internal class ThumbnailDrawScratch {
@@ -338,6 +339,23 @@ internal object ThumbnailSlotRenderer {
     private const val SLOT_MARGIN_DP = 6f
     private const val BORDER_STROKE_DP = 1f
     private const val BADGE_SIZE_RATIO = 0.36f
+    private const val CORNER_BADGE_RATIO = 0.36f
+    private const val CORNER_BADGE_MIN_DP = 18f
+    private const val CORNER_BADGE_MAX_DP = 28f
+    private const val CORNER_BADGE_MAX_SHARE = 0.48f
+    private const val CORNER_BADGE_MIN_SLOT_DP = 24f
+    private const val CORNER_BADGE_INSET_DP = 2f
+    private const val CORNER_BADGE_RADIUS_DP = 5f
+    private const val CORNER_BADGE_INNER_PAD_DP = 2.5f
+    private const val FALLBACK_BOX_LEFT = 0.12f
+    private const val FALLBACK_BOX_TOP = 0.24f
+    private const val FALLBACK_BOX_RIGHT = 0.24f
+    private const val FALLBACK_BOX_BOTTOM = 0.12f
+    private const val FALLBACK_ARROW_START = 0.44f
+    private const val FALLBACK_ARROW_END = 0.56f
+    private const val FALLBACK_ARROW_WING = 0.42f
+    private const val FALLBACK_STROKE_DP = 1.4f
+    private const val FALLBACK_BOX_RADIUS_DP = 1.5f
     private const val BADGE_BG_ALPHA = 170
     private const val BACKDROP_DIVIDER_BLEND = 0.45f
     private const val CUT_ALPHA = 132
@@ -419,6 +437,21 @@ internal object ThumbnailSlotRenderer {
         return true
     }
 
+    fun computeCornerBadgeBox(slot: AspectFitBox): AspectFitBox? {
+        val minSide = min(slot.width, slot.height)
+        if (minSide < CORNER_BADGE_MIN_SLOT_DP) return null
+        val size =
+            (minSide * CORNER_BADGE_RATIO)
+                .coerceIn(CORNER_BADGE_MIN_DP, CORNER_BADGE_MAX_DP)
+                .coerceAtMost(minSide * CORNER_BADGE_MAX_SHARE)
+        return AspectFitBox(
+            left = slot.left + slot.width - size - CORNER_BADGE_INSET_DP,
+            top = slot.top + slot.height - size - CORNER_BADGE_INSET_DP,
+            width = size,
+            height = size,
+        )
+    }
+
     fun blendBackdropColor(
         surface: Int,
         divider: Int,
@@ -479,6 +512,94 @@ internal object ThumbnailSlotRenderer {
         scratch.overlayPaint.alpha = alpha
         canvas.drawRoundRect(scratch.slotRect, radius, radius, scratch.overlayPaint)
         scratch.overlayPaint.alpha = OPAQUE_ALPHA
+
+        drawCornerHandlerBadge(canvas, target, style, scratch)
+    }
+
+    private fun drawCornerHandlerBadge(
+        canvas: Canvas,
+        target: ThumbnailDrawTarget,
+        style: RowStyle,
+        scratch: ThumbnailDrawScratch,
+    ) {
+        val density = style.density
+        val slotDp =
+            AspectFitBox(
+                left = scratch.slotRect.left / density,
+                top = scratch.slotRect.top / density,
+                width = scratch.slotRect.width() / density,
+                height = scratch.slotRect.height() / density,
+            )
+        val badgeDp = computeCornerBadgeBox(slotDp) ?: return
+        val left = badgeDp.left * density
+        val top = badgeDp.top * density
+        val right = (badgeDp.left + badgeDp.width) * density
+        val bottom = (badgeDp.top + badgeDp.height) * density
+        scratch.dstRect.set(left, top, right, bottom)
+        val alpha = if (target.isCut) CUT_ALPHA else OPAQUE_ALPHA
+        val badgeRadius = CORNER_BADGE_RADIUS_DP * density
+
+        scratch.overlayPaint.style = Paint.Style.FILL
+        scratch.overlayPaint.color = style.surface
+        scratch.overlayPaint.alpha = alpha
+        canvas.drawRoundRect(scratch.dstRect, badgeRadius, badgeRadius, scratch.overlayPaint)
+
+        val pad = CORNER_BADGE_INNER_PAD_DP * density
+        val icon = target.badgeIcon?.takeUnless { it.isRecycled }
+        if (icon != null) {
+            scratch.dstRect.set(left + pad, top + pad, right - pad, bottom - pad)
+            scratch.srcRect.set(0, 0, icon.width, icon.height)
+            scratch.bitmapPaint.alpha = alpha
+            canvas.drawBitmap(icon, scratch.srcRect, scratch.dstRect, scratch.bitmapPaint)
+            scratch.bitmapPaint.alpha = OPAQUE_ALPHA
+            scratch.dstRect.set(left, top, right, bottom)
+        } else {
+            drawCornerFallbackGlyph(canvas, style, alpha, scratch)
+        }
+
+        scratch.overlayPaint.style = Paint.Style.STROKE
+        scratch.overlayPaint.strokeWidth = BORDER_STROKE_DP * density
+        scratch.overlayPaint.color = style.divider
+        scratch.overlayPaint.alpha = alpha
+        canvas.drawRoundRect(scratch.dstRect, badgeRadius, badgeRadius, scratch.overlayPaint)
+        scratch.overlayPaint.alpha = OPAQUE_ALPHA
+    }
+
+    private fun drawCornerFallbackGlyph(
+        canvas: Canvas,
+        style: RowStyle,
+        alpha: Int,
+        scratch: ThumbnailDrawScratch,
+    ) {
+        val density = style.density
+        val pad = CORNER_BADGE_INNER_PAD_DP * density
+        val il = scratch.dstRect.left + pad
+        val itop = scratch.dstRect.top + pad
+        val ir = scratch.dstRect.right - pad
+        val ib = scratch.dstRect.bottom - pad
+        val w = (ir - il).coerceAtLeast(1f)
+        val h = (ib - itop).coerceAtLeast(1f)
+        scratch.overlayPaint.style = Paint.Style.STROKE
+        scratch.overlayPaint.strokeCap = Paint.Cap.ROUND
+        scratch.overlayPaint.strokeJoin = Paint.Join.ROUND
+        scratch.overlayPaint.strokeWidth = FALLBACK_STROKE_DP * density
+        scratch.overlayPaint.color = style.muted
+        scratch.overlayPaint.alpha = alpha
+        val boxRadius = FALLBACK_BOX_RADIUS_DP * density
+        canvas.drawRoundRect(
+            il + w * FALLBACK_BOX_LEFT,
+            itop + h * FALLBACK_BOX_TOP,
+            ir - w * FALLBACK_BOX_RIGHT,
+            ib - h * FALLBACK_BOX_BOTTOM,
+            boxRadius,
+            boxRadius,
+            scratch.overlayPaint,
+        )
+        val tipX = ir - w * FALLBACK_BOX_LEFT
+        val tipY = itop + h * FALLBACK_BOX_LEFT
+        canvas.drawLine(il + w * FALLBACK_ARROW_START, itop + h * FALLBACK_ARROW_END, tipX, tipY, scratch.overlayPaint)
+        canvas.drawLine(ir - w * FALLBACK_ARROW_WING, tipY, tipX, tipY, scratch.overlayPaint)
+        canvas.drawLine(tipX, itop + h * FALLBACK_ARROW_WING, tipX, tipY, scratch.overlayPaint)
     }
 
     private fun drawVideoPlayBadge(
