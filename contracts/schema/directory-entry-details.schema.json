@@ -25,6 +25,16 @@
     },
     "relativePath": {
       "type": "string"
+    },
+    "videoDetails": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VideoDetails"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -68,6 +78,29 @@
         "width",
         "height"
       ]
+    },
+    "VideoDetails": {
+      "type": "object",
+      "properties": {
+        "dimensions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageDimensions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "durationMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
     }
   }
 }

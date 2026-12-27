@@ -15,6 +15,47 @@ object AndroidVideoThumbnailExtractor {
     private const val MIN_DIM_PX = 32
     private const val MAX_DIM_PX = 192
     private const val REPRESENTATIVE_TIME_US = -1L
+    private const val RIGHT_ANGLE_DEG = 90
+    private const val STRAIGHT_ANGLE_DEG = 180
+
+    @JvmStatic
+    fun extractMetadata(path: String): LongArray? {
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0L) return null
+        return runCatching {
+            MediaMetadataRetriever().use { retriever ->
+                retriever.setDataSource(file.absolutePath)
+                readRetrieverMetadata(retriever)
+            }
+        }.getOrNull()
+    }
+
+    private fun readRetrieverMetadata(retriever: MediaMetadataRetriever): LongArray? {
+        val rawWidth = retrieverLong(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+        val rawHeight = retrieverLong(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+        val rotation = retrieverLong(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION).toInt()
+        val rawDuration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        val durationMs = rawDuration?.takeIf { it >= 0L } ?: -1L
+        val normalizedRotation = ((rotation % STRAIGHT_ANGLE_DEG) + STRAIGHT_ANGLE_DEG) % STRAIGHT_ANGLE_DEG
+        val rotated = normalizedRotation == RIGHT_ANGLE_DEG
+        val width = if (rotated) rawHeight else rawWidth
+        val height = if (rotated) rawWidth else rawHeight
+        val hasDims = width > 0L && height > 0L
+        return if (!hasDims && durationMs < 0L) {
+            null
+        } else {
+            longArrayOf(
+                if (hasDims) width else 0L,
+                if (hasDims) height else 0L,
+                durationMs,
+            )
+        }
+    }
+
+    private fun retrieverLong(
+        retriever: MediaMetadataRetriever,
+        key: Int,
+    ): Long = retriever.extractMetadata(key)?.toLongOrNull() ?: 0L
 
     @JvmStatic
     fun extractPacked(

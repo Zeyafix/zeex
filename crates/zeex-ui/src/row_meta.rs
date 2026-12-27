@@ -20,6 +20,11 @@ pub fn is_thumbnailable_name(name: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_inspectable_entry_name(name: &str) -> bool {
+    is_inspectable_image_name(name) || is_video_file_name(name)
+}
+
+#[must_use]
 pub fn inspect_entries_command(
     session_id: &SessionId,
     tab_id: &TabId,
@@ -111,6 +116,46 @@ pub fn format_modified_timestamp(unix_secs: u64, tz_offset_secs: i32) -> Option<
 #[must_use]
 pub fn format_image_dimensions(width: u32, height: u32) -> String {
     format!("{width}×{height}")
+}
+
+fn duration_parts_from_ms(duration_ms: u64) -> (u64, u64, u64) {
+    let total_secs = duration_ms.saturating_add(500) / 1_000;
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    (hours, minutes, seconds)
+}
+
+#[must_use]
+pub fn format_video_duration(duration_ms: u64) -> String {
+    let (hours, minutes, seconds) = duration_parts_from_ms(duration_ms);
+    let mut parts = Vec::with_capacity(3);
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format!("{seconds}s"));
+    }
+    parts.join(" ")
+}
+
+#[must_use]
+pub fn format_video_duration_accessible(duration_ms: u64) -> String {
+    let (hours, minutes, seconds) = duration_parts_from_ms(duration_ms);
+    let mut parts = Vec::with_capacity(3);
+    if hours > 0 {
+        parts.push(format_count_unit(hours, "hour", "hours"));
+    }
+    if minutes > 0 {
+        parts.push(format_count_unit(minutes, "minute", "minutes"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format_count_unit(seconds, "second", "seconds"));
+    }
+    parts.join(", ")
 }
 
 fn format_count_unit(count: u64, singular: &str, plural: &str) -> String {

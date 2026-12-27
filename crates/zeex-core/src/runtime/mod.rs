@@ -463,6 +463,7 @@ impl CoreRuntime {
             volume_id,
             root,
             self.image_engine.config(),
+            self.image_engine.video_thumbnail_provider(),
             normalized,
             cached,
         ))

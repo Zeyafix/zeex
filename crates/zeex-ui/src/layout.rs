@@ -362,20 +362,131 @@ impl RowGeometry {
         commands
     }
 
+    fn trailing_meta_width(self, top: Option<&str>, bottom: Option<&str>) -> u32 {
+        if (top.is_none() && bottom.is_none()) || self.label_rect.width < 96 {
+            return 0;
+        }
+        let max_chars = top
+            .map_or(0, |text| text.chars().count())
+            .max(bottom.map_or(0, |text| text.chars().count()));
+        let chars_u32 = u32::try_from(max_chars).unwrap_or(12);
+        let estimated = chars_u32
+            .saturating_mul(u32::from(self.secondary_text_size))
+            .saturating_mul(66)
+            .div_ceil(100)
+            .saturating_add(6);
+        estimated.min(self.label_rect.width.saturating_mul(42) / 100)
+    }
+
+    fn push_trailing_meta_commands(
+        self,
+        top: Option<&str>,
+        bottom: Option<&str>,
+        trailing_width: u32,
+        commands: &mut Vec<DrawCommand>,
+    ) {
+        if trailing_width == 0 {
+            return;
+        }
+        let trailing_x = self
+            .label_rect
+            .right()
+            .saturating_sub_unsigned(trailing_width);
+        if let Some(top_text) = top {
+            commands.push(DrawCommand::DrawText {
+                rect: Rect::new(
+                    trailing_x,
+                    self.primary_label_rect.y,
+                    trailing_width,
+                    self.primary_label_rect.height,
+                ),
+                text: top_text.to_owned(),
+                size: self.secondary_text_size,
+                color: ColorRole::Muted,
+                ellipsis_middle: false,
+                align_right: true,
+            });
+        }
+        if let Some(bottom_text) = bottom {
+            commands.push(DrawCommand::DrawText {
+                rect: Rect::new(
+                    trailing_x,
+                    self.secondary_label_rect.y,
+                    trailing_width,
+                    self.secondary_label_rect.height,
+                ),
+                text: bottom_text.to_owned(),
+                size: self.secondary_text_size,
+                color: ColorRole::Muted,
+                ellipsis_middle: false,
+                align_right: true,
+            });
+        }
+    }
+
+    fn push_row_badge_commands(row: &Row, primary_box: Rect, commands: &mut Vec<DrawCommand>) {
+        let mut next_x = primary_box.right().saturating_sub(9);
+        if row.readonly {
+            commands.push(DrawCommand::StrokeActionIcon {
+                icon: ActionIcon::Lock,
+                center: Point {
+                    x: next_x,
+                    y: primary_box.center().y,
+                },
+                size: 14,
+                color: ColorRole::Muted,
+            });
+            next_x = next_x.saturating_sub(20);
+        }
+        if let Some(mode) = row.clipboard_state {
+            let (icon, color) = match mode {
+                ClipboardMode::Cut => (ActionIcon::Scissors, ColorRole::Muted),
+                ClipboardMode::Copy => (ActionIcon::Copy, ColorRole::Action),
+            };
+            commands.push(DrawCommand::StrokeActionIcon {
+                icon,
+                center: Point {
+                    x: next_x,
+                    y: primary_box.center().y,
+                },
+                size: 14,
+                color,
+            });
+        }
+    }
+
     fn push_label_commands(self, row: &Row, commands: &mut Vec<DrawCommand>) {
         let subtitle = row.subtitle.as_deref().filter(|text| !text.is_empty());
-        let primary_box = if subtitle.is_some() {
+        let trailing_top = row
+            .trailing_top_meta
+            .as_deref()
+            .filter(|text| !text.is_empty());
+        let trailing_bottom = row
+            .trailing_bottom_meta
+            .as_deref()
+            .filter(|text| !text.is_empty());
+        let trailing_width = self.trailing_meta_width(trailing_top, trailing_bottom);
+        let content_width = if trailing_width > 0 {
+            self.label_rect
+                .width
+                .saturating_sub(trailing_width)
+                .saturating_sub(ROW_LABEL_GAP)
+        } else {
+            self.label_rect.width
+        };
+
+        let primary_base = if subtitle.is_some() || trailing_width > 0 {
             self.primary_label_rect
         } else {
             self.label_rect
         };
-        let mut badge_count = 0_u32;
-        if row.readonly {
-            badge_count += 1;
-        }
-        if row.clipboard_state.is_some() {
-            badge_count += 1;
-        }
+        let primary_box = Rect::new(
+            primary_base.x,
+            primary_base.y,
+            content_width,
+            primary_base.height,
+        );
+        let badge_count = u32::from(row.readonly) + u32::from(row.clipboard_state.is_some());
         let badge_space = if badge_count > 0 && primary_box.width > badge_count * 22 + 4 {
             badge_count * 22
         } else {
@@ -398,47 +509,33 @@ impl RowGeometry {
             size: self.text_size,
             color: title_color,
             ellipsis_middle: true,
+            align_right: false,
         });
         if badge_space > 0 {
-            let mut next_x = primary_box.right().saturating_sub(9);
-            if row.readonly {
-                commands.push(DrawCommand::StrokeActionIcon {
-                    icon: ActionIcon::Lock,
-                    center: Point {
-                        x: next_x,
-                        y: primary_box.center().y,
-                    },
-                    size: 14,
-                    color: ColorRole::Muted,
-                });
-                next_x = next_x.saturating_sub(20);
-            }
-            if let Some(mode) = row.clipboard_state {
-                let (icon, color) = match mode {
-                    ClipboardMode::Cut => (ActionIcon::Scissors, ColorRole::Muted),
-                    ClipboardMode::Copy => (ActionIcon::Copy, ColorRole::Action),
-                };
-                commands.push(DrawCommand::StrokeActionIcon {
-                    icon,
-                    center: Point {
-                        x: next_x,
-                        y: primary_box.center().y,
-                    },
-                    size: 14,
-                    color,
-                });
-            }
+            Self::push_row_badge_commands(row, primary_box, commands);
         }
         if let Some(sub) = subtitle {
             commands.push(DrawCommand::DrawText {
-                rect: self.secondary_label_rect,
+                rect: Rect::new(
+                    self.secondary_label_rect.x,
+                    self.secondary_label_rect.y,
+                    content_width,
+                    self.secondary_label_rect.height,
+                ),
                 text: sub.to_owned(),
                 size: self.secondary_text_size,
                 color: ColorRole::Muted,
                 ellipsis_middle: false,
+                align_right: false,
             });
         }
+        self.push_trailing_meta_commands(trailing_top, trailing_bottom, trailing_width, commands);
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -477,5 +574,7 @@ pub enum DrawCommand {
         size: u16,
         color: ColorRole,
         ellipsis_middle: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        align_right: bool,
     },
 }

@@ -22,7 +22,7 @@ pub use atomic::{PreparedEntry, StagedFile};
 pub use entry_details::{
     DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY, DirectoryChildCounts, DirectoryEntryDetails,
     EntryDetailsCache, EntryInspectionJob, EntryInspectionResult, ImageDimensions,
-    ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH,
+    ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH, VideoDetails,
 };
 pub use folder_upload::StagedFolder;
 pub use metadata::{PathProtection, StorageEntryMetadata};

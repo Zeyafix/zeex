@@ -1,10 +1,12 @@
-use zeex_ui::{FolderWindow, is_inspectable_image_name};
+use zeex_ui::{FolderWindow, is_inspectable_entry_name};
 
 use super::{App, Input, invalidate};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CachedRowDetails {
     pub(super) image_dimensions: Option<(u32, u32)>,
+    pub(super) video_dimensions: Option<(u32, u32)>,
+    pub(super) video_duration_ms: Option<u64>,
     pub(super) folder_counts: Option<(u64, u64)>,
 }
 
@@ -32,7 +34,10 @@ impl App {
             let needs_inspect = if row.folder {
                 row.folder_count.is_none()
             } else {
-                row.image_width.is_none() && is_inspectable_image_name(&row.name)
+                row.image_width.is_none()
+                    && row.video_width.is_none()
+                    && row.video_duration_ms.is_none()
+                    && is_inspectable_entry_name(&row.name)
             };
             if !needs_inspect {
                 continue;
@@ -90,6 +95,11 @@ impl App {
                 detail.relative_path.clone(),
                 CachedRowDetails {
                     image_dimensions: detail.image_dimensions.map(|d| (d.width, d.height)),
+                    video_dimensions: detail
+                        .video_details
+                        .and_then(|v| v.dimensions)
+                        .map(|d| (d.width, d.height)),
+                    video_duration_ms: detail.video_details.and_then(|v| v.duration_ms),
                     folder_counts: detail.folder_counts.map(|c| (c.folder_count, c.file_count)),
                 },
             );
@@ -124,9 +134,15 @@ impl App {
             if let Some(&cached) = self.inspected_cache.get(&row.path) {
                 if row.folder && row.folder_count.is_none() {
                     let _ = row.apply_folder_counts(cached.folder_counts);
-                } else if !row.folder && row.image_width.is_none() {
-                    let _ =
-                        row.apply_image_dimensions(cached.image_dimensions, self.tz_offset_secs);
+                } else if !row.folder {
+                    if row.image_width.is_none() {
+                        let _ = row
+                            .apply_image_dimensions(cached.image_dimensions, self.tz_offset_secs);
+                    }
+                    if row.video_width.is_none() && row.video_duration_ms.is_none() {
+                        let _ = row
+                            .apply_video_details(cached.video_dimensions, cached.video_duration_ms);
+                    }
                 }
             }
         }

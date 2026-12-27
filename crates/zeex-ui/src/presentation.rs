@@ -4,7 +4,10 @@ use zeex_core::{
     StorageEntryKind, VolumeId,
 };
 
-use crate::{FolderPage, FolderView, format_file_metadata_subtitle, format_folder_counts_subtitle};
+use crate::{
+    FolderPage, FolderView, format_file_metadata_subtitle, format_folder_counts_subtitle,
+    format_image_dimensions, format_video_duration, format_video_duration_accessible,
+};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -264,6 +267,16 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_top_meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_bottom_meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_count: Option<u64>,
@@ -306,6 +319,13 @@ impl Row {
         (width > 0 && height > 0).then_some((width, height))
     }
 
+    #[must_use]
+    pub fn video_dimensions(&self) -> Option<(u32, u32)> {
+        let width = self.video_width?;
+        let height = self.video_height?;
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
     pub fn refresh_file_subtitle(&mut self, tz_offset_secs: i32) {
         if !self.folder {
             self.subtitle = Some(format_file_metadata_subtitle(
@@ -335,6 +355,32 @@ impl Row {
         dims_changed || self.subtitle != prev_sub
     }
 
+    pub fn apply_video_details(
+        &mut self,
+        dimensions: Option<(u32, u32)>,
+        duration_ms: Option<u64>,
+    ) -> bool {
+        if self.folder {
+            return false;
+        }
+        let clean_dims = dimensions.filter(|&(w, h)| w > 0 && h > 0);
+        let next_w = clean_dims.map(|(w, _)| w);
+        let next_h = clean_dims.map(|(_, h)| h);
+        let next_top = clean_dims.map(|(w, h)| format_image_dimensions(w, h));
+        let next_bottom = duration_ms.map(format_video_duration);
+        let changed = self.video_width != next_w
+            || self.video_height != next_h
+            || self.video_duration_ms != duration_ms
+            || self.trailing_top_meta != next_top
+            || self.trailing_bottom_meta != next_bottom;
+        self.video_width = next_w;
+        self.video_height = next_h;
+        self.video_duration_ms = duration_ms;
+        self.trailing_top_meta = next_top;
+        self.trailing_bottom_meta = next_bottom;
+        changed
+    }
+
     #[must_use]
     pub fn folder_counts(&self) -> Option<(u64, u64)> {
         if !self.folder {
@@ -361,8 +407,17 @@ impl Row {
 
     #[must_use]
     pub fn label(&self) -> String {
+        use std::fmt::Write as _;
+
         let kind = if self.folder { "Folder" } else { "File" };
         let mut out = format!("{kind}, {}", self.name);
+        if let Some((width, height)) = self.video_dimensions() {
+            let _ = write!(out, ", {width} by {height}");
+        }
+        if let Some(duration_ms) = self.video_duration_ms {
+            out.push_str(", ");
+            out.push_str(&format_video_duration_accessible(duration_ms));
+        }
         if let Some(sub) = self.subtitle.as_deref().filter(|text| !text.is_empty()) {
             let spoken = sub.replace(" · ", ", ").replace('×', " by ");
             out.push_str(", ");
@@ -483,6 +538,14 @@ impl FolderWindow {
                     if row.apply_image_dimensions(dims, tz_offset_secs) {
                         changed = true;
                     }
+                    let video_dims = detail
+                        .video_details
+                        .and_then(|v| v.dimensions)
+                        .map(|d| (d.width, d.height));
+                    let video_dur = detail.video_details.and_then(|v| v.duration_ms);
+                    if row.apply_video_details(video_dims, video_dur) {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -541,6 +604,11 @@ impl FolderPage<'_> {
                         modified_unix_secs: row.entry.modified_unix_secs,
                         image_width: None,
                         image_height: None,
+                        video_width: None,
+                        video_height: None,
+                        video_duration_ms: None,
+                        trailing_top_meta: None,
+                        trailing_bottom_meta: None,
                         folder_count: None,
                         file_count: None,
                         subtitle,

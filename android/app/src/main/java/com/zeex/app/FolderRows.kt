@@ -199,6 +199,11 @@ internal data class BoundRow(
     val modifiedUnixSecs: Long?,
     val imageWidth: Int?,
     val imageHeight: Int?,
+    val videoWidth: Int?,
+    val videoHeight: Int?,
+    val videoDurationMs: Long?,
+    val trailingTopMeta: String?,
+    val trailingBottomMeta: String?,
     val folderCount: Long?,
     val fileCount: Long?,
     val subtitle: String?,
@@ -240,6 +245,11 @@ internal data class BoundRow(
                 modifiedUnixSecs = entry.optNonNegativeLong("modified_unix_secs"),
                 imageWidth = entry.optPositiveInt("image_width"),
                 imageHeight = entry.optPositiveInt("image_height"),
+                videoWidth = entry.optPositiveInt("video_width"),
+                videoHeight = entry.optPositiveInt("video_height"),
+                videoDurationMs = entry.optNonNegativeLong("video_duration_ms"),
+                trailingTopMeta = entry.optNonEmptyString("trailing_top_meta"),
+                trailingBottomMeta = entry.optNonEmptyString("trailing_bottom_meta"),
                 folderCount = entry.optNonNegativeLong("folder_count"),
                 fileCount = entry.optNonNegativeLong("file_count"),
                 subtitle = entry.optNonEmptyString("subtitle"),
@@ -291,6 +301,68 @@ private const val LOCK_STROKE_WIDTH = 2.2f
 private const val LOCK_HALF_DIVISOR = 2f
 private const val CUT_ALPHA = 132
 private const val FULL_ALPHA = 255
+private const val TRAILING_MIN_LABEL_DP = 96
+private const val TRAILING_GAP_DP = 8f
+private const val TRAILING_PAD_DP = 4f
+private const val TRAILING_MAX_SHARE = 0.42f
+
+private data class TrailingMetaSlot(
+    val top: String?,
+    val bottom: String?,
+    val widthDp: Float,
+)
+
+private fun measureTrailingMeta(
+    item: BoundRow,
+    layout: RowGeometry,
+    style: RowStyle,
+    paint: TextPaint,
+): TrailingMetaSlot {
+    val top = item.trailingTopMeta?.takeIf { it.isNotEmpty() }
+    val bottom = item.trailingBottomMeta?.takeIf { it.isNotEmpty() }
+    val hasMeta = top != null || bottom != null
+    if (!hasMeta || layout.labelRect.width < TRAILING_MIN_LABEL_DP) {
+        return TrailingMetaSlot(top = null, bottom = null, widthDp = 0f)
+    }
+    val density = style.density
+    paint.textSize = layout.secondaryTextSize * density
+    val topW = top?.let { paint.measureText(it) / density } ?: 0f
+    val bottomW = bottom?.let { paint.measureText(it) / density } ?: 0f
+    val maxAllowed = layout.labelRect.width * TRAILING_MAX_SHARE
+    val widthDp = minOf(maxOf(topW, bottomW) + TRAILING_PAD_DP, maxAllowed)
+    return TrailingMetaSlot(top = top, bottom = bottom, widthDp = widthDp)
+}
+
+private fun drawTrailingMetaText(
+    canvas: Canvas,
+    slot: TrailingMetaSlot,
+    layout: RowGeometry,
+    style: RowStyle,
+    paint: TextPaint,
+) {
+    if (slot.widthDp <= 0f) return
+    val density = style.density
+    val subSizePx = layout.secondaryTextSize * density
+    paint.textSize = subSizePx
+    paint.color = style.muted
+    val metrics = paint.fontMetrics
+    val maxPx = slot.widthDp * density
+    val rightX = (layout.labelRect.x + layout.labelRect.width) * density
+    val prevAlign = paint.textAlign
+    paint.textAlign = Paint.Align.RIGHT
+    if (slot.top != null) {
+        val clipped = TextUtils.ellipsize(slot.top, paint, maxPx, TextUtils.TruncateAt.END)
+        val baseline = layout.primaryLabelRect.centerY(density) - (metrics.ascent + metrics.descent) / LOCK_HALF_DIVISOR
+        canvas.drawText(clipped, 0, clipped.length, rightX, baseline, paint)
+    }
+    if (slot.bottom != null) {
+        val clipped = TextUtils.ellipsize(slot.bottom, paint, maxPx, TextUtils.TruncateAt.END)
+        val baseline =
+            layout.secondaryLabelRect.centerY(density) - (metrics.ascent + metrics.descent) / LOCK_HALF_DIVISOR
+        canvas.drawText(clipped, 0, clipped.length, rightX, baseline, paint)
+    }
+    paint.textAlign = prevAlign
+}
 
 private data class RowBadgeDraw(
     val iconName: String,
@@ -345,27 +417,32 @@ private fun drawRowBadges(
     }
 }
 
+private data class SecondaryRowTextSpec(
+    val subtitle: String,
+    val rect: RectDp,
+    val textSizeDp: Float,
+)
+
 private fun drawSecondaryRowText(
     canvas: Canvas,
-    subtitle: String,
-    layout: RowGeometry,
+    spec: SecondaryRowTextSpec,
     style: RowStyle,
     secondary: Pair<TextPaint, EllipsizeCache>,
 ) {
     val (paint, cache) = secondary
     val density = style.density
-    val subSizePx = layout.secondaryTextSize * density
+    val subSizePx = spec.textSizeDp * density
     paint.textSize = subSizePx
     paint.color = style.muted
-    val subClipped = cache.format(subtitle, paint, layout.secondaryLabelRect.width * density, subSizePx)
+    val subClipped = cache.format(spec.subtitle, paint, spec.rect.width * density, subSizePx)
     val subMetrics = paint.fontMetrics
     val subBaseline =
-        layout.secondaryLabelRect.centerY(density) - (subMetrics.ascent + subMetrics.descent) / LOCK_HALF_DIVISOR
+        spec.rect.centerY(density) - (subMetrics.ascent + subMetrics.descent) / LOCK_HALF_DIVISOR
     canvas.drawText(
         subClipped,
         0,
         subClipped.length,
-        layout.secondaryLabelRect.x * density,
+        spec.rect.x * density,
         subBaseline,
         paint,
     )
@@ -535,7 +612,20 @@ private class EntryView(
         drawIcon(canvas, item, layout, density)
         if (layout.labelRect.width > 0) {
             val subtitle = item.subtitle?.takeIf { it.isNotEmpty() }
-            val primaryBox = if (subtitle != null) layout.primaryLabelRect else layout.labelRect
+            val trailing = measureTrailingMeta(item, layout, style, secondaryPaint)
+            val contentWidthDp =
+                if (trailing.widthDp > 0f) {
+                    (layout.labelRect.width - trailing.widthDp - TRAILING_GAP_DP).roundToInt().coerceAtLeast(0)
+                } else {
+                    layout.labelRect.width
+                }
+            val primaryBase =
+                if (subtitle != null || trailing.widthDp > 0f) {
+                    layout.primaryLabelRect
+                } else {
+                    layout.labelRect
+                }
+            val primaryBox = primaryBase.copy(width = contentWidthDp)
             val badgeCount = (if (item.readonly) 1 else 0) + (if (item.clipboardState != null) 1 else 0)
             val showBadges = badgeCount > 0 && primaryBox.width > badgeCount * LOCK_BADGE_SPACE_DP + BADGE_GUARD_DP
             val textWidthDp =
@@ -555,8 +645,15 @@ private class EntryView(
                 drawRowBadges(canvas, style, paint, item, primaryBox)
             }
             if (subtitle != null) {
-                drawSecondaryRowText(canvas, subtitle, layout, style, secondaryPaint to secondaryCache)
+                val secondaryBox = layout.secondaryLabelRect.copy(width = contentWidthDp)
+                drawSecondaryRowText(
+                    canvas,
+                    SecondaryRowTextSpec(subtitle, secondaryBox, layout.secondaryTextSize),
+                    style,
+                    secondaryPaint to secondaryCache,
+                )
             }
+            drawTrailingMetaText(canvas, trailing, layout, style, secondaryPaint)
         }
     }
 
@@ -672,13 +769,21 @@ internal class Entries(
         val parsed = ArrayList<BoundRow>(raw.length())
         for (i in 0 until raw.length()) {
             var row = BoundRow.from(nextOffset + i, raw.getJSONObject(i))
-            if (row.imageWidth == null && row.folderCount == null) {
+            val missingMedia =
+                row.imageWidth == null && row.videoWidth == null && row.videoDurationMs == null
+            val missingMeta = missingMedia && row.folderCount == null
+            if (missingMeta) {
                 val cached = inspector.cachedFor(revision, row)
                 if (cached != null) {
                     row =
                         row.copy(
                             imageWidth = cached.imageWidth,
                             imageHeight = cached.imageHeight,
+                            videoWidth = cached.videoWidth,
+                            videoHeight = cached.videoHeight,
+                            videoDurationMs = cached.videoDurationMs,
+                            trailingTopMeta = cached.trailingTopMeta,
+                            trailingBottomMeta = cached.trailingBottomMeta,
                             folderCount = cached.folderCount,
                             fileCount = cached.fileCount,
                             subtitle = cached.subtitle ?: row.subtitle,
@@ -726,6 +831,11 @@ internal class Entries(
                         row.copy(
                             imageWidth = meta.imageWidth,
                             imageHeight = meta.imageHeight,
+                            videoWidth = meta.videoWidth,
+                            videoHeight = meta.videoHeight,
+                            videoDurationMs = meta.videoDurationMs,
+                            trailingTopMeta = meta.trailingTopMeta,
+                            trailingBottomMeta = meta.trailingBottomMeta,
                             folderCount = meta.folderCount,
                             fileCount = meta.fileCount,
                             subtitle = meta.subtitle ?: row.subtitle,
