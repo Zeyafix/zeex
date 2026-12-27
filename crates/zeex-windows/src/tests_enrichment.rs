@@ -361,6 +361,7 @@ async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_
         request_id: 2,
         current_path: "01-first.png".into(),
         direction: zeex_core::ImageNavigationDirection::Previous,
+        steps: 1,
         max_width: 256,
         max_height: 256,
         reduced_motion: true,
@@ -384,6 +385,7 @@ async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_
         request_id: 3,
         current_path: "01-first.png".into(),
         direction: zeex_core::ImageNavigationDirection::Next,
+        steps: 1,
         max_width: 256,
         max_height: 256,
         reduced_motion: true,
@@ -399,6 +401,110 @@ async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_
         jumped.siblings.as_ref().map(|s| (s.position, s.total)),
         Some((2, 2))
     );
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_prefetch_rapid_multi_step_and_rotation_invalidation_work_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("image-prefetch-step").await?;
+    let storage = root.0.join("storage");
+    let sample_a = make_test_png(12, 8);
+    let sample_b = make_test_png(10, 6);
+    let sample_c = make_test_png(8, 12);
+    let sample_d = make_test_png(14, 10);
+    fs::write(storage.join("01.png"), &sample_a)?;
+    fs::write(storage.join("02.png"), &sample_b)?;
+    fs::write(storage.join("03.png"), &sample_c)?;
+    fs::write(storage.join("04.png"), &sample_d)?;
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = super::tests::folder_update(&client)?;
+
+    client.input.try_send(Input::OpenImage {
+        request_id: 1,
+        path: "01.png".into(),
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let first = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(first.width, 12);
+    assert_eq!(first.height, 8);
+
+    for _ in 0..40 {
+        let server_entries = server
+            .with_runtime(|core| core.image_engine().cache_stats())
+            .await?
+            .entries;
+        if server_entries >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    client.input.try_send(Input::StepImage {
+        request_id: 2,
+        current_path: "01.png".into(),
+        direction: zeex_core::ImageNavigationDirection::Next,
+        steps: 1,
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let second = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(second.request_id, 2);
+    assert_eq!(second.path, "02.png");
+    assert_eq!((second.width, second.height), (10, 6));
+
+    client.input.try_send(Input::StepImage {
+        request_id: 3,
+        current_path: "02.png".into(),
+        direction: zeex_core::ImageNavigationDirection::Next,
+        steps: 2,
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    let fourth = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(fourth.request_id, 3);
+    assert_eq!(fourth.path, "04.png");
+    assert_eq!((fourth.width, fourth.height), (14, 10));
+
+    client.input.try_send(Input::RotateImage {
+        request_id: 4,
+        path: "04.png".into(),
+        direction: zeex_core::RotationDirection::Right90,
+        max_width: 256,
+        max_height: 256,
+    })?;
+    let rotated = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(rotated.request_id, 4);
+    assert_eq!((rotated.width, rotated.height), (10, 14));
+
+    client.input.try_send(Input::Navigate(
+        zeex_ui::NavigationAction::ReturnToFolder,
+        0,
+    ))?;
+    let _ = super::tests::folder_update(&client)?;
 
     client.close();
     server.disable().await;

@@ -566,7 +566,19 @@ impl CoreRuntime {
         Ok(true)
     }
 
-    pub fn save_persisted_state(&self) -> Result<(), ZeexError> {
+    pub fn prepare_persisted_state_write(&self) -> Result<Option<PersistedStateWrite>, ZeexError> {
+        if self.state_dir.is_none() {
+            return Ok(None);
+        }
+        let encoded = self.encode_persisted_state_bytes()?;
+        Ok(Some(PersistedStateWrite {
+            state_dir: self.state_dir.clone(),
+            root: self.root().clone(),
+            bytes: encoded,
+        }))
+    }
+
+    fn encode_persisted_state_bytes(&self) -> Result<Vec<u8>, ZeexError> {
         let state = PersistedRuntimeState {
             schema_version: RUNTIME_STATE_SCHEMA_VERSION,
             sessions: self.sessions.export_persisted_state(),
@@ -592,6 +604,11 @@ impl CoreRuntime {
                 ),
             });
         }
+        Ok(encoded)
+    }
+
+    pub fn save_persisted_state(&self) -> Result<(), ZeexError> {
+        let encoded = self.encode_persisted_state_bytes()?;
         match &self.state_dir {
             Some(dir) => write_external_state_bytes(dir, &encoded),
             None => write_persisted_state_bytes(self.root(), &encoded),
@@ -602,6 +619,22 @@ impl CoreRuntime {
         match &self.state_dir {
             Some(dir) => remove_external_state_file(dir),
             None => remove_persisted_state_file(self.root()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PersistedStateWrite {
+    state_dir: Option<PathBuf>,
+    root: StorageRoot,
+    bytes: Vec<u8>,
+}
+
+impl PersistedStateWrite {
+    pub fn commit(self) -> Result<(), ZeexError> {
+        match &self.state_dir {
+            Some(dir) => write_external_state_bytes(dir, &self.bytes),
+            None => write_persisted_state_bytes(&self.root, &self.bytes),
         }
     }
 }

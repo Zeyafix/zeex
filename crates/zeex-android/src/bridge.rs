@@ -26,6 +26,10 @@ const fn default_thumbnail_size() -> u32 {
     zeex_core::DEFAULT_THUMBNAIL_MAX_DIMENSION
 }
 
+const fn default_step_count() -> u32 {
+    1
+}
+
 enum BridgePayload {
     Json(Value),
     Binary { header: Value, bytes: Vec<u8> },
@@ -184,6 +188,8 @@ enum Request {
     StepImage {
         path: String,
         direction: ImageNavigationDirection,
+        #[serde(default = "default_step_count")]
+        steps: u32,
         #[serde(rename = "maxWidth")]
         max_width: u32,
         #[serde(rename = "maxHeight")]
@@ -191,6 +197,7 @@ enum Request {
         #[serde(default, rename = "reducedMotion")]
         reduced_motion: bool,
     },
+    CancelImagePrefetch,
     RotateImage {
         path: String,
         direction: RotationDirection,
@@ -438,14 +445,26 @@ impl Process {
             Request::StepImage {
                 path,
                 direction,
+                steps,
                 max_width,
                 max_height,
                 reduced_motion,
             } => {
                 let (header, bytes) = phone
-                    .step_image(path, direction, max_width, max_height, reduced_motion)
+                    .step_image(
+                        path,
+                        direction,
+                        steps,
+                        max_width,
+                        max_height,
+                        reduced_motion,
+                    )
                     .await?;
                 Ok(BridgePayload::Binary { header, bytes })
+            }
+            Request::CancelImagePrefetch => {
+                phone.cancel_image_prefetch();
+                Ok(BridgePayload::Json(json!({ "ok": true })))
             }
             Request::RotateImage {
                 path,

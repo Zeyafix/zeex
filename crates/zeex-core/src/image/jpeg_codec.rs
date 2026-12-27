@@ -428,6 +428,29 @@ fn decode_jpeg_pixel_rgb(pixels: &[u8], pixel_format: PixelFormat, pixel_index: 
     }
 }
 
+fn compute_axis_ranges(
+    src_len: u32,
+    dst_len: u32,
+    src_usize: usize,
+    dst_usize: usize,
+) -> Vec<(usize, usize)> {
+    let src_u64 = u64::from(src_len);
+    let dst_u64 = u64::from(dst_len);
+    (0..dst_usize)
+        .map(|dst_idx| {
+            let idx = u64::try_from(dst_idx).unwrap_or(0);
+            let start = usize::try_from((idx * src_u64) / dst_u64)
+                .unwrap_or(0)
+                .min(src_usize.saturating_sub(1));
+            let end = usize::try_from(((idx + 1) * src_u64) / dst_u64)
+                .unwrap_or(src_usize)
+                .max(start + 1)
+                .min(src_usize);
+            (start, end)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn downsample_and_orient_jpeg_pixels_to_rgba(
     pixels: &[u8],
@@ -485,57 +508,45 @@ fn downsample_and_orient_jpeg_pixels_to_rgba(
         })?;
     let mut output = vec![0_u8; out_len];
 
-    let src_cols_u64 = u64::from(src_width);
-    let src_rows_u64 = u64::from(src_height);
-    let pre_cols_u64 = u64::from(pre_width);
-    let pre_rows_u64 = u64::from(pre_height);
+    let col_ranges = compute_axis_ranges(src_width, pre_width, sw, pw);
+    let row_ranges = compute_axis_ranges(src_height, pre_height, sh, ph);
 
+    if orientation == ExifOrientation::Normal && pixel_format == PixelFormat::RGB24 {
+        downsample_rgb24_normal(
+            pixels,
+            &mut output,
+            sw,
+            sh,
+            tw,
+            th,
+            &col_ranges,
+            &row_ranges,
+        );
+        return Ok(output);
+    }
+
+    let exact_scale = sw == pw && sh == ph;
     for dst_row in 0..th {
+        let dst_row_base = dst_row * tw * 4;
         for dst_col in 0..tw {
             let (pre_col, pre_row) = map_oriented_to_source(dst_col, dst_row, pw, ph, orientation);
-            let rgb = if sw == pw && sh == ph {
+            let rgb = if exact_scale {
                 decode_jpeg_pixel_rgb(pixels, pixel_format, pre_row * sw + pre_col)
             } else {
-                let row_idx = u64::try_from(pre_row).unwrap_or(0);
-                let col_idx = u64::try_from(pre_col).unwrap_or(0);
-                let row_start = usize::try_from((row_idx * src_rows_u64) / pre_rows_u64)
-                    .unwrap_or(0)
-                    .min(sh - 1);
-                let row_end = usize::try_from(((row_idx + 1) * src_rows_u64) / pre_rows_u64)
-                    .unwrap_or(sh)
-                    .max(row_start + 1)
-                    .min(sh);
-                let col_start = usize::try_from((col_idx * src_cols_u64) / pre_cols_u64)
-                    .unwrap_or(0)
-                    .min(sw - 1);
-                let col_end = usize::try_from(((col_idx + 1) * src_cols_u64) / pre_cols_u64)
-                    .unwrap_or(sw)
-                    .max(col_start + 1)
-                    .min(sw);
-
-                let mut sum_r = 0_u64;
-                let mut sum_g = 0_u64;
-                let mut sum_b = 0_u64;
-                let mut sample_count = 0_u64;
-                for sr in row_start..row_end {
-                    let row_base = sr * sw;
-                    for sc in col_start..col_end {
-                        let [r, g, b] = decode_jpeg_pixel_rgb(pixels, pixel_format, row_base + sc);
-                        sum_r += u64::from(r);
-                        sum_g += u64::from(g);
-                        sum_b += u64::from(b);
-                        sample_count += 1;
-                    }
-                }
-                let half = sample_count / 2;
-                [
-                    u8::try_from((sum_r + half) / sample_count).unwrap_or(0),
-                    u8::try_from((sum_g + half) / sample_count).unwrap_or(0),
-                    u8::try_from((sum_b + half) / sample_count).unwrap_or(0),
-                ]
+                let (row_start, row_end) = row_ranges.get(pre_row).copied().unwrap_or((0, 1));
+                let (col_start, col_end) = col_ranges.get(pre_col).copied().unwrap_or((0, 1));
+                average_box_pixel(
+                    pixels,
+                    pixel_format,
+                    sw,
+                    row_start,
+                    row_end,
+                    col_start,
+                    col_end,
+                )
             };
 
-            let dst_off = (dst_row * tw + dst_col) * 4;
+            let dst_off = dst_row_base + dst_col * 4;
             if let Some(target) = output.get_mut(dst_off..dst_off + 4) {
                 target.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
@@ -543,6 +554,91 @@ fn downsample_and_orient_jpeg_pixels_to_rgba(
     }
 
     Ok(output)
+}
+
+fn average_box_pixel(
+    pixels: &[u8],
+    pixel_format: PixelFormat,
+    sw: usize,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+) -> [u8; 3] {
+    let mut sum_r = 0_u32;
+    let mut sum_g = 0_u32;
+    let mut sum_b = 0_u32;
+    let mut sample_count = 0_u32;
+    for sr in row_start..row_end {
+        let row_base = sr * sw;
+        for sc in col_start..col_end {
+            let [r, g, b] = decode_jpeg_pixel_rgb(pixels, pixel_format, row_base + sc);
+            sum_r += u32::from(r);
+            sum_g += u32::from(g);
+            sum_b += u32::from(b);
+            sample_count += 1;
+        }
+    }
+    let count = sample_count.max(1);
+    let half = count / 2;
+    [
+        u8::try_from((sum_r + half) / count).unwrap_or(0),
+        u8::try_from((sum_g + half) / count).unwrap_or(0),
+        u8::try_from((sum_b + half) / count).unwrap_or(0),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_rgb24_normal(
+    pixels: &[u8],
+    output: &mut [u8],
+    sw: usize,
+    sh: usize,
+    tw: usize,
+    th: usize,
+    col_ranges: &[(usize, usize)],
+    row_ranges: &[(usize, usize)],
+) {
+    let row_stride = sw * 3;
+    if sw == tw && sh == th {
+        let (dst_pixels, _) = output.as_chunks_mut::<4>();
+        let (src_pixels, _) = pixels.as_chunks::<3>();
+        for (dst_px, &[sr, sg, sb]) in dst_pixels.iter_mut().zip(src_pixels.iter()) {
+            *dst_px = [sr, sg, sb, 255];
+        }
+        return;
+    }
+
+    for (dst_row, dst_line) in output.chunks_exact_mut(tw * 4).enumerate().take(th) {
+        let (row_start, row_end) = row_ranges.get(dst_row).copied().unwrap_or((0, 1));
+        let (dst_pixels, _) = dst_line.as_chunks_mut::<4>();
+        for (dst_px, &(col_start, col_end)) in dst_pixels.iter_mut().zip(col_ranges.iter()) {
+            let mut sum_r = 0_u32;
+            let mut sum_g = 0_u32;
+            let mut sum_b = 0_u32;
+            let mut sample_count = 0_u32;
+            for sr in row_start..row_end {
+                let row_off = sr * row_stride;
+                if let Some(span) = pixels.get(row_off + col_start * 3..row_off + col_end * 3) {
+                    let (src_pixels, _) = span.as_chunks::<3>();
+                    for &[r, g, b] in src_pixels {
+                        sum_r += u32::from(r);
+                        sum_g += u32::from(g);
+                        sum_b += u32::from(b);
+                        sample_count += 1;
+                    }
+                }
+            }
+            let count = sample_count.max(1);
+            let half = count / 2;
+            *dst_px = [
+                u8::try_from((sum_r + half) / count).unwrap_or(0),
+                u8::try_from((sum_g + half) / count).unwrap_or(0),
+                u8::try_from((sum_b + half) / count).unwrap_or(0),
+                255,
+            ];
+        }
+    }
 }
 
 pub(crate) fn rotate_jpeg_bytes<R: Read>(

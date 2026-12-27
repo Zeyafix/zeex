@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::{
@@ -155,6 +156,7 @@ enum ImageMode {
         loop_count: Option<u32>,
         completed_loops: u32,
         next_frame_at: Option<Instant>,
+        cached_bgra: RefCell<Option<(usize, u32, Vec<u8>)>>,
     },
     Error,
 }
@@ -164,6 +166,8 @@ pub(super) struct ImageViewerState {
     siblings: Option<ImageSiblings>,
     request_id: u64,
     optimistic_path: Option<String>,
+    step_anchor: Option<String>,
+    pending_step_delta: i32,
     zoom: u32,
     pan: (f32, f32),
     press_origin: Option<(i32, i32)>,
@@ -200,6 +204,8 @@ impl ImageViewerState {
             siblings: None,
             request_id: 0,
             optimistic_path: None,
+            step_anchor: None,
+            pending_step_delta: 0,
             zoom: MIN_ZOOM_PCT,
             pan: (0.0, 0.0),
             press_origin: None,
@@ -270,6 +276,8 @@ impl ImageViewerState {
         self.mode = None;
         self.siblings = None;
         self.optimistic_path = None;
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         self.zoom = MIN_ZOOM_PCT;
         self.pan = (0.0, 0.0);
         self.press_origin = None;
@@ -285,6 +293,8 @@ impl ImageViewerState {
         self.drag_moved = false;
         self.drag_last = None;
         self.optimistic_path = Some(path.to_owned());
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         let name = entry_name(path);
         text(self.title, name);
         text(self.status, "Loading image preview…");
@@ -292,6 +302,7 @@ impl ImageViewerState {
         req
     }
 
+    #[cfg(test)]
     fn begin_step(&mut self, direction: ImageNavigationDirection) -> Option<(u64, String)> {
         let current = self.optimistic_path.clone().or_else(|| match &self.mode {
             Some(ImageMode::Loaded { path, .. }) => Some(path.clone()),
@@ -313,6 +324,54 @@ impl ImageViewerState {
         Some((req, current))
     }
 
+    fn begin_coalesced_step(
+        &mut self,
+        direction: ImageNavigationDirection,
+    ) -> Option<(u64, String, ImageNavigationDirection, u32)> {
+        let anchor = if let Some(existing) = self.step_anchor.clone() {
+            existing
+        } else {
+            let base = match &self.mode {
+                Some(ImageMode::Loaded { path, .. }) => path.clone(),
+                _ => self.optimistic_path.clone()?,
+            };
+            self.step_anchor = Some(base.clone());
+            self.pending_step_delta = 0;
+            base
+        };
+        let delta_step = match direction {
+            ImageNavigationDirection::Next => 1,
+            ImageNavigationDirection::Previous => -1,
+        };
+        self.pending_step_delta = self.pending_step_delta.saturating_add(delta_step);
+        self.zoom = MIN_ZOOM_PCT;
+        self.pan = (0.0, 0.0);
+        self.press_origin = None;
+        self.drag_moved = false;
+        self.drag_last = None;
+        let req = self.next_request_id();
+        if self.pending_step_delta == 0 {
+            self.step_anchor = None;
+            self.optimistic_path = Some(anchor);
+            return None;
+        }
+        let effective_dir = if self.pending_step_delta > 0 {
+            ImageNavigationDirection::Next
+        } else {
+            ImageNavigationDirection::Previous
+        };
+        let steps = self.pending_step_delta.unsigned_abs();
+        if steps == 1
+            && let Some(target) = self.siblings.as_ref().and_then(|s| match effective_dir {
+                ImageNavigationDirection::Previous => s.previous_path.clone(),
+                ImageNavigationDirection::Next => s.next_path.clone(),
+            })
+        {
+            self.optimistic_path = Some(target);
+        }
+        Some((req, anchor, effective_dir, steps))
+    }
+
     fn apply_loaded(&mut self, update: ImageViewUpdate, reduced_motion: bool) -> HWND {
         let notice = update.notice;
         let readonly = update.meta.readonly;
@@ -320,6 +379,8 @@ impl ImageViewerState {
         let read_only_banner = update.meta.read_only_banner;
         self.siblings = update.siblings;
         self.optimistic_path = Some(update.path.clone());
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         self.zoom = MIN_ZOOM_PCT;
         self.pan = (0.0, 0.0);
         self.press_origin = None;
@@ -366,6 +427,7 @@ impl ImageViewerState {
             loop_count: update.loop_count,
             completed_loops: 0,
             next_frame_at,
+            cached_bgra: RefCell::new(None),
         });
         self.update_header();
         text(self.status, &status_text);
@@ -420,6 +482,8 @@ impl ImageViewerState {
     }
 
     fn apply_error(&mut self, file_name: &str, message: &str) -> HWND {
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         text(self.title, &format!("Cannot open \"{file_name}\""));
         text(self.error_label, message);
         self.mode = Some(ImageMode::Error);
@@ -427,6 +491,8 @@ impl ImageViewerState {
     }
 
     fn apply_boundary(&mut self, direction: ImageNavigationDirection, siblings: ImageSiblings) {
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         self.optimistic_path = Some(siblings.current_path.clone());
         let notice = image_boundary_notice(direction, &siblings);
         self.siblings = Some(siblings);
@@ -553,25 +619,43 @@ impl ImageViewerState {
             height,
             frames,
             frame_index,
+            cached_bgra,
             ..
         }) = &self.mode
             && let Some(frame) = frames.get(*frame_index).or_else(|| frames.first())
         {
+            let expected_len = usize::try_from(*width)
+                .ok()
+                .and_then(|w| usize::try_from(*height).ok().and_then(|h| w.checked_mul(h)))
+                .and_then(|px| px.checked_mul(4));
+            let mut slot = cached_bgra.borrow_mut();
+            let needs_build = !matches!(
+                slot.as_ref(),
+                Some((cached_idx, cached_surface, _))
+                    if *cached_idx == *frame_index && *cached_surface == palette.surface
+            );
+            if needs_build {
+                *slot = expected_len
+                    .filter(|&len| len > 0 && frame.rgba_bytes.len() == len)
+                    .map(|len| {
+                        (
+                            *frame_index,
+                            palette.surface,
+                            super::super::drawing_panels::composite_rgba_to_bgra(
+                                &frame.rgba_bytes,
+                                palette.surface,
+                                len,
+                            ),
+                        )
+                    });
+            }
+            let bgra_slice = slot.as_ref().map(|(_, _, bytes)| bytes.as_slice());
             let zoom = self.zoom;
             let pan = self.pan;
             let focused = self.focused;
             theme::with_renderer(|drawing| {
-                drawing.render_image(
-                    hdc,
-                    &rect,
-                    dpi,
-                    palette,
-                    *width,
-                    *height,
-                    &frame.rgba_bytes,
-                    zoom,
-                    pan,
-                    focused,
+                drawing.render_image_bgra(
+                    hdc, &rect, dpi, palette, *width, *height, bgra_slice, zoom, pan, focused,
                 )
             });
         }
@@ -752,7 +836,9 @@ impl App {
     }
 
     pub(in crate::win32) fn step_active_image(&mut self, direction: ImageNavigationDirection) {
-        let Some((request_id, current_path)) = self.editors.image.begin_step(direction) else {
+        let Some((request_id, current_path, effective_dir, steps)) =
+            self.editors.image.begin_coalesced_step(direction)
+        else {
             return;
         };
         if let Some(tab_id) = self.active_tab_id() {
@@ -763,7 +849,8 @@ impl App {
         self.send_input(Input::StepImage {
             request_id,
             current_path,
-            direction,
+            direction: effective_dir,
+            steps,
             max_width: max_w,
             max_height: max_h,
             reduced_motion: self.reduced_motion,
@@ -802,6 +889,8 @@ impl App {
             );
             return;
         }
+        self.editors.image.step_anchor = None;
+        self.editors.image.pending_step_delta = 0;
         let request_id = self.editors.image.next_request_id();
         text(self.editors.image.status, "Rotating and saving…");
         let (max_w, max_h) = self.image_preview_dimensions();

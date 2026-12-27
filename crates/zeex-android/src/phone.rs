@@ -21,6 +21,7 @@ use zeex_ui::{
     rename_selection_range, stable_node_id, virtual_node_id,
 };
 
+use crate::phone_media::ImagePrefetchController;
 use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
 
 pub(crate) struct FolderQuery {
@@ -59,6 +60,7 @@ pub(crate) struct Phone {
     network: Option<NetworkIdentity>,
     folder: VirtualFolder,
     pending_qr: Option<QrPairingPayload>,
+    pub(crate) image_prefetch: ImagePrefetchController,
 }
 
 pub(crate) fn internal(error: &str) -> ZeexError {
@@ -117,6 +119,7 @@ impl Phone {
             network: None,
             folder: VirtualFolder::new(),
             pending_qr: None,
+            image_prefetch: ImagePrefetchController::new(),
         })
     }
 
@@ -151,6 +154,7 @@ impl Phone {
         &self,
         specs: Vec<MountedVolumeSpec>,
     ) -> Result<Value, ZeexError> {
+        self.image_prefetch.cancel();
         let diff = self.server.sync_volumes(specs).await?;
         let (volumes, active_volume_id) = self.volume_views().await?;
         Ok(json!({
@@ -190,6 +194,9 @@ impl Phone {
     }
 
     pub(crate) async fn execute(&self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
+        if command.is_state_mutating() {
+            self.image_prefetch.cancel();
+        }
         if command.session_id().is_some_and(|id| id != &self.session) {
             return Err(ZeexError::PermissionDenied {
                 path: "session".into(),
@@ -270,6 +277,7 @@ impl Phone {
         action: zeex_ui::NavigationAction,
         first: u32,
     ) -> Result<Value, ZeexError> {
+        self.image_prefetch.cancel();
         self.folder.remember_position(first);
         self.execute(action.command(&self.session)).await?;
         let navigation = self.navigation_snapshot().await?;
@@ -584,6 +592,7 @@ impl Phone {
     }
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
+        self.image_prefetch.cancel();
         self.folder.set_tz_offset_secs(query.tz_offset_secs);
         let (snapshot, volumes, active_volume_id, rename_selection) = self
             .server
@@ -869,6 +878,7 @@ impl Phone {
     }
 
     pub(crate) async fn disable(&mut self) {
+        self.image_prefetch.cancel();
         self.pending_qr = None;
         self.network = None;
         self.server.disable().await;

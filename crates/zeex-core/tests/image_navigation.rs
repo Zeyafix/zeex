@@ -207,3 +207,120 @@ fn image_stepping_recovers_when_sibling_or_current_image_is_deleted_concurrently
     assert_eq!(recovered_prev.as_deref(), Some("a.png"));
     Ok(())
 }
+
+fn make_tiny_png(rgb: [u8; 3]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(bytes: &[u8]) -> u32 {
+        const MOD: u32 = 65_521;
+        let mut s1 = 1_u32;
+        let mut s2 = 0_u32;
+        for &byte in bytes {
+            s1 = (s1 + u32::from(byte)) % MOD;
+            s2 = (s2 + s1) % MOD;
+        }
+        (s2 << 16) | s1
+    }
+    fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(data);
+        let crc = crc32(out.get(start..).unwrap_or(&[]));
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&8_u32.to_be_bytes());
+    ihdr.extend_from_slice(&6_u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, *b"IHDR", &ihdr);
+    let mut row = Vec::with_capacity(25);
+    row.push(0);
+    for _ in 0..8 {
+        row.extend_from_slice(&rgb);
+    }
+    let mut raw = Vec::with_capacity(row.len() * 6);
+    for _ in 0..6 {
+        raw.extend_from_slice(&row);
+    }
+    let raw_len = u16::try_from(raw.len()).unwrap_or(0);
+    let mut zlib = Vec::with_capacity(raw.len() + 11);
+    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+    zlib.extend_from_slice(&raw_len.to_le_bytes());
+    zlib.extend_from_slice(&(!raw_len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    chunk(&mut out, *b"IDAT", &zlib);
+    chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+#[test]
+fn multi_step_siblings_prefetch_cancellation_budget_and_rotation_invalidation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("prefetch-core")?;
+    fs::write(dir.0.join("01.png"), make_tiny_png([200, 10, 10]))?;
+    fs::write(dir.0.join("02.png"), make_tiny_png([10, 200, 10]))?;
+    fs::write(dir.0.join("03.png"), make_tiny_png([10, 10, 200]))?;
+    fs::write(dir.0.join("04.png"), make_tiny_png([200, 200, 10]))?;
+
+    let root = zeex_core::StorageRoot::new(&dir.0)?;
+    let (jumped, sibs) =
+        zeex_core::step_image_siblings_by(&root, "01.png", ImageNavigationDirection::Next, 3)?;
+    assert_eq!(jumped.as_deref(), Some("04.png"));
+    assert_eq!(sibs.position, 4);
+    assert_eq!(sibs.total, 4);
+    assert_eq!(sibs.previous_path.as_deref(), Some("03.png"));
+    assert_eq!(sibs.next_path, None);
+
+    let (clamped, clamped_sibs) =
+        zeex_core::step_image_siblings_by(&root, "02.png", ImageNavigationDirection::Next, 10)?;
+    assert_eq!(clamped.as_deref(), Some("04.png"));
+    assert_eq!(clamped_sibs.position, 4);
+
+    let engine = zeex_core::ImageEngine::with_cache_budget(512);
+    let vol = zeex_core::VolumeId::primary();
+    let req = zeex_core::PreviewRequest::new(64, 64);
+
+    assert!(!engine.prefetch_preview_for_volume(&vol, &root, "02.png", req, || true)?);
+    assert_eq!(engine.cache_stats()?.entries, 0);
+
+    assert!(engine.prefetch_preview_for_volume(&vol, &root, "02.png", req, || false)?);
+    assert_eq!(engine.cache_stats()?.entries, 1);
+    assert!(!engine.prefetch_preview_for_volume(&vol, &root, "02.png", req, || false)?);
+
+    let (_, preview_opt) =
+        engine.inspect_and_decode_static_preview_for_volume(&vol, &root, "02.png", req)?;
+    let (preview, cache_hit) = preview_opt.ok_or("expected static preview")?;
+    assert!(cache_hit);
+    assert_eq!(preview.width, 8);
+    assert_eq!(preview.height, 6);
+
+    let _ = engine.rotate_image_for_volume(
+        &vol,
+        &root,
+        "02.png",
+        zeex_core::RotationDirection::Right90,
+    )?;
+    let (_, after_rot_opt) =
+        engine.inspect_and_decode_static_preview_for_volume(&vol, &root, "02.png", req)?;
+    let (after_rot, after_rot_hit) = after_rot_opt.ok_or("expected rotated preview")?;
+    assert!(!after_rot_hit);
+    assert_eq!(after_rot.width, 6);
+    assert_eq!(after_rot.height, 8);
+
+    let tiny_budget = zeex_core::ImageEngine::with_cache_budget(256);
+    assert!(!tiny_budget.prefetch_preview_for_volume(&vol, &root, "03.png", req, || false)?);
+    assert_eq!(tiny_budget.cache_stats()?.entries, 0);
+    Ok(())
+}
