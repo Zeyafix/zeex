@@ -37,6 +37,14 @@ fn load_icon_sized(instance: HINSTANCE, cx: i32, cy: i32, shared: bool) -> HICON
     }
 }
 
+pub(super) fn load_app_icon_handle(size: i32) -> HICON {
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        return HICON::default();
+    };
+    let clamped = size.clamp(16, 128);
+    load_icon_sized(HINSTANCE(module.0), clamped, clamped, false)
+}
+
 pub(super) fn load_class_icons(instance: HINSTANCE) -> (HICON, HICON) {
     let (big_w, big_h, small_w, small_h) = unsafe {
         (

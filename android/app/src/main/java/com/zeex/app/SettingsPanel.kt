@@ -7,6 +7,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -56,6 +57,7 @@ private class FileAssociationsSection(
                 dialogs.confirmResetAllAssociations(count) {
                     coordinator.store.clear()
                     Toast.makeText(activity, R.string.all_associations_reset_done, Toast.LENGTH_SHORT).show()
+                    coordinator.notifyAssociationsChanged()
                     render()
                 }
             }
@@ -92,6 +94,14 @@ private class FileAssociationsSection(
                 is SavedOpenHandler.ExternalApp -> handler.displayName
             }
         row.findViewById<TextView>(R.id.assoc_handler_label).text = handlerLabel
+        val iconView = row.findViewById<ImageView>(R.id.assoc_handler_icon)
+        val iconKey = iconKeyForSavedHandler(item.handler)
+        val iconBitmap = coordinator.appIcons.getOrSchedule(iconKey) { render() }
+        if (iconBitmap != null) {
+            iconView.setImageBitmap(iconBitmap)
+        } else {
+            iconView.setImageResource(android.R.drawable.sym_def_app_icon)
+        }
         row.findViewById<Button>(R.id.assoc_change).apply {
             contentDescription = activity.getString(R.string.change_association_for, item.typeKey)
             setOnClickListener { coordinator.showChangeDialog(item.typeKey) }
@@ -102,6 +112,7 @@ private class FileAssociationsSection(
                 coordinator.store.remove(item.typeKey)
                 val msg = activity.getString(R.string.association_reset_done, item.typeKey)
                 Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                coordinator.notifyAssociationsChanged()
                 render()
             }
         }

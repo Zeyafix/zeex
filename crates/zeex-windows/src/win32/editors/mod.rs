@@ -28,11 +28,12 @@ pub(super) use image::{
 };
 #[cfg(test)]
 pub(super) use image::{IMAGE_TITLE, IMAGE_VIEW};
-pub(super) use open_with::{ASSOC_BACK, OPEN_WITH_CANCEL};
-#[cfg(test)]
 pub(super) use open_with::{
-    ASSOC_CHANGE_BASE, ASSOC_RESET_BASE, OPEN_WITH_ZEEX_ALWAYS, OPEN_WITH_ZEEX_ONCE,
+    ASSOC_BACK, ASSOC_LABEL_BASE, ASSOC_PAGE, OPEN_WITH_CANCEL, OPEN_WITH_EXTERNAL_ALWAYS,
+    OPEN_WITH_EXTERNAL_ONCE, OPEN_WITH_ZEEX_ALWAYS, OPEN_WITH_ZEEX_ONCE,
 };
+#[cfg(test)]
+pub(super) use open_with::{ASSOC_CHANGE_BASE, ASSOC_RESET_BASE};
 pub(super) use pc_access::{
     PC_ACCESS_BACK, PC_ACCESS_CONNECTION_HEADING, PC_ACCESS_HEADING, PC_ACCESS_POLICY_HEADING,
     SETTINGS_DISCONNECT, SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY,
@@ -174,6 +175,10 @@ impl EditorsPanel {
 
     pub(super) const fn open_with_open(&self) -> bool {
         self.open_with.is_open()
+    }
+
+    pub(super) fn saved_handler_for(&self, file_name: &str) -> Option<zeex_ui::SavedFileHandler> {
+        self.open_with.saved_handler_for(file_name)
     }
 
     pub(super) fn text_active(&self) -> bool {

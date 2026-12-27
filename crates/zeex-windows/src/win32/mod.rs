@@ -1,3 +1,4 @@
+mod app_icons;
 mod clipboard;
 mod drawing;
 mod drawing_panels;
@@ -228,6 +229,7 @@ struct App {
     inspected_cache: HashMap<String, entry_details::CachedRowDetails>,
     in_flight_inspect: HashSet<String>,
     thumbnails: thumbnails::WinThumbnailStore,
+    handler_icons: app_icons::WinAppIconCache,
     tz_offset_secs: i32,
     transition: Option<(Instant, Vec<String>)>,
     uia: UiaBridge,
@@ -249,6 +251,8 @@ impl App {
         } else {
             Palette::LIGHT
         };
+        let mut handler_icons = app_icons::WinAppIconCache::default();
+        handler_icons.request(app_icons::AppIconKey::ZeexApp);
         Ok(Self {
             root,
             pairing: pairing::PairingPanel::new(root)?,
@@ -296,6 +300,7 @@ impl App {
             inspected_cache: HashMap::new(),
             in_flight_inspect: HashSet::new(),
             thumbnails: thumbnails::WinThumbnailStore::default(),
+            handler_icons,
             tz_offset_secs: read_local_tz_offset_secs(),
             transition: None,
             uia: UiaBridge::new(list, 96),
@@ -578,6 +583,12 @@ impl App {
     fn tick(&mut self) {
         self.poll_lan_discovery();
         self.poll_app_updates();
+        if self.handler_icons.poll_completed() {
+            if self.editors.open_with_open() {
+                self.sync_open_with_icons();
+            }
+            invalidate(self.list);
+        }
         while let Some(update) = self
             .connection
             .as_ref()

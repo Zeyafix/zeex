@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 
+use super::app_icons::AppIconBitmap;
 use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
 use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
@@ -132,12 +133,52 @@ impl Drop for ThemeBrushes {
     }
 }
 
+#[derive(Default)]
+pub(super) struct OpenWithChromeIcons {
+    pub(super) zeex: Option<AppIconBitmap>,
+    pub(super) external: Option<AppIconBitmap>,
+    pub(super) assoc: Vec<Option<AppIconBitmap>>,
+}
+
 thread_local! {
     static CHROME: Cell<ChromeState> = const { Cell::new(ChromeState::INITIAL) };
     static BRUSHES: RefCell<ThemeBrushes> = const { RefCell::new(ThemeBrushes::new()) };
     static RENDERER: RefCell<Option<Drawing>> = const { RefCell::new(None) };
     static VOLUMES_CHROME: RefCell<(Vec<StorageVolumeView>, bool)> = const { RefCell::new((Vec::new(), false)) };
     static TOOLBAR_CHROME: RefCell<(Vec<ActionIcon>, Option<ActionIcon>)> = const { RefCell::new((Vec::new(), None)) };
+    static OPEN_WITH_ICONS: RefCell<OpenWithChromeIcons> = RefCell::new(OpenWithChromeIcons::default());
+}
+
+pub(super) fn sync_open_with_icons(icons: OpenWithChromeIcons) {
+    OPEN_WITH_ICONS.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = icons;
+        }
+    });
+}
+
+fn button_bitmap_icon(id: usize) -> Option<AppIconBitmap> {
+    OPEN_WITH_ICONS.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return None;
+        };
+        if id == editors::OPEN_WITH_ZEEX_ONCE || id == editors::OPEN_WITH_ZEEX_ALWAYS {
+            guard.zeex.clone()
+        } else if id == editors::OPEN_WITH_EXTERNAL_ONCE || id == editors::OPEN_WITH_EXTERNAL_ALWAYS
+        {
+            guard.external.clone()
+        } else if (editors::ASSOC_LABEL_BASE..editors::ASSOC_LABEL_BASE + editors::ASSOC_PAGE)
+            .contains(&id)
+        {
+            guard
+                .assoc
+                .get(id - editors::ASSOC_LABEL_BASE)
+                .cloned()
+                .flatten()
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn sync_volumes_chrome(items: &[StorageVolumeView], open: bool) {
@@ -198,6 +239,11 @@ pub(super) fn clear_thread_resources() {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             guard.0.clear();
             guard.1 = None;
+        }
+    });
+    OPEN_WITH_ICONS.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = OpenWithChromeIcons::default();
         }
     });
     CHROME.with(|cell| cell.set(ChromeState::INITIAL));
@@ -372,7 +418,16 @@ fn button_colors(
     let outlined = id == PAIR_DISCOVER
         || id == PAIR_MANUAL
         || id == editors::SETTINGS_ASSOCIATIONS
-        || id == editors::SETTINGS_UPDATES;
+        || id == editors::SETTINGS_UPDATES
+        || id == editors::OPEN_WITH_ZEEX_ONCE
+        || id == editors::OPEN_WITH_ZEEX_ALWAYS
+        || id == editors::OPEN_WITH_EXTERNAL_ONCE
+        || id == editors::OPEN_WITH_EXTERNAL_ALWAYS;
+    let assoc_label =
+        (editors::ASSOC_LABEL_BASE..editors::ASSOC_LABEL_BASE + editors::ASSOC_PAGE).contains(&id);
+    if assoc_label {
+        return (theme.surface, theme.ink, None);
+    }
     let neutral_icon = id == editors::SETTINGS_OPEN
         || id == editors::TEXT_BACK
         || id == editors::IMAGE_BACK
@@ -512,9 +567,16 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
     let device_row = (DISCOVERED_DEVICE..DISCOVERED_DEVICE + MAX_DISCOVERED_SLOTS).contains(&id);
     let trash_res = (operations::TRASH_RESTORE..operations::TRASH_DELETE).contains(&id);
+    let open_with_row = id == editors::OPEN_WITH_ZEEX_ONCE
+        || id == editors::OPEN_WITH_ZEEX_ALWAYS
+        || id == editors::OPEN_WITH_EXTERNAL_ONCE
+        || id == editors::OPEN_WITH_EXTERNAL_ALWAYS
+        || (editors::ASSOC_LABEL_BASE..editors::ASSOC_LABEL_BASE + editors::ASSOC_PAGE)
+            .contains(&id);
     let raw_text = read(item.hwndItem);
     let dark = chrome.palette == Palette::DARK;
     let (icon, icon_only) = button_icon_spec(id, &raw_text, dark);
+    let bitmap_icon = button_bitmap_icon(id);
     let (background, foreground, border) =
         button_colors(id, &raw_text, item.itemState.0, chrome, crumb, tile);
     let caption = if icon_only {
@@ -538,8 +600,9 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
         border,
         focus_color: (item.itemState.0 & ODS_FOCUS.0 != 0).then_some(chrome.palette.folder),
         icon,
+        bitmap_icon: bitmap_icon.as_ref(),
         label: caption.as_deref(),
-        align_left: crumb || device_row,
+        align_left: crumb || device_row || open_with_row,
         font_size,
     };
     with_renderer(|drawing| {

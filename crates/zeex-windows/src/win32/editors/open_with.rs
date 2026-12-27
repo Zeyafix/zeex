@@ -1,13 +1,15 @@
 use std::path::Path;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::BS_OWNERDRAW};
 use windows::core::{Result, w};
 use zeex_ui::{
-    FileOpenPreferences, SavedFileHandler, WINDOWS_DEFAULT_HANDLER_ID,
+    FileOpenAssociation, FileOpenPreferences, SavedFileHandler, WINDOWS_DEFAULT_HANDLER_ID,
     WINDOWS_DEFAULT_HANDLER_LABEL, file_type_key,
 };
 
-use super::super::{App, Input, shell, text};
+use super::super::app_icons::{AppIconKey, extension_icon_key};
+use super::super::theme::{OpenWithChromeIcons, sync_open_with_icons};
+use super::super::{App, Input, control, invalidate, shell, text};
 use super::{
     editor_button, editor_header_label, editor_label, focus_control, scale_dpi,
     scaled_control_height, scaled_line_height,
@@ -28,10 +30,10 @@ pub(in crate::win32) const ASSOC_RESET_ALL: usize = 612;
 const ASSOC_EMPTY: usize = 613;
 const ASSOC_PREV: usize = 614;
 const ASSOC_NEXT: usize = 615;
-const ASSOC_LABEL_BASE: usize = 620;
+pub(in crate::win32) const ASSOC_LABEL_BASE: usize = 620;
 pub(in crate::win32) const ASSOC_CHANGE_BASE: usize = 630;
 pub(in crate::win32) const ASSOC_RESET_BASE: usize = 640;
-const ASSOC_PAGE: usize = 6;
+pub(in crate::win32) const ASSOC_PAGE: usize = 6;
 
 struct PendingOpen {
     path: String,
@@ -65,7 +67,15 @@ impl OpenWithState {
         let mut assoc_rows = Vec::with_capacity(ASSOC_PAGE);
         for i in 0..ASSOC_PAGE {
             assoc_rows.push((
-                editor_label(root, ASSOC_LABEL_BASE + i, w!(""))?,
+                control(
+                    root,
+                    w!("BUTTON"),
+                    w!(""),
+                    ASSOC_LABEL_BASE + i,
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                        BS_OWNERDRAW.unsigned_abs(),
+                    ),
+                )?,
                 editor_button(root, ASSOC_CHANGE_BASE + i, w!("Change"))?,
                 editor_button(root, ASSOC_RESET_BASE + i, w!("Reset"))?,
             ));
@@ -138,6 +148,53 @@ impl OpenWithState {
 
     pub(super) fn saved_handler_for(&self, file_name: &str) -> Option<SavedFileHandler> {
         self.prefs.get_for_file(file_name).cloned()
+    }
+
+    pub(super) fn pending_name(&self) -> Option<&str> {
+        self.pending.as_ref().map(|item| item.name.as_str())
+    }
+
+    pub(super) fn visible_associations(&self) -> Vec<FileOpenAssociation> {
+        let items = self.prefs.list();
+        let start = self.page * ASSOC_PAGE;
+        items.into_iter().skip(start).take(ASSOC_PAGE).collect()
+    }
+
+    pub(super) fn invalidate_icon_controls(&self) {
+        for hwnd in [
+            self.zeex_once,
+            self.zeex_always,
+            self.external_once,
+            self.external_always,
+        ] {
+            invalidate(hwnd);
+        }
+        for &(label_hwnd, _, _) in &self.assoc_rows {
+            invalidate(label_hwnd);
+        }
+    }
+
+    pub(super) fn update_external_button_labels(&self, friendly_app: Option<&str>) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let type_key = &pending.type_key;
+        if let Some(app_name) = friendly_app {
+            text(
+                self.external_once,
+                &format!("Open in {app_name}… (just once)"),
+            );
+            text(
+                self.external_always,
+                &format!("Always open {type_key} in {app_name}"),
+            );
+        } else {
+            text(self.external_once, "Open in Windows app… (just once)");
+            text(
+                self.external_always,
+                &format!("Always open {type_key} in Windows default app"),
+            );
+        }
     }
 
     pub(super) fn reset_connected(&mut self) {
@@ -362,6 +419,7 @@ impl App {
                 self.clipboard.open = false;
                 self.list_focused = false;
                 let focus = self.editors.open_with.open_chooser(path, name);
+                self.sync_open_with_icons();
                 self.layout();
                 focus_control(focus);
             }
@@ -370,8 +428,65 @@ impl App {
 
     pub(super) fn open_associations_manager(&mut self) {
         let focus = self.editors.open_with.open_manager();
+        self.sync_open_with_icons();
         self.layout();
         focus_control(focus);
+    }
+
+    pub(in crate::win32) fn sync_open_with_icons(&mut self) {
+        self.handler_icons.request(AppIconKey::ZeexApp);
+        let zeex = self.handler_icons.get(&AppIconKey::ZeexApp).cloned();
+        let ext_key = self
+            .editors
+            .open_with
+            .pending_name()
+            .and_then(extension_icon_key);
+        let (external, friendly) = if let Some(key) = ext_key {
+            self.handler_icons.request(key.clone());
+            (
+                self.handler_icons.get(&key).cloned(),
+                self.handler_icons.friendly_name(&key).map(str::to_owned),
+            )
+        } else {
+            (None, None)
+        };
+        self.editors
+            .open_with
+            .update_external_button_labels(friendly.as_deref());
+
+        let visible_assoc = self.editors.open_with.visible_associations();
+        let mut assoc = Vec::with_capacity(ASSOC_PAGE);
+        for item in visible_assoc {
+            let icon = match item.handler {
+                SavedFileHandler::ZeexTextEditor => zeex.clone(),
+                SavedFileHandler::ExternalApp { .. } => {
+                    if item.type_key.starts_with('.') {
+                        let key = AppIconKey::ShellExtension(item.type_key.clone());
+                        self.handler_icons.request(key.clone());
+                        self.handler_icons.get(&key).cloned()
+                    } else {
+                        None
+                    }
+                }
+            };
+            assoc.push(icon);
+        }
+        sync_open_with_icons(OpenWithChromeIcons {
+            zeex,
+            external,
+            assoc,
+        });
+        self.editors.open_with.invalidate_icon_controls();
+    }
+
+    fn persist_and_refresh_associations(&mut self, sync_manager: bool) {
+        save_file_open_prefs(&self.editors.open_with.prefs);
+        if sync_manager {
+            self.editors.open_with.sync_manager_copy();
+        }
+        self.refresh_settings_copy();
+        self.sync_open_with_icons();
+        invalidate(self.list);
     }
 
     pub(in crate::win32) fn dismiss_open_with(&mut self) -> bool {
@@ -436,8 +551,7 @@ impl App {
                         .open_with
                         .prefs
                         .set(&pending.type_key, SavedFileHandler::ZeexTextEditor);
-                    save_file_open_prefs(&self.editors.open_with.prefs);
-                    self.refresh_settings_copy();
+                    self.persist_and_refresh_associations(false);
                 }
                 self.open_text_editor(&pending.path);
                 true
@@ -448,15 +562,17 @@ impl App {
                 };
                 let choose_app = id == OPEN_WITH_EXTERNAL_ONCE;
                 if id == OPEN_WITH_EXTERNAL_ALWAYS {
+                    let friendly = extension_icon_key(&pending.name)
+                        .and_then(|key| self.handler_icons.friendly_name(&key).map(str::to_owned))
+                        .unwrap_or_else(|| WINDOWS_DEFAULT_HANDLER_LABEL.to_owned());
                     self.editors.open_with.prefs.set(
                         &pending.type_key,
                         SavedFileHandler::ExternalApp {
                             handler_id: WINDOWS_DEFAULT_HANDLER_ID.to_owned(),
-                            display_name: WINDOWS_DEFAULT_HANDLER_LABEL.to_owned(),
+                            display_name: friendly,
                         },
                     );
-                    save_file_open_prefs(&self.editors.open_with.prefs);
-                    self.refresh_settings_copy();
+                    self.persist_and_refresh_associations(false);
                 }
                 self.layout();
                 self.restore_list_focus();
@@ -465,21 +581,18 @@ impl App {
             }
             ASSOC_RESET_ALL => {
                 self.editors.open_with.prefs.clear();
-                save_file_open_prefs(&self.editors.open_with.prefs);
-                self.editors.open_with.sync_manager_copy();
-                self.refresh_settings_copy();
+                self.persist_and_refresh_associations(true);
                 self.layout();
                 true
             }
-            ASSOC_PREV => {
-                self.editors.open_with.page = self.editors.open_with.page.saturating_sub(1);
+            ASSOC_PREV | ASSOC_NEXT => {
+                self.editors.open_with.page = if id == ASSOC_PREV {
+                    self.editors.open_with.page.saturating_sub(1)
+                } else {
+                    self.editors.open_with.page + 1
+                };
                 self.editors.open_with.sync_manager_copy();
-                self.layout();
-                true
-            }
-            ASSOC_NEXT => {
-                self.editors.open_with.page += 1;
-                self.editors.open_with.sync_manager_copy();
+                self.sync_open_with_icons();
                 self.layout();
                 true
             }
@@ -495,9 +608,7 @@ impl App {
                         SavedFileHandler::ExternalApp { .. } => SavedFileHandler::ZeexTextEditor,
                     };
                     self.editors.open_with.prefs.set(&item.type_key, next);
-                    save_file_open_prefs(&self.editors.open_with.prefs);
-                    self.editors.open_with.sync_manager_copy();
-                    self.refresh_settings_copy();
+                    self.persist_and_refresh_associations(true);
                     self.layout();
                 }
                 true
@@ -507,9 +618,7 @@ impl App {
                 let items = self.editors.open_with.prefs.list();
                 if let Some(item) = items.get(self.editors.open_with.page * ASSOC_PAGE + slot) {
                     let _ = self.editors.open_with.prefs.remove(&item.type_key);
-                    save_file_open_prefs(&self.editors.open_with.prefs);
-                    self.editors.open_with.sync_manager_copy();
-                    self.refresh_settings_copy();
+                    self.persist_and_refresh_associations(true);
                     self.layout();
                 }
                 true

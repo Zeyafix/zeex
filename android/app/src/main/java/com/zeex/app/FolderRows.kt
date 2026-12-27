@@ -2,6 +2,7 @@ package com.zeex.app
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -284,11 +285,75 @@ internal data class BoundRow(
 
 private const val CUT_ALPHA = 132
 private const val FULL_ALPHA = 255
+private const val APP_ICON_NUM = 4
+private const val APP_ICON_DEN = 7
+private const val APP_ICON_MIN_DP = 24
+private const val APP_ICON_MAX_DP = 44
+private const val APP_ICON_MARGIN_DP = 12
+private const val APP_ICON_MIN_DRAW_PX = 4f
+private const val FALLBACK_STROKE_WIDTH = 2f
+private const val ROW_ICON_HALF = 2f
+
+private fun drawRowAppIconBitmap(
+    canvas: Canvas,
+    target: ThumbnailDrawTarget,
+    style: RowStyle,
+    bitmap: Bitmap,
+    scratch: ThumbnailDrawScratch,
+) {
+    val density = style.density
+    val targetDp = ((target.thumbnailSizeDp * APP_ICON_NUM) / APP_ICON_DEN).coerceIn(APP_ICON_MIN_DP, APP_ICON_MAX_DP)
+    val availDp = (minOf(target.iconRect.width, target.iconRect.height) - APP_ICON_MARGIN_DP).coerceAtLeast(0)
+    val sidePx = minOf(targetDp, availDp) * density
+    if (sidePx <= APP_ICON_MIN_DRAW_PX) return
+    val cx = target.iconRect.centerX(density)
+    val cy = target.iconRect.centerY(density)
+    val half = sidePx / ROW_ICON_HALF
+    scratch.dstRect.set(cx - half, cy - half, cx + half, cy + half)
+    scratch.srcRect.set(0, 0, bitmap.width, bitmap.height)
+    scratch.bitmapPaint.alpha = if (target.isCut) CUT_ALPHA else FULL_ALPHA
+    canvas.drawBitmap(bitmap, scratch.srcRect, scratch.dstRect, scratch.bitmapPaint)
+    scratch.bitmapPaint.alpha = FULL_ALPHA
+}
+
+private fun drawFallbackRowIcon(
+    canvas: Canvas,
+    item: BoundRow,
+    layout: RowGeometry,
+    style: RowStyle,
+    paint: Paint,
+) {
+    val density = style.density
+    val isCut = item.clipboardState == "cut"
+    val half = style.icon / ROW_ICON_HALF
+    canvas.save()
+    canvas.translate(layout.iconRect.centerX(density), layout.iconRect.centerY(density))
+    canvas.scale(density, density)
+    canvas.translate(-half, -half)
+    paint.style = Paint.Style.STROKE
+    paint.strokeWidth = FALLBACK_STROKE_WIDTH
+    paint.color = if (item.folder) style.folderColor else style.muted
+    paint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
+    val iconPath =
+        when {
+            item.folder -> style.folder
+            item.inspectableVideo -> style.video
+            else -> style.file
+        }
+    canvas.drawPath(iconPath, paint)
+    paint.alpha = FULL_ALPHA
+    canvas.restore()
+}
+
+internal data class RowMediaProviders(
+    val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
+    val appIconFor: (BoundRow) -> Bitmap?,
+)
 
 private class EntryView(
     context: Context,
     private val style: RowStyle,
-    private val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
+    private val media: RowMediaProviders,
     private val onAction: (BoundRow, String, JSONObject) -> Unit,
     onFocusRequest: (String, String) -> Unit,
 ) : View(context) {
@@ -425,9 +490,8 @@ private class EntryView(
         val item = row ?: return
         val measured = ensureMeasured() ?: return
         val layout = measured.geometry
-        val density = style.density
         canvas.drawColor(if (item.selected) style.selected else style.surface)
-        drawIcon(canvas, item, layout, density)
+        drawIcon(canvas, item, layout)
         drawRowTextAndMeta(canvas, measured, item, style, drawPaints)
         drawRowToggleAndFocus(
             canvas = canvas,
@@ -442,34 +506,22 @@ private class EntryView(
         canvas: Canvas,
         item: BoundRow,
         layout: RowGeometry,
-        density: Float,
     ) {
         if (layout.iconRect.width < style.icon) return
         val isCut = item.clipboardState == "cut"
-        val thumb = if (!item.folder) thumbnailFor(item) else null
-        if (thumb != null) {
-            val target = ThumbnailDrawTarget(layout.iconRect, layout.thumbnailSize, isCut)
-            ThumbnailSlotRenderer.drawInSlot(canvas, target, style, thumb, thumbScratch)
-            return
-        }
-        val half = style.icon / HALF_DIVISOR
-        canvas.save()
-        canvas.translate(layout.iconRect.centerX(density), layout.iconRect.centerY(density))
-        canvas.scale(density, density)
-        canvas.translate(-half, -half)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = STROKE_WIDTH
-        paint.color = if (item.folder) style.folderColor else style.muted
-        paint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
-        val iconPath =
-            when {
-                item.folder -> style.folder
-                item.inspectableVideo -> style.video
-                else -> style.file
+        val thumb = if (!item.folder) media.thumbnailFor(item) else null
+        val appIcon =
+            if (thumb == null && !item.folder && !item.hasThumbnail) {
+                media.appIconFor(item)?.takeUnless { it.isRecycled }
+            } else {
+                null
             }
-        canvas.drawPath(iconPath, paint)
-        paint.alpha = FULL_ALPHA
-        canvas.restore()
+        val target = ThumbnailDrawTarget(layout.iconRect, layout.thumbnailSize, isCut)
+        when {
+            thumb != null -> ThumbnailSlotRenderer.drawInSlot(canvas, target, style, thumb, thumbScratch)
+            appIcon != null -> drawRowAppIconBitmap(canvas, target, style, appIcon, thumbScratch)
+            else -> drawFallbackRowIcon(canvas, item, layout, style, paint)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -540,7 +592,7 @@ private fun applyCachedRowMeta(
 
 internal class Entries(
     private val style: RowStyle,
-    private val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
+    private val media: RowMediaProviders,
     private val onAction: (BoundRow, String, JSONObject) -> Unit,
     private val onFocusRequest: (String, String) -> Unit,
 ) : BaseAdapter() {
@@ -659,7 +711,7 @@ internal class Entries(
     ): View =
         (
             convertView as? EntryView
-                ?: EntryView(parent.context, style, thumbnailFor, onAction, onFocusRequest)
+                ?: EntryView(parent.context, style, media, onAction, onFocusRequest)
         ).apply {
             val bound = getItem(position)
             val focusedPart =
