@@ -481,6 +481,22 @@ pub(super) fn set_richedit_selection(hwnd: HWND, start: u32, end: u32) {
     );
 }
 
+pub(super) fn read_visible_text_preview(hwnd: HWND) -> String {
+    let first_line = usize::try_from(get_richedit_first_visible_line(hwnd).max(0)).unwrap_or(0);
+    let full = read_full_text(hwnd);
+    let mut out = String::new();
+    for (idx, line) in full.lines().skip(first_line).take(48).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        if out.len() >= 3072 {
+            break;
+        }
+    }
+    out
+}
+
 pub(super) fn get_richedit_first_visible_line(hwnd: HWND) -> i32 {
     i32::try_from(send(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0)).unwrap_or(0)
 }

@@ -317,7 +317,14 @@ impl App {
             && !self.editors.pc_access_open()
             && self.tabs.data.is_some();
         if show_editor_tabs {
-            self.tabs.place_in_editor(area, icon_btn, place);
+            self.tabs.place_in_editor(
+                area,
+                rect.bottom,
+                self.dpi,
+                self.font_scale_pct,
+                icon_btn,
+                place,
+            );
         } else {
             self.tabs.hide_all(place);
         }
@@ -439,6 +446,9 @@ impl App {
         );
         self.tabs.place(
             [pad, width, h, button],
+            rect.bottom,
+            self.dpi,
+            self.font_scale_pct,
             icon_btn,
             pad + icon_btn + gap,
             crumb_right,
@@ -525,6 +535,7 @@ impl App {
         }
 
         self.layout_state.apply(self.font, queue.into_inner());
+        self.tabs.raise_overlays();
         if delta.tab_highlight_changed {
             self.tabs.invalidate_highlights();
         }

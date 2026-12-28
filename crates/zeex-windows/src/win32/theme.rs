@@ -2,9 +2,11 @@ use std::cell::{Cell, RefCell};
 
 use super::app_icons::AppIconBitmap;
 use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
+use super::drawing_tabs::TabTileVisualState;
 use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
+use super::tab_previews::{TabPreviewImage, TabTileRenderSlot};
 use super::{
     EXIT, PC_STATUS, bounds, clipboard, editors, invalidate, navigation, operations, read, toolbar,
     volumes,
@@ -147,6 +149,28 @@ thread_local! {
     static VOLUMES_CHROME: RefCell<(Vec<StorageVolumeView>, bool)> = const { RefCell::new((Vec::new(), false)) };
     static TOOLBAR_CHROME: RefCell<(Vec<ActionIcon>, Option<ActionIcon>)> = const { RefCell::new((Vec::new(), None)) };
     static OPEN_WITH_ICONS: RefCell<OpenWithChromeIcons> = RefCell::new(OpenWithChromeIcons::default());
+    static TAB_TILES_CHROME: RefCell<Vec<Option<TabTileRenderSlot>>> = const { RefCell::new(Vec::new()) };
+    static TAB_TRANSITION_PREVIEW: RefCell<Option<TabPreviewImage>> = const { RefCell::new(None) };
+}
+
+pub(super) fn sync_tab_tiles_chrome(slots: Vec<Option<TabTileRenderSlot>>) {
+    TAB_TILES_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = slots;
+        }
+    });
+}
+
+pub(super) fn set_tab_transition_preview(preview: Option<TabPreviewImage>) {
+    TAB_TRANSITION_PREVIEW.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = preview;
+        }
+    });
+}
+
+pub(super) fn current_tab_transition_preview() -> Option<TabPreviewImage> {
+    TAB_TRANSITION_PREVIEW.with(|slot| slot.try_borrow().ok().and_then(|guard| guard.clone()))
 }
 
 pub(super) fn sync_open_with_icons(icons: OpenWithChromeIcons) {
@@ -244,6 +268,16 @@ pub(super) fn clear_thread_resources() {
     OPEN_WITH_ICONS.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = OpenWithChromeIcons::default();
+        }
+    });
+    TAB_TILES_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            guard.clear();
+        }
+    });
+    TAB_TRANSITION_PREVIEW.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
         }
     });
     CHROME.with(|cell| cell.set(ChromeState::INITIAL));
@@ -550,6 +584,43 @@ fn draw_special_control(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -
                 chrome.dpi,
                 chrome.palette,
                 chrome.pc_is_http,
+                pressed,
+                focused,
+            )
+        });
+        return true;
+    }
+    if (navigation::TILE..navigation::TILE + navigation::PAGE).contains(&id) {
+        let slot_index = id - navigation::TILE;
+        let slot_data =
+            TAB_TILES_CHROME.with(|slot| slot.borrow().get(slot_index).cloned().flatten());
+        if let Some(entry) = slot_data {
+            let visual = TabTileVisualState {
+                dpi: chrome.dpi,
+                font_scale_pct: chrome.font_scale_pct,
+                palette: chrome.palette,
+                pressed,
+                focused,
+            };
+            with_renderer(|drawing| {
+                drawing.render_tab_tile(
+                    item.hDC,
+                    &item.rcItem,
+                    &visual,
+                    &entry.tile,
+                    entry.preview.as_ref(),
+                )
+            });
+            return true;
+        }
+    }
+    if (navigation::CLOSE..navigation::CLOSE + navigation::PAGE).contains(&id) {
+        with_renderer(|drawing| {
+            drawing.render_tab_close_button(
+                item.hDC,
+                &item.rcItem,
+                chrome.dpi,
+                chrome.palette,
                 pressed,
                 focused,
             )

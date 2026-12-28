@@ -38,6 +38,11 @@
     <string name="tab_selection">%1$s, %2$d selected</string>
     <string name="tile_title">%1$d  ·  %2$s</string>
     <string name="tile_title_unsaved">%1$d  ·  %2$s •</string>
+    <string name="tab_placeholder_folder">Folder</string>
+    <string name="tab_placeholder_text">Text document</string>
+    <string name="tab_placeholder_image">Image</string>
+    <string name="tab_file_meta_format">%1$s · %2$s</string>
+    <string name="tab_file_meta_unsaved_format">Unsaved · %1$s · %2$s</string>
     <string name="separator">›</string>
     <string name="create_file_title">Create file</string>
     <string name="create_folder_title">Create folder</string>

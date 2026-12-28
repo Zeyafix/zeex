@@ -2,6 +2,7 @@ mod app_icons;
 mod clipboard;
 mod drawing;
 mod drawing_panels;
+mod drawing_tabs;
 mod editors;
 mod entry_details;
 mod icon;
@@ -13,6 +14,7 @@ mod pairing;
 mod row_layout;
 mod row_thumbnail;
 mod shell;
+mod tab_previews;
 mod theme;
 mod thumbnails;
 mod toolbar;
@@ -27,6 +29,8 @@ mod uia_image_nav_test;
 mod uia_open_with_test;
 #[cfg(test)]
 mod uia_rename_test;
+#[cfg(test)]
+mod uia_tab_overview_test;
 #[cfg(test)]
 mod uia_tab_views_test;
 #[cfg(test)]
@@ -231,6 +235,7 @@ struct App {
     inspected_cache: HashMap<String, entry_details::CachedRowDetails>,
     in_flight_inspect: HashSet<String>,
     thumbnails: thumbnails::WinThumbnailStore,
+    tab_previews: tab_previews::TabPreviewCache,
     handler_icons: app_icons::WinAppIconCache,
     tz_offset_secs: i32,
     transition: Option<(Instant, Vec<String>)>,
@@ -302,6 +307,7 @@ impl App {
             inspected_cache: HashMap::new(),
             in_flight_inspect: HashSet::new(),
             thumbnails: thumbnails::WinThumbnailStore::default(),
+            tab_previews: tab_previews::TabPreviewCache::default(),
             handler_icons,
             tz_offset_secs: read_local_tz_offset_secs(),
             transition: None,
@@ -317,6 +323,7 @@ impl App {
         theme::sync_volumes_chrome(&self.volumes.items, self.volumes.open);
         let (primary_icons, danger_icon) = self.toolbar_bar.icon_slots();
         theme::sync_toolbar_chrome(&primary_icons, danger_icon);
+        theme::sync_tab_tiles_chrome(self.tabs.page_render_slots(&self.tab_previews));
         let tabs_count = self.tabs.data.as_ref().map_or(0, |nav| nav.tabs.len());
         let pc_is_http = self
             .connected_policy
@@ -421,6 +428,9 @@ impl App {
         self.inspected_cache.clear();
         self.in_flight_inspect.clear();
         self.thumbnails.clear_all();
+        self.tab_previews.clear();
+        theme::sync_tab_tiles_chrome(Vec::new());
+        theme::set_tab_transition_preview(None);
         self.sync_scrollbar();
         self.sync_uia();
         self.uia.raise_structure_changed();
@@ -483,6 +493,7 @@ impl App {
                 }
             }
             Update::Navigation(navigation) => {
+                self.tab_previews.reconcile(&navigation.tabs);
                 let switched = self.tabs.update(*navigation);
                 self.sync_active_tab_view(switched);
                 self.layout();
@@ -791,6 +802,7 @@ fn run_window(
         pairing::register_qr_class(instance)?;
         pairing::register_sas_class(instance)?;
         editors::register_image_class(instance)?;
+        navigation::register_tab_transition_class(instance)?;
         register_root_class(instance)?;
         let root = CreateWindowExW(
             WINDOW_EX_STYLE::default(),

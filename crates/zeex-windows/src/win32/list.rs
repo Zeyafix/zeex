@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT},
     System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     UI::{
         Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId},
@@ -208,6 +208,23 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
 }
 
+fn format_folder_status(total: u32, selected: usize, readonly: bool) -> String {
+    let summary = if total == 0 {
+        "Empty folder".to_owned()
+    } else if selected > 0 {
+        format!("{selected} selected")
+    } else if total == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{total} items")
+    };
+    if readonly {
+        format!("Read-only · {summary}")
+    } else {
+        summary
+    }
+}
+
 fn signed_low_word(value: isize) -> i32 {
     let bits = u16::try_from(value & 0xffff).unwrap_or_default();
     i32::from(i16::from_ne_bytes(bits.to_ne_bytes()))
@@ -406,6 +423,9 @@ impl App {
             || toolbar_changed
             || volumes_changed;
         let switched = self.tabs.update(update.navigation) || volume_switched;
+        if let Some(nav) = self.tabs.data.as_ref() {
+            self.tab_previews.reconcile(&nav.tabs);
+        }
         self.sync_folder_inspection_cache(&mut update.window, update.revision_changed, switched);
         let previous = self.folder.replace(update.window);
         let old_focus = self.focus.clone();
@@ -451,21 +471,10 @@ impl App {
         let _ = self.sync_chrome();
         self.sync_clipboard_open();
         self.sync_active_tab_view(switched || initial);
-        let summary = if total == 0 {
-            "Empty folder".to_owned()
-        } else if selected > 0 {
-            format!("{selected} selected")
-        } else if total == 1 {
-            "1 item".to_owned()
-        } else {
-            format!("{total} items")
-        };
-        let status = if readonly {
-            format!("Read-only · {summary}")
-        } else {
-            summary
-        };
-        text(self.status, &status);
+        text(
+            self.status,
+            &format_folder_status(total, selected, readonly),
+        );
         if changed {
             self.layout();
         }
@@ -532,6 +541,13 @@ impl App {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
+        self.paint_list_to_dc(hdc, rect);
+        unsafe {
+            let _ = EndPaint(hwnd, &raw const ps);
+        }
+    }
+
+    pub(super) fn paint_list_to_dc(&self, hdc: HDC, rect: RECT) {
         let config = self.layout_config();
         let mut commands = Vec::new();
         let mut thumbs = Vec::new();
@@ -621,9 +637,6 @@ impl App {
         theme::with_renderer(|drawing| {
             drawing.render_frame_with_overlays(hdc, &rect, dpi, palette, &commands, &overlays)
         });
-        unsafe {
-            let _ = EndPaint(hwnd, &raw const ps);
-        }
     }
 
     fn on_vscroll(&mut self, w: WPARAM) {

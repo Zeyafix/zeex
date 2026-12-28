@@ -215,6 +215,7 @@ impl App {
             Palette::LIGHT
         };
         self.editors.set_dark_theme(self.palette == Palette::DARK);
+        self.tab_previews.clear();
         let _ = self.sync_chrome();
         self.editors.apply_theme(self.palette, self.font_scale_pct);
         self.refresh_settings_copy();

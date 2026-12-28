@@ -222,6 +222,7 @@ private class FileOverlays(
     fun release(closeNativeDocument: Boolean) {
         fileOpen.dismiss()
         coordinator.tabCache.clear()
+        coordinator.previewCache.clear()
         router.clear()
         qrScanner.release()
         pcAccess.release()

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT},
     UI::{
         Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
         WindowsAndMessaging::{
@@ -648,6 +648,20 @@ impl ImageViewerState {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
+        self.paint_to_dc(hdc, rect, dpi, palette, reduced_motion);
+        unsafe {
+            let _ = EndPaint(hwnd, &raw const ps);
+        }
+    }
+
+    pub(super) fn paint_to_dc(
+        &self,
+        hdc: HDC,
+        rect: RECT,
+        dpi: u16,
+        palette: Palette,
+        reduced_motion: bool,
+    ) {
         if let Some(ImageMode::Loaded {
             width,
             height,
@@ -711,9 +725,6 @@ impl ImageViewerState {
                     edge_feedback,
                 )
             });
-        }
-        unsafe {
-            let _ = EndPaint(hwnd, &raw const ps);
         }
     }
 
