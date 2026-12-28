@@ -1,15 +1,25 @@
 use serde::{Deserialize, Serialize};
 use zeex_core::{ClipboardMode, MAX_DIRECTORY_ROWS};
 
-use crate::{ActionIcon, ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition};
+use crate::{
+    ActionIcon, ColorRole, IconKind, ROW_STYLE, Row, SelectionTransition, THUMBNAIL_SLOT_BASE_DP,
+    THUMBNAIL_SLOT_MAX_DP, THUMBNAIL_SLOT_MIN_DP, THUMBNAIL_SLOT_PAD_DP, estimate_text_width_dp,
+    estimate_wrapped_line_count,
+};
 
 pub const MIN_FONT_SCALE_PCT: u16 = 50;
 pub const MAX_FONT_SCALE_PCT: u16 = 300;
 pub const DEFAULT_FONT_SCALE_PCT: u16 = 100;
-pub const ROW_VERTICAL_PADDING: u32 = 15;
+pub const ROW_TOP_PAD: u32 = 7;
+pub const ROW_BOTTOM_PAD: u32 = 7;
+pub const ROW_SECTION_GAP: u32 = 3;
+pub const ROW_VERTICAL_PADDING: u32 = ROW_TOP_PAD + ROW_BOTTOM_PAD + ROW_SECTION_GAP;
 pub const ROW_LINE_GAP: u32 = 2;
 pub const ROW_LABEL_GAP: u32 = 8;
+pub const ROW_META_GAP: u32 = 10;
 pub const FOCUS_STROKE_WIDTH: u16 = 2;
+pub const TOGGLE_HALO_DOT_TENTHS: u16 = 42;
+pub const TOGGLE_HALO_CHECK_TENTHS: u16 = 108;
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Point {
@@ -112,6 +122,17 @@ pub struct LayoutConfig {
     pub reduced_motion: bool,
 }
 
+struct RowLanes {
+    width: u32,
+    icon_x: u32,
+    icon_width: u32,
+    label_x: u32,
+    label_width: u32,
+    toggle_x: u32,
+    toggle_width: u32,
+    meta_right: u32,
+}
+
 impl LayoutConfig {
     #[must_use]
     pub fn new(
@@ -125,6 +146,56 @@ impl LayoutConfig {
             viewport_height: viewport_height.max(1),
             font_scale_pct: font_scale_pct.clamp(MIN_FONT_SCALE_PCT, MAX_FONT_SCALE_PCT),
             reduced_motion,
+        }
+    }
+
+    #[must_use]
+    pub fn thumbnail_slot_size(self) -> u32 {
+        let scale = u32::from(
+            self.font_scale_pct
+                .clamp(MIN_FONT_SCALE_PCT, MAX_FONT_SCALE_PCT),
+        );
+        let scaled = THUMBNAIL_SLOT_BASE_DP
+            .saturating_mul(200_u32.saturating_add(scale))
+            .saturating_add(150)
+            / 300;
+        let viewport_cap = (self.viewport_width.saturating_mul(24) / 100).max(32);
+        scaled
+            .clamp(THUMBNAIL_SLOT_MIN_DP, THUMBNAIL_SLOT_MAX_DP)
+            .min(viewport_cap)
+    }
+
+    fn lanes(self) -> RowLanes {
+        let width = self.viewport_width.max(1);
+        let target = u32::from(ROW_STYLE.target);
+        let gutter = u32::from(ROW_STYLE.gutter);
+        let pad_start = gutter / 2;
+        let pad_end = if width >= target.saturating_add(gutter) {
+            gutter
+        } else {
+            width.saturating_sub(target)
+        };
+        let toggle_width = target.min(width);
+        let toggle_x = width.saturating_sub(pad_end).saturating_sub(toggle_width);
+        let meta_right = toggle_x.saturating_add(toggle_width);
+        let icon_x = pad_start.min(toggle_x);
+        let thumb_col = self
+            .thumbnail_slot_size()
+            .saturating_add(THUMBNAIL_SLOT_PAD_DP.saturating_mul(2))
+            .max(target);
+        let icon_width = thumb_col.min(toggle_x.saturating_sub(icon_x));
+        let label_x = icon_x.saturating_add(icon_width);
+        let label_end = toggle_x.saturating_sub(ROW_LABEL_GAP).max(label_x);
+        let label_width = label_end.saturating_sub(label_x);
+        RowLanes {
+            width,
+            icon_x,
+            icon_width,
+            label_x,
+            label_width,
+            toggle_x,
+            toggle_width,
+            meta_right,
         }
     }
 
@@ -148,11 +219,12 @@ impl LayoutConfig {
         let secondary_line_height = u32::from(secondary_text_size)
             .saturating_mul(135)
             .div_ceil(100);
-        let two_line_height = line_height
-            .saturating_add(ROW_LINE_GAP)
+        let min_content_height = ROW_TOP_PAD
+            .saturating_add(line_height)
+            .saturating_add(ROW_SECTION_GAP)
             .saturating_add(secondary_line_height)
-            .saturating_add(ROW_VERTICAL_PADDING);
-        let row_height = u32::from(ROW_STYLE.target).max(two_line_height);
+            .saturating_add(ROW_BOTTOM_PAD);
+        let row_height = u32::from(ROW_STYLE.target).max(min_content_height);
         let visible_rows = self
             .viewport_height
             .max(1)
@@ -164,69 +236,196 @@ impl LayoutConfig {
             line_height,
             secondary_line_height,
             row_height,
+            thumbnail_size: self.thumbnail_slot_size(),
             visible_rows,
             transition_ms: SelectionTransition::duration_ms(self.reduced_motion),
         }
     }
 
+    fn top_meta_width_for_row(metrics: RowMetrics, lanes: &RowLanes, row: &Row) -> u32 {
+        let top = row
+            .trailing_top_meta
+            .as_deref()
+            .filter(|text| !text.is_empty());
+        let bottom = row
+            .trailing_bottom_meta
+            .as_deref()
+            .filter(|text| !text.is_empty());
+        if top.is_none() && bottom.is_none() {
+            return 0;
+        }
+        let meta_span = lanes.meta_right.saturating_sub(lanes.label_x);
+        if meta_span < 96 {
+            return 0;
+        }
+        let top_w = top.map_or(0, |t| {
+            estimate_text_width_dp(t, metrics.secondary_text_size)
+        });
+        let bot_w = bottom.map_or(0, |t| {
+            estimate_text_width_dp(t, metrics.secondary_text_size)
+        });
+        top_w
+            .max(bot_w)
+            .saturating_add(4)
+            .min(meta_span.saturating_mul(42) / 100)
+    }
+
+    #[must_use]
+    pub fn row_title_width(self, row: &Row) -> u32 {
+        let metrics = self.metrics();
+        let lanes = self.lanes();
+        let max_title_right = lanes.toggle_x.saturating_sub(ROW_LABEL_GAP);
+        let top_meta_w = Self::top_meta_width_for_row(metrics, &lanes, row);
+        let title_right = if top_meta_w > 0 {
+            let meta_left = lanes.meta_right.saturating_sub(top_meta_w);
+            let min_right = lanes
+                .label_x
+                .saturating_add(lanes.label_width / 2)
+                .min(max_title_right);
+            max_title_right
+                .min(meta_left.saturating_sub(ROW_LABEL_GAP))
+                .max(min_right)
+        } else {
+            max_title_right
+        };
+        title_right.saturating_sub(lanes.label_x)
+    }
+
     #[must_use]
     pub fn row_geometry(self, y: i32) -> RowGeometry {
         let metrics = self.metrics();
-        let width = self.viewport_width.max(1);
+        let lanes = self.lanes();
         let height = metrics.row_height;
-        let target = u32::from(ROW_STYLE.target);
-        let gutter = u32::from(ROW_STYLE.gutter);
-        let pad_start = gutter / 2;
-        let pad_end = if width >= target.saturating_add(gutter) {
-            gutter
-        } else {
-            width.saturating_sub(target)
-        };
-        let toggle_width = target.min(width);
-        let toggle_x = width.saturating_sub(pad_end).saturating_sub(toggle_width);
-        let icon_x = pad_start.min(toggle_x);
-        let icon_width = target.min(toggle_x.saturating_sub(icon_x));
-        let label_x = icon_x.saturating_add(icon_width);
-        let label_end = toggle_x.saturating_sub(ROW_LABEL_GAP).max(label_x);
-        let label_width = label_end.saturating_sub(label_x);
-        let label_x_i32 = i32::try_from(label_x).unwrap_or(i32::MAX);
-        let stack_height = metrics
-            .line_height
-            .saturating_add(ROW_LINE_GAP)
-            .saturating_add(metrics.secondary_line_height);
-        let top_offset = height.saturating_sub(stack_height) / 2;
-        let primary_y = y.saturating_add_unsigned(top_offset);
-        let secondary_y = primary_y
-            .saturating_add_unsigned(metrics.line_height)
-            .saturating_add_unsigned(ROW_LINE_GAP);
+        let label_x_i32 = i32::try_from(lanes.label_x).unwrap_or(i32::MAX);
+        let primary_y = y.saturating_add_unsigned(ROW_TOP_PAD);
+        let secondary_y = y
+            .saturating_add_unsigned(height)
+            .saturating_sub_unsigned(ROW_BOTTOM_PAD)
+            .saturating_sub_unsigned(metrics.secondary_line_height);
 
         RowGeometry {
-            row_rect: Rect::new(0, y, width, height),
-            activate_rect: Rect::new(0, y, toggle_x, height),
+            row_rect: Rect::new(0, y, lanes.width, height),
+            activate_rect: Rect::new(0, y, lanes.toggle_x, height),
             icon_rect: Rect::new(
-                i32::try_from(icon_x).unwrap_or(i32::MAX),
+                i32::try_from(lanes.icon_x).unwrap_or(i32::MAX),
                 y,
-                icon_width,
+                lanes.icon_width,
                 height,
             ),
-            label_rect: Rect::new(label_x_i32, y, label_width, height),
-            primary_label_rect: Rect::new(label_x_i32, primary_y, label_width, metrics.line_height),
+            label_rect: Rect::new(label_x_i32, y, lanes.label_width, height),
+            primary_label_rect: Rect::new(
+                label_x_i32,
+                primary_y,
+                lanes.label_width,
+                metrics.line_height,
+            ),
             secondary_label_rect: Rect::new(
                 label_x_i32,
                 secondary_y,
-                label_width,
+                lanes.label_width,
                 metrics.secondary_line_height,
             ),
             toggle_rect: Rect::new(
-                i32::try_from(toggle_x).unwrap_or(i32::MAX),
+                i32::try_from(lanes.toggle_x).unwrap_or(i32::MAX),
                 y,
-                toggle_width,
+                lanes.toggle_width,
                 height,
             ),
             text_size: metrics.text_size,
             secondary_text_size: metrics.secondary_text_size,
             focus_stroke_width: FOCUS_STROKE_WIDTH,
+            thumbnail_size: metrics.thumbnail_size,
         }
+    }
+
+    #[must_use]
+    pub fn row_geometry_with_title_height(
+        self,
+        y: i32,
+        row: &Row,
+        title_height_dp: u32,
+    ) -> RowGeometry {
+        let metrics = self.metrics();
+        let lanes = self.lanes();
+        let title_width = self.row_title_width(row);
+        let title_h = title_height_dp.max(metrics.line_height);
+        let has_top = row
+            .trailing_top_meta
+            .as_deref()
+            .is_some_and(|text| !text.is_empty());
+        let has_sub_top = row
+            .trailing_bottom_meta
+            .as_deref()
+            .is_some_and(|text| !text.is_empty());
+        let top_meta_h = if has_top && has_sub_top {
+            metrics
+                .secondary_line_height
+                .saturating_mul(2)
+                .saturating_add(ROW_LINE_GAP)
+        } else if has_top || has_sub_top {
+            metrics.secondary_line_height
+        } else {
+            0
+        };
+        let upper_h = title_h.max(top_meta_h);
+        let content_h = ROW_TOP_PAD
+            .saturating_add(upper_h)
+            .saturating_add(ROW_SECTION_GAP)
+            .saturating_add(metrics.secondary_line_height)
+            .saturating_add(ROW_BOTTOM_PAD);
+        let min_thumb_h = if !row.folder && crate::is_thumbnailable_name(&row.name) {
+            metrics
+                .thumbnail_size
+                .saturating_add(THUMBNAIL_SLOT_PAD_DP.saturating_mul(2))
+        } else {
+            0
+        };
+        let height = metrics.row_height.max(content_h).max(min_thumb_h);
+        let label_x_i32 = i32::try_from(lanes.label_x).unwrap_or(i32::MAX);
+        let primary_y = y.saturating_add_unsigned(ROW_TOP_PAD);
+        let secondary_y = y
+            .saturating_add_unsigned(height)
+            .saturating_sub_unsigned(ROW_BOTTOM_PAD)
+            .saturating_sub_unsigned(metrics.secondary_line_height);
+        let meta_span_w = lanes.meta_right.saturating_sub(lanes.label_x);
+
+        RowGeometry {
+            row_rect: Rect::new(0, y, lanes.width, height),
+            activate_rect: Rect::new(0, y, lanes.toggle_x, height),
+            icon_rect: Rect::new(
+                i32::try_from(lanes.icon_x).unwrap_or(i32::MAX),
+                y,
+                lanes.icon_width,
+                height,
+            ),
+            label_rect: Rect::new(label_x_i32, y, lanes.label_width, height),
+            primary_label_rect: Rect::new(label_x_i32, primary_y, title_width, title_h),
+            secondary_label_rect: Rect::new(
+                label_x_i32,
+                secondary_y,
+                meta_span_w,
+                metrics.secondary_line_height,
+            ),
+            toggle_rect: Rect::new(
+                i32::try_from(lanes.toggle_x).unwrap_or(i32::MAX),
+                y,
+                lanes.toggle_width,
+                height,
+            ),
+            text_size: metrics.text_size,
+            secondary_text_size: metrics.secondary_text_size,
+            focus_stroke_width: FOCUS_STROKE_WIDTH,
+            thumbnail_size: metrics.thumbnail_size,
+        }
+    }
+
+    #[must_use]
+    pub fn row_geometry_for_row(self, y: i32, row: &Row) -> RowGeometry {
+        let metrics = self.metrics();
+        let title_width = self.row_title_width(row);
+        let lines = estimate_wrapped_line_count(&row.name, title_width, metrics.text_size);
+        let title_height = lines.saturating_mul(metrics.line_height);
+        self.row_geometry_with_title_height(y, row, title_height)
     }
 }
 
@@ -238,6 +437,7 @@ pub struct RowMetrics {
     pub line_height: u32,
     pub secondary_line_height: u32,
     pub row_height: u32,
+    pub thumbnail_size: u32,
     pub visible_rows: u32,
     pub transition_ms: u16,
 }
@@ -255,6 +455,7 @@ pub struct RowGeometry {
     pub text_size: u16,
     pub secondary_text_size: u16,
     pub focus_stroke_width: u16,
+    pub thumbnail_size: u32,
 }
 
 impl RowGeometry {
@@ -272,6 +473,7 @@ impl RowGeometry {
             text_size: self.text_size,
             secondary_text_size: self.secondary_text_size,
             focus_stroke_width: self.focus_stroke_width,
+            thumbnail_size: self.thumbnail_size,
         }
     }
 
@@ -287,20 +489,26 @@ impl RowGeometry {
     }
 
     #[must_use]
+    pub const fn meta_right(self) -> i32 {
+        self.toggle_rect.right()
+    }
+
+    #[must_use]
     pub fn draw_commands(
         self,
         row: &Row,
         focused: Option<RowFocusPart>,
         progress_permille: u16,
     ) -> Vec<DrawCommand> {
-        let mut commands = Vec::with_capacity(6);
+        let mut commands = Vec::with_capacity(10);
+        let row_bg = if row.selected {
+            ColorRole::SelectedSurface
+        } else {
+            ColorRole::Surface
+        };
         commands.push(DrawCommand::FillRect {
             rect: self.row_rect,
-            color: if row.selected {
-                ColorRole::SelectedSurface
-            } else {
-                ColorRole::Surface
-            },
+            color: row_bg,
         });
         if self.icon_rect.width >= u32::from(ROW_STYLE.icon) {
             commands.push(DrawCommand::StrokeIcon {
@@ -322,10 +530,47 @@ impl RowGeometry {
             });
         }
         if self.label_rect.width > 0 {
-            self.push_label_commands(row, &mut commands);
+            self.push_content_commands(row, &mut commands);
         }
+        self.push_toggle_commands(row_bg, progress_permille, &mut commands);
+        if let Some(part) = focused {
+            let target = match part {
+                RowFocusPart::Row => self.activate_rect,
+                RowFocusPart::Toggle => self.toggle_rect,
+            }
+            .inset(1);
+            if target.width > 0 && target.height > 0 {
+                commands.push(DrawCommand::StrokeRect {
+                    rect: target,
+                    color: ColorRole::Focus,
+                    stroke_width: self.focus_stroke_width,
+                });
+            }
+        }
+        commands
+    }
+
+    fn push_toggle_commands(
+        self,
+        row_bg: ColorRole,
+        progress_permille: u16,
+        commands: &mut Vec<DrawCommand>,
+    ) {
         let clamped = progress_permille.min(SelectionTransition::MAX_PROGRESS_PERMILLE);
         let toggle_center = self.toggle_rect.center();
+        let halo_span = u32::from(TOGGLE_HALO_CHECK_TENTHS - TOGGLE_HALO_DOT_TENTHS);
+        let halo_radius = TOGGLE_HALO_DOT_TENTHS.saturating_add(
+            u16::try_from(
+                halo_span.saturating_mul(u32::from(clamped))
+                    / u32::from(SelectionTransition::MAX_PROGRESS_PERMILLE),
+            )
+            .unwrap_or(0),
+        );
+        commands.push(DrawCommand::FillCircle {
+            center: toggle_center,
+            radius_tenths: halo_radius,
+            color: row_bg,
+        });
         if clamped > 0 {
             commands.push(DrawCommand::StrokeIcon {
                 icon: IconKind::Check,
@@ -345,47 +590,291 @@ impl RowGeometry {
                 });
             }
         }
-        if let Some(part) = focused {
-            let target = match part {
-                RowFocusPart::Row => self.activate_rect,
-                RowFocusPart::Toggle => self.toggle_rect,
-            }
-            .inset(1);
-            if target.width > 0 && target.height > 0 {
-                commands.push(DrawCommand::StrokeRect {
-                    rect: target,
-                    color: ColorRole::Focus,
-                    stroke_width: self.focus_stroke_width,
+    }
+
+    fn trailing_meta_width(self, top: Option<&str>, bottom: Option<&str>) -> u32 {
+        let meta_span = u32::try_from(self.meta_right().saturating_sub(self.label_rect.x))
+            .unwrap_or(self.label_rect.width);
+        if (top.is_none() && bottom.is_none()) || meta_span < 96 {
+            return 0;
+        }
+        let top_w = top.map_or(0, |t| estimate_text_width_dp(t, self.secondary_text_size));
+        let bot_w = bottom.map_or(0, |t| estimate_text_width_dp(t, self.secondary_text_size));
+        top_w
+            .max(bot_w)
+            .saturating_add(4)
+            .min(meta_span.saturating_mul(42) / 100)
+    }
+
+    fn push_trailing_meta_commands(
+        self,
+        top: Option<&str>,
+        bottom: Option<&str>,
+        trailing_width: u32,
+        commands: &mut Vec<DrawCommand>,
+    ) {
+        if trailing_width == 0 {
+            return;
+        }
+        let meta_right = self.meta_right();
+        let trailing_x = meta_right.saturating_sub_unsigned(trailing_width);
+        let line_h = self.secondary_label_rect.height.max(1);
+        let top_y = self.primary_label_rect.y;
+        if let Some(top_text) = top {
+            commands.push(DrawCommand::DrawText {
+                rect: Rect::new(trailing_x, top_y, trailing_width, line_h),
+                text: top_text.to_owned(),
+                size: self.secondary_text_size,
+                color: ColorRole::Muted,
+                ellipsis_middle: false,
+                align_right: true,
+                wrap: false,
+            });
+        }
+        if let Some(bottom_text) = bottom {
+            let bottom_y = if top.is_some() {
+                top_y
+                    .saturating_add_unsigned(line_h)
+                    .saturating_add_unsigned(ROW_LINE_GAP)
+            } else {
+                top_y
+            };
+            commands.push(DrawCommand::DrawText {
+                rect: Rect::new(trailing_x, bottom_y, trailing_width, line_h),
+                text: bottom_text.to_owned(),
+                size: self.secondary_text_size,
+                color: ColorRole::Muted,
+                ellipsis_middle: false,
+                align_right: true,
+                wrap: false,
+            });
+        }
+    }
+
+    fn push_left_badge_commands(
+        row: &Row,
+        left_x: i32,
+        center_y: i32,
+        commands: &mut Vec<DrawCommand>,
+    ) -> u32 {
+        let mut cursor = left_x.saturating_add(7);
+        let mut used = 0_u32;
+        if row.readonly {
+            commands.push(DrawCommand::StrokeActionIcon {
+                icon: ActionIcon::Lock,
+                center: Point {
+                    x: cursor,
+                    y: center_y,
+                },
+                size: 14,
+                color: ColorRole::Muted,
+            });
+            cursor = cursor.saturating_add(18);
+            used = used.saturating_add(18);
+        }
+        if let Some(mode) = row.clipboard_state {
+            let (icon, color) = match mode {
+                ClipboardMode::Cut => (ActionIcon::Scissors, ColorRole::Muted),
+                ClipboardMode::Copy => (ActionIcon::Copy, ColorRole::Action),
+            };
+            commands.push(DrawCommand::StrokeActionIcon {
+                icon,
+                center: Point {
+                    x: cursor,
+                    y: center_y,
+                },
+                size: 14,
+                color,
+            });
+            used = used.saturating_add(18);
+        }
+        if used > 0 {
+            used.saturating_add(ROW_LABEL_GAP)
+        } else {
+            0
+        }
+    }
+
+    fn push_right_badge_commands(
+        row: &Row,
+        right_x: i32,
+        center_y: i32,
+        commands: &mut Vec<DrawCommand>,
+    ) -> u32 {
+        let mut cursor = right_x.saturating_sub(9);
+        let mut used = 0_u32;
+        if row.readonly {
+            commands.push(DrawCommand::StrokeActionIcon {
+                icon: ActionIcon::Lock,
+                center: Point {
+                    x: cursor,
+                    y: center_y,
+                },
+                size: 14,
+                color: ColorRole::Muted,
+            });
+            cursor = cursor.saturating_sub(20);
+            used = used.saturating_add(20);
+        }
+        if let Some(mode) = row.clipboard_state {
+            let (icon, color) = match mode {
+                ClipboardMode::Cut => (ActionIcon::Scissors, ColorRole::Muted),
+                ClipboardMode::Copy => (ActionIcon::Copy, ColorRole::Action),
+            };
+            commands.push(DrawCommand::StrokeActionIcon {
+                icon,
+                center: Point {
+                    x: cursor,
+                    y: center_y,
+                },
+                size: 14,
+                color,
+            });
+            used = used.saturating_add(20);
+        }
+        used
+    }
+
+    fn push_file_bottom_meta_commands(self, row: &Row, commands: &mut Vec<DrawCommand>) {
+        let bottom_y = self.secondary_label_rect.y;
+        let bottom_h = self.secondary_label_rect.height;
+        let meta_right = self.meta_right();
+        let badge_space = Self::push_left_badge_commands(
+            row,
+            self.label_rect.x,
+            self.secondary_label_rect.center().y,
+            commands,
+        );
+        let min_left = self.label_rect.x.saturating_add_unsigned(badge_space);
+        let avail_total = u32::try_from(meta_right.saturating_sub(min_left)).unwrap_or(0);
+        if avail_total == 0 {
+            return;
+        }
+        let size_text = row.size_meta.as_deref().filter(|text| !text.is_empty());
+        let modified_text = row.modified_meta.as_deref().filter(|text| !text.is_empty());
+        let size_w = size_text
+            .map_or(0, |t| estimate_text_width_dp(t, self.secondary_text_size))
+            .min(avail_total);
+        if let Some(size) = size_text
+            && size_w > 0
+        {
+            commands.push(DrawCommand::DrawText {
+                rect: Rect::new(
+                    meta_right.saturating_sub_unsigned(size_w),
+                    bottom_y,
+                    size_w,
+                    bottom_h,
+                ),
+                text: size.to_owned(),
+                size: self.secondary_text_size,
+                color: ColorRole::Muted,
+                ellipsis_middle: false,
+                align_right: true,
+                wrap: false,
+            });
+        }
+        if let Some(modified) = modified_text {
+            let mod_right = if size_w > 0 {
+                meta_right
+                    .saturating_sub_unsigned(size_w)
+                    .saturating_sub_unsigned(ROW_META_GAP)
+            } else {
+                meta_right
+            };
+            let max_mod_w = u32::try_from(mod_right.saturating_sub(min_left)).unwrap_or(0);
+            let mod_w = estimate_text_width_dp(modified, self.secondary_text_size).min(max_mod_w);
+            if mod_w > 0 {
+                commands.push(DrawCommand::DrawText {
+                    rect: Rect::new(
+                        mod_right.saturating_sub_unsigned(mod_w),
+                        bottom_y,
+                        mod_w,
+                        bottom_h,
+                    ),
+                    text: modified.to_owned(),
+                    size: self.secondary_text_size,
+                    color: ColorRole::Muted,
+                    ellipsis_middle: false,
+                    align_right: true,
+                    wrap: false,
                 });
             }
         }
-        commands
     }
 
-    fn push_label_commands(self, row: &Row, commands: &mut Vec<DrawCommand>) {
-        let subtitle = row.subtitle.as_deref().filter(|text| !text.is_empty());
-        let primary_box = if subtitle.is_some() {
-            self.primary_label_rect
+    fn push_content_commands(self, row: &Row, commands: &mut Vec<DrawCommand>) {
+        let trailing_top = row
+            .trailing_top_meta
+            .as_deref()
+            .filter(|text| !text.is_empty());
+        let trailing_bottom = row
+            .trailing_bottom_meta
+            .as_deref()
+            .filter(|text| !text.is_empty());
+        let trailing_width = self.trailing_meta_width(trailing_top, trailing_bottom);
+        self.push_trailing_meta_commands(trailing_top, trailing_bottom, trailing_width, commands);
+
+        let has_file_bottom = !row.folder
+            && (row
+                .size_meta
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+                || row
+                    .modified_meta
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty()));
+        if has_file_bottom {
+            self.push_file_bottom_meta_commands(row, commands);
         } else {
-            self.label_rect
-        };
-        let mut badge_count = 0_u32;
-        if row.readonly {
-            badge_count += 1;
+            let badge_space = Self::push_right_badge_commands(
+                row,
+                self.label_rect.right(),
+                self.secondary_label_rect.center().y,
+                commands,
+            );
+            if let Some(sub) = row.subtitle.as_deref().filter(|text| !text.is_empty()) {
+                let sub_width = self.label_rect.width.saturating_sub(badge_space);
+                if sub_width > 0 {
+                    commands.push(DrawCommand::DrawText {
+                        rect: Rect::new(
+                            self.secondary_label_rect.x,
+                            self.secondary_label_rect.y,
+                            sub_width,
+                            self.secondary_label_rect.height,
+                        ),
+                        text: sub.to_owned(),
+                        size: self.secondary_text_size,
+                        color: ColorRole::Muted,
+                        ellipsis_middle: false,
+                        align_right: false,
+                        wrap: false,
+                    });
+                }
+            }
         }
-        if row.clipboard_state.is_some() {
-            badge_count += 1;
-        }
-        let badge_space = if badge_count > 0 && primary_box.width > badge_count * 22 + 4 {
-            badge_count * 22
+
+        let max_title_right = self.label_rect.right();
+        let title_right = if trailing_width > 0 {
+            let meta_left = self.meta_right().saturating_sub_unsigned(trailing_width);
+            let min_right = self
+                .label_rect
+                .x
+                .saturating_add_unsigned(self.label_rect.width / 2)
+                .min(max_title_right);
+            max_title_right
+                .min(meta_left.saturating_sub_unsigned(ROW_LABEL_GAP))
+                .max(min_right)
         } else {
-            0
+            max_title_right
         };
-        let text_rect = Rect::new(
-            primary_box.x,
-            primary_box.y,
-            primary_box.width.saturating_sub(badge_space),
-            primary_box.height,
+        let title_width = u32::try_from(title_right.saturating_sub(self.label_rect.x))
+            .unwrap_or(0)
+            .min(self.primary_label_rect.width.max(self.label_rect.width));
+        let title_rect = Rect::new(
+            self.primary_label_rect.x,
+            self.primary_label_rect.y,
+            title_width,
+            self.primary_label_rect.height,
         );
         let title_color = if row.clipboard_state == Some(ClipboardMode::Cut) {
             ColorRole::Muted
@@ -393,52 +882,20 @@ impl RowGeometry {
             ColorRole::Ink
         };
         commands.push(DrawCommand::DrawText {
-            rect: text_rect,
+            rect: title_rect,
             text: row.name.clone(),
             size: self.text_size,
             color: title_color,
-            ellipsis_middle: true,
+            ellipsis_middle: false,
+            align_right: false,
+            wrap: true,
         });
-        if badge_space > 0 {
-            let mut next_x = primary_box.right().saturating_sub(9);
-            if row.readonly {
-                commands.push(DrawCommand::StrokeActionIcon {
-                    icon: ActionIcon::Lock,
-                    center: Point {
-                        x: next_x,
-                        y: primary_box.center().y,
-                    },
-                    size: 14,
-                    color: ColorRole::Muted,
-                });
-                next_x = next_x.saturating_sub(20);
-            }
-            if let Some(mode) = row.clipboard_state {
-                let (icon, color) = match mode {
-                    ClipboardMode::Cut => (ActionIcon::Scissors, ColorRole::Muted),
-                    ClipboardMode::Copy => (ActionIcon::Copy, ColorRole::Action),
-                };
-                commands.push(DrawCommand::StrokeActionIcon {
-                    icon,
-                    center: Point {
-                        x: next_x,
-                        y: primary_box.center().y,
-                    },
-                    size: 14,
-                    color,
-                });
-            }
-        }
-        if let Some(sub) = subtitle {
-            commands.push(DrawCommand::DrawText {
-                rect: self.secondary_label_rect,
-                text: sub.to_owned(),
-                size: self.secondary_text_size,
-                color: ColorRole::Muted,
-                ellipsis_middle: false,
-            });
-        }
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -477,5 +934,9 @@ pub enum DrawCommand {
         size: u16,
         color: ColorRole,
         ellipsis_middle: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        align_right: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        wrap: bool,
     },
 }

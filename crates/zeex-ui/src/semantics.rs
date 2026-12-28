@@ -151,21 +151,41 @@ impl FolderSemantics {
         first_visible: u32,
         focus: Option<&FocusTarget>,
     ) -> Self {
+        Self::from_window_with_heights(window, config, first_visible, focus, |row| {
+            config
+                .row_geometry_for_row(0, row)
+                .primary_label_rect
+                .height
+        })
+    }
+
+    #[must_use]
+    pub fn from_window_with_heights(
+        window: &FolderWindow,
+        config: LayoutConfig,
+        first_visible: u32,
+        focus: Option<&FocusTarget>,
+        mut measure_title_height_dp: impl FnMut(&Row) -> u32,
+    ) -> Self {
         let metrics = config.metrics();
-        let base_geometry = config.row_geometry(0);
         let visible_start = first_visible.max(window.offset);
         let visible_end = first_visible
             .saturating_add(metrics.visible_rows)
             .min(window.end_offset());
+        let viewport_limit = i32::try_from(config.viewport_height).unwrap_or(i32::MAX);
         let mut nodes = Vec::new();
         let mut focused_node_id = None;
+        let mut y = 0_i32;
         for index in visible_start..visible_end {
             let Some(row) = window.row_at(index) else {
                 continue;
             };
-            let slot = index.saturating_sub(first_visible);
-            let y = i32::try_from(slot.saturating_mul(metrics.row_height)).unwrap_or(i32::MAX);
-            let geometry = base_geometry.at_y(y);
+            if !nodes.is_empty() && y >= viewport_limit {
+                break;
+            }
+            let title_h = measure_title_height_dp(row);
+            let geometry = config.row_geometry_with_title_height(y, row, title_h);
+            y = geometry.row_rect.bottom();
             let focused_part = focus
                 .filter(|target| target.path == row.path)
                 .map(|target| target.part);

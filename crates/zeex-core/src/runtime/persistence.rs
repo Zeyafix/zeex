@@ -16,6 +16,7 @@ use crate::fs::{
     INTERNAL_TEMP_DIR_NAME, MountedVolumeSpec, STREAM_COPY_BUFFER_BYTES, StorageRoot, VolumeId,
     VolumeRegistry,
 };
+use crate::image::ThumbnailDiskCacheSettings;
 use crate::runtime::CoreRuntime;
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
@@ -46,6 +47,11 @@ struct PersistedRuntimeState {
     open_text_documents: BTreeMap<String, PersistedOpenTextDocument>,
     #[serde(default)]
     next_text_document_sequence: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "ThumbnailDiskCacheSettings::is_default"
+    )]
+    thumbnail_disk_cache_settings: ThumbnailDiskCacheSettings,
 }
 
 fn parse_conflict_sequence(conflict_id: &str) -> Option<u64> {
@@ -538,6 +544,7 @@ impl CoreRuntime {
             });
         }
         parsed.transport_settings.validate()?;
+        parsed.thumbnail_disk_cache_settings.validate()?;
         let validated_sessions = self.sessions.validate_persisted_state(parsed.sessions)?;
         let (validated_conflicts, next_conflict_sequence) = validate_pending_conflicts(
             self.sessions.volumes(),
@@ -559,6 +566,10 @@ impl CoreRuntime {
             .collect();
         self.sessions.reconcile_open_text_documents(&valid_docs);
         self.transport_settings = parsed.transport_settings;
+        self.thumbnail_disk_cache_settings = parsed.thumbnail_disk_cache_settings;
+        let _ = self
+            .image_engine
+            .update_thumbnail_disk_cache_settings(parsed.thumbnail_disk_cache_settings);
         self.pending_conflicts = validated_conflicts;
         self.next_conflict_sequence = next_conflict_sequence;
         self.open_text_documents = validated_text_documents;
@@ -566,7 +577,19 @@ impl CoreRuntime {
         Ok(true)
     }
 
-    pub fn save_persisted_state(&self) -> Result<(), ZeexError> {
+    pub fn prepare_persisted_state_write(&self) -> Result<Option<PersistedStateWrite>, ZeexError> {
+        if self.state_dir.is_none() {
+            return Ok(None);
+        }
+        let encoded = self.encode_persisted_state_bytes()?;
+        Ok(Some(PersistedStateWrite {
+            state_dir: self.state_dir.clone(),
+            root: self.root().clone(),
+            bytes: encoded,
+        }))
+    }
+
+    fn encode_persisted_state_bytes(&self) -> Result<Vec<u8>, ZeexError> {
         let state = PersistedRuntimeState {
             schema_version: RUNTIME_STATE_SCHEMA_VERSION,
             sessions: self.sessions.export_persisted_state(),
@@ -578,6 +601,7 @@ impl CoreRuntime {
                 &self.open_text_documents,
             ),
             next_text_document_sequence: self.next_text_document_sequence,
+            thumbnail_disk_cache_settings: self.thumbnail_disk_cache_settings,
         };
         let encoded = serde_json::to_vec_pretty(&state).map_err(|error| ZeexError::Internal {
             detail: format!("failed to serialize persisted runtime state: {error}"),
@@ -592,6 +616,11 @@ impl CoreRuntime {
                 ),
             });
         }
+        Ok(encoded)
+    }
+
+    pub fn save_persisted_state(&self) -> Result<(), ZeexError> {
+        let encoded = self.encode_persisted_state_bytes()?;
         match &self.state_dir {
             Some(dir) => write_external_state_bytes(dir, &encoded),
             None => write_persisted_state_bytes(self.root(), &encoded),
@@ -602,6 +631,22 @@ impl CoreRuntime {
         match &self.state_dir {
             Some(dir) => remove_external_state_file(dir),
             None => remove_persisted_state_file(self.root()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PersistedStateWrite {
+    state_dir: Option<PathBuf>,
+    root: StorageRoot,
+    bytes: Vec<u8>,
+}
+
+impl PersistedStateWrite {
+    pub fn commit(self) -> Result<(), ZeexError> {
+        match &self.state_dir {
+            Some(dir) => write_external_state_bytes(dir, &self.bytes),
+            None => write_persisted_state_bytes(&self.root, &self.bytes),
         }
     }
 }

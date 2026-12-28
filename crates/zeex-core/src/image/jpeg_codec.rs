@@ -9,9 +9,8 @@ use crate::image::jpeg_dct::{
     MARKER_SOF2, MARKER_SOI, MARKER_SOS, is_standalone_marker, is_unsupported_sof_coding_marker,
     rewrite_jpeg_exif_orientation, try_lossless_dct_transform,
 };
-use crate::image::transform::{
-    apply_orientation_to_pixels, compute_preview_dimensions, downsample_rgba_box,
-};
+use crate::image::jpeg_progressive::decode_progressive_jpeg_preview;
+use crate::image::transform::{compute_preview_dimensions, map_oriented_to_source};
 use crate::image::{
     ExifOrientation, JpegRotationMode, PreviewRequest, RotationDirection, map_fs_error,
 };
@@ -27,7 +26,8 @@ pub(crate) struct JpegHeaderInfo {
     pub(crate) orientation: ExifOrientation,
     pub(crate) is_progressive: bool,
     pub(crate) component_count: u8,
-    pub(crate) estimated_progressive_coeff_bytes: u64,
+    pub(crate) total_blocks: u64,
+    pub(crate) max_component_blocks: u64,
 }
 
 #[derive(Debug)]
@@ -73,7 +73,7 @@ pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
     }
 
     let mut orientation = ExifOrientation::Normal;
-    let mut parsed_frame: Option<(u32, u32, bool, u8, u64)> = None;
+    let mut parsed_frame: Option<(u32, u32, bool, u8, u64, u64)> = None;
 
     for _ in 0..MAX_JPEG_HEADER_SEGMENTS {
         let Some(marker) = read_next_stream_marker(&mut reader, reported_path)? else {
@@ -141,7 +141,7 @@ pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
         }
     }
 
-    let (width, height, is_progressive, component_count, estimated_progressive_coeff_bytes) =
+    let (width, height, is_progressive, component_count, total_blocks, max_component_blocks) =
         parsed_frame.ok_or_else(|| jpeg_error(reported_path, "missing JPEG SOF header"))?;
 
     Ok(JpegHeaderInfo {
@@ -150,7 +150,8 @@ pub(crate) fn inspect_jpeg_header<R: Read + Seek>(
         orientation,
         is_progressive,
         component_count,
-        estimated_progressive_coeff_bytes,
+        total_blocks,
+        max_component_blocks,
     })
 }
 
@@ -185,7 +186,7 @@ fn parse_sof_header_info(
     is_progressive: bool,
     payload: &[u8],
     reported_path: &str,
-) -> Result<(u32, u32, bool, u8, u64), ZeexError> {
+) -> Result<(u32, u32, bool, u8, u64, u64), ZeexError> {
     let header_slice = payload
         .get(0..6)
         .ok_or_else(|| jpeg_error(reported_path, "truncated JPEG SOF payload"))?;
@@ -244,24 +245,27 @@ fn parse_sof_header_info(
         sampling.push((h_samp, v_samp));
     }
 
-    let mcu_cols = u64::from(width.div_ceil(max_h * 8));
-    let mcu_rows = u64::from(height.div_ceil(max_v * 8));
     let mut total_blocks = 0_u64;
+    let mut max_component_blocks = 0_u64;
     for (h_samp, v_samp) in sampling {
-        let comp_blocks = mcu_cols
+        let comp_w = u64::from(width)
             .saturating_mul(u64::from(h_samp))
-            .saturating_mul(mcu_rows)
-            .saturating_mul(u64::from(v_samp));
+            .div_ceil(u64::from(max_h));
+        let comp_h = u64::from(height)
+            .saturating_mul(u64::from(v_samp))
+            .div_ceil(u64::from(max_v));
+        let comp_blocks = comp_w.div_ceil(8).saturating_mul(comp_h.div_ceil(8));
         total_blocks = total_blocks.saturating_add(comp_blocks);
+        max_component_blocks = max_component_blocks.max(comp_blocks);
     }
-    let estimated_progressive_coeff_bytes = total_blocks.saturating_mul(128);
 
     Ok((
         width,
         height,
         is_progressive,
         comp_count,
-        estimated_progressive_coeff_bytes,
+        total_blocks,
+        max_component_blocks,
     ))
 }
 
@@ -284,49 +288,45 @@ pub(crate) fn decode_jpeg_preview<R: Read>(
         (target_w, target_h)
     };
 
-    let max_decode_u64 = u64::try_from(max_decode_bytes).unwrap_or(u64::MAX);
-    if header.is_progressive && header.estimated_progressive_coeff_bytes > max_decode_u64 {
-        return Err(jpeg_memory_limit_error(
+    if header.is_progressive {
+        return decode_progressive_jpeg_preview(
+            source,
             reported_path,
-            header.estimated_progressive_coeff_bytes,
-            max_decode_u64,
-        ));
+            header,
+            pre_w,
+            pre_h,
+            target_w,
+            target_h,
+            max_decode_bytes,
+        );
     }
 
+    let max_decode_u64 = u64::try_from(max_decode_bytes).unwrap_or(u64::MAX);
     let mut decoder = JpegDecoder::new(BufReader::new(source));
     decoder.set_max_decoding_buffer_size(max_decode_bytes);
 
-    let scale_width = u16::try_from(pre_w).unwrap_or(u16::MAX);
-    let scale_height = u16::try_from(pre_h).unwrap_or(u16::MAX);
-    let (mut scaled_w, mut scaled_h) = decoder
-        .scale(scale_width, scale_height)
-        .map_err(|error| jpeg_error(reported_path, format!("corrupt JPEG image: {error}")))?;
-
     let comp_bytes = u64::from(header.component_count);
-    let scaled_bytes = u64::from(scaled_w)
-        .saturating_mul(u64::from(scaled_h))
-        .saturating_mul(comp_bytes);
-    if scaled_bytes > max_decode_u64 {
-        let (min_w, min_h) = decoder
-            .scale(1, 1)
-            .map_err(|error| jpeg_error(reported_path, format!("corrupt JPEG image: {error}")))?;
-        let min_bytes = u64::from(min_w)
-            .saturating_mul(u64::from(min_h))
-            .saturating_mul(comp_bytes);
-        if min_bytes > max_decode_u64 {
-            return Err(jpeg_memory_limit_error(
-                reported_path,
-                min_bytes,
-                max_decode_u64,
-            ));
-        }
-        scaled_w = min_w;
-        scaled_h = min_h;
-    }
+    let (scaled_w, scaled_h) = select_baseline_decode_scale(
+        &mut decoder,
+        pre_w,
+        pre_h,
+        comp_bytes,
+        max_decode_u64,
+        reported_path,
+    )?;
 
-    let raw_pixels = decoder
-        .decode()
-        .map_err(|error| jpeg_error(reported_path, format!("corrupt JPEG image data: {error}")))?;
+    let raw_pixels = decoder.decode().map_err(|error| {
+        let message = error.to_string();
+        if message.contains("decoding buffer size") || message.contains("memory") {
+            jpeg_memory_limit_error(
+                reported_path,
+                max_decode_u64.saturating_add(1),
+                max_decode_u64,
+            )
+        } else {
+            jpeg_error(reported_path, format!("corrupt JPEG image data: {error}"))
+        }
+    })?;
     let info = decoder
         .info()
         .ok_or_else(|| jpeg_error(reported_path, "missing JPEG metadata after decode"))?;
@@ -344,82 +344,301 @@ pub(crate) fn decode_jpeg_preview<R: Read>(
         ));
     }
 
-    let scaled_rgba =
-        convert_jpeg_pixels_to_rgba(&raw_pixels, info.pixel_format, decoded_w, decoded_h)?;
-    let pre_rgba = downsample_rgba_box(&scaled_rgba, decoded_w, decoded_h, pre_w, pre_h)?;
-    apply_orientation_to_pixels(&pre_rgba, pre_w, pre_h, 4, header.orientation)
+    let rgba = downsample_and_orient_jpeg_pixels_to_rgba(
+        &raw_pixels,
+        info.pixel_format,
+        decoded_w,
+        decoded_h,
+        pre_w,
+        pre_h,
+        target_w,
+        target_h,
+        header.orientation,
+    )?;
+    Ok((target_w, target_h, rgba))
 }
 
-fn convert_jpeg_pixels_to_rgba(
-    pixels: &[u8],
-    pixel_format: PixelFormat,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, ZeexError> {
-    let pixel_count = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .ok_or_else(|| ZeexError::Internal {
-            detail: String::from("decoded JPEG pixel count overflow"),
-        })?;
-    let out_len = pixel_count
-        .checked_mul(4)
-        .ok_or_else(|| ZeexError::Internal {
-            detail: String::from("RGBA preview buffer size overflow"),
-        })?;
-    let mut rgba = Vec::with_capacity(out_len);
+fn select_baseline_decode_scale<R: Read>(
+    decoder: &mut JpegDecoder<R>,
+    pre_w: u32,
+    pre_h: u32,
+    comp_bytes: u64,
+    max_decode_u64: u64,
+    reported_path: &str,
+) -> Result<(u16, u16), ZeexError> {
+    let candidates = [
+        (pre_w, pre_h),
+        ((pre_w / 2).max(1), (pre_h / 2).max(1)),
+        ((pre_w / 4).max(1), (pre_h / 4).max(1)),
+        (1, 1),
+    ];
+    let mut last_required = 0_u64;
+    for (req_w, req_h) in candidates {
+        let req_width = u16::try_from(req_w).unwrap_or(u16::MAX);
+        let req_height = u16::try_from(req_h).unwrap_or(u16::MAX);
+        let (scaled_w, scaled_h) = decoder
+            .scale(req_width, req_height)
+            .map_err(|error| jpeg_error(reported_path, format!("corrupt JPEG image: {error}")))?;
+        let required = u64::from(scaled_w)
+            .saturating_mul(u64::from(scaled_h))
+            .saturating_mul(comp_bytes);
+        last_required = required;
+        if required <= max_decode_u64 {
+            return Ok((scaled_w, scaled_h));
+        }
+    }
+    Err(jpeg_memory_limit_error(
+        reported_path,
+        last_required,
+        max_decode_u64,
+    ))
+}
 
+#[inline]
+fn decode_jpeg_pixel_rgb(pixels: &[u8], pixel_format: PixelFormat, pixel_index: usize) -> [u8; 3] {
     match pixel_format {
         PixelFormat::L8 => {
-            if pixels.len() != pixel_count {
-                return Err(ZeexError::Internal {
-                    detail: String::from("decoded L8 JPEG length mismatch"),
-                });
-            }
-            for &gray in pixels {
-                rgba.extend_from_slice(&[gray, gray, gray, 255]);
-            }
+            let gray = pixels.get(pixel_index).copied().unwrap_or(0);
+            [gray, gray, gray]
         }
         PixelFormat::L16 => {
-            if pixels.len() != pixel_count.saturating_mul(2) {
-                return Err(ZeexError::Internal {
-                    detail: String::from("decoded L16 JPEG length mismatch"),
-                });
-            }
-            let (chunks, _) = pixels.as_chunks::<2>();
-            for &[hi, _] in chunks {
-                rgba.extend_from_slice(&[hi, hi, hi, 255]);
-            }
+            let hi = pixels.get(pixel_index * 2).copied().unwrap_or(0);
+            [hi, hi, hi]
         }
         PixelFormat::RGB24 => {
-            if pixels.len() != pixel_count.saturating_mul(3) {
-                return Err(ZeexError::Internal {
-                    detail: String::from("decoded RGB24 JPEG length mismatch"),
-                });
-            }
-            let (chunks, _) = pixels.as_chunks::<3>();
-            for &[red, green, blue] in chunks {
-                rgba.extend_from_slice(&[red, green, blue, 255]);
+            let off = pixel_index * 3;
+            match pixels.get(off..off + 3) {
+                Some(&[r, g, b]) => [r, g, b],
+                _ => [0, 0, 0],
             }
         }
         PixelFormat::CMYK32 => {
-            if pixels.len() != pixel_count.saturating_mul(4) {
-                return Err(ZeexError::Internal {
-                    detail: String::from("decoded CMYK32 JPEG length mismatch"),
-                });
+            let off = pixel_index * 4;
+            match pixels.get(off..off + 4) {
+                Some(&[cyan, magenta, yellow, key]) => {
+                    let key_u16 = u16::from(key);
+                    let r = u8::try_from((u16::from(cyan) * key_u16 + 127) / 255).unwrap_or(0);
+                    let g = u8::try_from((u16::from(magenta) * key_u16 + 127) / 255).unwrap_or(0);
+                    let b = u8::try_from((u16::from(yellow) * key_u16 + 127) / 255).unwrap_or(0);
+                    [r, g, b]
+                }
+                _ => [0, 0, 0],
             }
-            let (chunks, _) = pixels.as_chunks::<4>();
-            for &[cyan, magenta, yellow, key] in chunks {
-                let key_u16 = u16::from(key);
-                let red = u8::try_from((u16::from(cyan) * key_u16 + 127) / 255).unwrap_or(0);
-                let green = u8::try_from((u16::from(magenta) * key_u16 + 127) / 255).unwrap_or(0);
-                let blue = u8::try_from((u16::from(yellow) * key_u16 + 127) / 255).unwrap_or(0);
-                rgba.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+}
+
+fn compute_axis_ranges(
+    src_len: u32,
+    dst_len: u32,
+    src_usize: usize,
+    dst_usize: usize,
+) -> Vec<(usize, usize)> {
+    let src_u64 = u64::from(src_len);
+    let dst_u64 = u64::from(dst_len);
+    (0..dst_usize)
+        .map(|dst_idx| {
+            let idx = u64::try_from(dst_idx).unwrap_or(0);
+            let start = usize::try_from((idx * src_u64) / dst_u64)
+                .unwrap_or(0)
+                .min(src_usize.saturating_sub(1));
+            let end = usize::try_from(((idx + 1) * src_u64) / dst_u64)
+                .unwrap_or(src_usize)
+                .max(start + 1)
+                .min(src_usize);
+            (start, end)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_and_orient_jpeg_pixels_to_rgba(
+    pixels: &[u8],
+    pixel_format: PixelFormat,
+    src_width: u32,
+    src_height: u32,
+    pre_width: u32,
+    pre_height: u32,
+    target_width: u32,
+    target_height: u32,
+    orientation: ExifOrientation,
+) -> Result<Vec<u8>, ZeexError> {
+    let sw = usize::try_from(src_width).map_err(|_| ZeexError::Internal {
+        detail: String::from("decoded JPEG width exceeds addressable memory"),
+    })?;
+    let sh = usize::try_from(src_height).map_err(|_| ZeexError::Internal {
+        detail: String::from("decoded JPEG height exceeds addressable memory"),
+    })?;
+    let pw = usize::try_from(pre_width).map_err(|_| ZeexError::Internal {
+        detail: String::from("preview width exceeds addressable memory"),
+    })?;
+    let ph = usize::try_from(pre_height).map_err(|_| ZeexError::Internal {
+        detail: String::from("preview height exceeds addressable memory"),
+    })?;
+    let tw = usize::try_from(target_width).map_err(|_| ZeexError::Internal {
+        detail: String::from("target preview width exceeds addressable memory"),
+    })?;
+    let th = usize::try_from(target_height).map_err(|_| ZeexError::Internal {
+        detail: String::from("target preview height exceeds addressable memory"),
+    })?;
+
+    let bpp = match pixel_format {
+        PixelFormat::L8 => 1_usize,
+        PixelFormat::L16 => 2_usize,
+        PixelFormat::RGB24 => 3_usize,
+        PixelFormat::CMYK32 => 4_usize,
+    };
+    let expected_src = sw
+        .checked_mul(sh)
+        .and_then(|count| count.checked_mul(bpp))
+        .ok_or_else(|| ZeexError::Internal {
+            detail: String::from("decoded JPEG buffer size overflow"),
+        })?;
+    if pixels.len() != expected_src {
+        return Err(ZeexError::Internal {
+            detail: String::from("decoded JPEG pixel buffer length mismatch"),
+        });
+    }
+
+    let out_len = tw
+        .checked_mul(th)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| ZeexError::Internal {
+            detail: String::from("RGBA preview buffer size overflow"),
+        })?;
+    let mut output = vec![0_u8; out_len];
+
+    let col_ranges = compute_axis_ranges(src_width, pre_width, sw, pw);
+    let row_ranges = compute_axis_ranges(src_height, pre_height, sh, ph);
+
+    if orientation == ExifOrientation::Normal && pixel_format == PixelFormat::RGB24 {
+        downsample_rgb24_normal(
+            pixels,
+            &mut output,
+            sw,
+            sh,
+            tw,
+            th,
+            &col_ranges,
+            &row_ranges,
+        );
+        return Ok(output);
+    }
+
+    let exact_scale = sw == pw && sh == ph;
+    for dst_row in 0..th {
+        let dst_row_base = dst_row * tw * 4;
+        for dst_col in 0..tw {
+            let (pre_col, pre_row) = map_oriented_to_source(dst_col, dst_row, pw, ph, orientation);
+            let rgb = if exact_scale {
+                decode_jpeg_pixel_rgb(pixels, pixel_format, pre_row * sw + pre_col)
+            } else {
+                let (row_start, row_end) = row_ranges.get(pre_row).copied().unwrap_or((0, 1));
+                let (col_start, col_end) = col_ranges.get(pre_col).copied().unwrap_or((0, 1));
+                average_box_pixel(
+                    pixels,
+                    pixel_format,
+                    sw,
+                    row_start,
+                    row_end,
+                    col_start,
+                    col_end,
+                )
+            };
+
+            let dst_off = dst_row_base + dst_col * 4;
+            if let Some(target) = output.get_mut(dst_off..dst_off + 4) {
+                target.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
     }
 
-    Ok(rgba)
+    Ok(output)
+}
+
+fn average_box_pixel(
+    pixels: &[u8],
+    pixel_format: PixelFormat,
+    sw: usize,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+) -> [u8; 3] {
+    let mut sum_r = 0_u32;
+    let mut sum_g = 0_u32;
+    let mut sum_b = 0_u32;
+    let mut sample_count = 0_u32;
+    for sr in row_start..row_end {
+        let row_base = sr * sw;
+        for sc in col_start..col_end {
+            let [r, g, b] = decode_jpeg_pixel_rgb(pixels, pixel_format, row_base + sc);
+            sum_r += u32::from(r);
+            sum_g += u32::from(g);
+            sum_b += u32::from(b);
+            sample_count += 1;
+        }
+    }
+    let count = sample_count.max(1);
+    let half = count / 2;
+    [
+        u8::try_from((sum_r + half) / count).unwrap_or(0),
+        u8::try_from((sum_g + half) / count).unwrap_or(0),
+        u8::try_from((sum_b + half) / count).unwrap_or(0),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_rgb24_normal(
+    pixels: &[u8],
+    output: &mut [u8],
+    sw: usize,
+    sh: usize,
+    tw: usize,
+    th: usize,
+    col_ranges: &[(usize, usize)],
+    row_ranges: &[(usize, usize)],
+) {
+    let row_stride = sw * 3;
+    if sw == tw && sh == th {
+        let (dst_pixels, _) = output.as_chunks_mut::<4>();
+        let (src_pixels, _) = pixels.as_chunks::<3>();
+        for (dst_px, &[sr, sg, sb]) in dst_pixels.iter_mut().zip(src_pixels.iter()) {
+            *dst_px = [sr, sg, sb, 255];
+        }
+        return;
+    }
+
+    for (dst_row, dst_line) in output.chunks_exact_mut(tw * 4).enumerate().take(th) {
+        let (row_start, row_end) = row_ranges.get(dst_row).copied().unwrap_or((0, 1));
+        let (dst_pixels, _) = dst_line.as_chunks_mut::<4>();
+        for (dst_px, &(col_start, col_end)) in dst_pixels.iter_mut().zip(col_ranges.iter()) {
+            let mut sum_r = 0_u32;
+            let mut sum_g = 0_u32;
+            let mut sum_b = 0_u32;
+            let mut sample_count = 0_u32;
+            for sr in row_start..row_end {
+                let row_off = sr * row_stride;
+                if let Some(span) = pixels.get(row_off + col_start * 3..row_off + col_end * 3) {
+                    let (src_pixels, _) = span.as_chunks::<3>();
+                    for &[r, g, b] in src_pixels {
+                        sum_r += u32::from(r);
+                        sum_g += u32::from(g);
+                        sum_b += u32::from(b);
+                        sample_count += 1;
+                    }
+                }
+            }
+            let count = sample_count.max(1);
+            let half = count / 2;
+            *dst_px = [
+                u8::try_from((sum_r + half) / count).unwrap_or(0),
+                u8::try_from((sum_g + half) / count).unwrap_or(0),
+                u8::try_from((sum_b + half) / count).unwrap_or(0),
+                255,
+            ];
+        }
+    }
 }
 
 pub(crate) fn rotate_jpeg_bytes<R: Read>(

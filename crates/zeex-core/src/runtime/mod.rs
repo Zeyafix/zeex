@@ -7,7 +7,9 @@ mod upload;
 
 pub use upload::UploadOutcome;
 
-pub use persistence::{LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES};
+pub use persistence::{
+    LOCAL_RUNTIME_STATE_FILE_NAME, MAX_RUNTIME_STATE_BYTES, PersistedStateWrite,
+};
 pub use text::{MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES};
 
 use std::cmp::Reverse;
@@ -24,7 +26,7 @@ use crate::fs::{
     EntryInspectionJob, EntryInspectionResult, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH,
     MountedVolumeSpec, StorageRoot, VolumeId, VolumeRegistry, VolumeSyncDiff,
 };
-use crate::image::{EntryThumbnailJob, ImageEngine, ImageEngineConfig};
+use crate::image::{EntryThumbnailJob, ImageEngine, ImageEngineConfig, ThumbnailDiskCacheSettings};
 use crate::runtime::pending::{
     PendingConflict, PendingConflictKind, PendingRestoreBatch, PendingTransferBatch,
 };
@@ -52,6 +54,7 @@ pub struct CoreRuntime {
     image_engine: Arc<ImageEngine>,
     image_dimensions_cache: Mutex<ImageDimensionsCache>,
     transport_settings: PcAccessTransportSettings,
+    pub(super) thumbnail_disk_cache_settings: ThumbnailDiskCacheSettings,
     pending_conflicts: BTreeMap<String, PendingConflict>,
     next_conflict_sequence: u64,
     open_text_documents: BTreeMap<String, OpenTextDocumentEntry>,
@@ -102,6 +105,7 @@ impl CoreRuntime {
             image_engine: Arc::new(ImageEngine::with_config(image_config)),
             image_dimensions_cache: Mutex::new(ImageDimensionsCache::default()),
             transport_settings: PcAccessTransportSettings::secure_default(),
+            thumbnail_disk_cache_settings: ThumbnailDiskCacheSettings::default(),
             pending_conflicts: BTreeMap::new(),
             next_conflict_sequence: 0,
             open_text_documents: BTreeMap::new(),
@@ -162,6 +166,11 @@ impl CoreRuntime {
     #[must_use]
     pub fn image_engine(&self) -> &ImageEngine {
         &self.image_engine
+    }
+
+    #[must_use]
+    pub fn image_engine_arc(&self) -> Arc<ImageEngine> {
+        Arc::clone(&self.image_engine)
     }
 
     #[must_use]
@@ -380,6 +389,16 @@ impl CoreRuntime {
                 let job = self.begin_entry_thumbnail(session_id, tab_id, &path, max_size)?;
                 job.run(|| false)
             }
+            CoreCommand::GetThumbnailDiskCacheStatus { session_id } => {
+                self.handle_get_thumbnail_disk_cache_status(session_id)
+            }
+            CoreCommand::UpdateThumbnailDiskCacheSettings {
+                session_id,
+                settings,
+            } => self.handle_update_thumbnail_disk_cache_settings(session_id, settings),
+            CoreCommand::ClearThumbnailDiskCache { session_id } => {
+                self.handle_clear_thumbnail_disk_cache(session_id)
+            }
             CoreCommand::InspectImage { session_id, path } => {
                 self.handle_inspect_image(session_id, &path)
             }
@@ -456,6 +475,7 @@ impl CoreRuntime {
             volume_id,
             root,
             self.image_engine.config(),
+            self.image_engine.video_thumbnail_provider(),
             normalized,
             cached,
         ))
@@ -1187,9 +1207,18 @@ impl CoreRuntime {
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
         let volume_id = self.sessions.find_trash_item_volume(&item_id)?;
+        let original_path = self
+            .sessions
+            .root_for_volume(&volume_id)?
+            .get_trash_item(&item_id)
+            .ok()
+            .map(|item| item.original_relative_path);
         self.sessions
             .root_for_volume(&volume_id)?
             .delete_trash_item_permanently(&item_id)?;
+        if let Some(path) = original_path {
+            self.invalidate_image_cache_for_paths_in_volume(&volume_id, &[path]);
+        }
         Ok(CoreEvent::TrashItemDeletedPermanently {
             session_id,
             item_id,
@@ -1199,12 +1228,25 @@ impl CoreRuntime {
     fn handle_empty_trash(&mut self, session_id: SessionId) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
         let mut removed_count: u64 = 0;
+        let mut invalidated_by_volume: Vec<(VolumeId, Vec<String>)> = Vec::new();
         for volume_id in self.sessions.volumes().volume_ids() {
             let root = self.sessions.root_for_volume(&volume_id)?;
             if root.is_path_read_only("") {
                 continue;
             }
+            let paths: Vec<String> = root
+                .list_trash()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| item.original_relative_path)
+                .collect();
             removed_count = removed_count.saturating_add(root.empty_trash()?);
+            if !paths.is_empty() {
+                invalidated_by_volume.push((volume_id, paths));
+            }
+        }
+        for (volume_id, paths) in invalidated_by_volume {
+            self.invalidate_image_cache_for_paths_in_volume(&volume_id, &paths);
         }
         Ok(CoreEvent::TrashEmptied {
             session_id,

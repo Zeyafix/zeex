@@ -1,7 +1,10 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
 use zeex_core::{
     ClientKind, ConflictActualState, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS,
     MountedVolumeSpec, OpenedTextDocument, PcAccessTransportSettings, SessionId, SessionSnapshot,
@@ -15,12 +18,13 @@ use zeex_server::transport::NetworkIdentity;
 use zeex_ui::{
     AcceptOutcome, DEFAULT_FONT_SCALE_PCT, FocusKey, FolderToolbar, LayoutConfig, PendingRequest,
     RecoveryAction, RowFocusPart, StorageVolumeView, TextEditorMetaView, TrashEntryView,
-    VirtualFolder, WorkspaceUiState, file_viewer_kind, format_byte_size, get_text_document_command,
-    inspect_entries_command, is_inspectable_image_name, is_video_file_name,
-    load_entry_thumbnail_command, open_text_command, read_text_window_command, stable_node_id,
-    virtual_node_id,
+    VirtualFolder, WorkspaceUiState, entry_name, file_viewer_kind, format_byte_size,
+    get_text_document_command, inspect_entries_command, is_audio_file_name,
+    is_inspectable_image_name, is_video_file_name, load_entry_thumbnail_command, open_text_command,
+    read_text_window_command, rename_selection_range, stable_node_id, virtual_node_id,
 };
 
+use crate::phone_media::ImagePrefetchController;
 use crate::qr_decode::{GrayscaleFrame, decode_grayscale};
 
 pub(crate) struct FolderQuery {
@@ -59,6 +63,9 @@ pub(crate) struct Phone {
     network: Option<NetworkIdentity>,
     folder: VirtualFolder,
     pending_qr: Option<QrPairingPayload>,
+    pub(crate) image_prefetch: ImagePrefetchController,
+    pub(crate) orphan_sweep_notify: Arc<Notify>,
+    pub(crate) orphan_sweep_task: Option<AbortHandle>,
 }
 
 pub(crate) fn internal(error: &str) -> ZeexError {
@@ -67,18 +74,65 @@ pub(crate) fn internal(error: &str) -> ZeexError {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FolderResponseMeta {
+    metrics: zeex_ui::RowMetrics,
+    geometry: zeex_ui::RowGeometry,
+    scroll_to: Option<u32>,
+    rename_selection: Option<(usize, usize)>,
+}
+
+fn serialize_toolbar_with_rename(
+    toolbar: &FolderToolbar,
+    rename_selection: Option<(usize, usize)>,
+) -> Result<Value, ZeexError> {
+    let mut value = serde_json::to_value(toolbar).map_err(|e| internal(&e.to_string()))?;
+    if let (Some((start, end)), Some(map)) = (rename_selection, value.as_object_mut()) {
+        map.insert(
+            "renameSelection".into(),
+            json!({ "start": start, "end": end }),
+        );
+    }
+    Ok(value)
+}
+
 impl Phone {
+    #[cfg(test)]
     pub(crate) fn open(state: &Path, storage: &Path) -> Result<Self, ZeexError> {
-        Self::open_volumes(state, vec![MountedVolumeSpec::primary(storage)])
+        Self::open_with_cache_dir(state, state.join("row_thumbs"), storage)
     }
 
+    pub(crate) fn open_with_cache_dir(
+        state: &Path,
+        cache_dir: PathBuf,
+        storage: &Path,
+    ) -> Result<Self, ZeexError> {
+        Self::open_volumes_with_cache_dir(
+            state,
+            cache_dir,
+            vec![MountedVolumeSpec::primary(storage)],
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_volumes(
         state: &Path,
         specs: Vec<MountedVolumeSpec>,
     ) -> Result<Self, ZeexError> {
+        Self::open_volumes_with_cache_dir(state, state.join("row_thumbs"), specs)
+    }
+
+    pub(crate) fn open_volumes_with_cache_dir(
+        state: &Path,
+        cache_dir: PathBuf,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<Self, ZeexError> {
         let mut runtime = CoreRuntime::open_volumes_with_state_dir(specs, state)?;
         let _ = runtime.set_video_thumbnail_provider(crate::jni_video::current_provider());
+        let _ =
+            runtime.set_thumbnail_encoder_provider(crate::jni_video::current_thumbnail_encoder());
         let _ = runtime.load_persisted_state_or_recover()?;
+        let _ = runtime.configure_thumbnail_disk_cache(cache_dir);
         let session = SessionId::new("android-main")?;
         if runtime.sessions().session_snapshot(&session).is_err() {
             runtime
@@ -95,6 +149,9 @@ impl Phone {
             network: None,
             folder: VirtualFolder::new(),
             pending_qr: None,
+            image_prefetch: ImagePrefetchController::new(),
+            orphan_sweep_notify: Arc::new(Notify::new()),
+            orphan_sweep_task: None,
         })
     }
 
@@ -129,7 +186,11 @@ impl Phone {
         &self,
         specs: Vec<MountedVolumeSpec>,
     ) -> Result<Value, ZeexError> {
+        self.image_prefetch.cancel();
         let diff = self.server.sync_volumes(specs).await?;
+        if diff.changed {
+            self.trigger_orphan_sweep();
+        }
         let (volumes, active_volume_id) = self.volume_views().await?;
         Ok(json!({
             "volumes": volumes,
@@ -168,6 +229,9 @@ impl Phone {
     }
 
     pub(crate) async fn execute(&self, command: CoreCommand) -> Result<CoreEvent, ZeexError> {
+        if command.is_state_mutating() {
+            self.image_prefetch.cancel();
+        }
         if command.session_id().is_some_and(|id| id != &self.session) {
             return Err(ZeexError::PermissionDenied {
                 path: "session".into(),
@@ -248,6 +312,7 @@ impl Phone {
         action: zeex_ui::NavigationAction,
         first: u32,
     ) -> Result<Value, ZeexError> {
+        self.image_prefetch.cancel();
         self.folder.remember_position(first);
         self.execute(action.command(&self.session)).await?;
         let navigation = self.navigation_snapshot().await?;
@@ -267,9 +332,7 @@ impl Phone {
         snapshot: &SessionSnapshot,
         navigation: &zeex_ui::Navigation,
         volumes: &[StorageVolumeView],
-        metrics: zeex_ui::RowMetrics,
-        geometry: zeex_ui::RowGeometry,
-        scroll_to: Option<u32>,
+        meta: FolderResponseMeta,
     ) -> Result<Value, ZeexError> {
         let window = self
             .folder
@@ -277,6 +340,7 @@ impl Phone {
             .ok_or_else(|| internal("missing folder window"))?;
         let toolbar = FolderToolbar::from_session(snapshot, window.total)
             .ok_or_else(|| internal("missing active tab"))?;
+        let toolbar_json = serialize_toolbar_with_rename(&toolbar, meta.rename_selection)?;
         let focus = self.folder.focus();
         let rows = window
             .rows
@@ -292,6 +356,7 @@ impl Phone {
                     "viewer": (!row.folder).then(|| file_viewer_kind(&row.name)).flatten(),
                     "inspectableImage": !row.folder && is_inspectable_image_name(&row.name),
                     "inspectableVideo": !row.folder && is_video_file_name(&row.name),
+                    "inspectableAudio": !row.folder && is_audio_file_name(&row.name),
                     "actions": row.semantics(),
                     "rowId": {
                         "stableId": stable_node_id(&row.path, RowFocusPart::Row),
@@ -310,7 +375,7 @@ impl Phone {
             "navigation": navigation,
             "volumes": volumes,
             "activeVolumeId": navigation.volume_id,
-            "toolbar": toolbar,
+            "toolbar": toolbar_json,
             "first": self.folder.first_visible(),
             "path": window.path,
             "readonly": window.readonly,
@@ -319,10 +384,10 @@ impl Phone {
             "offset": window.offset,
             "selected": window.selected,
             "actions": window.actions,
-            "metrics": metrics,
-            "geometry": geometry,
+            "metrics": meta.metrics,
+            "geometry": meta.geometry,
             "focus": focus,
-            "scrollTo": scroll_to,
+            "scrollTo": meta.scroll_to,
             "rows": rows,
         }))
     }
@@ -509,6 +574,14 @@ impl Phone {
                     "path": detail.relative_path,
                     "imageWidth": detail.image_dimensions.map(|d| d.width),
                     "imageHeight": detail.image_dimensions.map(|d| d.height),
+                    "videoWidth": detail.video_details.and_then(|v| v.dimensions).map(|d| d.width),
+                    "videoHeight": detail.video_details.and_then(|v| v.dimensions).map(|d| d.height),
+                    "videoDurationMs": detail.video_details.and_then(|v| v.duration_ms),
+                    "audioBitrateKbps": detail.audio_details.and_then(|a| a.bitrate_kbps),
+                    "sizeMeta": row.and_then(|r| r.size_meta.clone()),
+                    "modifiedMeta": row.and_then(|r| r.modified_meta.clone()),
+                    "trailingTopMeta": row.and_then(|r| r.trailing_top_meta.clone()),
+                    "trailingBottomMeta": row.and_then(|r| r.trailing_bottom_meta.clone()),
                     "folderCount": detail.folder_counts.map(|c| c.folder_count),
                     "fileCount": detail.folder_counts.map(|c| c.file_count),
                     "subtitle": row.and_then(|r| r.subtitle.clone()),
@@ -563,14 +636,24 @@ impl Phone {
     }
 
     pub(crate) async fn folder(&mut self, query: FolderQuery) -> Result<Value, ZeexError> {
+        self.image_prefetch.cancel();
         self.folder.set_tz_offset_secs(query.tz_offset_secs);
-        let (snapshot, volumes, active_volume_id) = self
+        let (snapshot, volumes, active_volume_id, rename_selection) = self
             .server
             .with_runtime(|core| {
                 let snap = core.sessions().session_snapshot(&self.session)?;
                 let active_vol = core.sessions().active_volume_id(&self.session)?;
                 let vols = StorageVolumeView::from_list(&core.volumes().list_infos(), &active_vol);
-                Ok::<_, ZeexError>((snap, vols, active_vol))
+                let rename_sel = snap
+                    .active_tab()
+                    .filter(|tab| tab.selection.len() == 1)
+                    .and_then(|tab| tab.selection.selected_paths.first())
+                    .and_then(|path| {
+                        let root = core.volumes().require_root(&active_vol).ok()?;
+                        let entry = root.entry_metadata(path).ok()?;
+                        Some(rename_selection_range(entry_name(path), entry.kind))
+                    });
+                Ok::<_, ZeexError>((snap, vols, active_vol, rename_sel))
             })
             .await?;
         let navigation = zeex_ui::Navigation::from_session(&snapshot)
@@ -614,9 +697,12 @@ impl Phone {
             &snapshot,
             &navigation,
             &volumes,
-            metrics,
-            geometry,
-            scroll_to,
+            FolderResponseMeta {
+                metrics,
+                geometry,
+                scroll_to,
+                rename_selection,
+            },
         )
     }
 
@@ -836,6 +922,7 @@ impl Phone {
     }
 
     pub(crate) async fn disable(&mut self) {
+        self.image_prefetch.cancel();
         self.pending_qr = None;
         self.network = None;
         self.server.disable().await;

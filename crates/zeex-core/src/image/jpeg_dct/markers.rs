@@ -8,15 +8,16 @@ pub(crate) const MARKER_PREFIX: u8 = 0xFF;
 pub(crate) const MARKER_SOI: u8 = 0xD8;
 pub(crate) const MARKER_EOI: u8 = 0xD9;
 pub(crate) const MARKER_SOS: u8 = 0xDA;
-pub(super) const MARKER_DQT: u8 = 0xDB;
-pub(super) const MARKER_DRI: u8 = 0xDD;
-pub(super) const MARKER_DHT: u8 = 0xC4;
+pub(in crate::image) const MARKER_DQT: u8 = 0xDB;
+pub(in crate::image) const MARKER_DRI: u8 = 0xDD;
+pub(in crate::image) const MARKER_DHT: u8 = 0xC4;
 pub(crate) const MARKER_DAC: u8 = 0xCC;
 pub(crate) const MARKER_SOF0: u8 = 0xC0;
-pub(super) const MARKER_SOF1: u8 = 0xC1;
+pub(in crate::image) const MARKER_SOF1: u8 = 0xC1;
 pub(crate) const MARKER_SOF2: u8 = 0xC2;
 pub(super) const MARKER_APP0: u8 = 0xE0;
 pub(crate) const MARKER_APP1: u8 = 0xE1;
+pub(in crate::image) const MARKER_APP14: u8 = 0xEE;
 pub(super) const MARKER_APP15: u8 = 0xEF;
 pub(super) const MARKER_COM: u8 = 0xFE;
 pub(super) const MARKER_RST0: u8 = 0xD0;
@@ -48,37 +49,37 @@ pub(super) fn jpeg_dct_error(reported_path: &str, detail: impl Into<String>) -> 
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct QuantTable {
+pub(in crate::image) struct QuantTable {
     pub(super) is_16bit: bool,
-    pub(super) values_zigzag: [u16; 64],
+    pub(in crate::image) values_zigzag: [u16; 64],
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ParsedDhtTable {
-    pub(super) table_class: u8,
-    pub(super) table_id: usize,
-    pub(super) counts: [u8; 16],
-    pub(super) symbols: Vec<u8>,
+pub(in crate::image) struct ParsedDhtTable {
+    pub(in crate::image) table_class: u8,
+    pub(in crate::image) table_id: usize,
+    pub(in crate::image) counts: [u8; 16],
+    pub(in crate::image) symbols: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct FrameComponent {
-    pub(super) id: u8,
-    pub(super) h_samp: u8,
-    pub(super) v_samp: u8,
-    pub(super) quant_table_id: u8,
+pub(in crate::image) struct FrameComponent {
+    pub(in crate::image) id: u8,
+    pub(in crate::image) h_samp: u8,
+    pub(in crate::image) v_samp: u8,
+    pub(in crate::image) quant_table_id: u8,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct FrameHeader {
+pub(in crate::image) struct FrameHeader {
     pub(super) sof_marker: u8,
-    pub(super) width: u16,
-    pub(super) height: u16,
-    pub(super) components: Vec<FrameComponent>,
+    pub(in crate::image) width: u16,
+    pub(in crate::image) height: u16,
+    pub(in crate::image) components: Vec<FrameComponent>,
 }
 
 impl FrameHeader {
-    pub(super) fn max_sampling(&self) -> (u8, u8) {
+    pub(in crate::image) fn max_sampling(&self) -> (u8, u8) {
         if self.components.len() == 1 {
             return (1, 1);
         }
@@ -118,10 +119,10 @@ pub(super) const fn effective_sampling(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ScanComponentSelector {
-    pub(super) frame_comp_index: usize,
-    pub(super) dc_table_id: u8,
-    pub(super) ac_table_id: u8,
+pub(in crate::image) struct ScanComponentSelector {
+    pub(in crate::image) frame_comp_index: usize,
+    pub(in crate::image) dc_table_id: u8,
+    pub(in crate::image) ac_table_id: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -130,7 +131,7 @@ pub(super) struct PreservedSegment {
     pub(super) payload: Vec<u8>,
 }
 
-pub(super) fn read_marker_at(
+pub(in crate::image) fn read_marker_at(
     bytes: &[u8],
     pos: &mut usize,
     reported_path: &str,
@@ -160,7 +161,7 @@ pub(super) fn read_marker_at(
     ))
 }
 
-pub(super) fn read_segment_payload<'a>(
+pub(in crate::image) fn read_segment_payload<'a>(
     bytes: &'a [u8],
     pos: &mut usize,
     reported_path: &str,
@@ -206,7 +207,7 @@ pub(super) fn write_segment(
     Ok(())
 }
 
-pub(super) fn parse_dqt_segment(
+pub(in crate::image) fn parse_dqt_segment(
     payload: &[u8],
     quant_tables: &mut [Option<QuantTable>; 4],
     reported_path: &str,
@@ -257,7 +258,7 @@ pub(super) fn parse_dqt_segment(
     Ok(())
 }
 
-pub(super) fn parse_dht_segment(
+pub(in crate::image) fn parse_dht_segment(
     payload: &[u8],
     reported_path: &str,
 ) -> Result<Vec<ParsedDhtTable>, ZeexError> {
@@ -308,7 +309,7 @@ pub(super) fn parse_dht_segment(
     Ok(tables)
 }
 
-pub(super) fn parse_sof_segment(
+pub(in crate::image) fn parse_sof_segment(
     sof_marker: u8,
     payload: &[u8],
     reported_path: &str,

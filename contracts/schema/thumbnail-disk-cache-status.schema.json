@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ThumbnailDiskCacheStatus",
+  "type": "object",
+  "properties": {
+    "enabled": {
+      "type": "boolean"
+    },
+    "entryCount": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "evictions": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "hits": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "maxBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "misses": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "orphanRemovals": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "usedBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "enabled",
+    "usedBytes",
+    "maxBytes",
+    "entryCount",
+    "hits",
+    "misses",
+    "evictions",
+    "orphanRemovals"
+  ]
+}

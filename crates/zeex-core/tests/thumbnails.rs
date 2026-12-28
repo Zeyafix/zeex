@@ -178,6 +178,56 @@ fn load_entry_thumbnail_decodes_clamps_caches_and_invalidates_on_rotate_and_muta
 }
 
 #[test]
+fn load_entry_thumbnail_decodes_misnamed_jpg_from_content_signature()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("misnamed-thumb")?;
+    let fixture_webp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing workspace root")?
+        .join("tests/fixtures/images/valid.webp");
+    fs::write(dir.0.join("webp_as.jpg"), fs::read(fixture_webp)?)?;
+    fs::write(dir.0.join("png_as.jpg"), make_png(300, 150)?)?;
+
+    let mut runtime = CoreRuntime::open(&dir.0)?;
+    let session = SessionId::new("thumb-misnamed")?;
+    let tab_id = active_tab(&mut runtime, &session)?;
+
+    let webp_event = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session.clone(),
+        tab_id: tab_id.clone(),
+        path: "webp_as.jpg".into(),
+        max_size: 96,
+    })?;
+    let CoreEvent::EntryThumbnailLoaded {
+        thumbnail: webp_thumb,
+        ..
+    } = webp_event
+    else {
+        return Err("expected EntryThumbnailLoaded for webp_as.jpg".into());
+    };
+    assert_eq!(webp_thumb.media_kind, ThumbnailMediaKind::Image);
+    assert_eq!((webp_thumb.width, webp_thumb.height), (32, 16));
+
+    let png_event = runtime.execute(CoreCommand::LoadEntryThumbnail {
+        session_id: session,
+        tab_id,
+        path: "png_as.jpg".into(),
+        max_size: 96,
+    })?;
+    let CoreEvent::EntryThumbnailLoaded {
+        thumbnail: png_thumb,
+        ..
+    } = png_event
+    else {
+        return Err("expected EntryThumbnailLoaded for png_as.jpg".into());
+    };
+    assert_eq!(png_thumb.media_kind, ThumbnailMediaKind::Image);
+    assert_eq!((png_thumb.width, png_thumb.height), (96, 48));
+    Ok(())
+}
+
+#[test]
 fn thumbnail_cache_enforces_lru_memory_budget_and_volume_invalidation()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut cache = ThumbnailCache::new(64);

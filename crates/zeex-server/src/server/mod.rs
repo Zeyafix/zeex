@@ -4,6 +4,8 @@ mod discovery;
 mod download;
 mod guard;
 mod listener;
+mod offload;
+mod persist;
 mod router;
 mod upload;
 mod ws;
@@ -34,6 +36,7 @@ use crate::server::budget::ResponseMemoryBudget;
 use crate::server::discovery::RunningDiscovery;
 use crate::server::guard::current_unix_secs;
 use crate::server::listener::{ConnectionGroup, LiveTransportConfig, RunningListener};
+use crate::server::persist::DeferredPersist;
 use crate::server::router::{AppState, build_router, sweep_and_cleanup_expired};
 use crate::server::ws::{WsCloseReason, WsSessionHub};
 use crate::transport::{
@@ -392,6 +395,8 @@ pub struct PcAccessServer {
     connection_slots: Arc<Semaphore>,
     listing_slot: Arc<Semaphore>,
     thumbnail_slots: Arc<Semaphore>,
+    preview_slots: Arc<Semaphore>,
+    deferred_persist: Arc<DeferredPersist>,
 }
 
 impl fmt::Debug for PcAccessServer {
@@ -419,9 +424,11 @@ impl PcAccessServer {
                 .sessions_mut()
                 .ensure_session(&session_id, ClientKind::PcNative);
         }
+        let runtime = Arc::new(RwLock::new(runtime));
+        let deferred_persist = Arc::new(DeferredPersist::new(Arc::clone(&runtime)));
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
-            runtime: Arc::new(RwLock::new(runtime)),
+            runtime,
             ws_hub: Arc::new(WsSessionHub::default()),
             listener: Mutex::new(None),
             discovery_config: Mutex::new(DiscoveryConfig::Disabled),
@@ -432,6 +439,8 @@ impl PcAccessServer {
             connection_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             listing_slot: Arc::new(Semaphore::new(1)),
             thumbnail_slots: Arc::new(Semaphore::new(2)),
+            preview_slots: Arc::new(Semaphore::new(2)),
+            deferred_persist,
         }
     }
 
@@ -649,9 +658,69 @@ impl PcAccessServer {
             .await
     }
 
+    pub async fn prune_orphaned_thumbnails_batch(
+        &self,
+        max_paths: usize,
+    ) -> Result<zeex_core::OrphanPruneReport, ZeexError> {
+        let (engine, volumes) = {
+            let runtime = self.runtime.read().await;
+            (runtime.image_engine_arc(), runtime.volumes().clone())
+        };
+        tokio::task::spawn_blocking(move || {
+            engine.prune_orphaned_thumbnails_batch(&volumes, max_paths)
+        })
+        .await
+        .map_err(|_| ZeexError::Internal {
+            detail: String::from("thumbnail orphan prune worker stopped"),
+        })?
+    }
+
+    #[must_use]
+    pub fn spawn_thumbnail_orphan_sweeper(
+        &self,
+        handle: &tokio::runtime::Handle,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> tokio::task::AbortHandle {
+        let runtime = Arc::clone(&self.runtime);
+        let task = handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            loop {
+                loop {
+                    let (engine, volumes) = {
+                        let guard = runtime.read().await;
+                        (guard.image_engine_arc(), guard.volumes().clone())
+                    };
+                    let report = tokio::task::spawn_blocking(move || {
+                        engine.prune_orphaned_thumbnails_batch(
+                            &volumes,
+                            zeex_core::DEFAULT_ORPHAN_CHECK_BATCH_SIZE,
+                        )
+                    })
+                    .await;
+                    let has_more = report
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some_and(|item| item.has_more);
+                    if !has_more {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                tokio::select! {
+                    () = notify.notified() => {}
+                    () = tokio::time::sleep(Duration::from_secs(300)) => {}
+                }
+            }
+        });
+        task.abort_handle()
+    }
+
+    pub fn schedule_deferred_persist(&self) {
+        self.deferred_persist.schedule();
+    }
+
     pub async fn persist_runtime_state(&self) -> Result<(), ZeexError> {
-        let runtime = self.runtime.read().await;
-        runtime.persist_if_configured()
+        self.deferred_persist.flush_now().await
     }
 
     pub async fn sweep_expired_sessions(&self) -> Vec<SessionId> {
@@ -685,6 +754,13 @@ impl PcAccessServer {
             return Ok(event);
         }
 
+        self.dispatch_phone_runtime_command(command).await
+    }
+
+    async fn dispatch_phone_runtime_command(
+        &self,
+        command: CoreCommand,
+    ) -> Result<CoreEvent, ZeexError> {
         match command {
             CoreCommand::UpdatePcAccessTransport {
                 session_id,
@@ -746,6 +822,80 @@ impl PcAccessServer {
                     .run_entry_thumbnail(session_id, tab_id, path, max_size)
                     .await?;
                 Ok(event)
+            }
+            CoreCommand::GetThumbnailDiskCacheStatus { session_id } => {
+                self.app_state()
+                    .run_thumbnail_disk_cache_status(session_id)
+                    .await
+            }
+            CoreCommand::UpdateThumbnailDiskCacheSettings {
+                session_id,
+                settings,
+            } => {
+                self.app_state()
+                    .run_thumbnail_disk_cache_update(session_id, settings)
+                    .await
+            }
+            CoreCommand::ClearThumbnailDiskCache { session_id } => {
+                self.app_state()
+                    .run_thumbnail_disk_cache_clear(session_id)
+                    .await
+            }
+            other => self.dispatch_phone_image_or_other_command(other).await,
+        }
+    }
+
+    async fn dispatch_phone_image_or_other_command(
+        &self,
+        command: CoreCommand,
+    ) -> Result<CoreEvent, ZeexError> {
+        match command {
+            CoreCommand::LoadImagePreview {
+                session_id,
+                path,
+                request,
+            } => {
+                let (event, _permit) = self
+                    .app_state()
+                    .run_image_preview(session_id, path, request)
+                    .await?;
+                Ok(event)
+            }
+            CoreCommand::LoadImageAnimation {
+                session_id,
+                path,
+                request,
+                reduced_motion,
+            } => {
+                let (event, _permit) = self
+                    .app_state()
+                    .run_image_animation(session_id, path, request, reduced_motion)
+                    .await?;
+                Ok(event)
+            }
+            CoreCommand::StepImageSibling {
+                session_id,
+                current_path,
+                direction,
+            } => {
+                let (target_path, siblings, needs_persist) = self
+                    .with_runtime_mut(|runtime| {
+                        runtime.step_image_sibling_deferred_persist(
+                            &session_id,
+                            &current_path,
+                            direction,
+                            1,
+                        )
+                    })
+                    .await?;
+                if needs_persist {
+                    self.schedule_deferred_persist();
+                }
+                Ok(CoreEvent::ImageSiblingStepped {
+                    session_id,
+                    target_path,
+                    siblings,
+                })
             }
             other => {
                 self.with_runtime_mut(|runtime| runtime.execute(other))
@@ -910,6 +1060,7 @@ impl PcAccessServer {
         self.cleanup_terminated_sessions(&remaining_revoked, WsCloseReason::ServerStopped)
             .await;
         self.ws_hub.close_all(WsCloseReason::ServerStopped).await;
+        self.deferred_persist.cancel();
         {
             let mut runtime = self.runtime.write().await;
             let _ = runtime.close_sessions_by_kind(ClientKind::PcNative);
@@ -1137,6 +1288,8 @@ impl PcAccessServer {
             response_budget: self.response_budget.clone(),
             listing_slot: self.listing_slot.clone(),
             thumbnail_slots: self.thumbnail_slots.clone(),
+            preview_slots: self.preview_slots.clone(),
+            deferred_persist: Arc::clone(&self.deferred_persist),
         }
     }
 

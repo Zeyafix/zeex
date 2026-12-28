@@ -1115,6 +1115,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "image-webp"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2865,7 +2875,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde",
@@ -2915,7 +2925,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-android"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jni",
  "qrcodegen",
@@ -2930,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "futures-util",
@@ -2953,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2962,12 +2972,14 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "if-addrs",
  "rustls",
  "rustls-pki-types",
  "rustls-rustcrypto",
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -2979,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cap-std",
  "gif",
@@ -2998,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-lint"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde",
@@ -3008,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "schemars",
  "serde",
@@ -3019,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "bytes",
@@ -3050,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "zeex-core",
@@ -3058,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "zeex-windows"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "tokio",
  "windows",

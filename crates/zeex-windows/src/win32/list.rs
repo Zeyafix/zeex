@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT},
     System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     UI::{
         Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId},
@@ -30,6 +30,10 @@ use zeex_ui::{
     reconcile_focus,
 };
 
+use super::row_layout::{
+    hit_test_visible_rows, layout_visible_rows, measure_row_title_height_dip,
+    visible_row_count_from,
+};
 use super::theme;
 use super::uia::{WM_APP_UIA_FOCUS, WM_APP_UIA_OPEN_FILE};
 use super::{APP, App, FolderUpdate, Input, bounds, invalidate, text};
@@ -204,6 +208,23 @@ extern "system" fn list_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
 }
 
+fn format_folder_status(total: u32, selected: usize, readonly: bool) -> String {
+    let summary = if total == 0 {
+        "Empty folder".to_owned()
+    } else if selected > 0 {
+        format!("{selected} selected")
+    } else if total == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{total} items")
+    };
+    if readonly {
+        format!("Read-only · {summary}")
+    } else {
+        summary
+    }
+}
+
 fn signed_low_word(value: isize) -> i32 {
     let bits = u16::try_from(value & 0xffff).unwrap_or_default();
     i32::from(i16::from_ne_bytes(bits.to_ne_bytes()))
@@ -239,6 +260,7 @@ impl App {
     }
 
     pub(super) fn sync_uia(&self) {
+        let config = self.layout_config();
         let semantics = self
             .folder
             .as_ref()
@@ -250,11 +272,12 @@ impl App {
                     && !self.editors.overlay_active()
             })
             .map(|folder| {
-                FolderSemantics::from_window(
+                FolderSemantics::from_window_with_heights(
                     folder,
-                    self.layout_config(),
+                    config,
                     self.first_visible,
                     self.focus.as_ref(),
+                    |row| measure_row_title_height_dip(config, row),
                 )
             });
         self.uia.update(self.dpi, self.list_focused, semantics);
@@ -310,7 +333,11 @@ impl App {
     }
 
     fn ensure_index_visible(&mut self, index: u32) {
-        let visible = self.layout_config().metrics().visible_rows.max(1);
+        let config = self.layout_config();
+        let visible = self.folder.as_ref().map_or_else(
+            || config.metrics().visible_rows.max(1),
+            |folder| visible_row_count_from(config, folder, self.first_visible),
+        );
         let end = self.first_visible.saturating_add(visible);
         if index < self.first_visible {
             self.set_first_visible(index);
@@ -396,6 +423,9 @@ impl App {
             || toolbar_changed
             || volumes_changed;
         let switched = self.tabs.update(update.navigation) || volume_switched;
+        if let Some(nav) = self.tabs.data.as_ref() {
+            self.tab_previews.reconcile(&nav.tabs);
+        }
         self.sync_folder_inspection_cache(&mut update.window, update.revision_changed, switched);
         let previous = self.folder.replace(update.window);
         let old_focus = self.focus.clone();
@@ -403,16 +433,18 @@ impl App {
             return;
         };
         let path_changed = switched || previous.as_ref().is_none_or(|old| old.path != folder.path);
+        let total_rows = folder.total;
         if path_changed {
             self.selection_anchor = None;
+            self.selected_entry_kind = None;
         }
+        self.sync_selected_entry_kind();
         self.requested = false;
         if path_changed {
             self.first_visible = update.first;
         } else if let Some(target) = update.scroll_to {
             self.first_visible = target;
         }
-        let total_rows = folder.total;
         self.sync_workspace_on_folder_display(initial, path_changed, update.first);
         let Some(folder) = self.folder.as_ref() else {
             return;
@@ -439,21 +471,10 @@ impl App {
         let _ = self.sync_chrome();
         self.sync_clipboard_open();
         self.sync_active_tab_view(switched || initial);
-        let summary = if total == 0 {
-            "Empty folder".to_owned()
-        } else if selected > 0 {
-            format!("{selected} selected")
-        } else if total == 1 {
-            "1 item".to_owned()
-        } else {
-            format!("{total} items")
-        };
-        let status = if readonly {
-            format!("Read-only · {summary}")
-        } else {
-            summary
-        };
-        text(self.status, &status);
+        text(
+            self.status,
+            &format_folder_status(total, selected, readonly),
+        );
         if changed {
             self.layout();
         }
@@ -494,27 +515,51 @@ impl App {
         self.request_viewport_if_needed();
     }
 
+    fn resolve_handler_icon<'a>(
+        &'a self,
+        row: &zeex_ui::Row,
+    ) -> Option<&'a super::drawing::AppIconBitmap> {
+        if row.folder {
+            return None;
+        }
+        let saved = self.editors.saved_handler_for(&row.name);
+        super::app_icons::resolve_row_icon_key(&row.name, saved.as_ref())
+            .and_then(|key| self.handler_icons.get(&key))
+    }
+
+    fn resolve_row_app_icon<'a>(
+        &'a self,
+        row: &zeex_ui::Row,
+    ) -> Option<&'a super::drawing::AppIconBitmap> {
+        if zeex_ui::is_thumbnailable_name(&row.name) {
+            return None;
+        }
+        self.resolve_handler_icon(row)
+    }
+
     fn paint_list(&self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
+        self.paint_list_to_dc(hdc, rect);
+        unsafe {
+            let _ = EndPaint(hwnd, &raw const ps);
+        }
+    }
+
+    pub(super) fn paint_list_to_dc(&self, hdc: HDC, rect: RECT) {
         let config = self.layout_config();
-        let metrics = config.metrics();
-        let base_geom = config.row_geometry(0);
         let mut commands = Vec::new();
         let mut thumbs = Vec::new();
+        let mut app_icons = Vec::new();
 
         if let Some(folder) = self.folder.as_ref() {
-            let count = metrics
-                .visible_rows
-                .min(folder.total.saturating_sub(self.first_visible));
-            for slot in 0..count {
-                let index = self.first_visible.saturating_add(slot);
-                let Some(row) = folder.row_at(index) else {
+            let thumb_max_size = self.requested_thumbnail_max_size();
+            for item in layout_visible_rows(config, folder, self.first_visible) {
+                let Some(row) = folder.row_at(item.index) else {
                     continue;
                 };
-                let y = i32::try_from(slot.saturating_mul(metrics.row_height)).unwrap_or(i32::MAX);
-                let row_geom = base_geom.at_y(y);
+                let row_geom = item.geometry;
                 let focused_part = self
                     .focus
                     .as_ref()
@@ -532,49 +577,66 @@ impl App {
                     elapsed_ms,
                     self.reduced_motion,
                 );
-                let loaded_thumb = if row.folder {
+                let dimmed = row.clipboard_state == Some(zeex_core::ClipboardMode::Cut);
+                let loaded_thumb = (!row.folder)
+                    .then(|| {
+                        self.thumbnails
+                            .get(&super::thumbnails::WinThumbKey::for_row(
+                                row,
+                                thumb_max_size,
+                            ))
+                    })
+                    .flatten();
+                let row_app_icon = if loaded_thumb.is_some() {
                     None
                 } else {
-                    self.thumbnails
-                        .get(&super::thumbnails::WinThumbKey::for_row(row))
+                    self.resolve_row_app_icon(row)
                 };
+                let raw_cmds = row_geom.draw_commands(row, focused_part, progress);
+                if loaded_thumb.is_some() || row_app_icon.is_some() {
+                    commands.extend(raw_cmds.into_iter().filter(|cmd| {
+                        !matches!(
+                            cmd,
+                            zeex_ui::DrawCommand::StrokeIcon {
+                                icon: zeex_ui::IconKind::File | zeex_ui::IconKind::Video,
+                                ..
+                            }
+                        )
+                    }));
+                } else {
+                    commands.extend(raw_cmds);
+                }
                 if let Some(thumb) = loaded_thumb {
-                    commands.extend(
-                        row_geom
-                            .draw_commands(row, focused_part, progress)
-                            .into_iter()
-                            .filter(|cmd| {
-                                !matches!(
-                                    cmd,
-                                    zeex_ui::DrawCommand::StrokeIcon {
-                                        icon: zeex_ui::IconKind::File | zeex_ui::IconKind::Video,
-                                        ..
-                                    }
-                                )
-                            }),
-                    );
                     thumbs.push(super::drawing::RowThumbnailDraw {
                         rect: row_geom.icon_rect,
+                        thumbnail_size: row_geom.thumbnail_size,
                         width: thumb.width,
                         height: thumb.height,
                         bgra_bytes: &thumb.bgra_bytes,
                         is_video: thumb.is_video,
-                        dimmed: row.clipboard_state == Some(zeex_core::ClipboardMode::Cut),
+                        dimmed,
+                        badge_icon: self.resolve_handler_icon(row),
                     });
-                } else {
-                    commands.extend(row_geom.draw_commands(row, focused_part, progress));
+                } else if let Some(icon) = row_app_icon {
+                    app_icons.push(super::drawing::RowAppIconDraw {
+                        rect: row_geom.icon_rect,
+                        thumbnail_size: row_geom.thumbnail_size,
+                        icon,
+                        dimmed,
+                    });
                 }
             }
         }
 
         let dpi = self.dpi;
         let palette = self.palette;
+        let overlays = super::drawing::RowOverlayDraws {
+            thumbnails: &thumbs,
+            app_icons: &app_icons,
+        };
         theme::with_renderer(|drawing| {
-            drawing.render_frame_with_thumbnails(hdc, &rect, dpi, palette, &commands, &thumbs)
+            drawing.render_frame_with_overlays(hdc, &rect, dpi, palette, &commands, &overlays)
         });
-        unsafe {
-            let _ = EndPaint(hwnd, &raw const ps);
-        }
     }
 
     fn on_vscroll(&mut self, w: WPARAM) {
@@ -621,19 +683,14 @@ impl App {
         let dpi = i32::from(self.dpi.max(1));
         let x_dip = x_px.saturating_mul(96) / dpi;
         let y_dip = y_px.saturating_mul(96) / dpi;
-        if y_dip < 0 {
-            return None;
-        }
-        let config = self.layout_config();
-        let row_height = i32::try_from(config.metrics().row_height)
-            .unwrap_or(48)
-            .max(1);
-        let slot = u32::try_from(y_dip / row_height).unwrap_or(0);
-        let local_y = y_dip % row_height;
-        let index = self.first_visible.saturating_add(slot);
-        let part = config.row_geometry(0).hit_test(x_dip, local_y)?;
-        let row = self.folder.as_ref()?.row_at(index)?.clone();
-        Some((index, row, part))
+        let folder = self.folder.as_ref()?;
+        hit_test_visible_rows(
+            self.layout_config(),
+            folder,
+            self.first_visible,
+            x_dip,
+            y_dip,
+        )
     }
 
     fn on_pointer(&mut self, l: LPARAM, double_click: bool) {
@@ -728,6 +785,12 @@ impl App {
                     }
                     window.actions.selection_actions = actions;
                 }
+                let row_kind = if row.folder {
+                    zeex_core::StorageEntryKind::Directory
+                } else {
+                    zeex_core::StorageEntryKind::File
+                };
+                self.selected_entry_kind = Some((row.path.clone(), row_kind));
                 if let Some(bar) = self.toolbar.as_mut() {
                     bar.selected_paths = vec![row.path];
                 }

@@ -2,16 +2,26 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JValue, JValueOwned};
+use jni::objects::{GlobalRef, JByteArray, JClass, JLongArray, JValue, JValueOwned};
 use jni::{JNIEnv, JavaVM};
-use zeex_core::{DecodedVideoThumbnail, MAX_THUMBNAIL_RGBA_BYTES, VideoThumbnailProvider};
+use zeex_core::{
+    AudioDetails, DecodedVideoThumbnail, ImageDimensions, MAX_THUMBNAIL_RGBA_BYTES,
+    ThumbnailEncoderProvider, VideoDetails, VideoThumbnailProvider,
+};
 
 const EXTRACTOR_CLASS_NAME: &str = "com/zeex/app/AndroidVideoThumbnailExtractor";
 const EXTRACTOR_METHOD_NAME: &str = "extractPacked";
 const EXTRACTOR_METHOD_SIG: &str = "(Ljava/lang/String;I)[B";
+const METADATA_METHOD_NAME: &str = "extractMetadata";
+const METADATA_METHOD_SIG: &str = "(Ljava/lang/String;)[J";
+const AUDIO_BITRATE_METHOD_NAME: &str = "extractAudioBitrateKbps";
+const AUDIO_BITRATE_METHOD_SIG: &str = "(Ljava/lang/String;)J";
+const WEBP_ENCODE_METHOD_NAME: &str = "encodeWebpLossy";
+const WEBP_ENCODE_METHOD_SIG: &str = "(II[BI)[B";
 const PACKED_HEADER_BYTES: usize = 8;
 
 static VIDEO_PROVIDER: OnceLock<Arc<dyn VideoThumbnailProvider>> = OnceLock::new();
+static THUMBNAIL_ENCODER: OnceLock<Arc<dyn ThumbnailEncoderProvider>> = OnceLock::new();
 
 struct JniVideoThumbnailProvider {
     vm: JavaVM,
@@ -60,13 +70,130 @@ impl VideoThumbnailProvider for JniVideoThumbnailProvider {
         }
         parse_packed_video_thumbnail(&raw, max_dimension)
     }
+
+    fn extract_metadata(&self, resolved_path: &Path) -> Option<VideoDetails> {
+        let path_str = resolved_path.to_str()?;
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let jpath = env.new_string(path_str).ok()?;
+        let class: &JClass<'_> = self.extractor_class.as_obj().into();
+        let result = env.call_static_method(
+            class,
+            METADATA_METHOD_NAME,
+            METADATA_METHOD_SIG,
+            &[JValue::Object(&jpath)],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        let JValueOwned::Object(obj) = result.ok()? else {
+            return None;
+        };
+        if obj.is_null() {
+            return None;
+        }
+        let array = JLongArray::from(obj);
+        let mut raw = [0_i64; 3];
+        if env.get_long_array_region(array, 0, &mut raw).is_err() {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            return None;
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        parse_packed_video_metadata(&raw)
+    }
+
+    fn extract_audio_metadata(&self, resolved_path: &Path) -> Option<AudioDetails> {
+        let path_str = resolved_path.to_str()?;
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let jpath = env.new_string(path_str).ok()?;
+        let class: &JClass<'_> = self.extractor_class.as_obj().into();
+        let result = env.call_static_method(
+            class,
+            AUDIO_BITRATE_METHOD_NAME,
+            AUDIO_BITRATE_METHOD_SIG,
+            &[JValue::Object(&jpath)],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        let JValueOwned::Long(raw_kbps) = result.ok()? else {
+            return None;
+        };
+        parse_audio_bitrate_kbps(raw_kbps)
+    }
+}
+
+struct JniThumbnailEncoderProvider {
+    vm: JavaVM,
+    extractor_class: GlobalRef,
+}
+
+impl fmt::Debug for JniThumbnailEncoderProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JniThumbnailEncoderProvider")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ThumbnailEncoderProvider for JniThumbnailEncoderProvider {
+    fn encode_lossy_webp(
+        &self,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+        quality: u8,
+    ) -> Option<Vec<u8>> {
+        let jw = i32::try_from(width).ok()?;
+        let jh = i32::try_from(height).ok()?;
+        let jq = i32::from(quality);
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let jrgba = env.byte_array_from_slice(rgba_bytes).ok()?;
+        let class: &JClass<'_> = self.extractor_class.as_obj().into();
+        let result = env.call_static_method(
+            class,
+            WEBP_ENCODE_METHOD_NAME,
+            WEBP_ENCODE_METHOD_SIG,
+            &[
+                JValue::Int(jw),
+                JValue::Int(jh),
+                JValue::Object(&jrgba),
+                JValue::Int(jq),
+            ],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        let JValueOwned::Object(obj) = result.ok()? else {
+            return None;
+        };
+        if obj.is_null() {
+            return None;
+        }
+        let array = JByteArray::from(obj);
+        let encoded = env.convert_byte_array(array).ok()?;
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        Some(encoded)
+    }
 }
 
 pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
-    if VIDEO_PROVIDER.get().is_some() {
+    if VIDEO_PROVIDER.get().is_some() && THUMBNAIL_ENCODER.get().is_some() {
         return;
     }
     let Ok(vm) = env.get_java_vm() else {
+        return;
+    };
+    let Ok(vm_encoder) = env.get_java_vm() else {
         return;
     };
     let Ok(class) = env.find_class(EXTRACTOR_CLASS_NAME) else {
@@ -75,7 +202,13 @@ pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
         }
         return;
     };
-    let Ok(extractor_class) = env.new_global_ref(class) else {
+    let Ok(extractor_class) = env.new_global_ref(&class) else {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        return;
+    };
+    let Ok(encoder_class) = env.new_global_ref(class) else {
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
@@ -86,10 +219,19 @@ pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
         extractor_class,
     });
     let _ = VIDEO_PROVIDER.set(provider);
+    let encoder: Arc<dyn ThumbnailEncoderProvider> = Arc::new(JniThumbnailEncoderProvider {
+        vm: vm_encoder,
+        extractor_class: encoder_class,
+    });
+    let _ = THUMBNAIL_ENCODER.set(encoder);
 }
 
 pub(crate) fn current_provider() -> Option<Arc<dyn VideoThumbnailProvider>> {
     VIDEO_PROVIDER.get().cloned()
+}
+
+pub(crate) fn current_thumbnail_encoder() -> Option<Arc<dyn ThumbnailEncoderProvider>> {
+    THUMBNAIL_ENCODER.get().cloned()
 }
 
 pub(crate) fn parse_packed_video_thumbnail(
@@ -121,9 +263,81 @@ pub(crate) fn parse_packed_video_thumbnail(
     })
 }
 
+pub(crate) fn parse_audio_bitrate_kbps(raw_kbps: i64) -> Option<AudioDetails> {
+    let kbps = u32::try_from(raw_kbps).ok().filter(|&v| v > 0)?;
+    Some(AudioDetails {
+        bitrate_kbps: Some(kbps),
+    })
+}
+
+pub(crate) fn parse_packed_video_metadata(values: &[i64]) -> Option<VideoDetails> {
+    let raw_w = *values.first()?;
+    let raw_h = *values.get(1)?;
+    let raw_dur = *values.get(2)?;
+    let dimensions = match (u32::try_from(raw_w).ok(), u32::try_from(raw_h).ok()) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => {
+            Some(ImageDimensions { width, height })
+        }
+        _ => None,
+    };
+    let duration_ms = u64::try_from(raw_dur).ok();
+    (dimensions.is_some() || duration_ms.is_some()).then_some(VideoDetails {
+        dimensions,
+        duration_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_packed_video_thumbnail;
+    use super::{
+        parse_audio_bitrate_kbps, parse_packed_video_metadata, parse_packed_video_thumbnail,
+    };
+    use zeex_core::{AudioDetails, ImageDimensions, VideoDetails};
+
+    #[test]
+    fn parses_audio_bitrate_kbps_and_rejects_non_positive_values() {
+        assert_eq!(
+            parse_audio_bitrate_kbps(320),
+            Some(AudioDetails {
+                bitrate_kbps: Some(320),
+            })
+        );
+        assert_eq!(parse_audio_bitrate_kbps(0), None);
+        assert_eq!(parse_audio_bitrate_kbps(-1), None);
+    }
+
+    #[test]
+    fn parses_packed_video_metadata_and_handles_missing_fields() {
+        assert_eq!(
+            parse_packed_video_metadata(&[1080, 1920, 42_000]),
+            Some(VideoDetails {
+                dimensions: Some(ImageDimensions {
+                    width: 1080,
+                    height: 1920,
+                }),
+                duration_ms: Some(42_000),
+            })
+        );
+        assert_eq!(
+            parse_packed_video_metadata(&[0, 0, 5_000]),
+            Some(VideoDetails {
+                dimensions: None,
+                duration_ms: Some(5_000),
+            })
+        );
+        assert_eq!(
+            parse_packed_video_metadata(&[1920, 1080, -1]),
+            Some(VideoDetails {
+                dimensions: Some(ImageDimensions {
+                    width: 1920,
+                    height: 1080,
+                }),
+                duration_ms: None,
+            })
+        );
+        assert_eq!(parse_packed_video_metadata(&[0, 0, -1]), None);
+        assert_eq!(parse_packed_video_metadata(&[1920]), None);
+    }
 
     #[test]
     fn parses_valid_packed_video_thumbnail_and_rejects_malformed_payloads() {

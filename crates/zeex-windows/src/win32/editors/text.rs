@@ -8,8 +8,9 @@ use zeex_ui::{Palette, entry_name};
 use super::super::{App, Input, set_enabled, text};
 use super::richedit::{
     apply_richedit_style, cancel_richedit_inertia, create_richedit_input,
-    get_richedit_first_visible_line, get_richedit_selection, read_full_text, scroll_richedit_page,
-    scroll_richedit_to_edge, scroll_richedit_to_line, set_richedit_content, set_richedit_selection,
+    get_richedit_first_visible_line, get_richedit_selection, read_full_text,
+    read_visible_text_preview, scroll_richedit_page, scroll_richedit_to_edge,
+    scroll_richedit_to_line, set_richedit_content, set_richedit_selection,
 };
 use super::tab_state::SavedTextViewport;
 use super::{editor_button, editor_header_label, editor_label, focus_control};
@@ -175,6 +176,10 @@ impl TextEditorState {
 
     pub(super) const fn input_handle(&self) -> HWND {
         self.input
+    }
+
+    pub(super) fn visible_text_preview(&self) -> String {
+        read_visible_text_preview(self.input)
     }
 
     pub(super) fn cancel_scroll(&self) {

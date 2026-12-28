@@ -508,12 +508,9 @@ fn sample_toolbar_snapshots() -> Result<BTreeMap<&'static str, zeex_ui::FolderTo
     ]))
 }
 
-fn presentation() -> Result<String> {
-    use zeex_core::SessionContextActions;
-    use zeex_ui::{
-        ActionIcon, FocusTarget, FolderSemantics, FolderWindow, LayoutConfig, ROW_STYLE, Row,
-        RowFocusPart, SelectionTransition, Viewport,
-    };
+fn presentation_sample_rows() -> (Vec<zeex_ui::Row>, Vec<Value>) {
+    use zeex_ui::Row;
+
     let entries: Vec<Row> = [("Documents", true, false), ("Заявка.txt", false, true)]
         .into_iter()
         .map(|(name, folder, selected)| Row {
@@ -528,20 +525,88 @@ fn presentation() -> Result<String> {
             modified_unix_secs: None,
             image_width: None,
             image_height: None,
+            video_width: None,
+            video_height: None,
+            video_duration_ms: None,
+            audio_bitrate_kbps: None,
+            size_meta: (!folder).then(|| String::from("1.0 KB")),
+            modified_meta: None,
+            trailing_top_meta: None,
+            trailing_bottom_meta: None,
             folder_count: folder.then_some(2),
             file_count: folder.then_some(5),
-            subtitle: if folder {
-                Some(zeex_ui::format_folder_counts_subtitle(2, 5))
-            } else {
-                Some(String::from("1.0 KB"))
-            },
+            subtitle: folder.then(|| zeex_ui::format_folder_counts_subtitle(2, 5)),
             clipboard_state: None,
         })
         .collect();
-    let rows: Vec<Value> = entries
+    let mut rows: Vec<Value> = entries
         .iter()
         .map(|entry| json!({"entry": entry, "actions": entry.semantics()}))
         .collect();
+    let mut video_sample = Row {
+        path: "clip.mp4".into(),
+        name: "clip.mp4".into(),
+        folder: false,
+        selected: false,
+        readonly: false,
+        protected: false,
+        hidden: false,
+        size_bytes: 2_097_152,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: Some(String::from("2.0 MB")),
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: None,
+        clipboard_state: None,
+    };
+    let _ = video_sample.apply_video_details(Some((1920, 1080)), Some(85_000));
+    rows.push(json!({"entry": video_sample, "actions": video_sample.semantics()}));
+    let mut audio_sample = Row {
+        path: "track.mp3".into(),
+        name: "track.mp3".into(),
+        folder: false,
+        selected: false,
+        readonly: false,
+        protected: false,
+        hidden: false,
+        size_bytes: 4_194_304,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: Some(String::from("4.0 MB")),
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: None,
+        clipboard_state: None,
+    };
+    let _ = audio_sample.apply_audio_details(Some(320));
+    rows.push(json!({"entry": audio_sample, "actions": audio_sample.semantics()}));
+    (entries, rows)
+}
+
+fn presentation() -> Result<String> {
+    use zeex_core::SessionContextActions;
+    use zeex_ui::{
+        ActionIcon, FocusTarget, FolderSemantics, FolderWindow, LayoutConfig, ROW_STYLE,
+        RowFocusPart, SelectionTransition, Viewport,
+    };
+    let (entries, rows) = presentation_sample_rows();
     let sample_window = FolderWindow {
         path: String::new(),
         selected: 1,

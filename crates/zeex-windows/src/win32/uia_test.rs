@@ -45,11 +45,11 @@ use zeex_server::server::PcAccessServer;
 use zeex_ui::Palette;
 
 use super::editors::{
-    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW, SETTINGS_BACK,
-    SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY,
-    SETTINGS_THEME_TOGGLE, TEXT_BACK, TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_PRIMARY, TEXT_DIRTY,
-    TEXT_ERROR_BACK, TEXT_ERROR_LABEL, TEXT_INPUT, TEXT_NEXT_WINDOW, TEXT_REDO, TEXT_SAVE,
-    TEXT_UNDO, TEXT_WINDOW_LABEL,
+    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW, PC_ACCESS_BACK,
+    SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_POLICY_NOTE,
+    SETTINGS_POLICY_SUMMARY, SETTINGS_THEME_TOGGLE, SETTINGS_UPDATES, TEXT_BACK,
+    TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_PRIMARY, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL,
+    TEXT_INPUT, TEXT_NEXT_WINDOW, TEXT_REDO, TEXT_SAVE, TEXT_UNDO, TEXT_WINDOW_LABEL,
 };
 use super::operations::{
     CONFLICT_CANCEL, CONFLICT_OVERWRITE, PROMPT_INPUT, PROMPT_OK, TRASH_BACK, TRASH_OPEN,
@@ -164,7 +164,7 @@ fn verify_tab_controls(uia: &IUIAutomation, root: HWND, list: &IUIAutomationElem
     invoke(TABS, "Tabs (1)")?;
     invoke(NEW, "New tab")?;
     invoke(TABS, "Tabs (2)")?;
-    invoke(TILE, "Tab 1 · Documents")?;
+    invoke(TILE, "Tab 1, Documents, Internal storage")?;
     wait_until("switch to Documents", Duration::from_secs(5), || {
         find_by_automation_id(uia, list, "row:Documents/inside.txt")
     })?;
@@ -173,10 +173,10 @@ fn verify_tab_controls(uia: &IUIAutomation, root: HWND, list: &IUIAutomationElem
         find_by_automation_id(uia, list, "row:Documents")
     })?;
     invoke(TABS, "Tabs (2)")?;
-    invoke(CLOSE + 1, "Close tab 2 · Internal storage")?;
+    invoke(CLOSE + 1, "Close tab 2, Internal storage")?;
     invoke(RESTORE, "Reopen tab")?;
     invoke(TABS, "Tabs (2)")?;
-    invoke(TILE + 1, "Active tab 2 · Internal storage")?;
+    invoke(TILE + 1, "Active tab 2, Internal storage")?;
     Ok(())
 }
 
@@ -327,7 +327,7 @@ fn verify_pc_status_toolbar_and_backspace(
         wait_until("pc_status_opened_settings", Duration::from_secs(5), || {
             IsWindowVisible(settings_summary).as_bool().then_some(())
         })?;
-        invoke_dialog_button(uia, root_hwnd, SETTINGS_BACK)?;
+        invoke_dialog_button(uia, root_hwnd, PC_ACCESS_BACK)?;
         wait_until("returned_from_pc_settings", Duration::from_secs(5), || {
             IsWindowVisible(list_hwnd).as_bool().then_some(())
         })?;
@@ -947,18 +947,18 @@ fn verify_uia_image_and_settings(
         invoke_dialog_button(uia, root, SETTINGS_OPEN)?;
         let summary_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_POLICY_SUMMARY)?)?;
         let note_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_POLICY_NOTE)?)?;
+        let disconnect_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_DISCONNECT)?)?;
         let theme_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_THEME_TOGGLE)?)?;
+        let assoc_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_ASSOCIATIONS)?)?;
+        let updates_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_UPDATES)?)?;
         wait_until("settings_visible", Duration::from_secs(5), || {
-            IsWindowVisible(summary_hwnd).as_bool().then_some(())
+            IsWindowVisible(theme_hwnd).as_bool().then_some(())
         })?;
-        let summary = uia
-            .ElementFromHandle(summary_hwnd)?
-            .CurrentName()?
-            .to_string();
-        assert!(summary.contains("HTTPS"));
-        assert!(summary.contains("Pinned TLS SHA-256"));
-        let note = uia.ElementFromHandle(note_hwnd)?.CurrentName()?.to_string();
-        assert!(note.contains("exclusively on the phone"));
+        assert!(IsWindowVisible(assoc_hwnd).as_bool());
+        assert!(IsWindowVisible(updates_hwnd).as_bool());
+        assert!(!IsWindowVisible(summary_hwnd).as_bool());
+        assert!(!IsWindowVisible(note_hwnd).as_bool());
+        assert!(!IsWindowVisible(disconnect_hwnd).as_bool());
 
         invoke_dialog_button(uia, root, SETTINGS_THEME_TOGGLE)?;
         wait_until("dark_theme_enabled", Duration::from_secs(5), || {
@@ -970,7 +970,36 @@ fn verify_uia_image_and_settings(
             let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
             name.to_string().contains("Dark theme").then_some(())
         })?;
+        invoke_dialog_button(uia, root, SETTINGS_BACK)?;
+        wait_until("settings_closed_to_list", Duration::from_secs(5), || {
+            (!IsWindowVisible(theme_hwnd).as_bool()).then_some(())
+        })?;
 
+        invoke_dialog_button(uia, root, super::PC_STATUS)?;
+        wait_until("pc_access_visible", Duration::from_secs(5), || {
+            IsWindowVisible(summary_hwnd).as_bool().then_some(())
+        })?;
+        assert!(!IsWindowVisible(theme_hwnd).as_bool());
+        assert!(!IsWindowVisible(assoc_hwnd).as_bool());
+        assert!(!IsWindowVisible(updates_hwnd).as_bool());
+        let summary = uia
+            .ElementFromHandle(summary_hwnd)?
+            .CurrentName()?
+            .to_string();
+        assert!(summary.contains("HTTPS"));
+        assert!(summary.contains("Pinned TLS SHA-256"));
+        let note = uia.ElementFromHandle(note_hwnd)?.CurrentName()?.to_string();
+        assert!(note.contains("exclusively on the phone"));
+
+        invoke_dialog_button(uia, root, PC_ACCESS_BACK)?;
+        wait_until("pc_access_closed_to_list", Duration::from_secs(5), || {
+            (!IsWindowVisible(summary_hwnd).as_bool()).then_some(())
+        })?;
+
+        invoke_dialog_button(uia, root, super::PC_STATUS)?;
+        wait_until("pc_access_reopened", Duration::from_secs(5), || {
+            IsWindowVisible(disconnect_hwnd).as_bool().then_some(())
+        })?;
         invoke_dialog_button(uia, root, SETTINGS_DISCONNECT)?;
         let address_hwnd = GetDlgItem(Some(root), i32::try_from(ADDRESS_INPUT)?)?;
         wait_until("settings_disconnected", Duration::from_secs(5), || {

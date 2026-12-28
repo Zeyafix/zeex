@@ -22,3 +22,4 @@ pub(crate) use format::{
     check_control_byte_ratio, check_no_nul_bytes, normalize_line_endings_to_lf,
 };
 pub use revision::TextRevision;
+pub(crate) use revision::hash_bytes_hex;

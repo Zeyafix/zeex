@@ -277,12 +277,15 @@ class PcAccessService : Service() {
     }
 
     private fun notification(access: Access?): Notification {
+        val openIntent =
+            Intent(this, MainActivity::class.java)
+                .putExtra(EXTRA_OPEN_PC_ACCESS, true)
         val open =
             PendingIntent.getActivity(
                 this,
                 0,
-                Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         val disable =
             PendingIntent.getService(
@@ -309,6 +312,7 @@ class PcAccessService : Service() {
 
     companion object {
         internal const val START = "com.zeex.app.START"
+        internal const val EXTRA_OPEN_PC_ACCESS = "com.zeex.app.OPEN_PC_ACCESS"
         private const val STOP = "com.zeex.app.STOP"
         private const val NOTICE = 22
         private const val CHANNEL = "pc_access"

@@ -8,6 +8,7 @@ use crate::fs::{DirectoryEntryDetails, StorageEntryMetadata, StorageVolumeInfo, 
 use crate::image::{
     EntryThumbnail, ImageAnimation, ImageMetadata, ImageNavigationDirection, ImagePreview,
     ImageRotationReport, ImageSiblings, PreviewRequest, RotationDirection,
+    ThumbnailDiskCacheSettings, ThumbnailDiskCacheStatus,
 };
 use crate::session::{
     BackActionOutcome, ClipboardMode, NavigateUpOutcome, SessionClipboard, SessionEvent,
@@ -695,6 +696,22 @@ pub enum CoreCommand {
         path: String,
         max_size: u32,
     },
+
+    #[serde(rename_all = "camelCase")]
+    GetThumbnailDiskCacheStatus {
+        session_id: SessionId,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    UpdateThumbnailDiskCacheSettings {
+        session_id: SessionId,
+        settings: ThumbnailDiskCacheSettings,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ClearThumbnailDiskCache {
+        session_id: SessionId,
+    },
 }
 
 impl CoreCommand {
@@ -748,6 +765,9 @@ impl CoreCommand {
             | Self::ListDirectoryRange { session_id, .. }
             | Self::InspectDirectoryEntries { session_id, .. }
             | Self::LoadEntryThumbnail { session_id, .. }
+            | Self::GetThumbnailDiskCacheStatus { session_id }
+            | Self::UpdateThumbnailDiskCacheSettings { session_id, .. }
+            | Self::ClearThumbnailDiskCache { session_id }
             | Self::CreateFile { session_id, .. }
             | Self::CreateDirectory { session_id, .. }
             | Self::RenameEntry { session_id, .. }
@@ -813,6 +833,8 @@ impl CoreCommand {
             | Self::ListDirectoryRange { .. }
             | Self::InspectDirectoryEntries { .. }
             | Self::LoadEntryThumbnail { .. }
+            | Self::GetThumbnailDiskCacheStatus { .. }
+            | Self::ClearThumbnailDiskCache { .. }
             | Self::GetClipboard { .. }
             | Self::ListTrash { .. }
             | Self::InspectImage { .. }
@@ -1140,6 +1162,26 @@ pub enum CoreEvent {
         thumbnail: EntryThumbnail,
         cache_hit: bool,
     },
+
+    #[serde(rename_all = "camelCase")]
+    ThumbnailDiskCacheStatusReported {
+        session_id: SessionId,
+        status: ThumbnailDiskCacheStatus,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ThumbnailDiskCacheUpdated {
+        session_id: SessionId,
+        status: ThumbnailDiskCacheStatus,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    ThumbnailDiskCacheCleared {
+        session_id: SessionId,
+        removed_entries: u64,
+        freed_bytes: u64,
+        status: ThumbnailDiskCacheStatus,
+    },
 }
 
 fn validate_non_empty_path(path: &str) -> Result<(), ZeexError> {
@@ -1205,52 +1247,11 @@ pub fn execute_seed_command(command: CoreCommand) -> Result<CoreEvent, ZeexError
                 settings: PcAccessTransportSettings::secure_default(),
             })
         }
-        CoreCommand::Session { .. }
-        | CoreCommand::ListVolumes { .. }
-        | CoreCommand::DrainSessionEvents { .. }
-        | CoreCommand::ListDirectoryRange { .. }
-        | CoreCommand::InspectDirectoryEntries { .. }
-        | CoreCommand::LoadEntryThumbnail { .. }
-        | CoreCommand::CreateFile { .. }
-        | CoreCommand::CreateDirectory { .. }
-        | CoreCommand::RenameEntry { .. }
-        | CoreCommand::SetClipboard { .. }
-        | CoreCommand::GetClipboard { .. }
-        | CoreCommand::RemoveClipboardEntry { .. }
-        | CoreCommand::ClearClipboard { .. }
-        | CoreCommand::CopyEntries { .. }
-        | CoreCommand::MoveEntries { .. }
-        | CoreCommand::PasteClipboard { .. }
-        | CoreCommand::MoveToTrash { .. }
-        | CoreCommand::ListTrash { .. }
-        | CoreCommand::RestoreFromTrash { .. }
-        | CoreCommand::DeleteTrashItemPermanently { .. }
-        | CoreCommand::EmptyTrash { .. }
-        | CoreCommand::ResolveConflict { .. }
-        | CoreCommand::CancelConflict { .. }
-        | CoreCommand::InspectImage { .. }
-        | CoreCommand::LoadImagePreview { .. }
-        | CoreCommand::LoadImageAnimation { .. }
-        | CoreCommand::RotateImage { .. }
-        | CoreCommand::ResolveImageSiblings { .. }
-        | CoreCommand::StepImageSibling { .. }
-        | CoreCommand::OpenTextDocument { .. }
-        | CoreCommand::GetTextDocument { .. }
-        | CoreCommand::ReadTextWindow { .. }
-        | CoreCommand::UpdateTextDocument { .. }
-        | CoreCommand::UndoTextDocument { .. }
-        | CoreCommand::RedoTextDocument { .. }
-        | CoreCommand::SaveTextDocument { .. }
-        | CoreCommand::CloseTextDocument { .. } => Err(ZeexError::Internal {
-            detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
-        }),
-        CoreCommand::ListPendingPcPairings { .. }
-        | CoreCommand::ApprovePcPairing { .. }
-        | CoreCommand::RejectPcPairing { .. }
-        | CoreCommand::ListPcSessions { .. }
-        | CoreCommand::RevokePcSession { .. }
-        | CoreCommand::RevokeAllPcSessions { .. } => Err(ZeexError::Internal {
+        other if other.is_phone_pc_management() => Err(ZeexError::Internal {
             detail: String::from("PC access session command requires PcAccessServer"),
+        }),
+        _ => Err(ZeexError::Internal {
+            detail: String::from("command requires a stateful CoreRuntime bound to a StorageRoot"),
         }),
     }
 }

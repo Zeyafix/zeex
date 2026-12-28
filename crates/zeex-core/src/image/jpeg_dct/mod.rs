@@ -7,16 +7,21 @@ mod transform;
 use crate::contracts::ZeexError;
 use crate::image::ExifOrientation;
 
-use bitstream::HuffmanDecodeTable;
 use decoder::{ScanDecodeTables, decode_baseline_scan_into_planes};
 use encoder::encode_transformed_jpeg;
 use markers::{
-    FrameHeader, MARKER_APP0, MARKER_APP15, MARKER_COM, MARKER_DHT, MARKER_DQT, MARKER_DRI,
-    MARKER_SOF1, PreservedSegment, QuantTable, effective_sampling, jpeg_dct_error,
-    parse_dht_segment, parse_dqt_segment, parse_sof_segment, parse_sos_selectors, read_marker_at,
-    read_segment_payload,
+    MARKER_APP0, MARKER_APP15, MARKER_COM, PreservedSegment, effective_sampling, jpeg_dct_error,
+    parse_sos_selectors,
 };
 use transform::CompactBlockPlane;
+
+pub(in crate::image) use bitstream::{HuffmanDecodeTable, ScanBitReader, extend_magnitude};
+pub(in crate::image) use markers::{
+    FrameHeader, MARKER_APP14, MARKER_DHT, MARKER_DQT, MARKER_DRI, MARKER_SOF1, QuantTable,
+    ScanComponentSelector, parse_dht_segment, parse_dqt_segment, parse_sof_segment, read_marker_at,
+    read_segment_payload,
+};
+pub(in crate::image) use transform::ZIGZAG_TO_NATURAL;
 
 pub(crate) use markers::{
     JPEG_SOI_SIGNATURE, MARKER_APP1, MARKER_DAC, MARKER_EOI, MARKER_PREFIX, MARKER_SOF0,

@@ -20,15 +20,15 @@ pub const TEXT_SAVE_LOCK_FILE_NAME: &str = "text-save.lock";
 
 pub use atomic::{PreparedEntry, StagedFile};
 pub use entry_details::{
-    DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY, DirectoryChildCounts, DirectoryEntryDetails,
-    EntryDetailsCache, EntryInspectionJob, EntryInspectionResult, ImageDimensions,
-    ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH,
+    AudioDetails, DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY, DirectoryChildCounts,
+    DirectoryEntryDetails, EntryDetailsCache, EntryInspectionJob, EntryInspectionResult,
+    ImageDimensions, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH, VideoDetails,
 };
 pub use folder_upload::StagedFolder;
 pub use metadata::{PathProtection, StorageEntryMetadata};
 pub use operations::{CopyReport, MoveReport};
 pub use path::{
-    StorageRoot, ValidatedPath, is_protected_internal_path, validate_entry_name,
+    SourcePresence, StorageRoot, ValidatedPath, is_protected_internal_path, validate_entry_name,
     validate_non_root_path,
 };
 pub use transfer::{FolderEntry, FolderPlan, MAX_FOLDER_PLAN_BYTES};

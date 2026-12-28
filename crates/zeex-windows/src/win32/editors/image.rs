@@ -1,8 +1,9 @@
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT},
     UI::{
         Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
         WindowsAndMessaging::{
@@ -15,12 +16,15 @@ use windows::Win32::{
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 use zeex_core::{ImageAnimationFrame, ImageNavigationDirection, ImageSiblings, RotationDirection};
 use zeex_ui::{
-    ImageEdgeZone, Palette, classify_image_edge_tap, entry_name, image_boundary_notice,
-    image_position_label, next_image_accessible_name, previous_image_accessible_name,
+    ImageEdgeFeedbackKind, ImageEdgeZone, Palette, classify_image_edge_tap, entry_name,
+    image_boundary_notice, image_position_label, next_image_accessible_name,
+    previous_image_accessible_name,
 };
 
+use super::super::drawing_panels::ImageEdgeFeedbackDraw;
 use super::super::theme;
 use super::super::{APP, App, Input, bounds, control, invalidate, set_enabled, text};
+use super::image_feedback::ImageEdgeFeedbackTrack;
 use super::tab_state::SavedImageViewport;
 use super::{editor_button, editor_header_label, editor_label, focus_control};
 use crate::connection::ImageViewUpdate;
@@ -85,7 +89,9 @@ extern "system" fn image_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         let painted = APP.with(|state| {
             let state = state.try_borrow().ok()?;
             let app = state.as_ref()?;
-            app.editors.image.paint(hwnd, app.dpi, app.palette);
+            app.editors
+                .image
+                .paint(hwnd, app.dpi, app.palette, app.reduced_motion);
             Some(())
         });
         if painted.is_none() {
@@ -116,6 +122,7 @@ extern "system" fn image_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_LBUTTONUP => {
                 let x = signed_low(l.0);
+                let y = signed_high(l.0);
                 let rect = bounds(hwnd);
                 let width = rect.right - rect.left;
                 let step_dir = app.editors.image.finish_press(x, width, app.dpi);
@@ -123,6 +130,18 @@ extern "system" fn image_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     let _ = ReleaseCapture();
                 }
                 if let Some(direction) = step_dir {
+                    let kind = ImageEdgeFeedbackTrack::classify(
+                        app.editors.image.siblings.as_ref(),
+                        direction,
+                        app.editors.image.pending_step_delta,
+                    );
+                    app.editors.image.edge_feedback.trigger(
+                        direction,
+                        kind,
+                        Some(y),
+                        Instant::now(),
+                    );
+                    invalidate(hwnd);
                     app.step_active_image(direction);
                 }
             }
@@ -155,6 +174,7 @@ enum ImageMode {
         loop_count: Option<u32>,
         completed_loops: u32,
         next_frame_at: Option<Instant>,
+        cached_bgra: RefCell<Option<(usize, u32, Vec<u8>)>>,
     },
     Error,
 }
@@ -164,11 +184,14 @@ pub(super) struct ImageViewerState {
     siblings: Option<ImageSiblings>,
     request_id: u64,
     optimistic_path: Option<String>,
+    step_anchor: Option<String>,
+    pending_step_delta: i32,
     zoom: u32,
     pan: (f32, f32),
     press_origin: Option<(i32, i32)>,
     drag_moved: bool,
     drag_last: Option<(i32, i32)>,
+    edge_feedback: ImageEdgeFeedbackTrack,
     focused: bool,
     back: HWND,
     title: HWND,
@@ -200,11 +223,14 @@ impl ImageViewerState {
             siblings: None,
             request_id: 0,
             optimistic_path: None,
+            step_anchor: None,
+            pending_step_delta: 0,
             zoom: MIN_ZOOM_PCT,
             pan: (0.0, 0.0),
             press_origin: None,
             drag_moved: false,
             drag_last: None,
+            edge_feedback: ImageEdgeFeedbackTrack::default(),
             focused: false,
             back: editor_button(root, IMAGE_BACK, w!("Back to files"))?,
             title: editor_header_label(root, IMAGE_TITLE, w!(""))?,
@@ -270,11 +296,14 @@ impl ImageViewerState {
         self.mode = None;
         self.siblings = None;
         self.optimistic_path = None;
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         self.zoom = MIN_ZOOM_PCT;
         self.pan = (0.0, 0.0);
         self.press_origin = None;
         self.drag_moved = false;
         self.drag_last = None;
+        self.edge_feedback.clear();
     }
 
     pub(super) fn begin_loading(&mut self, path: &str) -> u64 {
@@ -284,7 +313,10 @@ impl ImageViewerState {
         self.press_origin = None;
         self.drag_moved = false;
         self.drag_last = None;
+        self.edge_feedback.clear();
         self.optimistic_path = Some(path.to_owned());
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         let name = entry_name(path);
         text(self.title, name);
         text(self.status, "Loading image preview…");
@@ -292,6 +324,7 @@ impl ImageViewerState {
         req
     }
 
+    #[cfg(test)]
     fn begin_step(&mut self, direction: ImageNavigationDirection) -> Option<(u64, String)> {
         let current = self.optimistic_path.clone().or_else(|| match &self.mode {
             Some(ImageMode::Loaded { path, .. }) => Some(path.clone()),
@@ -313,6 +346,54 @@ impl ImageViewerState {
         Some((req, current))
     }
 
+    fn begin_coalesced_step(
+        &mut self,
+        direction: ImageNavigationDirection,
+    ) -> Option<(u64, String, ImageNavigationDirection, u32)> {
+        let anchor = if let Some(existing) = self.step_anchor.clone() {
+            existing
+        } else {
+            let base = match &self.mode {
+                Some(ImageMode::Loaded { path, .. }) => path.clone(),
+                _ => self.optimistic_path.clone()?,
+            };
+            self.step_anchor = Some(base.clone());
+            self.pending_step_delta = 0;
+            base
+        };
+        let delta_step = match direction {
+            ImageNavigationDirection::Next => 1,
+            ImageNavigationDirection::Previous => -1,
+        };
+        self.pending_step_delta = self.pending_step_delta.saturating_add(delta_step);
+        self.zoom = MIN_ZOOM_PCT;
+        self.pan = (0.0, 0.0);
+        self.press_origin = None;
+        self.drag_moved = false;
+        self.drag_last = None;
+        let req = self.next_request_id();
+        if self.pending_step_delta == 0 {
+            self.step_anchor = None;
+            self.optimistic_path = Some(anchor);
+            return None;
+        }
+        let effective_dir = if self.pending_step_delta > 0 {
+            ImageNavigationDirection::Next
+        } else {
+            ImageNavigationDirection::Previous
+        };
+        let steps = self.pending_step_delta.unsigned_abs();
+        if steps == 1
+            && let Some(target) = self.siblings.as_ref().and_then(|s| match effective_dir {
+                ImageNavigationDirection::Previous => s.previous_path.clone(),
+                ImageNavigationDirection::Next => s.next_path.clone(),
+            })
+        {
+            self.optimistic_path = Some(target);
+        }
+        Some((req, anchor, effective_dir, steps))
+    }
+
     fn apply_loaded(&mut self, update: ImageViewUpdate, reduced_motion: bool) -> HWND {
         let notice = update.notice;
         let readonly = update.meta.readonly;
@@ -320,6 +401,8 @@ impl ImageViewerState {
         let read_only_banner = update.meta.read_only_banner;
         self.siblings = update.siblings;
         self.optimistic_path = Some(update.path.clone());
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         self.zoom = MIN_ZOOM_PCT;
         self.pan = (0.0, 0.0);
         self.press_origin = None;
@@ -366,6 +449,7 @@ impl ImageViewerState {
             loop_count: update.loop_count,
             completed_loops: 0,
             next_frame_at,
+            cached_bgra: RefCell::new(None),
         });
         self.update_header();
         text(self.status, &status_text);
@@ -373,6 +457,7 @@ impl ImageViewerState {
     }
 
     pub(super) fn tick_animation(&mut self, now: Instant, reduced_motion: bool) -> bool {
+        let dirty = self.edge_feedback.tick(now, reduced_motion);
         let Some(ImageMode::Loaded {
             frames,
             frame_index,
@@ -382,31 +467,31 @@ impl ImageViewerState {
             ..
         }) = &mut self.mode
         else {
-            return false;
+            return dirty;
         };
         if frames.len() <= 1 {
-            return false;
+            return dirty;
         }
         if reduced_motion {
             *next_frame_at = None;
-            return false;
+            return dirty;
         }
         let Some(due) = *next_frame_at else {
             let delay = frames
                 .get(*frame_index)
                 .map_or(100_u32, |frame| frame.delay_ms.max(20));
             *next_frame_at = Some(now + Duration::from_millis(u64::from(delay)));
-            return false;
+            return dirty;
         };
         if now < due {
-            return false;
+            return dirty;
         }
         let next_index = frame_index.saturating_add(1);
         if next_index >= frames.len() {
             *completed_loops = completed_loops.saturating_add(1);
             if loop_count.is_some_and(|limit| *completed_loops >= limit) {
                 *next_frame_at = None;
-                return false;
+                return dirty;
             }
             *frame_index = 0;
         } else {
@@ -420,6 +505,9 @@ impl ImageViewerState {
     }
 
     fn apply_error(&mut self, file_name: &str, message: &str) -> HWND {
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
+        self.edge_feedback.clear();
         text(self.title, &format!("Cannot open \"{file_name}\""));
         text(self.error_label, message);
         self.mode = Some(ImageMode::Error);
@@ -427,11 +515,20 @@ impl ImageViewerState {
     }
 
     fn apply_boundary(&mut self, direction: ImageNavigationDirection, siblings: ImageSiblings) {
+        self.step_anchor = None;
+        self.pending_step_delta = 0;
         self.optimistic_path = Some(siblings.current_path.clone());
+        self.edge_feedback.trigger(
+            direction,
+            ImageEdgeFeedbackKind::Boundary,
+            None,
+            Instant::now(),
+        );
         let notice = image_boundary_notice(direction, &siblings);
         self.siblings = Some(siblings);
         self.update_header();
         text(self.status, &notice);
+        invalidate(self.view);
     }
 
     fn update_header(&self) {
@@ -481,6 +578,8 @@ impl ImageViewerState {
         self.zoom = next;
         if next == MIN_ZOOM_PCT {
             self.pan = (0.0, 0.0);
+        } else {
+            self.edge_feedback.clear();
         }
     }
 
@@ -493,6 +592,7 @@ impl ImageViewerState {
     fn reset_zoom(&mut self) {
         self.zoom = MIN_ZOOM_PCT;
         self.pan = (0.0, 0.0);
+        self.edge_feedback.clear();
         self.update_header();
         invalidate(self.view);
     }
@@ -544,39 +644,87 @@ impl ImageViewerState {
         }
     }
 
-    fn paint(&self, hwnd: HWND, dpi: u16, palette: Palette) {
+    fn paint(&self, hwnd: HWND, dpi: u16, palette: Palette, reduced_motion: bool) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
         let rect = bounds(hwnd);
+        self.paint_to_dc(hdc, rect, dpi, palette, reduced_motion);
+        unsafe {
+            let _ = EndPaint(hwnd, &raw const ps);
+        }
+    }
+
+    pub(super) fn paint_to_dc(
+        &self,
+        hdc: HDC,
+        rect: RECT,
+        dpi: u16,
+        palette: Palette,
+        reduced_motion: bool,
+    ) {
         if let Some(ImageMode::Loaded {
             width,
             height,
             frames,
             frame_index,
+            cached_bgra,
             ..
         }) = &self.mode
             && let Some(frame) = frames.get(*frame_index).or_else(|| frames.first())
         {
+            let expected_len = usize::try_from(*width)
+                .ok()
+                .and_then(|w| usize::try_from(*height).ok().and_then(|h| w.checked_mul(h)))
+                .and_then(|px| px.checked_mul(4));
+            let mut slot = cached_bgra.borrow_mut();
+            let needs_build = !matches!(
+                slot.as_ref(),
+                Some((cached_idx, cached_surface, _))
+                    if *cached_idx == *frame_index && *cached_surface == palette.surface
+            );
+            if needs_build {
+                *slot = expected_len
+                    .filter(|&len| len > 0 && frame.rgba_bytes.len() == len)
+                    .map(|len| {
+                        (
+                            *frame_index,
+                            palette.surface,
+                            super::super::drawing_panels::composite_rgba_to_bgra(
+                                &frame.rgba_bytes,
+                                palette.surface,
+                                len,
+                            ),
+                        )
+                    });
+            }
+            let bgra_slice = slot.as_ref().map(|(_, _, bytes)| bytes.as_slice());
             let zoom = self.zoom;
             let pan = self.pan;
             let focused = self.focused;
+            let dpi_f = f32::from(dpi.max(1));
+            let edge_feedback = self
+                .edge_feedback
+                .evaluate(Instant::now(), reduced_motion)
+                .map(|(feedback_frame, tap_y_px)| ImageEdgeFeedbackDraw {
+                    frame: feedback_frame,
+                    tap_y_dip: tap_y_px
+                        .map(|py| f32::from(i16::try_from(py).unwrap_or(0)) * 96.0 / dpi_f),
+                });
             theme::with_renderer(|drawing| {
-                drawing.render_image(
+                drawing.render_image_bgra(
                     hdc,
                     &rect,
                     dpi,
                     palette,
                     *width,
                     *height,
-                    &frame.rgba_bytes,
+                    bgra_slice,
                     zoom,
                     pan,
                     focused,
+                    edge_feedback,
                 )
             });
-        }
-        unsafe {
-            let _ = EndPaint(hwnd, &raw const ps);
         }
     }
 
@@ -752,7 +900,9 @@ impl App {
     }
 
     pub(in crate::win32) fn step_active_image(&mut self, direction: ImageNavigationDirection) {
-        let Some((request_id, current_path)) = self.editors.image.begin_step(direction) else {
+        let Some((request_id, current_path, effective_dir, steps)) =
+            self.editors.image.begin_coalesced_step(direction)
+        else {
             return;
         };
         if let Some(tab_id) = self.active_tab_id() {
@@ -763,7 +913,8 @@ impl App {
         self.send_input(Input::StepImage {
             request_id,
             current_path,
-            direction,
+            direction: effective_dir,
+            steps,
             max_width: max_w,
             max_height: max_h,
             reduced_motion: self.reduced_motion,
@@ -802,6 +953,8 @@ impl App {
             );
             return;
         }
+        self.editors.image.step_anchor = None;
+        self.editors.image.pending_step_delta = 0;
         let request_id = self.editors.image.next_request_id();
         text(self.editors.image.status, "Rotating and saving…");
         let (max_w, max_h) = self.image_preview_dimensions();

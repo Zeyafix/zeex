@@ -167,18 +167,18 @@ layouts:
       focusStrokeWidth: 2
       iconRect:
         height: 56
-        width: 48
+        width: 68
         x: 8
         y: 0
       labelRect:
         height: 56
-        width: 712
-        x: 56
+        width: 692
+        x: 76
         y: 0
       primaryLabelRect:
         height: 22
-        width: 712
-        x: 56
+        width: 692
+        x: 76
         y: 7
       rowRect:
         height: 56
@@ -187,11 +187,12 @@ layouts:
         y: 0
       secondaryLabelRect:
         height: 17
-        width: 712
-        x: 56
-        y: 31
+        width: 692
+        x: 76
+        y: 32
       secondaryTextSize: 12
       textSize: 16
+      thumbnailSize: 56
       toggleRect:
         height: 56
         width: 48
@@ -204,6 +205,7 @@ layouts:
       secondaryLineHeight: 17
       secondaryTextSize: 12
       textSize: 16
+      thumbnailSize: 56
       transitionMs: 140
       visibleRows: 12
     semantics:
@@ -320,18 +322,18 @@ layouts:
       focusStrokeWidth: 2
       iconRect:
         height: 75
-        width: 48
+        width: 77
         x: 8
         y: 0
       labelRect:
         height: 75
-        width: 712
-        x: 56
+        width: 683
+        x: 85
         y: 0
       primaryLabelRect:
         height: 33
-        width: 712
-        x: 56
+        width: 683
+        x: 85
         y: 7
       rowRect:
         height: 75
@@ -340,11 +342,12 @@ layouts:
         y: 0
       secondaryLabelRect:
         height: 25
-        width: 712
-        x: 56
-        y: 42
+        width: 683
+        x: 85
+        y: 43
       secondaryTextSize: 18
       textSize: 24
+      thumbnailSize: 65
       toggleRect:
         height: 75
         width: 48
@@ -357,6 +360,7 @@ layouts:
       secondaryLineHeight: 25
       secondaryTextSize: 18
       textSize: 24
+      thumbnailSize: 65
       transitionMs: 0
       visibleRows: 9
     semantics:
@@ -473,18 +477,18 @@ layouts:
       focusStrokeWidth: 2
       iconRect:
         height: 56
-        width: 48
+        width: 68
         x: 8
         y: 0
       labelRect:
         height: 56
-        width: 232
-        x: 56
+        width: 212
+        x: 76
         y: 0
       primaryLabelRect:
         height: 22
-        width: 232
-        x: 56
+        width: 212
+        x: 76
         y: 7
       rowRect:
         height: 56
@@ -493,11 +497,12 @@ layouts:
         y: 0
       secondaryLabelRect:
         height: 17
-        width: 232
-        x: 56
-        y: 31
+        width: 212
+        x: 76
+        y: 32
       secondaryTextSize: 12
       textSize: 16
+      thumbnailSize: 56
       toggleRect:
         height: 56
         width: 48
@@ -510,6 +515,7 @@ layouts:
       secondaryLineHeight: 17
       secondaryTextSize: 12
       textSize: 16
+      thumbnailSize: 56
       transitionMs: 140
       visibleRows: 12
     semantics:
@@ -626,18 +632,18 @@ layouts:
       focusStrokeWidth: 2
       iconRect:
         height: 94
-        width: 48
+        width: 87
         x: 8
         y: 0
       labelRect:
         height: 94
-        width: 232
-        x: 56
+        width: 193
+        x: 95
         y: 0
       primaryLabelRect:
         height: 44
-        width: 232
-        x: 56
+        width: 193
+        x: 95
         y: 7
       rowRect:
         height: 94
@@ -646,11 +652,12 @@ layouts:
         y: 0
       secondaryLabelRect:
         height: 33
-        width: 232
-        x: 56
-        y: 53
+        width: 193
+        x: 95
+        y: 54
       secondaryTextSize: 24
       textSize: 32
+      thumbnailSize: 75
       toggleRect:
         height: 94
         width: 48
@@ -663,6 +670,7 @@ layouts:
       secondaryLineHeight: 33
       secondaryTextSize: 24
       textSize: 32
+      thumbnailSize: 75
       transitionMs: 0
       visibleRows: 7
     semantics:
@@ -816,7 +824,52 @@ rows:
     readonly: false
     selected: true
     size_bytes: 1024
-    subtitle: 1.0 KB
+    size_meta: 1.0 KB
+- actions:
+    activate:
+      path: clip.mp4
+      type: toggle_selection
+    label: File, clip.mp4, 1920 by 1080, 1 minute, 25 seconds, 2.0 MB
+    toggle:
+      path: clip.mp4
+      type: toggle_selection
+    toggleLabel: Select clip.mp4
+  entry:
+    folder: false
+    hidden: false
+    name: clip.mp4
+    path: clip.mp4
+    protected: false
+    readonly: false
+    selected: false
+    size_bytes: 2097152
+    size_meta: 2.0 MB
+    trailing_bottom_meta: 1m 25s
+    trailing_top_meta: 1920×1080
+    video_duration_ms: 85000
+    video_height: 1080
+    video_width: 1920
+- actions:
+    activate:
+      path: track.mp3
+      type: toggle_selection
+    label: File, track.mp3, 320 kbps, 4.0 MB
+    toggle:
+      path: track.mp3
+      type: toggle_selection
+    toggleLabel: Select track.mp3
+  entry:
+    audio_bitrate_kbps: 320
+    folder: false
+    hidden: false
+    name: track.mp3
+    path: track.mp3
+    protected: false
+    readonly: false
+    selected: false
+    size_bytes: 4194304
+    size_meta: 4.0 MB
+    trailing_top_meta: 320 kbps
 style:
   check:
   - - 4

@@ -13,6 +13,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.FrameLayout
@@ -20,6 +21,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private class CanvasTransform {
@@ -151,16 +154,42 @@ private class CanvasTransform {
     }
 }
 
+private fun cancelGestureDetector(
+    detector: GestureDetector,
+    source: MotionEvent,
+) {
+    val cancelEvent = MotionEvent.obtain(source)
+    cancelEvent.action = MotionEvent.ACTION_CANCEL
+    detector.onTouchEvent(cancelEvent)
+    cancelEvent.recycle()
+}
+
+private fun buildEdgeTapQuery(
+    view: View,
+    x: Float,
+    insets: Pair<Int, Int>,
+): EdgeTapQuery =
+    EdgeTapQuery(
+        x = x,
+        width = view.width,
+        leftInset = insets.first,
+        rightInset = insets.second,
+        minZonePx = view.resources.getDimensionPixelSize(R.dimen.target).toFloat(),
+    )
+
 class ImageCanvasView(
     context: Context,
     attrs: AttributeSet,
 ) : View(context, attrs) {
     internal var onZoomChanged: ((Int) -> Unit)? = null
-    internal var onEdgeTap: ((String) -> Unit)? = null
+    internal var onEdgeTap: ((String, Float) -> Unit)? = null
     internal var gestureInsets: Pair<Int, Int> = 0 to 0
+    internal val edgeFeedback = EdgeTapFeedbackHost(this)
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val transform = CanvasTransform()
+    private val edgeTapRecognizer = EdgeTapRecognizer()
+    private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var bitmap: Bitmap? = null
     private var lastTouchX = 0f
     private var lastTouchY = 0f
@@ -171,6 +200,7 @@ class ImageCanvasView(
             context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    edgeFeedback.clear()
                     transform.scale(detector.scaleFactor, detector.focusX, detector.focusY, bitmap)
                     notifyZoom()
                     invalidate()
@@ -183,28 +213,16 @@ class ImageCanvasView(
         GestureDetector(
             context,
             object : GestureDetector.SimpleOnGestureListener() {
-                override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
-                    val direction =
+                override fun onDoubleTap(event: MotionEvent): Boolean {
+                    val isUnzoomedEdge =
                         classifyEdgeTap(
-                            query =
-                                EdgeTapQuery(
-                                    x = event.x,
-                                    width = width,
-                                    leftInset = gestureInsets.first,
-                                    rightInset = gestureInsets.second,
-                                    minZonePx = resources.getDimensionPixelSize(R.dimen.target).toFloat(),
-                                ),
+                            query = buildEdgeTapQuery(this@ImageCanvasView, event.x, gestureInsets),
                             zoomFactor = transform.zoomFactor,
                             isDragging = dragging || scaleDetector.isInProgress,
-                        )
-                    if (direction != null) {
-                        onEdgeTap?.invoke(direction)
-                        return true
+                        ) != null
+                    if (isUnzoomedEdge) {
+                        return false
                     }
-                    return false
-                }
-
-                override fun onDoubleTap(event: MotionEvent): Boolean {
                     if (transform.zoomFactor > ZOOM_EPSILON) {
                         resetZoom()
                     } else {
@@ -230,6 +248,9 @@ class ImageCanvasView(
     internal fun setBitmap(next: Bitmap?) {
         val previous = bitmap
         bitmap = next
+        if (next == null) {
+            edgeFeedback.clear()
+        }
         if (previous != null && previous !== next && !previous.isRecycled) {
             previous.recycle()
         }
@@ -250,6 +271,7 @@ class ImageCanvasView(
     }
 
     internal fun resetZoom() {
+        edgeFeedback.clear()
         transform.reset(bitmap)
         notifyZoom()
         invalidate()
@@ -278,15 +300,52 @@ class ImageCanvasView(
         val current = bitmap ?: return
         if (current.isRecycled) return
         canvas.drawBitmap(current, transform.drawMatrix, bitmapPaint)
+        edgeFeedback.draw(canvas, gestureInsets)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (bitmap == null) return false
-        var handled = scaleDetector.onTouchEvent(event)
-        handled = gestureDetector.onTouchEvent(event) || handled
-        handled = handleTouchAction(event) || handled
-        return handled || super.onTouchEvent(event)
+        val scaleHandled = scaleDetector.onTouchEvent(event)
+        val edgeDirection = dispatchEdgeTracking(event)
+        return if (edgeDirection != null) {
+            cancelGestureDetector(gestureDetector, event)
+            dragging = false
+            performClick()
+            onEdgeTap?.invoke(edgeDirection, event.y)
+            true
+        } else {
+            val gestureHandled = gestureDetector.onTouchEvent(event)
+            val actionHandled = handleTouchAction(event)
+            scaleHandled || gestureHandled || actionHandled || super.onTouchEvent(event)
+        }
     }
+
+    private fun dispatchEdgeTracking(event: MotionEvent): String? =
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                edgeTapRecognizer.onDown(event.x, event.y)
+                null
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                edgeTapRecognizer.onPointerDown()
+                null
+            }
+            MotionEvent.ACTION_MOVE -> {
+                edgeTapRecognizer.onMove(event.x, event.y, touchSlopPx)
+                null
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                edgeTapRecognizer.onCancel()
+                null
+            }
+            MotionEvent.ACTION_UP ->
+                edgeTapRecognizer.onUp(
+                    query = buildEdgeTapQuery(this, event.x, gestureInsets),
+                    zoomFactor = transform.zoomFactor,
+                    isDraggingOrScaling = dragging || scaleDetector.isInProgress,
+                )
+            else -> null
+        }
 
     private fun handleTouchAction(event: MotionEvent): Boolean =
         when (event.actionMasked) {
@@ -319,6 +378,7 @@ class ImageCanvasView(
 
     private fun handleDragMove(event: MotionEvent): Boolean {
         if (scaleDetector.isInProgress || !dragging || event.pointerCount != 1) return false
+        edgeFeedback.clear()
         transform.translate(event.x - lastTouchX, event.y - lastTouchY, bitmap)
         invalidate()
         lastTouchX = event.x
@@ -386,6 +446,7 @@ private class ImageViewerChrome(
     }
 
     fun applyStyle(style: RowStyle) {
+        canvas.edgeFeedback.style = style
         backSlot.removeAllViews()
         backSlot.addView(
             ActionIconButton(
@@ -544,14 +605,15 @@ internal class ImageViewerPanel(
         )
 
     private var currentPath: String? = null
-    private var optimisticPath: String? = null
+    private val stepCoalescer = RapidStepCoalescer()
+    private val latestRequestSeq = AtomicLong(0L)
     private var siblings: ImageSiblingState? = null
     private var baseSubtitle: String = ""
     private var readOnly = false
     private var canRotateFormat = false
     private var busy = false
     private var rotatedOnDisk = false
-    private var generation = 0
+    private var generation = 0L
     private var zoomPercent = DEFAULT_ZOOM_PERCENT
     private var playback: AnimationPlayback? = null
     private var pendingRestore: SavedImageViewport? = null
@@ -569,7 +631,11 @@ internal class ImageViewerPanel(
 
     init {
         attachHeaderTabSwipe(chrome.bar, { tabCount > 1 }, onTabSwipe)
-        chrome.canvas.onEdgeTap = { direction -> step(direction) }
+        chrome.canvas.onEdgeTap = { direction, tapY ->
+            val kind = resolveEdgeTapFeedbackKind(siblings, direction, stepCoalescer.hasPending)
+            chrome.canvas.edgeFeedback.show(direction, kind, tapY)
+            step(direction)
+        }
         chrome.canvas.onZoomChanged = { percent ->
             zoomPercent = percent
             updateSubtitleAndDescription()
@@ -590,8 +656,9 @@ internal class ImageViewerPanel(
         playback?.stop()
         playback = null
         val current = ++generation
+        latestRequestSeq.set(current)
         currentPath = path
-        optimisticPath = path
+        stepCoalescer.reset()
         siblings = null
         pendingRestore = saved?.takeIf { it.path == path }
         baseSubtitle = ""
@@ -619,7 +686,7 @@ internal class ImageViewerPanel(
                 .put("maxWidth", maxW)
                 .put("maxHeight", maxH)
                 .put("reducedMotion", reducedMotion)
-        activity.phone.submitBinary(payload) { response ->
+        activity.phone.submitBinary(payload, latestRequestSeq, current) { response ->
             if (current != generation || !isOpen) return@submitBinary
             busy = false
             chrome.progress.show(false)
@@ -629,36 +696,43 @@ internal class ImageViewerPanel(
     }
 
     private fun step(direction: String) {
-        val origin = optimisticPath ?: currentPath ?: return
-        val nextOptimistic =
-            if (direction == "previous") siblings?.previousPath else siblings?.nextPath
-        if (nextOptimistic != null) {
-            optimisticPath = nextOptimistic
-        }
+        val coalesced = stepCoalescer.enqueue(currentPath, direction) ?: return
         val current = ++generation
+        latestRequestSeq.set(current)
         pendingRestore = null
+        if (coalesced.delta == 0) {
+            stepCoalescer.reset()
+            busy = false
+            chrome.progress.show(false)
+            chrome.updateSiblings(siblings, enabled = true)
+            return
+        }
+        val effectiveDirection = if (coalesced.delta > 0) "next" else "previous"
+        val steps = abs(coalesced.delta)
         busy = true
         val (maxW, maxH) = previewBoundsPx(activity, chrome.canvas)
         val reducedMotion = !ValueAnimator.areAnimatorsEnabled()
         val payload =
             request("step_image")
-                .put("path", origin)
-                .put("direction", direction)
+                .put("path", coalesced.anchorPath)
+                .put("direction", effectiveDirection)
+                .put("steps", steps)
                 .put("maxWidth", maxW)
                 .put("maxHeight", maxH)
                 .put("reducedMotion", reducedMotion)
-        activity.phone.submitBinary(payload) { response ->
+        activity.phone.submitBinary(payload, latestRequestSeq, current) { response ->
             if (current != generation || !isOpen) return@submitBinary
+            stepCoalescer.reset()
             busy = false
             chrome.progress.show(false)
             val json = response?.json
             if (json != null && json.optBoolean("boundary", false)) {
                 val latest = ImageSiblingState.from(json.optJSONObject("siblings"))
                 siblings = latest
-                optimisticPath = latest?.currentPath ?: currentPath
                 chrome.updateSiblings(latest, enabled = true)
+                chrome.canvas.edgeFeedback.show(effectiveDirection, EdgeTapFeedbackKind.BOUNDARY, null)
                 if (latest != null) {
-                    chrome.status.text = formatBoundaryMessage(activity, direction, latest)
+                    chrome.status.text = formatBoundaryMessage(activity, effectiveDirection, latest)
                     chrome.status.show(true)
                 }
                 return@submitBinary
@@ -669,9 +743,8 @@ internal class ImageViewerPanel(
                     ?.optJSONObject("meta")
                     ?.optString("relativePath", "")
                     .orEmpty()
-                    .ifEmpty { origin }
+                    .ifEmpty { coalesced.anchorPath }
             currentPath = loadedPath
-            optimisticPath = loadedPath
             applyPreviewResponse(loadedPath, response, statusRes = null, reducedMotion = reducedMotion)
         }
     }
@@ -709,10 +782,10 @@ internal class ImageViewerPanel(
             }
         playback?.stop()
         playback = null
-        generation++
+        latestRequestSeq.set(++generation)
         busy = false
         currentPath = null
-        optimisticPath = null
+        stepCoalescer.reset()
         siblings = null
         pendingRestore = null
         baseSubtitle = ""
@@ -721,6 +794,7 @@ internal class ImageViewerPanel(
         rotatedOnDisk = false
         chrome.canvas.setBitmap(null)
         chrome.panel.show(false)
+        activity.phone.submit(request("cancel_image_prefetch"))
         return saved
     }
 
@@ -739,10 +813,10 @@ internal class ImageViewerPanel(
         val refresh = rotatedOnDisk
         playback?.stop()
         playback = null
-        generation++
+        latestRequestSeq.set(++generation)
         busy = false
         currentPath = null
-        optimisticPath = null
+        stepCoalescer.reset()
         siblings = null
         pendingRestore = null
         baseSubtitle = ""
@@ -762,12 +836,13 @@ internal class ImageViewerPanel(
     fun release() {
         playback?.stop()
         playback = null
-        generation++
+        latestRequestSeq.set(++generation)
         busy = false
         currentPath = null
-        optimisticPath = null
+        stepCoalescer.reset()
         siblings = null
         chrome.canvas.setBitmap(null)
+        activity.phone.submit(request("cancel_image_prefetch"))
     }
 
     private fun rotate(direction: String) {
@@ -776,6 +851,8 @@ internal class ImageViewerPanel(
         playback?.stop()
         playback = null
         val current = ++generation
+        latestRequestSeq.set(current)
+        stepCoalescer.reset()
         busy = true
         chrome.progress.show(true)
         chrome.setControlsEnabled(canRotate = false, canResetZoom = false, showRotate = true)
@@ -837,7 +914,6 @@ internal class ImageViewerPanel(
         val meta = response.json.getJSONObject("meta")
         val nextSiblings = ImageSiblingState.from(response.json.optJSONObject("siblings"))
         siblings = nextSiblings
-        optimisticPath = path
         chrome.title.text = meta.getString("fileName")
         baseSubtitle = formatImageSubtitle(activity, nextSiblings, meta.getString("subtitle"))
         readOnly = meta.optBoolean("readonly", false)

@@ -2,6 +2,7 @@ package com.zeex.app
 
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
@@ -155,18 +156,20 @@ private fun applyListScrollSelection(
 ) {
     val current = window.getString("path")
     val rev = window.getString("revision")
+    val total = window.getInt("total")
     val scrollTo = if (window.isNull("scrollTo")) null else window.optInt("scrollTo", -1).takeIf { it >= 0 }
     when {
         saved != null && saved.path == current && saved.revision == rev -> {
             files.setSelectionFromTop(saved.first, saved.top)
         }
         persistedScroll != null -> {
-            val total = window.getInt("total")
             val clampedFirst = persistedScroll.first.coerceIn(0, (total - 1).coerceAtLeast(0))
             files.setSelectionFromTop(clampedFirst, persistedScroll.second)
         }
         locationChanged -> files.setSelection(window.getInt("first"))
-        scrollTo != null -> files.setSelection(scrollTo)
+        scrollTo != null && (!files.isInTouchMode || files.firstVisiblePosition >= total) -> {
+            files.setSelection(scrollTo)
+        }
     }
 }
 
@@ -208,7 +211,13 @@ internal class FolderBrowser(
         ) { actionId ->
             val state = currentToolbar
             if (state != null) {
-                operations.dispatch(actionId, folder.orEmpty(), state.selectedPaths, ::navigate)
+                operations.dispatch(
+                    actionId = actionId,
+                    currentDir = folder.orEmpty(),
+                    selectedPaths = state.selectedPaths,
+                    renameSelection = state.renameSelection,
+                    onNavigate = ::navigate,
+                )
             }
         }
     private val operations: FolderOperations =
@@ -257,6 +266,8 @@ internal class FolderBrowser(
     internal var onInitialNavigation: ((JSONObject) -> Unit)? = null
     internal var onFolderScrollSettled: ((String, Int, Int) -> Unit)? = null
     internal var savedFolderScrollFor: ((String) -> Pair<Int, Int>?)? = null
+    internal var rowAppIconFor: ((BoundRow, () -> Unit) -> Bitmap?)? = null
+    internal val refreshRowIcons: () -> Unit = { entries?.notifyDataSetChanged() }
 
     init {
         files.itemsCanFocus = false
@@ -321,10 +332,28 @@ internal class FolderBrowser(
         observe(false)
     }
 
-    fun observe(enabled: Boolean) {
-        observing = enabled
-        main.removeCallbacksAndMessages(null)
-        if (enabled) poll()
+    fun observe(
+        enabled: Boolean,
+        immediate: Boolean = true,
+    ) {
+        if (!enabled) {
+            observing = false
+            main.removeCallbacksAndMessages(null)
+            return
+        }
+        val wasObserving = observing
+        observing = true
+        if (!wasObserving) {
+            main.removeCallbacksAndMessages(null)
+            if (immediate) {
+                poll()
+            } else {
+                main.postDelayed(::poll, REFRESH_INTERVAL)
+            }
+        } else if (!immediate) {
+            main.removeCallbacksAndMessages(null)
+            main.postDelayed(::poll, REFRESH_INTERVAL)
+        }
     }
 
     private fun poll() {
@@ -396,7 +425,13 @@ internal class FolderBrowser(
                         entries =
                             Entries(
                                 style = style,
-                                thumbnailFor = thumbnailLoader::get,
+                                media =
+                                    RowMediaProviders(
+                                        thumbnailFor = thumbnailLoader::get,
+                                        appIconFor = { row ->
+                                            rowAppIconFor?.invoke(row) { entries?.notifyDataSetChanged() }
+                                        },
+                                    ),
                                 onAction = { item, part, action ->
                                     activity.phone.submit(request("focus").put("path", item.path).put("part", part)) {
                                         entries?.updateFocus(RowFocus.from(it?.optJSONObject("focus")))
@@ -493,8 +528,10 @@ internal class FolderBrowser(
             thumbnailLoader.reset()
         }
         revision = nextRevision
+        thumbnailLoader.setActiveVolume(volumeId)
         entries?.update(window, reduced, metadataInspector, nextRevision)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
+        entries?.thumbnailSizeDp?.let { thumbnailLoader.setTargetSlotDp(it) }
         val saved = restore
         restore = null
         val persistedScroll = if (locationChanged) savedFolderScrollFor?.invoke(tab) else null

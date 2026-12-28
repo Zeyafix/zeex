@@ -1060,9 +1060,94 @@
         "thumbnail",
         "cacheHit"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "status": {
+          "$ref": "#/$defs/ThumbnailDiskCacheStatus"
+        },
+        "type": {
+          "type": "string",
+          "const": "thumbnail_disk_cache_status_reported"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "status"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "status": {
+          "$ref": "#/$defs/ThumbnailDiskCacheStatus"
+        },
+        "type": {
+          "type": "string",
+          "const": "thumbnail_disk_cache_updated"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "status"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "freedBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "removedEntries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "status": {
+          "$ref": "#/$defs/ThumbnailDiskCacheStatus"
+        },
+        "type": {
+          "type": "string",
+          "const": "thumbnail_disk_cache_cleared"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "removedEntries",
+        "freedBytes",
+        "status"
+      ]
     }
   ],
   "$defs": {
+    "AudioDetails": {
+      "type": "object",
+      "properties": {
+        "bitrateKbps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
     "BackActionOutcome": {
       "oneOf": [
         {
@@ -1382,6 +1467,16 @@
     "DirectoryEntryDetails": {
       "type": "object",
       "properties": {
+        "audioDetails": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AudioDetails"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "folderCounts": {
           "anyOf": [
             {
@@ -1404,6 +1499,16 @@
         },
         "relativePath": {
           "type": "string"
+        },
+        "videoDetails": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VideoDetails"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -2892,6 +2997,59 @@
         "lineEnding"
       ]
     },
+    "ThumbnailDiskCacheStatus": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "entryCount": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "evictions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "hits": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "maxBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "misses": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "orphanRemovals": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usedBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "enabled",
+        "usedBytes",
+        "maxBytes",
+        "entryCount",
+        "hits",
+        "misses",
+        "evictions",
+        "orphanRemovals"
+      ]
+    },
     "ThumbnailMediaKind": {
       "type": "string",
       "enum": [
@@ -3056,6 +3214,29 @@
         "overwritten_by_move",
         "overwritten_by_restore"
       ]
+    },
+    "VideoDetails": {
+      "type": "object",
+      "properties": {
+        "dimensions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageDimensions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "durationMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
     },
     "VolumeId": {
       "type": "string"

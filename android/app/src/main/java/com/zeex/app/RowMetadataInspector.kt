@@ -8,6 +8,14 @@ import java.util.TimeZone
 internal data class CachedRowMeta(
     val imageWidth: Int?,
     val imageHeight: Int?,
+    val videoWidth: Int?,
+    val videoHeight: Int?,
+    val videoDurationMs: Long?,
+    val audioBitrateKbps: Int?,
+    val sizeMeta: String?,
+    val modifiedMeta: String?,
+    val trailingTopMeta: String?,
+    val trailingBottomMeta: String?,
     val folderCount: Long?,
     val fileCount: Long?,
     val subtitle: String?,
@@ -102,11 +110,14 @@ internal class RowMetadataInspector(
         val out = ArrayList<BoundRow>()
         for (row in candidates) {
             if (out.size >= MAX_INSPECT_BATCH) break
+            val needsVideo = row.inspectableVideo && row.videoWidth == null && row.videoDurationMs == null
+            val needsImage = row.inspectableImage && row.imageWidth == null
+            val needsAudio = row.inspectableAudio && row.audioBitrateKbps == null
             val needsInspect =
                 if (row.folder) {
                     row.folderCount == null
                 } else {
-                    row.inspectableImage && row.imageWidth == null
+                    needsImage || needsVideo || needsAudio
                 }
             val alreadyTracked = row.path in inFlightPaths || cacheKey(revision, row) in metaCache
             if (needsInspect && !alreadyTracked) {
@@ -128,6 +139,14 @@ internal class RowMetadataInspector(
                 CachedRowMeta(
                     imageWidth = item.optPositiveInt("imageWidth"),
                     imageHeight = item.optPositiveInt("imageHeight"),
+                    videoWidth = item.optPositiveInt("videoWidth"),
+                    videoHeight = item.optPositiveInt("videoHeight"),
+                    videoDurationMs = item.optNonNegativeLong("videoDurationMs"),
+                    audioBitrateKbps = item.optPositiveInt("audioBitrateKbps"),
+                    sizeMeta = item.optNonEmptyString("sizeMeta"),
+                    modifiedMeta = item.optNonEmptyString("modifiedMeta"),
+                    trailingTopMeta = item.optNonEmptyString("trailingTopMeta"),
+                    trailingBottomMeta = item.optNonEmptyString("trailingBottomMeta"),
                     folderCount = item.optNonNegativeLong("folderCount"),
                     fileCount = item.optNonNegativeLong("fileCount"),
                     subtitle = item.optNonEmptyString("subtitle"),

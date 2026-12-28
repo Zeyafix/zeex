@@ -7,8 +7,10 @@ import android.os.Handler
 import android.os.Looper
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 internal class NativeBinaryResponse(
     val json: JSONObject,
@@ -68,8 +70,13 @@ internal object NativeBridge {
         state: String,
     ) {
         val storage = Environment.getExternalStorageDirectory().absolutePath
+        val cacheDir = File(context.cacheDir, "row_thumbs").absolutePath
         val volumes = enumerateMountedStorageVolumes(context)
-        val payload = request("open").put("state", state).put("storage", storage)
+        val payload =
+            request("open")
+                .put("state", state)
+                .put("storage", storage)
+                .put("cacheDir", cacheDir)
         if (volumes.length() > 0) {
             payload.put("volumes", volumes)
         }
@@ -302,11 +309,18 @@ class PhoneApplication : Application() {
 
     internal fun submitBinary(
         input: JSONObject,
+        latestSeq: AtomicLong? = null,
+        expectedSeq: Long = 0L,
         complete: (NativeBinaryResponse?) -> Unit = {},
     ) {
         worker.execute {
+            if (latestSeq != null && latestSeq.get() != expectedSeq) {
+                return@execute
+            }
             val result = runCatching { executeBinary(input) }
-            main.post { complete(result.getOrNull()) }
+            if (latestSeq == null || latestSeq.get() == expectedSeq) {
+                main.post { complete(result.getOrNull()) }
+            }
         }
     }
 

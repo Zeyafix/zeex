@@ -1,6 +1,8 @@
+mod app_icons;
 mod clipboard;
 mod drawing;
 mod drawing_panels;
+mod drawing_tabs;
 mod editors;
 mod entry_details;
 mod icon;
@@ -9,7 +11,10 @@ mod list;
 mod navigation;
 mod operations;
 mod pairing;
+mod row_layout;
+mod row_thumbnail;
 mod shell;
+mod tab_previews;
 mod theme;
 mod thumbnails;
 mod toolbar;
@@ -23,9 +28,15 @@ mod uia_image_nav_test;
 #[cfg(test)]
 mod uia_open_with_test;
 #[cfg(test)]
+mod uia_rename_test;
+#[cfg(test)]
+mod uia_tab_overview_test;
+#[cfg(test)]
 mod uia_tab_views_test;
 #[cfg(test)]
 mod uia_test;
+#[cfg(test)]
+mod uia_thumbnail_cache_test;
 #[cfg(test)]
 mod uia_updates_test;
 mod volumes;
@@ -214,6 +225,7 @@ struct App {
     connected_policy: Option<ConnectedPolicy>,
     folder: Option<FolderWindow>,
     toolbar: Option<FolderToolbar>,
+    selected_entry_kind: Option<(String, zeex_core::StorageEntryKind)>,
     selection_anchor: Option<u32>,
     first_visible: u32,
     focus: Option<FocusTarget>,
@@ -223,6 +235,8 @@ struct App {
     inspected_cache: HashMap<String, entry_details::CachedRowDetails>,
     in_flight_inspect: HashSet<String>,
     thumbnails: thumbnails::WinThumbnailStore,
+    tab_previews: tab_previews::TabPreviewCache,
+    handler_icons: app_icons::WinAppIconCache,
     tz_offset_secs: i32,
     transition: Option<(Instant, Vec<String>)>,
     uia: UiaBridge,
@@ -244,12 +258,14 @@ impl App {
         } else {
             Palette::LIGHT
         };
+        let mut handler_icons = app_icons::WinAppIconCache::default();
+        handler_icons.request(app_icons::AppIconKey::ZeexApp);
         Ok(Self {
             root,
             pairing: pairing::PairingPanel::new(root)?,
             pc_status_btn: create_owner_button(
                 root,
-                w!("PC access: connected. Open settings"),
+                w!("PC access: connected. Open PC access settings"),
                 PC_STATUS,
             )?,
             settings_btn: create_owner_button(root, w!("Settings"), editors::SETTINGS_OPEN)?,
@@ -281,6 +297,7 @@ impl App {
             connected_policy: None,
             folder: None,
             toolbar: None,
+            selected_entry_kind: None,
             selection_anchor: None,
             first_visible: 0,
             focus: None,
@@ -290,6 +307,8 @@ impl App {
             inspected_cache: HashMap::new(),
             in_flight_inspect: HashSet::new(),
             thumbnails: thumbnails::WinThumbnailStore::default(),
+            tab_previews: tab_previews::TabPreviewCache::default(),
+            handler_icons,
             tz_offset_secs: read_local_tz_offset_secs(),
             transition: None,
             uia: UiaBridge::new(list, 96),
@@ -304,6 +323,7 @@ impl App {
         theme::sync_volumes_chrome(&self.volumes.items, self.volumes.open);
         let (primary_icons, danger_icon) = self.toolbar_bar.icon_slots();
         theme::sync_toolbar_chrome(&primary_icons, danger_icon);
+        theme::sync_tab_tiles_chrome(self.tabs.page_render_slots(&self.tab_previews));
         let tabs_count = self.tabs.data.as_ref().map_or(0, |nav| nav.tabs.len());
         let pc_is_http = self
             .connected_policy
@@ -395,8 +415,8 @@ impl App {
         self.volumes.reset();
         self.editors.reset_connected_views();
         crate::file_open_store::cleanup_temp_open_dir();
-        self.refresh_settings_copy();
         self.folder = None;
+        self.refresh_settings_copy();
         self.toolbar = None;
         self.selection_anchor = None;
         self.first_visible = 0;
@@ -408,6 +428,9 @@ impl App {
         self.inspected_cache.clear();
         self.in_flight_inspect.clear();
         self.thumbnails.clear_all();
+        self.tab_previews.clear();
+        theme::sync_tab_tiles_chrome(Vec::new());
+        theme::set_tab_transition_preview(None);
         self.sync_scrollbar();
         self.sync_uia();
         self.uia.raise_structure_changed();
@@ -427,7 +450,7 @@ impl App {
                     self.end("Disconnected. Pair again to reconnect.");
                 }
             }
-            PC_STATUS => self.toggle_settings(!self.editors.settings_open()),
+            PC_STATUS => self.toggle_pc_access(!self.editors.pc_access_open()),
             _ => {
                 if !self.editors_click(id)
                     && !self.volumes_click(id)
@@ -447,22 +470,30 @@ impl App {
             Update::ManualPending(display) => self.show_manual_pending(&display),
             Update::Connected(policy) => {
                 let pc_label = match policy.transport {
-                    TransportMode::TrustedHttp => "PC access: Trusted HTTP. Open settings",
+                    TransportMode::TrustedHttp => {
+                        "PC access: Trusted HTTP. Open PC access settings"
+                    }
                     TransportMode::Https | TransportMode::Invalid => {
-                        "PC access: HTTPS. Open settings"
+                        "PC access: HTTPS. Open PC access settings"
                     }
                 };
                 text(self.pc_status_btn, pc_label);
                 self.connected_policy = Some(policy);
                 self.refresh_settings_copy();
+                self.request_thumbnail_cache_status();
                 let _ = self.sync_chrome();
                 invalidate(self.pc_status_btn);
             }
             Update::Folder(folder) => {
+                let first_folder = self.folder.is_none();
                 self.pairing.clear_pending_on_folder();
                 self.display(*folder);
+                if first_folder {
+                    self.refresh_settings_copy();
+                }
             }
             Update::Navigation(navigation) => {
+                self.tab_previews.reconcile(&navigation.tabs);
                 let switched = self.tabs.update(*navigation);
                 self.sync_active_tab_view(switched);
                 self.layout();
@@ -516,7 +547,10 @@ impl App {
                 file_name,
                 choose_app,
             } => self.handle_external_open_ready(&local_path, &file_name, choose_app),
-            Update::TextOpened(_)
+            Update::ThumbnailDiskCacheStatus(_)
+            | Update::ThumbnailDiskCacheCleared { .. }
+            | Update::ThumbnailDiskCacheError(_)
+            | Update::TextOpened(_)
             | Update::TextWindow(_)
             | Update::TextSynced(_)
             | Update::TextRestored(_)
@@ -534,6 +568,19 @@ impl App {
 
     fn apply_editor_update(&mut self, update: Update) {
         match update {
+            Update::ThumbnailDiskCacheStatus(status) => {
+                self.handle_thumbnail_cache_status(status);
+            }
+            Update::ThumbnailDiskCacheCleared {
+                removed_entries,
+                freed_bytes,
+                status,
+            } => {
+                self.handle_thumbnail_cache_cleared(removed_entries, freed_bytes, status);
+            }
+            Update::ThumbnailDiskCacheError(message) => {
+                self.handle_thumbnail_cache_error(&message);
+            }
             Update::TextOpened(opened) => self.handle_text_opened(*opened),
             Update::TextWindow(window) => self.handle_text_window(&window),
             Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),
@@ -570,6 +617,12 @@ impl App {
     fn tick(&mut self) {
         self.poll_lan_discovery();
         self.poll_app_updates();
+        if self.handler_icons.poll_completed() {
+            if self.editors.open_with_open() {
+                self.sync_open_with_icons();
+            }
+            invalidate(self.list);
+        }
         while let Some(update) = self
             .connection
             .as_ref()
@@ -632,6 +685,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     SWP_NOZORDER,
                 );
                 app.resize();
+                app.schedule_visible_thumbnails();
             },
             WM_SETTINGCHANGE => {
                 app.refresh_accessibility_settings();
@@ -748,6 +802,7 @@ fn run_window(
         pairing::register_qr_class(instance)?;
         pairing::register_sas_class(instance)?;
         editors::register_image_class(instance)?;
+        navigation::register_tab_transition_class(instance)?;
         register_root_class(instance)?;
         let root = CreateWindowExW(
             WINDOW_EX_STYLE::default(),

@@ -2,6 +2,7 @@ package com.zeex.app
 
 import android.content.Context
 import org.json.JSONObject
+import kotlin.math.abs
 
 internal data class ImageSiblingState(
     val currentPath: String,
@@ -74,6 +75,93 @@ internal fun classifyEdgeTap(
         query.x < leftSafe + zoneWidth -> "previous"
         query.x > width - rightSafe - zoneWidth -> "next"
         else -> null
+    }
+}
+
+internal class EdgeTapRecognizer {
+    private var downX = 0f
+    private var downY = 0f
+    private var moved = false
+    private var multiTouch = false
+    private var active = false
+
+    fun onDown(
+        x: Float,
+        y: Float,
+    ) {
+        downX = x
+        downY = y
+        moved = false
+        multiTouch = false
+        active = true
+    }
+
+    fun onPointerDown() {
+        multiTouch = true
+    }
+
+    fun onMove(
+        x: Float,
+        y: Float,
+        touchSlopPx: Float,
+    ) {
+        if (active && (abs(x - downX) > touchSlopPx || abs(y - downY) > touchSlopPx)) {
+            moved = true
+        }
+    }
+
+    fun onCancel() {
+        active = false
+        moved = false
+        multiTouch = false
+    }
+
+    fun onUp(
+        query: EdgeTapQuery,
+        zoomFactor: Float,
+        isDraggingOrScaling: Boolean,
+    ): String? {
+        val eligible = active && !moved && !multiTouch
+        active = false
+        moved = false
+        multiTouch = false
+        return if (eligible) {
+            classifyEdgeTap(query, zoomFactor, isDraggingOrScaling)
+        } else {
+            null
+        }
+    }
+}
+
+internal data class CoalescedStep(
+    val anchorPath: String,
+    val delta: Int,
+)
+
+internal class RapidStepCoalescer {
+    private var anchorPath: String? = null
+    private var pendingDelta = 0
+
+    val hasPending: Boolean
+        get() = pendingDelta != 0
+
+    fun enqueue(
+        currentPath: String?,
+        direction: String,
+    ): CoalescedStep? {
+        val anchor = anchorPath ?: currentPath ?: return null
+        anchorPath = anchor
+        pendingDelta += if (direction == "previous") -1 else 1
+        val result = CoalescedStep(anchorPath = anchor, delta = pendingDelta)
+        if (pendingDelta == 0) {
+            anchorPath = null
+        }
+        return result
+    }
+
+    fun reset() {
+        anchorPath = null
+        pendingDelta = 0
     }
 }
 

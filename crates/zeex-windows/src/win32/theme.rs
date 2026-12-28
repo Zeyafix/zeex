@@ -1,9 +1,12 @@
 use std::cell::{Cell, RefCell};
 
+use super::app_icons::AppIconBitmap;
 use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
+use super::drawing_tabs::TabTileVisualState;
 use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
+use super::tab_previews::{TabPreviewImage, TabTileRenderSlot};
 use super::{
     EXIT, PC_STATUS, bounds, clipboard, editors, invalidate, navigation, operations, read, toolbar,
     volumes,
@@ -17,8 +20,8 @@ use windows::Win32::{
     UI::{
         Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
         WindowsAndMessaging::{
-            MINMAXINFO, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM,
-            WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_PRINTCLIENT,
+            GetDlgCtrlID, MINMAXINFO, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+            WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_PRINTCLIENT,
         },
     },
 };
@@ -132,12 +135,74 @@ impl Drop for ThemeBrushes {
     }
 }
 
+#[derive(Default)]
+pub(super) struct OpenWithChromeIcons {
+    pub(super) zeex: Option<AppIconBitmap>,
+    pub(super) external: Option<AppIconBitmap>,
+    pub(super) assoc: Vec<Option<AppIconBitmap>>,
+}
+
 thread_local! {
     static CHROME: Cell<ChromeState> = const { Cell::new(ChromeState::INITIAL) };
     static BRUSHES: RefCell<ThemeBrushes> = const { RefCell::new(ThemeBrushes::new()) };
     static RENDERER: RefCell<Option<Drawing>> = const { RefCell::new(None) };
     static VOLUMES_CHROME: RefCell<(Vec<StorageVolumeView>, bool)> = const { RefCell::new((Vec::new(), false)) };
     static TOOLBAR_CHROME: RefCell<(Vec<ActionIcon>, Option<ActionIcon>)> = const { RefCell::new((Vec::new(), None)) };
+    static OPEN_WITH_ICONS: RefCell<OpenWithChromeIcons> = RefCell::new(OpenWithChromeIcons::default());
+    static TAB_TILES_CHROME: RefCell<Vec<Option<TabTileRenderSlot>>> = const { RefCell::new(Vec::new()) };
+    static TAB_TRANSITION_PREVIEW: RefCell<Option<TabPreviewImage>> = const { RefCell::new(None) };
+}
+
+pub(super) fn sync_tab_tiles_chrome(slots: Vec<Option<TabTileRenderSlot>>) {
+    TAB_TILES_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = slots;
+        }
+    });
+}
+
+pub(super) fn set_tab_transition_preview(preview: Option<TabPreviewImage>) {
+    TAB_TRANSITION_PREVIEW.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = preview;
+        }
+    });
+}
+
+pub(super) fn current_tab_transition_preview() -> Option<TabPreviewImage> {
+    TAB_TRANSITION_PREVIEW.with(|slot| slot.try_borrow().ok().and_then(|guard| guard.clone()))
+}
+
+pub(super) fn sync_open_with_icons(icons: OpenWithChromeIcons) {
+    OPEN_WITH_ICONS.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = icons;
+        }
+    });
+}
+
+fn button_bitmap_icon(id: usize) -> Option<AppIconBitmap> {
+    OPEN_WITH_ICONS.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return None;
+        };
+        if id == editors::OPEN_WITH_ZEEX_ONCE || id == editors::OPEN_WITH_ZEEX_ALWAYS {
+            guard.zeex.clone()
+        } else if id == editors::OPEN_WITH_EXTERNAL_ONCE || id == editors::OPEN_WITH_EXTERNAL_ALWAYS
+        {
+            guard.external.clone()
+        } else if (editors::ASSOC_LABEL_BASE..editors::ASSOC_LABEL_BASE + editors::ASSOC_PAGE)
+            .contains(&id)
+        {
+            guard
+                .assoc
+                .get(id - editors::ASSOC_LABEL_BASE)
+                .cloned()
+                .flatten()
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn sync_volumes_chrome(items: &[StorageVolumeView], open: bool) {
@@ -198,6 +263,21 @@ pub(super) fn clear_thread_resources() {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             guard.0.clear();
             guard.1 = None;
+        }
+    });
+    OPEN_WITH_ICONS.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = OpenWithChromeIcons::default();
+        }
+    });
+    TAB_TILES_CHROME.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            guard.clear();
+        }
+    });
+    TAB_TRANSITION_PREVIEW.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
         }
     });
     CHROME.with(|cell| cell.set(ChromeState::INITIAL));
@@ -274,6 +354,8 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_BACK
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
+        | editors::PC_ACCESS_BACK
+        | editors::THUMB_CACHE_BACK
         | editors::UPDATES_BACK
         | editors::OPEN_WITH_CANCEL
         | editors::ASSOC_BACK
@@ -360,6 +442,7 @@ fn button_colors(
     let danger_btn = id == operations::TRASH_EMPTY
         || id == operations::CONFLICT_OVERWRITE
         || id == editors::SETTINGS_DISCONNECT
+        || id == editors::THUMB_CACHE_CLEAR
         || id == EXIT
         || id == toolbar::TOOLBAR_DANGER
         || trash_del;
@@ -367,12 +450,32 @@ fn button_colors(
         || id == operations::PROMPT_OK
         || id == editors::TEXT_SAVE
         || id == editors::TEXT_CONFIRM_PRIMARY;
-    let secondary_accent = id == PAIR_QR || id == editors::SETTINGS_THEME_TOGGLE;
-    let outlined = id == PAIR_DISCOVER || id == PAIR_MANUAL;
+    let secondary_accent =
+        id == PAIR_QR || id == editors::SETTINGS_THEME_TOGGLE || id == editors::THUMB_CACHE_TOGGLE;
+    let thumb_preset = (editors::THUMB_CACHE_PRESET_BASE
+        ..editors::THUMB_CACHE_PRESET_BASE + editors::THUMB_CACHE_PRESET_COUNT)
+        .contains(&id);
+    let outlined = id == PAIR_DISCOVER
+        || id == PAIR_MANUAL
+        || id == editors::SETTINGS_ASSOCIATIONS
+        || id == editors::SETTINGS_THUMB_CACHE
+        || id == editors::SETTINGS_UPDATES
+        || thumb_preset
+        || id == editors::OPEN_WITH_ZEEX_ONCE
+        || id == editors::OPEN_WITH_ZEEX_ALWAYS
+        || id == editors::OPEN_WITH_EXTERNAL_ONCE
+        || id == editors::OPEN_WITH_EXTERNAL_ALWAYS;
+    let assoc_label =
+        (editors::ASSOC_LABEL_BASE..editors::ASSOC_LABEL_BASE + editors::ASSOC_PAGE).contains(&id);
+    if assoc_label {
+        return (theme.surface, theme.ink, None);
+    }
     let neutral_icon = id == editors::SETTINGS_OPEN
         || id == editors::TEXT_BACK
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
+        || id == editors::PC_ACCESS_BACK
+        || id == editors::THUMB_CACHE_BACK
         || id == editors::UPDATES_BACK
         || id == operations::TRASH_BACK
         || id == operations::TRASH_OPEN
@@ -487,6 +590,43 @@ fn draw_special_control(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -
         });
         return true;
     }
+    if (navigation::TILE..navigation::TILE + navigation::PAGE).contains(&id) {
+        let slot_index = id - navigation::TILE;
+        let slot_data =
+            TAB_TILES_CHROME.with(|slot| slot.borrow().get(slot_index).cloned().flatten());
+        if let Some(entry) = slot_data {
+            let visual = TabTileVisualState {
+                dpi: chrome.dpi,
+                font_scale_pct: chrome.font_scale_pct,
+                palette: chrome.palette,
+                pressed,
+                focused,
+            };
+            with_renderer(|drawing| {
+                drawing.render_tab_tile(
+                    item.hDC,
+                    &item.rcItem,
+                    &visual,
+                    &entry.tile,
+                    entry.preview.as_ref(),
+                )
+            });
+            return true;
+        }
+    }
+    if (navigation::CLOSE..navigation::CLOSE + navigation::PAGE).contains(&id) {
+        with_renderer(|drawing| {
+            drawing.render_tab_close_button(
+                item.hDC,
+                &item.rcItem,
+                chrome.dpi,
+                chrome.palette,
+                pressed,
+                focused,
+            )
+        });
+        return true;
+    }
     if (toolbar::TOOLBAR_DIVIDER..toolbar::TOOLBAR_DIVIDER + toolbar::MAX_TOOLBAR_DIVIDERS)
         .contains(&id)
     {
@@ -507,9 +647,16 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     let tile = (navigation::TILE..operations::TRASH_OPEN).contains(&id);
     let device_row = (DISCOVERED_DEVICE..DISCOVERED_DEVICE + MAX_DISCOVERED_SLOTS).contains(&id);
     let trash_res = (operations::TRASH_RESTORE..operations::TRASH_DELETE).contains(&id);
+    let open_with_row = id == editors::OPEN_WITH_ZEEX_ONCE
+        || id == editors::OPEN_WITH_ZEEX_ALWAYS
+        || id == editors::OPEN_WITH_EXTERNAL_ONCE
+        || id == editors::OPEN_WITH_EXTERNAL_ALWAYS
+        || (editors::ASSOC_LABEL_BASE..editors::ASSOC_LABEL_BASE + editors::ASSOC_PAGE)
+            .contains(&id);
     let raw_text = read(item.hwndItem);
     let dark = chrome.palette == Palette::DARK;
     let (icon, icon_only) = button_icon_spec(id, &raw_text, dark);
+    let bitmap_icon = button_bitmap_icon(id);
     let (background, foreground, border) =
         button_colors(id, &raw_text, item.itemState.0, chrome, crumb, tile);
     let caption = if icon_only {
@@ -533,13 +680,39 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
         border,
         focus_color: (item.itemState.0 & ODS_FOCUS.0 != 0).then_some(chrome.palette.folder),
         icon,
+        bitmap_icon: bitmap_icon.as_ref(),
         label: caption.as_deref(),
-        align_left: crumb || device_row,
+        align_left: crumb || device_row || open_with_row,
         font_size,
     };
     with_renderer(|drawing| {
         drawing.render_button(item.hDC, &item.rcItem, chrome.dpi, chrome.palette, &visual)
     });
+}
+
+fn static_control_color(ctrl_id: usize, chrome: ChromeState) -> u32 {
+    match ctrl_id {
+        editors::SETTINGS_HEADING
+        | editors::PC_ACCESS_HEADING
+        | editors::THUMB_CACHE_HEADING
+        | editors::THUMB_CACHE_SUMMARY
+        | editors::SETTINGS_POLICY_SUMMARY
+        | editors::SETTINGS_THUMB_CACHE_INFO
+        | editors::SETTINGS_UPDATES_INFO => chrome.palette.ink,
+        editors::SETTINGS_APPEARANCE_HEADING
+        | editors::SETTINGS_FILES_HEADING
+        | editors::SETTINGS_THUMB_CACHE_HEADING
+        | editors::THUMB_CACHE_LIMIT_HEADING
+        | editors::SETTINGS_UPDATES_HEADING
+        | editors::PC_ACCESS_CONNECTION_HEADING
+        | editors::PC_ACCESS_POLICY_HEADING => chrome.palette.folder,
+        editors::SETTINGS_DISPLAY_INFO
+        | editors::SETTINGS_FILES_DESC
+        | editors::THUMB_CACHE_NOTE
+        | editors::THUMB_CACHE_STATUS
+        | editors::SETTINGS_POLICY_NOTE => chrome.palette.muted,
+        _ => chrome.static_text_color(),
+    }
 }
 
 pub(super) fn handle_chrome_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
@@ -574,7 +747,13 @@ pub(super) fn handle_chrome_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_CTLCOLORSTATIC => {
             let dc = HDC(w.0 as *mut _);
-            let brush = configure_control_brush(dc, palette.surface, chrome.static_text_color());
+            let ctrl_id = if l.0 != 0 {
+                usize::try_from(unsafe { GetDlgCtrlID(HWND(l.0 as *mut _)) }).unwrap_or(0)
+            } else {
+                0
+            };
+            let brush =
+                configure_control_brush(dc, palette.surface, static_control_color(ctrl_id, chrome));
             Some(LRESULT(brush.0 as isize))
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {

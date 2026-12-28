@@ -595,6 +595,9 @@ fn validate_reply(
         | CoreEvent::DirectoryRangeListed { session_id, .. }
         | CoreEvent::DirectoryEntriesInspected { session_id, .. }
         | CoreEvent::EntryThumbnailLoaded { session_id, .. }
+        | CoreEvent::ThumbnailDiskCacheStatusReported { session_id, .. }
+        | CoreEvent::ThumbnailDiskCacheUpdated { session_id, .. }
+        | CoreEvent::ThumbnailDiskCacheCleared { session_id, .. }
         | CoreEvent::SessionEvents { session_id, .. }
         | CoreEvent::EntryCreated { session_id, .. }
         | CoreEvent::EntryRenamed { session_id, .. }

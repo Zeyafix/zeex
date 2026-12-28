@@ -2,6 +2,7 @@ package com.zeex.app
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -13,6 +14,7 @@ import android.text.TextUtils
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.BaseAdapter
 import org.json.JSONArray
@@ -104,6 +106,7 @@ internal data class RowGeometry(
     val textSize: Float,
     val secondaryTextSize: Float,
     val focusStrokeWidth: Float,
+    val thumbnailSize: Int,
 ) {
     fun hitTest(
         dipX: Float,
@@ -138,6 +141,7 @@ internal data class RowGeometry(
                 textSize = textSize,
                 secondaryTextSize = secondaryTextSize,
                 focusStrokeWidth = data.getInt("focusStrokeWidth").toFloat(),
+                thumbnailSize = data.optInt("thumbnailSize", DEFAULT_THUMBNAIL_SLOT_DP),
             )
         }
     }
@@ -180,6 +184,7 @@ internal class RowStyle(
     val video = data.getJSONArray("video").stroke()
     val check = data.getJSONArray("check").stroke()
     val actionIcons = data.optJSONObject("actionIcons")?.iconStrokes().orEmpty()
+    val edgeFeedback = EdgeTapFeedbackTokens.from(data.optJSONObject("edgeFeedback"))
     val dot = data.getInt("dot").toFloat()
     val target = (data.getInt("target") * density).roundToInt()
     val icon = data.getInt("icon").toFloat()
@@ -199,12 +204,21 @@ internal data class BoundRow(
     val modifiedUnixSecs: Long?,
     val imageWidth: Int?,
     val imageHeight: Int?,
+    val videoWidth: Int?,
+    val videoHeight: Int?,
+    val videoDurationMs: Long?,
+    val audioBitrateKbps: Int?,
+    val sizeMeta: String?,
+    val modifiedMeta: String?,
+    val trailingTopMeta: String?,
+    val trailingBottomMeta: String?,
     val folderCount: Long?,
     val fileCount: Long?,
     val subtitle: String?,
     val clipboardState: String?,
     val inspectableImage: Boolean,
     val inspectableVideo: Boolean,
+    val inspectableAudio: Boolean,
     val viewerKind: String?,
     val label: String,
     val toggleLabel: String,
@@ -240,12 +254,21 @@ internal data class BoundRow(
                 modifiedUnixSecs = entry.optNonNegativeLong("modified_unix_secs"),
                 imageWidth = entry.optPositiveInt("image_width"),
                 imageHeight = entry.optPositiveInt("image_height"),
+                videoWidth = entry.optPositiveInt("video_width"),
+                videoHeight = entry.optPositiveInt("video_height"),
+                videoDurationMs = entry.optNonNegativeLong("video_duration_ms"),
+                audioBitrateKbps = entry.optPositiveInt("audio_bitrate_kbps"),
+                sizeMeta = entry.optNonEmptyString("size_meta"),
+                modifiedMeta = entry.optNonEmptyString("modified_meta"),
+                trailingTopMeta = entry.optNonEmptyString("trailing_top_meta"),
+                trailingBottomMeta = entry.optNonEmptyString("trailing_bottom_meta"),
                 folderCount = entry.optNonNegativeLong("folder_count"),
                 fileCount = entry.optNonNegativeLong("file_count"),
                 subtitle = entry.optNonEmptyString("subtitle"),
                 clipboardState = entry.optNonEmptyString("clipboard_state"),
                 inspectableImage = item.optBoolean("inspectableImage", false),
                 inspectableVideo = item.optBoolean("inspectableVideo", false),
+                inspectableAudio = item.optBoolean("inspectableAudio", false),
                 viewerKind = item.optNonEmptyString("viewer"),
                 label = actions.getString("label"),
                 toggleLabel = actions.getString("toggleLabel"),
@@ -260,121 +283,77 @@ internal data class BoundRow(
     }
 }
 
-private class EllipsizeCache(
-    private val mode: TextUtils.TruncateAt,
-) {
-    private var lastText: String? = null
-    private var lastWidthPx = -1f
-    private var lastSizePx = -1f
-    private var lastResult: CharSequence = ""
-
-    fun format(
-        text: String,
-        paint: TextPaint,
-        widthPx: Float,
-        sizePx: Float,
-    ): CharSequence {
-        if (lastText != text || lastWidthPx != widthPx || lastSizePx != sizePx) {
-            lastText = text
-            lastWidthPx = widthPx
-            lastSizePx = sizePx
-            lastResult = TextUtils.ellipsize(text, paint, widthPx, mode)
-        }
-        return lastResult
-    }
-}
-
-private const val LOCK_ICON_DP = 14f
-private const val LOCK_CENTER_INSET_DP = 9f
-private const val BADGE_STEP_DP = 20f
-private const val LOCK_STROKE_WIDTH = 2.2f
-private const val LOCK_HALF_DIVISOR = 2f
 private const val CUT_ALPHA = 132
 private const val FULL_ALPHA = 255
+private const val APP_ICON_NUM = 4
+private const val APP_ICON_DEN = 7
+private const val APP_ICON_MIN_DP = 24
+private const val APP_ICON_MAX_DP = 44
+private const val APP_ICON_MARGIN_DP = 12
+private const val APP_ICON_MIN_DRAW_PX = 4f
+private const val FALLBACK_STROKE_WIDTH = 2f
+private const val ROW_ICON_HALF = 2f
 
-private data class RowBadgeDraw(
-    val iconName: String,
-    val tint: Int,
-    val centerXDp: Float,
-    val centerYPx: Float,
-)
-
-private fun drawSmallRowBadge(
+private fun drawRowAppIconBitmap(
     canvas: Canvas,
+    target: ThumbnailDrawTarget,
+    style: RowStyle,
+    bitmap: Bitmap,
+    scratch: ThumbnailDrawScratch,
+) {
+    val density = style.density
+    val targetDp = ((target.thumbnailSizeDp * APP_ICON_NUM) / APP_ICON_DEN).coerceIn(APP_ICON_MIN_DP, APP_ICON_MAX_DP)
+    val availDp = (minOf(target.iconRect.width, target.iconRect.height) - APP_ICON_MARGIN_DP).coerceAtLeast(0)
+    val sidePx = minOf(targetDp, availDp) * density
+    if (sidePx <= APP_ICON_MIN_DRAW_PX) return
+    val cx = target.iconRect.centerX(density)
+    val cy = target.iconRect.centerY(density)
+    val half = sidePx / ROW_ICON_HALF
+    scratch.dstRect.set(cx - half, cy - half, cx + half, cy + half)
+    scratch.srcRect.set(0, 0, bitmap.width, bitmap.height)
+    scratch.bitmapPaint.alpha = if (target.isCut) CUT_ALPHA else FULL_ALPHA
+    canvas.drawBitmap(bitmap, scratch.srcRect, scratch.dstRect, scratch.bitmapPaint)
+    scratch.bitmapPaint.alpha = FULL_ALPHA
+}
+
+private fun drawFallbackRowIcon(
+    canvas: Canvas,
+    item: BoundRow,
+    layout: RowGeometry,
     style: RowStyle,
     paint: Paint,
-    badge: RowBadgeDraw,
 ) {
-    val strokes = style.actionIcons[badge.iconName].orEmpty()
-    if (strokes.isEmpty()) return
     val density = style.density
-    val scale = (LOCK_ICON_DP / style.icon) * density
-    val half = style.icon / LOCK_HALF_DIVISOR
+    val isCut = item.clipboardState == "cut"
+    val half = style.icon / ROW_ICON_HALF
     canvas.save()
-    canvas.translate(badge.centerXDp * density, badge.centerYPx)
-    canvas.scale(scale, scale)
+    canvas.translate(layout.iconRect.centerX(density), layout.iconRect.centerY(density))
+    canvas.scale(density, density)
     canvas.translate(-half, -half)
     paint.style = Paint.Style.STROKE
-    paint.strokeWidth = LOCK_STROKE_WIDTH
-    paint.color = badge.tint
+    paint.strokeWidth = FALLBACK_STROKE_WIDTH
+    paint.color = if (item.folder) style.folderColor else style.muted
+    paint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
+    val iconPath =
+        when {
+            item.folder -> style.folder
+            item.inspectableVideo -> style.video
+            else -> style.file
+        }
+    canvas.drawPath(iconPath, paint)
     paint.alpha = FULL_ALPHA
-    for (stroke in strokes) {
-        canvas.drawPath(stroke, paint)
-    }
     canvas.restore()
 }
 
-private fun drawRowBadges(
-    canvas: Canvas,
-    style: RowStyle,
-    paint: Paint,
-    item: BoundRow,
-    primaryBox: RectDp,
-) {
-    var nextCenterX = primaryBox.x + primaryBox.width - LOCK_CENTER_INSET_DP
-    val centerY = primaryBox.centerY(style.density)
-    if (item.readonly) {
-        drawSmallRowBadge(canvas, style, paint, RowBadgeDraw("lock", style.muted, nextCenterX, centerY))
-        nextCenterX -= BADGE_STEP_DP
-    }
-    when (item.clipboardState) {
-        "cut" ->
-            drawSmallRowBadge(canvas, style, paint, RowBadgeDraw("scissors", style.muted, nextCenterX, centerY))
-        "copy" ->
-            drawSmallRowBadge(canvas, style, paint, RowBadgeDraw("copy", style.action, nextCenterX, centerY))
-    }
-}
-
-private fun drawSecondaryRowText(
-    canvas: Canvas,
-    subtitle: String,
-    layout: RowGeometry,
-    style: RowStyle,
-    secondary: Pair<TextPaint, EllipsizeCache>,
-) {
-    val (paint, cache) = secondary
-    val density = style.density
-    val subSizePx = layout.secondaryTextSize * density
-    paint.textSize = subSizePx
-    paint.color = style.muted
-    val subClipped = cache.format(subtitle, paint, layout.secondaryLabelRect.width * density, subSizePx)
-    val subMetrics = paint.fontMetrics
-    val subBaseline =
-        layout.secondaryLabelRect.centerY(density) - (subMetrics.ascent + subMetrics.descent) / LOCK_HALF_DIVISOR
-    canvas.drawText(
-        subClipped,
-        0,
-        subClipped.length,
-        layout.secondaryLabelRect.x * density,
-        subBaseline,
-        paint,
-    )
-}
+internal data class RowMediaProviders(
+    val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
+    val appIconFor: (BoundRow) -> Bitmap?,
+)
 
 private class EntryView(
     context: Context,
     private val style: RowStyle,
-    private val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
+    private val media: RowMediaProviders,
     private val onAction: (BoundRow, String, JSONObject) -> Unit,
     onFocusRequest: (String, String) -> Unit,
 ) : View(context) {
@@ -392,14 +371,16 @@ private class EntryView(
         TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = this@EntryView.style.muted
         }
+    private val secondaryCache = EllipsizeCache(TextUtils.TruncateAt.END)
+    private val titleCache = RowTitleLayoutCache()
+    private val drawPaints = RowDrawPaints(paint, textPaint, secondaryPaint, secondaryCache)
     private var row: BoundRow? = null
-    private var geometry: RowGeometry? = null
+    private var baseGeometry: RowGeometry? = null
+    private var measuredLayout: MeasuredRowLayout? = null
     private var focusedPart: String? = null
     private var progress = 0f
     private var pressedPart: String? = null
     private var animation: ValueAnimator? = null
-    private val primaryCache = EllipsizeCache(TextUtils.TruncateAt.MIDDLE)
-    private val secondaryCache = EllipsizeCache(TextUtils.TruncateAt.END)
     private val thumbScratch = ThumbnailDrawScratch()
     private val accessibilityProvider =
         EntryAccessibilityProvider(
@@ -407,7 +388,7 @@ private class EntryView(
             style = style,
             readState = {
                 val item = row
-                val layout = geometry
+                val layout = activeGeometry()
                 if (item != null && layout != null) {
                     RowAccessibilityState(item, layout, focusedPart)
                 } else {
@@ -423,22 +404,47 @@ private class EntryView(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 
+    private fun activeGeometry(): RowGeometry? = measuredLayout?.geometry ?: baseGeometry
+
+    private fun ensureMeasured(): MeasuredRowLayout? {
+        val existing = measuredLayout
+        val item = row
+        val base = baseGeometry
+        return when {
+            existing != null -> existing
+            item == null || base == null -> null
+            else -> measureRowLayout(base, item, style, drawPaints, titleCache).also { measuredLayout = it }
+        }
+    }
+
     fun bind(
         item: BoundRow?,
         layout: RowGeometry?,
         focused: String?,
         reducedMotion: Boolean,
     ) {
-        val previousHeight = geometry?.rowRect?.height
-        if (row?.path != item?.path || geometry != layout) pressedPart = null
+        val previousHeight = activeGeometry()?.rowRect?.height
+        val accessibilityChanged =
+            row?.path != item?.path || row?.label != item?.label || row?.selected != item?.selected
+        if (row?.path != item?.path || baseGeometry != layout) pressedPart = null
         updateSelectionProgress(item, reducedMotion)
         row = item
-        geometry = layout
+        baseGeometry = layout
+        measuredLayout =
+            if (item != null && layout != null) {
+                measureRowLayout(layout, item, style, drawPaints, titleCache)
+            } else {
+                null
+            }
         focusedPart = focused
-        if (previousHeight != layout?.rowRect?.height) {
+        val nextHeight = activeGeometry()?.rowRect?.height
+        if (previousHeight != nextHeight) {
             requestLayout()
         }
         invalidate()
+        if (accessibilityChanged && isAttachedToWindow) {
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        }
     }
 
     private fun updateSelectionProgress(
@@ -470,7 +476,7 @@ private class EntryView(
         heightMeasureSpec: Int,
     ) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
-        val heightDp = geometry?.rowRect?.height
+        val heightDp = ensureMeasured()?.geometry?.rowRect?.height ?: baseGeometry?.rowRect?.height
         val height =
             if (heightDp != null && heightDp > 0) {
                 (heightDp * style.density).roundToInt()
@@ -481,130 +487,41 @@ private class EntryView(
     }
 
     override fun onDraw(canvas: Canvas) {
-        val item = row
-        val layout = geometry
-        if (item != null && layout != null) {
-            val density = style.density
-            canvas.drawColor(if (item.selected) style.selected else style.surface)
-            drawIconAndLabel(canvas, item, layout, density)
-            drawToggleAndFocus(canvas, layout, density)
-        }
+        val item = row ?: return
+        val measured = ensureMeasured() ?: return
+        val layout = measured.geometry
+        canvas.drawColor(if (item.selected) style.selected else style.surface)
+        drawIcon(canvas, item, layout)
+        drawRowTextAndMeta(canvas, measured, item, style, drawPaints)
+        drawRowToggleAndFocus(
+            canvas = canvas,
+            layout = layout,
+            style = style,
+            paint = paint,
+            state = RowToggleState(item.selected, progress, focusedPart, isInTouchMode),
+        )
     }
 
     private fun drawIcon(
         canvas: Canvas,
         item: BoundRow,
         layout: RowGeometry,
-        density: Float,
     ) {
         if (layout.iconRect.width < style.icon) return
         val isCut = item.clipboardState == "cut"
-        val thumb = if (!item.folder) thumbnailFor(item) else null
-        if (thumb != null) {
-            thumbScratch.bitmapPaint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
-            ThumbnailSlotRenderer.drawInSlot(canvas, layout.iconRect, style, thumb, thumbScratch)
-            thumbScratch.bitmapPaint.alpha = FULL_ALPHA
-            return
-        }
-        val half = style.icon / HALF_DIVISOR
-        canvas.save()
-        canvas.translate(layout.iconRect.centerX(density), layout.iconRect.centerY(density))
-        canvas.scale(density, density)
-        canvas.translate(-half, -half)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = STROKE_WIDTH
-        paint.color = if (item.folder) style.folderColor else style.muted
-        paint.alpha = if (isCut) CUT_ALPHA else FULL_ALPHA
-        val iconPath =
-            when {
-                item.folder -> style.folder
-                item.inspectableVideo -> style.video
-                else -> style.file
-            }
-        canvas.drawPath(iconPath, paint)
-        paint.alpha = FULL_ALPHA
-        canvas.restore()
-    }
-
-    private fun drawIconAndLabel(
-        canvas: Canvas,
-        item: BoundRow,
-        layout: RowGeometry,
-        density: Float,
-    ) {
-        drawIcon(canvas, item, layout, density)
-        if (layout.labelRect.width > 0) {
-            val subtitle = item.subtitle?.takeIf { it.isNotEmpty() }
-            val primaryBox = if (subtitle != null) layout.primaryLabelRect else layout.labelRect
-            val badgeCount = (if (item.readonly) 1 else 0) + (if (item.clipboardState != null) 1 else 0)
-            val showBadges = badgeCount > 0 && primaryBox.width > badgeCount * LOCK_BADGE_SPACE_DP + BADGE_GUARD_DP
-            val textWidthDp =
-                if (showBadges) {
-                    primaryBox.width - badgeCount * LOCK_BADGE_SPACE_DP
-                } else {
-                    primaryBox.width.toFloat()
-                }
-            val textSizePx = layout.textSize * density
-            textPaint.textSize = textSizePx
-            textPaint.color = if (item.clipboardState == "cut") style.muted else style.ink
-            val clipped = primaryCache.format(item.name, textPaint, textWidthDp * density, textSizePx)
-            val metrics = textPaint.fontMetrics
-            val baseline = primaryBox.centerY(density) - (metrics.ascent + metrics.descent) / HALF_DIVISOR
-            canvas.drawText(clipped, 0, clipped.length, primaryBox.x * density, baseline, textPaint)
-            if (showBadges) {
-                drawRowBadges(canvas, style, paint, item, primaryBox)
-            }
-            if (subtitle != null) {
-                drawSecondaryRowText(canvas, subtitle, layout, style, secondaryPaint to secondaryCache)
-            }
-        }
-    }
-
-    private fun drawToggleAndFocus(
-        canvas: Canvas,
-        layout: RowGeometry,
-        density: Float,
-    ) {
-        val cx = layout.toggleRect.centerX(density)
-        val cy = layout.toggleRect.centerY(density)
-        val half = style.icon / HALF_DIVISOR
-        if (progress > 0f) {
-            canvas.save()
-            canvas.translate(cx, cy)
-            canvas.scale(density, density)
-            canvas.translate(-half, -half)
-            canvas.scale(progress, progress, half, half)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = STROKE_WIDTH
-            paint.color = style.action
-            canvas.drawPath(style.check, paint)
-            canvas.restore()
-        }
-        if (progress < 1f) {
-            paint.style = Paint.Style.FILL
-            paint.color = style.muted
-            canvas.drawCircle(cx, cy, style.dot * density * (1f - progress), paint)
-        }
-        val focusRect =
-            if (isInTouchMode) {
-                null
-            } else {
-                when (focusedPart) {
-                    RowGeometry.PART_ROW -> layout.activateRect
-                    RowGeometry.PART_TOGGLE -> layout.toggleRect
-                    else -> null
-                }
-            }
-        if (focusRect != null) {
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = layout.focusStrokeWidth * density
-            paint.color = style.folderColor
-            canvas.drawRect(focusRect.toPxF(density, insetDp = 1f), paint)
+        val thumb = if (!item.folder) media.thumbnailFor(item) else null
+        val resolvedAppIcon = if (!item.folder) media.appIconFor(item)?.takeUnless { it.isRecycled } else null
+        val rowIcon = if (thumb == null && !item.hasThumbnail) resolvedAppIcon else null
+        val target = ThumbnailDrawTarget(layout.iconRect, layout.thumbnailSize, isCut, badgeIcon = resolvedAppIcon)
+        when {
+            thumb != null -> ThumbnailSlotRenderer.drawInSlot(canvas, target, style, thumb, thumbScratch)
+            rowIcon != null -> drawRowAppIconBitmap(canvas, target, style, rowIcon, thumbScratch)
+            else -> drawFallbackRowIcon(canvas, item, layout, style, paint)
         }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val part = geometry?.hitTest(event.x / style.density, event.y / style.density)
+        val part = activeGeometry()?.hitTest(event.x / style.density, event.y / style.density)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> pressedPart = part.takeIf { row != null }
             MotionEvent.ACTION_MOVE -> if (part != pressedPart) pressedPart = null
@@ -633,14 +550,45 @@ private class EntryView(
     private companion object {
         const val STROKE_WIDTH = 2f
         const val HALF_DIVISOR = 2f
-        const val BADGE_GUARD_DP = 4
-        const val LOCK_BADGE_SPACE_DP = 22f
     }
 }
 
+private fun applyMediaMeta(
+    row: BoundRow,
+    meta: CachedRowMeta,
+): BoundRow =
+    row.copy(
+        imageWidth = meta.imageWidth ?: row.imageWidth,
+        imageHeight = meta.imageHeight ?: row.imageHeight,
+        videoWidth = meta.videoWidth ?: row.videoWidth,
+        videoHeight = meta.videoHeight ?: row.videoHeight,
+        videoDurationMs = meta.videoDurationMs ?: row.videoDurationMs,
+        audioBitrateKbps = meta.audioBitrateKbps ?: row.audioBitrateKbps,
+        folderCount = meta.folderCount ?: row.folderCount,
+        fileCount = meta.fileCount ?: row.fileCount,
+    )
+
+private fun applyTextMeta(
+    row: BoundRow,
+    meta: CachedRowMeta,
+): BoundRow =
+    row.copy(
+        sizeMeta = meta.sizeMeta ?: row.sizeMeta,
+        modifiedMeta = meta.modifiedMeta ?: row.modifiedMeta,
+        trailingTopMeta = meta.trailingTopMeta ?: row.trailingTopMeta,
+        trailingBottomMeta = meta.trailingBottomMeta ?: row.trailingBottomMeta,
+        subtitle = meta.subtitle ?: row.subtitle,
+        label = meta.label ?: row.label,
+    )
+
+private fun applyCachedRowMeta(
+    row: BoundRow,
+    meta: CachedRowMeta,
+): BoundRow = applyTextMeta(applyMediaMeta(row, meta), meta)
+
 internal class Entries(
     private val style: RowStyle,
-    private val thumbnailFor: (BoundRow) -> LoadedRowThumbnail?,
+    private val media: RowMediaProviders,
     private val onAction: (BoundRow, String, JSONObject) -> Unit,
     private val onFocusRequest: (String, String) -> Unit,
 ) : BaseAdapter() {
@@ -661,6 +609,9 @@ internal class Entries(
             }
         }
 
+    val thumbnailSizeDp: Int
+        get() = geometry?.thumbnailSize ?: DEFAULT_THUMBNAIL_SLOT_DP
+
     fun update(
         window: JSONObject,
         reduced: Boolean,
@@ -672,18 +623,16 @@ internal class Entries(
         val parsed = ArrayList<BoundRow>(raw.length())
         for (i in 0 until raw.length()) {
             var row = BoundRow.from(nextOffset + i, raw.getJSONObject(i))
-            if (row.imageWidth == null && row.folderCount == null) {
+            val missingMedia =
+                row.imageWidth == null &&
+                    row.videoWidth == null &&
+                    row.videoDurationMs == null &&
+                    row.audioBitrateKbps == null
+            val missingMeta = missingMedia && row.folderCount == null
+            if (missingMeta) {
                 val cached = inspector.cachedFor(revision, row)
                 if (cached != null) {
-                    row =
-                        row.copy(
-                            imageWidth = cached.imageWidth,
-                            imageHeight = cached.imageHeight,
-                            folderCount = cached.folderCount,
-                            fileCount = cached.fileCount,
-                            subtitle = cached.subtitle ?: row.subtitle,
-                            label = cached.label ?: row.label,
-                        )
+                    row = applyCachedRowMeta(row, cached)
                 }
             }
             parsed.add(row)
@@ -722,15 +671,7 @@ internal class Entries(
                     row
                 } else {
                     onRecord(row, meta)
-                    val next =
-                        row.copy(
-                            imageWidth = meta.imageWidth,
-                            imageHeight = meta.imageHeight,
-                            folderCount = meta.folderCount,
-                            fileCount = meta.fileCount,
-                            subtitle = meta.subtitle ?: row.subtitle,
-                            label = meta.label ?: row.label,
-                        )
+                    val next = applyCachedRowMeta(row, meta)
                     if (next != row) {
                         changed = true
                     }
@@ -766,7 +707,7 @@ internal class Entries(
     ): View =
         (
             convertView as? EntryView
-                ?: EntryView(parent.context, style, thumbnailFor, onAction, onFocusRequest)
+                ?: EntryView(parent.context, style, media, onAction, onFocusRequest)
         ).apply {
             val bound = getItem(position)
             val focusedPart =

@@ -92,6 +92,14 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
         modified_unix_secs: None,
         image_width: None,
         image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
         folder_count: None,
         file_count: None,
         subtitle: None,
@@ -128,12 +136,12 @@ fn row_and_selection_use_distinct_actions_and_the_full_path() {
 #[test]
 fn row_geometry_keeps_safe_targets_non_overlapping_across_phone_desktop_and_scales() {
     let cases = [
-        (360_u32, 640_u32, 100_u16, 56_u32, 16_u16, 232_u32),
-        (360, 640, 150, 75, 24, 232),
-        (360, 640, 200, 94, 32, 232),
-        (840, 650, 100, 56, 16, 712),
-        (840, 650, 150, 75, 24, 712),
-        (840, 650, 200, 94, 32, 712),
+        (360_u32, 640_u32, 100_u16, 56_u32, 16_u16, 212_u32),
+        (360, 640, 150, 75, 24, 203),
+        (360, 640, 200, 94, 32, 193),
+        (840, 650, 100, 56, 16, 692),
+        (840, 650, 150, 75, 24, 683),
+        (840, 650, 200, 94, 32, 673),
     ];
     for (width, height, scale, expected_row_h, expected_text, expected_label_w) in cases {
         let config = LayoutConfig::new(width, height, scale, false);
@@ -196,6 +204,14 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
         modified_unix_secs: None,
         image_width: None,
         image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
         folder_count: None,
         file_count: None,
         subtitle: None,
@@ -219,16 +235,19 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
             ..
         }
     )));
-    assert!(
-        !commands
-            .iter()
-            .any(|cmd| matches!(cmd, DrawCommand::FillCircle { .. }))
-    );
+    assert!(!commands.iter().any(|cmd| matches!(
+        cmd,
+        DrawCommand::FillCircle {
+            color: ColorRole::Muted,
+            ..
+        }
+    )));
     assert!(commands.iter().any(|cmd| matches!(
         cmd,
         DrawCommand::DrawText {
             size: 32,
-            ellipsis_middle: true,
+            ellipsis_middle: false,
+            wrap: true,
             ..
         }
     )));
@@ -236,6 +255,34 @@ fn reduced_motion_switches_selection_indicator_immediately_without_intermediate_
         cmd,
         DrawCommand::StrokeRect { rect, color: ColorRole::Focus, .. } if *rect == geom.toggle_rect.inset(1)
     )));
+}
+
+fn simple_row(path: &str, name: &str, folder: bool, selected: bool) -> Row {
+    Row {
+        path: path.into(),
+        name: name.into(),
+        folder,
+        selected,
+        readonly: false,
+        protected: false,
+        hidden: false,
+        size_bytes: 0,
+        modified_unix_secs: None,
+        image_width: None,
+        image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
+        folder_count: None,
+        file_count: None,
+        subtitle: None,
+        clipboard_state: None,
+    }
 }
 
 #[test]
@@ -252,40 +299,8 @@ fn semantics_expose_distinct_stable_identities_bounds_roles_and_focus_order() {
         offset: 10,
         total: 100,
         rows: vec![
-            Row {
-                path: "Work/Subfolder".into(),
-                name: "Subfolder".into(),
-                folder: true,
-                selected: false,
-                readonly: false,
-                protected: false,
-                hidden: false,
-                size_bytes: 0,
-                modified_unix_secs: None,
-                image_width: None,
-                image_height: None,
-                folder_count: None,
-                file_count: None,
-                subtitle: None,
-                clipboard_state: None,
-            },
-            Row {
-                path: "Work/Заявка.txt".into(),
-                name: "Заявка.txt".into(),
-                folder: false,
-                selected: true,
-                readonly: false,
-                protected: false,
-                hidden: false,
-                size_bytes: 0,
-                modified_unix_secs: None,
-                image_width: None,
-                image_height: None,
-                folder_count: None,
-                file_count: None,
-                subtitle: None,
-                clipboard_state: None,
-            },
+            simple_row("Work/Subfolder", "Subfolder", true, false),
+            simple_row("Work/Заявка.txt", "Заявка.txt", false, true),
         ],
     };
     let focus = FocusTarget {
@@ -416,6 +431,14 @@ fn action_icons_fit_within_the_shared_viewbox() {
         modified_unix_secs: None,
         image_width: None,
         image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
         folder_count: None,
         file_count: None,
         subtitle: Some("1.0 KB".into()),
@@ -447,6 +470,14 @@ fn clipboard_row_markers_dim_cut_rows_and_expose_accessibility_state() {
         modified_unix_secs: None,
         image_width: None,
         image_height: None,
+        video_width: None,
+        video_height: None,
+        video_duration_ms: None,
+        audio_bitrate_kbps: None,
+        size_meta: None,
+        modified_meta: None,
+        trailing_top_meta: None,
+        trailing_bottom_meta: None,
         folder_count: None,
         file_count: None,
         subtitle: Some("1.0 KB".into()),
@@ -753,4 +784,91 @@ fn storage_volume_view_formats_usage_and_navigation_labels_non_primary_volumes()
         Some("SD card · DCIM/Camera")
     );
     Ok(())
+}
+
+#[test]
+fn thumbnail_slot_scales_cleanly_and_aspect_fit_never_crops() {
+    let phone_50 = LayoutConfig::new(360, 640, 50, false);
+    let phone_100 = LayoutConfig::new(360, 640, 100, false);
+    let phone_200 = LayoutConfig::new(360, 640, 200, false);
+    let phone_300 = LayoutConfig::new(360, 640, 300, false);
+    let narrow_100 = LayoutConfig::new(220, 640, 100, false);
+
+    assert_eq!(
+        phone_100.thumbnail_slot_size(),
+        zeex_ui::THUMBNAIL_SLOT_BASE_DP
+    );
+    assert!(phone_50.thumbnail_slot_size() >= zeex_ui::THUMBNAIL_SLOT_MIN_DP);
+    assert!(phone_50.thumbnail_slot_size() < phone_100.thumbnail_slot_size());
+    assert!(phone_100.thumbnail_slot_size() < phone_200.thumbnail_slot_size());
+    assert!(phone_200.thumbnail_slot_size() < phone_300.thumbnail_slot_size());
+    assert!(phone_300.thumbnail_slot_size() <= zeex_ui::THUMBNAIL_SLOT_MAX_DP);
+    assert!(narrow_100.thumbnail_slot_size() <= 52);
+
+    let image_row = simple_row("photo.jpg", "photo.jpg", false, false);
+    let text_row = simple_row("note.txt", "note.txt", false, false);
+    let image_geom = phone_100.row_geometry_for_row(0, &image_row);
+    let text_geom = phone_100.row_geometry_for_row(0, &text_row);
+    assert!(
+        image_geom.row_rect.height
+            >= image_geom.thumbnail_size + zeex_ui::THUMBNAIL_SLOT_PAD_DP * 2
+    );
+    assert!(image_geom.row_rect.height > text_geom.row_rect.height);
+
+    let slot = zeex_ui::thumbnail_slot_rect(image_geom.icon_rect, image_geom.thumbnail_size);
+    assert!(slot.is_some());
+    if let Some(slot) = slot {
+        assert!((slot.width - 56.0).abs() < 0.01);
+        assert!((slot.height - 56.0).abs() < 0.01);
+
+        let square = zeex_ui::aspect_fit_rect(slot, 400, 400);
+        assert!(square.is_some());
+        if let Some(r) = square {
+            assert!((r.width - 56.0).abs() < 0.01);
+            assert!((r.height - 56.0).abs() < 0.01);
+        }
+
+        let wide = zeex_ui::aspect_fit_rect(slot, 1600, 900);
+        assert!(wide.is_some());
+        if let Some(r) = wide {
+            assert!((r.width - 56.0).abs() < 0.01);
+            assert!((r.height - 31.5).abs() < 0.05);
+            assert!(r.y > slot.y && r.y + r.height < slot.y + slot.height);
+        }
+
+        let tall = zeex_ui::aspect_fit_rect(slot, 600, 1400);
+        assert!(tall.is_some());
+        if let Some(r) = tall {
+            assert!((r.height - 56.0).abs() < 0.01);
+            assert!((r.width - 24.0).abs() < 0.05);
+            assert!(r.x > slot.x && r.x + r.width < slot.x + slot.width);
+        }
+
+        let banner = zeex_ui::aspect_fit_rect(slot, 4000, 400);
+        assert!(banner.is_some());
+        if let Some(r) = banner {
+            assert!((r.width - 56.0).abs() < 0.01);
+            assert!((r.height - 5.6).abs() < 0.05);
+        }
+
+        assert!(zeex_ui::aspect_fit_rect(slot, 0, 100).is_none());
+        assert!(zeex_ui::aspect_fit_rect(slot, 100, 0).is_none());
+
+        let badge = zeex_ui::thumbnail_badge_rect(slot);
+        assert!(badge.is_some());
+        if let Some(badge) = badge {
+            assert!(badge.x >= slot.x && badge.x + badge.width <= slot.x + slot.width);
+            assert!(badge.y >= slot.y && badge.y + badge.height <= slot.y + slot.height);
+            let area_ratio = (badge.width * badge.height) / (slot.width * slot.height);
+            assert!(area_ratio < 0.20);
+            let dx = (badge.x + badge.width * 0.5) - (slot.x + slot.width * 0.5);
+            let dy = (badge.y + badge.height * 0.5) - (slot.y + slot.height * 0.5);
+            assert!(dx.hypot(dy) >= badge.width * 0.9);
+        }
+    }
+
+    assert_eq!(zeex_ui::requested_thumbnail_pixels(56, 100), 128);
+    assert_eq!(zeex_ui::requested_thumbnail_pixels(56, 263), 160);
+    assert_eq!(zeex_ui::requested_thumbnail_pixels(56, 300), 192);
+    assert_eq!(zeex_ui::requested_thumbnail_pixels(84, 300), 192);
 }

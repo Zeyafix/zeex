@@ -3,7 +3,7 @@ use crate::contracts::ZeexError;
 use super::markers::{MARKER_PREFIX, MARKER_RST0, is_restart_marker, jpeg_dct_error};
 
 #[derive(Debug, Clone)]
-pub(super) struct HuffmanDecodeTable {
+pub(in crate::image) struct HuffmanDecodeTable {
     min_code: [i32; 17],
     max_code: [i32; 17],
     val_ptr: [usize; 17],
@@ -12,7 +12,7 @@ pub(super) struct HuffmanDecodeTable {
 }
 
 impl HuffmanDecodeTable {
-    pub(super) fn from_dht(
+    pub(in crate::image) fn from_dht(
         counts: [u8; 16],
         symbols: Vec<u8>,
         reported_path: &str,
@@ -118,7 +118,7 @@ impl HuffmanEncodeTable {
     }
 }
 
-pub(super) struct ScanBitReader<'a> {
+pub(in crate::image) struct ScanBitReader<'a> {
     data: &'a [u8],
     pos: usize,
     bit_buf: u64,
@@ -127,7 +127,7 @@ pub(super) struct ScanBitReader<'a> {
 }
 
 impl<'a> ScanBitReader<'a> {
-    pub(super) const fn new(data: &'a [u8]) -> Self {
+    pub(in crate::image) const fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             pos: 0,
@@ -204,7 +204,11 @@ impl<'a> ScanBitReader<'a> {
     }
 
     #[inline]
-    pub(super) fn read_bits(&mut self, count: u8, reported_path: &str) -> Result<u32, ZeexError> {
+    pub(in crate::image) fn read_bits(
+        &mut self,
+        count: u8,
+        reported_path: &str,
+    ) -> Result<u32, ZeexError> {
         if count == 0 {
             return Ok(0);
         }
@@ -222,7 +226,7 @@ impl<'a> ScanBitReader<'a> {
     }
 
     #[inline]
-    pub(super) fn decode_huffman(
+    pub(in crate::image) fn decode_huffman(
         &mut self,
         table: &HuffmanDecodeTable,
         reported_path: &str,
@@ -262,7 +266,7 @@ impl<'a> ScanBitReader<'a> {
         ))
     }
 
-    pub(super) fn consume_restart_marker(
+    pub(in crate::image) fn consume_restart_marker(
         &mut self,
         expected_rst_num: u8,
         reported_path: &str,
@@ -385,7 +389,7 @@ impl ScanBitWriter {
 }
 
 #[inline]
-pub(super) fn extend_magnitude(raw: u32, category: u8) -> Result<i16, ZeexError> {
+pub(in crate::image) fn extend_magnitude(raw: u32, category: u8) -> Result<i16, ZeexError> {
     if category == 0 {
         return Ok(0);
     }

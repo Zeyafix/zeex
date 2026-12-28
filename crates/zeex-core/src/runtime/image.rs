@@ -1,9 +1,11 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::contracts::{CoreEvent, SessionId, ZeexError};
 use crate::image::{
-    ImageNavigationDirection, PreviewRequest, RotationDirection, VideoThumbnailProvider,
-    resolve_image_siblings,
+    ImageAnimationJob, ImageNavigationDirection, ImagePreviewJob, ImageSiblings, OrphanPruneReport,
+    PreviewRequest, RotationDirection, ThumbnailDiskCacheSettings, ThumbnailEncoderProvider,
+    VideoThumbnailProvider, resolve_image_siblings, step_image_siblings, step_image_siblings_by,
 };
 use crate::runtime::{CoreRuntime, collect_parent_directories};
 use crate::session::FsChangeKind;
@@ -15,6 +17,172 @@ impl CoreRuntime {
     ) -> Result<(), ZeexError> {
         self.image_engine.set_video_thumbnail_provider(provider)
     }
+
+    pub fn set_thumbnail_encoder_provider(
+        &self,
+        provider: Option<Arc<dyn ThumbnailEncoderProvider>>,
+    ) -> Result<(), ZeexError> {
+        self.image_engine.set_thumbnail_encoder_provider(provider)
+    }
+
+    pub fn configure_thumbnail_disk_cache(
+        &mut self,
+        cache_dir: impl Into<PathBuf>,
+    ) -> Result<(), ZeexError> {
+        self.image_engine
+            .configure_thumbnail_disk_cache(cache_dir, self.thumbnail_disk_cache_settings)
+    }
+
+    pub fn enable_internal_thumbnail_disk_cache(&mut self) -> Result<(), ZeexError> {
+        let dir = self.root().internal_temp_dir().join("row_thumbs");
+        self.configure_thumbnail_disk_cache(dir)
+    }
+
+    #[must_use]
+    pub const fn thumbnail_disk_cache_settings(&self) -> ThumbnailDiskCacheSettings {
+        self.thumbnail_disk_cache_settings
+    }
+
+    pub fn prune_orphaned_thumbnails_batch(
+        &self,
+        max_paths: usize,
+    ) -> Result<OrphanPruneReport, ZeexError> {
+        self.image_engine
+            .prune_orphaned_thumbnails_batch(self.sessions.volumes(), max_paths)
+    }
+
+    pub fn flush_thumbnail_disk_cache(&self) -> Result<(), ZeexError> {
+        self.image_engine.flush_thumbnail_disk_cache()
+    }
+
+    pub fn thumbnail_disk_cache_diagnostics(
+        &self,
+    ) -> Result<crate::image::ThumbnailDiskCacheDiagnostics, ZeexError> {
+        self.image_engine.thumbnail_disk_cache_diagnostics()
+    }
+
+    pub(super) fn handle_get_thumbnail_disk_cache_status(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let status = self.image_engine.thumbnail_disk_cache_status()?;
+        Ok(CoreEvent::ThumbnailDiskCacheStatusReported { session_id, status })
+    }
+
+    pub(super) fn handle_update_thumbnail_disk_cache_settings(
+        &mut self,
+        session_id: SessionId,
+        settings: ThumbnailDiskCacheSettings,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        settings.validate()?;
+        self.thumbnail_disk_cache_settings = settings;
+        let status = self
+            .image_engine
+            .update_thumbnail_disk_cache_settings(settings)?;
+        Ok(CoreEvent::ThumbnailDiskCacheUpdated { session_id, status })
+    }
+
+    pub(super) fn handle_clear_thumbnail_disk_cache(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let (removed_entries, freed_bytes, status) =
+            self.image_engine.clear_thumbnail_disk_cache()?;
+        Ok(CoreEvent::ThumbnailDiskCacheCleared {
+            session_id,
+            removed_entries,
+            freed_bytes,
+            status,
+        })
+    }
+
+    pub fn begin_image_preview(
+        &self,
+        session_id: SessionId,
+        path: &str,
+        request: PreviewRequest,
+    ) -> Result<ImagePreviewJob, ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let validated = root.resolve_non_root(path)?;
+        let relative_path = validated.relative_path().to_owned();
+        Ok(ImagePreviewJob::new(
+            session_id,
+            volume_id,
+            root,
+            Arc::clone(&self.image_engine),
+            relative_path,
+            request,
+        ))
+    }
+
+    pub fn begin_image_animation(
+        &self,
+        session_id: SessionId,
+        path: &str,
+        request: PreviewRequest,
+        reduced_motion: bool,
+    ) -> Result<ImageAnimationJob, ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(&session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let validated = root.resolve_non_root(path)?;
+        let relative_path = validated.relative_path().to_owned();
+        Ok(ImageAnimationJob::new(
+            session_id,
+            volume_id,
+            root,
+            Arc::clone(&self.image_engine),
+            relative_path,
+            request,
+            reduced_motion,
+        ))
+    }
+
+    pub fn open_image_view_deferred_persist(
+        &mut self,
+        session_id: &SessionId,
+        path: &str,
+    ) -> Result<bool, ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        let _ = self.sessions.open_image_view(session_id, path)?;
+        Ok(self.has_state_dir())
+    }
+
+    pub fn step_image_sibling_deferred_persist(
+        &mut self,
+        session_id: &SessionId,
+        current_path: &str,
+        direction: ImageNavigationDirection,
+        steps: u32,
+    ) -> Result<(Option<String>, ImageSiblings, bool), ZeexError> {
+        let _ = SessionId::new(session_id.as_str())?;
+        let volume_id = self
+            .sessions
+            .active_volume_id(session_id)
+            .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
+        let root = self.sessions.root_for_volume(&volume_id)?.clone();
+        let (target_path, siblings) =
+            step_image_siblings_by(&root, current_path, direction, steps)?;
+        let needs_persist = if let Some(ref target) = target_path {
+            let _ = self.sessions.open_image_view(session_id, target);
+            self.has_state_dir()
+        } else {
+            false
+        };
+        Ok((target_path, siblings, needs_persist))
+    }
+
     pub(super) fn handle_inspect_image(
         &mut self,
         session_id: SessionId,
@@ -152,25 +320,14 @@ impl CoreRuntime {
             .active_volume_id(&session_id)
             .unwrap_or_else(|_| self.sessions.volumes().primary_id().clone());
         let root = self.sessions.root_for_volume(&volume_id)?.clone();
-        let current = resolve_image_siblings(&root, current_path)?;
-        let candidate = match direction {
-            ImageNavigationDirection::Previous => current.previous_path.clone(),
-            ImageNavigationDirection::Next => current.next_path.clone(),
-        };
-        if let Some(target_path) = candidate {
-            let _ = self.sessions.open_image_view(&session_id, &target_path);
-            let siblings = resolve_image_siblings(&root, &target_path)?;
-            Ok(CoreEvent::ImageSiblingStepped {
-                session_id,
-                target_path: Some(target_path),
-                siblings,
-            })
-        } else {
-            Ok(CoreEvent::ImageSiblingStepped {
-                session_id,
-                target_path: None,
-                siblings: current,
-            })
+        let (target_path, siblings) = step_image_siblings(&root, current_path, direction)?;
+        if let Some(ref target) = target_path {
+            let _ = self.sessions.open_image_view(&session_id, target);
         }
+        Ok(CoreEvent::ImageSiblingStepped {
+            session_id,
+            target_path,
+            siblings,
+        })
     }
 }

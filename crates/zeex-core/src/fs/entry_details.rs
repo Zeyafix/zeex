@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use cap_std::fs::Dir;
@@ -12,7 +13,12 @@ use crate::fs::confined::is_symlink_or_reparse_point;
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 use crate::fs::metadata::visible_name;
 use crate::fs::{StorageRoot, VolumeId};
-use crate::image::{ImageEngineConfig, ImageFormat, inspect_image_dimensions_header_only};
+use crate::image::audio_meta::inspect_audio_metadata_header_only;
+use crate::image::video_meta::inspect_video_metadata_header_only;
+use crate::image::{
+    AudioFormat, ImageEngineConfig, ImageFormat, VideoFormat, VideoThumbnailProvider,
+    inspect_image_dimensions_header_only,
+};
 
 pub const MAX_INSPECT_ENTRIES_BATCH: usize = 64;
 pub const DEFAULT_IMAGE_DIMENSIONS_CACHE_CAPACITY: usize = 4_096;
@@ -36,12 +42,32 @@ pub struct DirectoryChildCounts {
     pub file_count: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<ImageDimensions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryEntryDetails {
     pub relative_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_dimensions: Option<ImageDimensions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_details: Option<VideoDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_details: Option<AudioDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_counts: Option<DirectoryChildCounts>,
 }
@@ -85,6 +111,8 @@ fn modified_parts(meta: &cap_std::fs::Metadata) -> (Option<u64>, Option<u32>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CachedDetailsKind {
     ImageDimensions(Option<ImageDimensions>),
+    VideoDetails(Option<VideoDetails>),
+    AudioDetails(Option<AudioDetails>),
     FolderCounts(DirectoryChildCounts),
 }
 
@@ -230,6 +258,7 @@ pub struct EntryInspectionJob {
     volume_id: VolumeId,
     root: StorageRoot,
     image_config: ImageEngineConfig,
+    video_provider: Option<Arc<dyn VideoThumbnailProvider>>,
     paths: Vec<String>,
     cached: HashMap<String, (EntryFingerprint, CachedDetailsKind)>,
 }
@@ -244,12 +273,14 @@ pub struct EntryInspectionResult {
 }
 
 impl EntryInspectionJob {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         session_id: SessionId,
         tab_id: TabId,
         volume_id: VolumeId,
         root: StorageRoot,
         image_config: ImageEngineConfig,
+        video_provider: Option<Arc<dyn VideoThumbnailProvider>>,
         paths: Vec<String>,
         cached: HashMap<String, (EntryFingerprint, CachedDetailsKind)>,
     ) -> Self {
@@ -259,6 +290,7 @@ impl EntryInspectionJob {
             volume_id,
             root,
             image_config,
+            video_provider,
             paths,
             cached,
         }
@@ -271,6 +303,7 @@ impl EntryInspectionJob {
             volume_id,
             root,
             image_config,
+            video_provider,
             paths,
             cached,
         } = self;
@@ -282,9 +315,10 @@ impl EntryInspectionJob {
                     path: relative_path,
                 });
             }
-            let (image_dimensions, folder_counts) = probe_one_entry(
+            let (image_dimensions, video_details, audio_details, folder_counts) = probe_one_entry(
                 &root,
                 image_config,
+                video_provider.as_deref(),
                 &cached,
                 &relative_path,
                 &cancelled,
@@ -293,6 +327,8 @@ impl EntryInspectionJob {
             entries.push(DirectoryEntryDetails {
                 relative_path,
                 image_dimensions,
+                video_details,
+                audio_details,
                 folder_counts,
             });
         }
@@ -306,28 +342,170 @@ impl EntryInspectionJob {
     }
 }
 
+type ProbedEntry = (
+    Option<ImageDimensions>,
+    Option<VideoDetails>,
+    Option<AudioDetails>,
+    Option<DirectoryChildCounts>,
+);
+
 fn probe_one_entry(
     root: &StorageRoot,
     image_config: ImageEngineConfig,
+    video_provider: Option<&dyn VideoThumbnailProvider>,
     cached: &HashMap<String, (EntryFingerprint, CachedDetailsKind)>,
     relative_path: &str,
     cancelled: &impl Fn() -> bool,
     updates: &mut Vec<(String, EntryFingerprint, CachedDetailsKind)>,
-) -> Result<(Option<ImageDimensions>, Option<DirectoryChildCounts>), ZeexError> {
+) -> Result<ProbedEntry, ZeexError> {
     let Ok(entry_meta) = root.entry_metadata(relative_path) else {
-        return Ok((None, None));
+        return Ok((None, None, None, None));
     };
     match entry_meta.kind {
         StorageEntryKind::Directory => {
             let counts = probe_directory_counts(root, cached, relative_path, cancelled, updates)?;
-            Ok((None, counts))
+            Ok((None, None, None, counts))
         }
         StorageEntryKind::File => {
-            let dims = probe_image_file(root, image_config, cached, relative_path, updates);
-            Ok((dims, None))
+            if ImageFormat::from_path(Path::new(relative_path)).is_some() {
+                let dims = probe_image_file(root, image_config, cached, relative_path, updates);
+                Ok((dims, None, None, None))
+            } else if let Some(format) = VideoFormat::from_path(Path::new(relative_path)) {
+                let video =
+                    probe_video_file(root, format, video_provider, cached, relative_path, updates);
+                Ok((None, video, None, None))
+            } else if let Some(format) = AudioFormat::from_path(Path::new(relative_path)) {
+                let audio =
+                    probe_audio_file(root, format, video_provider, cached, relative_path, updates);
+                Ok((None, None, audio, None))
+            } else {
+                Ok((None, None, None, None))
+            }
         }
-        StorageEntryKind::Symlink => Ok((None, None)),
+        StorageEntryKind::Symlink => Ok((None, None, None, None)),
     }
+}
+
+fn probe_audio_file(
+    root: &StorageRoot,
+    format: AudioFormat,
+    video_provider: Option<&dyn VideoThumbnailProvider>,
+    cached: &HashMap<String, (EntryFingerprint, CachedDetailsKind)>,
+    relative_path: &str,
+    updates: &mut Vec<(String, EntryFingerprint, CachedDetailsKind)>,
+) -> Option<AudioDetails> {
+    let Ok((mut file, file_meta)) = root.open_regular_file_with_metadata(relative_path) else {
+        return None;
+    };
+    let fingerprint = EntryFingerprint::from_cap_metadata(&file_meta);
+    if let Some((cached_fp, CachedDetailsKind::AudioDetails(cached_audio))) =
+        cached.get(relative_path)
+        && *cached_fp == fingerprint
+    {
+        updates.push((
+            relative_path.to_owned(),
+            fingerprint,
+            CachedDetailsKind::AudioDetails(*cached_audio),
+        ));
+        return *cached_audio;
+    }
+    let header = if file_meta.len() > 0 {
+        inspect_audio_metadata_header_only(&mut file, format)
+    } else {
+        None
+    };
+    drop(file);
+    let fallback = if header.and_then(|a| a.bitrate_kbps).is_none()
+        && file_meta.len() > 0
+        && let Some(provider) = video_provider
+        && let Ok(validated) = root.resolve_non_root(relative_path)
+    {
+        provider.extract_audio_metadata(validated.resolved_path())
+    } else {
+        None
+    };
+    let bitrate_kbps = header
+        .and_then(|a| a.bitrate_kbps)
+        .or_else(|| fallback.and_then(|a| a.bitrate_kbps))
+        .filter(|&kbps| kbps > 0);
+    let merged = bitrate_kbps.map(|kbps| AudioDetails {
+        bitrate_kbps: Some(kbps),
+    });
+    updates.push((
+        relative_path.to_owned(),
+        fingerprint,
+        CachedDetailsKind::AudioDetails(merged),
+    ));
+    merged
+}
+
+fn probe_video_file(
+    root: &StorageRoot,
+    format: VideoFormat,
+    video_provider: Option<&dyn VideoThumbnailProvider>,
+    cached: &HashMap<String, (EntryFingerprint, CachedDetailsKind)>,
+    relative_path: &str,
+    updates: &mut Vec<(String, EntryFingerprint, CachedDetailsKind)>,
+) -> Option<VideoDetails> {
+    let Ok((mut file, file_meta)) = root.open_regular_file_with_metadata(relative_path) else {
+        return None;
+    };
+    let fingerprint = EntryFingerprint::from_cap_metadata(&file_meta);
+    if let Some((cached_fp, CachedDetailsKind::VideoDetails(cached_video))) =
+        cached.get(relative_path)
+        && *cached_fp == fingerprint
+    {
+        updates.push((
+            relative_path.to_owned(),
+            fingerprint,
+            CachedDetailsKind::VideoDetails(*cached_video),
+        ));
+        return *cached_video;
+    }
+    let header = if file_meta.len() > 0 {
+        inspect_video_metadata_header_only(&mut file, format)
+    } else {
+        None
+    };
+    drop(file);
+    let needs_fallback = header
+        .as_ref()
+        .is_none_or(|v| v.dimensions.is_none() || v.duration_ms.is_none());
+    let fallback = if needs_fallback
+        && file_meta.len() > 0
+        && let Some(provider) = video_provider
+        && let Ok(validated) = root.resolve_non_root(relative_path)
+    {
+        provider.extract_metadata(validated.resolved_path())
+    } else {
+        None
+    };
+    let merged = merge_video_details(header, fallback);
+    updates.push((
+        relative_path.to_owned(),
+        fingerprint,
+        CachedDetailsKind::VideoDetails(merged),
+    ));
+    merged
+}
+
+fn sanitize_video_dimensions(dims: Option<ImageDimensions>) -> Option<ImageDimensions> {
+    dims.filter(|d| d.width > 0 && d.height > 0)
+}
+
+fn merge_video_details(
+    primary: Option<VideoDetails>,
+    fallback: Option<VideoDetails>,
+) -> Option<VideoDetails> {
+    let dimensions = sanitize_video_dimensions(primary.and_then(|v| v.dimensions))
+        .or_else(|| sanitize_video_dimensions(fallback.and_then(|v| v.dimensions)));
+    let duration_ms = primary
+        .and_then(|v| v.duration_ms)
+        .or_else(|| fallback.and_then(|v| v.duration_ms));
+    (dimensions.is_some() || duration_ms.is_some()).then_some(VideoDetails {
+        dimensions,
+        duration_ms,
+    })
 }
 
 fn probe_image_file(

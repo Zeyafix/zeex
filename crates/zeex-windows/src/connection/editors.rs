@@ -3,8 +3,8 @@ use std::sync::mpsc;
 use zeex_client::{Client, RemoteFailure};
 use zeex_core::{
     ConflictActualState, CoreEvent, DEFAULT_ANIMATION_FRAME_DELAY_MS, ImageAnimationFrame,
-    ImageNavigationDirection, ImageSiblings, OpenedTextDocument, RotationDirection,
-    TextDocumentSaveMode,
+    ImageMetadata, ImageNavigationDirection, ImageSiblings, OpenedTextDocument, PreviewRequest,
+    RotationDirection, TextDocumentSaveMode, VolumeId,
 };
 use zeex_ui::{
     ImageViewerMetaView, TextEditorMetaView, close_text_command, entry_name, format_byte_size,
@@ -16,6 +16,7 @@ use zeex_ui::{
     viewer_preview_request,
 };
 
+use super::image_cache::ClientImagePreviewCache;
 use super::{ImageViewUpdate, Input, TextOpenUpdate, TextWindowUpdate, Update};
 
 pub(super) enum EditorRefresh {
@@ -254,11 +255,99 @@ pub(super) async fn handle_text_editor(
 
 pub(super) struct ImageLoadParams {
     pub request_id: u64,
+    pub volume_id: VolumeId,
     pub path: String,
+    pub known_siblings: Option<ImageSiblings>,
+    pub skip_open_view: bool,
     pub max_width: u32,
     pub max_height: u32,
     pub reduced_motion: bool,
     pub notice: Option<String>,
+}
+
+fn estimate_preview_bytes(meta: &ImageMetadata, request: PreviewRequest) -> Option<usize> {
+    let clamped = request.clamped();
+    let w = meta.display_width.max(1);
+    let h = meta.display_height.max(1);
+    let (target_w, target_h) = if w <= clamped.max_width && h <= clamped.max_height {
+        (w, h)
+    } else {
+        let ratio_x = f64::from(clamped.max_width) / f64::from(w);
+        let ratio_y = f64::from(clamped.max_height) / f64::from(h);
+        let factor = ratio_x.min(ratio_y);
+        let out_width = (f64::from(w) * factor).round().max(1.0);
+        let out_height = (f64::from(h) * factor).round().max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        (out_width as u32, out_height as u32)
+    };
+    usize::try_from(target_w)
+        .ok()?
+        .checked_mul(usize::try_from(target_h).ok()?)?
+        .checked_mul(4)
+}
+
+fn prefetch_sibling_order(
+    siblings: &ImageSiblings,
+    preferred: ImageNavigationDirection,
+) -> Vec<String> {
+    let pair = match preferred {
+        ImageNavigationDirection::Next => [
+            siblings.next_path.as_deref(),
+            siblings.previous_path.as_deref(),
+        ],
+        ImageNavigationDirection::Previous => [
+            siblings.previous_path.as_deref(),
+            siblings.next_path.as_deref(),
+        ],
+    };
+    let mut out = Vec::with_capacity(2);
+    for candidate in pair.into_iter().flatten() {
+        if candidate != siblings.current_path && !out.iter().any(|item| item == candidate) {
+            out.push(candidate.to_owned());
+        }
+    }
+    out
+}
+
+pub(super) async fn prefetch_adjacent_siblings(
+    client: &Client,
+    cache: &ClientImagePreviewCache,
+    volume_id: &VolumeId,
+    siblings: &ImageSiblings,
+    preferred: ImageNavigationDirection,
+    max_width: u32,
+    max_height: u32,
+) {
+    let request = viewer_preview_request(max_width, max_height);
+    let max_entry_bytes = cache.max_bytes() / 2;
+    if max_entry_bytes == 0 {
+        return;
+    }
+    let session_id = client.session_id();
+    for path in prefetch_sibling_order(siblings, preferred) {
+        let Ok(CoreEvent::ImageInspected { metadata, .. }) = client
+            .execute(&inspect_image_command(session_id, &path))
+            .await
+        else {
+            continue;
+        };
+        if metadata.is_animated && metadata.format.supports_animation() {
+            continue;
+        }
+        if cache.contains(volume_id, &path, request, metadata.revision) {
+            continue;
+        }
+        if estimate_preview_bytes(&metadata, request).is_none_or(|bytes| bytes > max_entry_bytes) {
+            continue;
+        }
+        if let Ok(CoreEvent::ImagePreviewLoaded { preview, .. }) = client
+            .execute(&load_image_preview_command(session_id, &path, request))
+            .await
+            && preview.rgba_bytes.len() <= max_entry_bytes
+        {
+            let _ = cache.insert(volume_id, &path, request, preview);
+        }
+    }
 }
 
 async fn load_animated_image_preview(
@@ -319,13 +408,43 @@ async fn load_animated_image_preview(
     }
 }
 
+fn send_static_image_update(
+    output: &mpsc::Sender<Update>,
+    request_id: u64,
+    path: String,
+    meta: ImageViewerMetaView,
+    siblings: Option<ImageSiblings>,
+    preview: zeex_core::ImagePreview,
+    notice: Option<String>,
+) {
+    let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
+        request_id,
+        path,
+        meta,
+        siblings,
+        width: preview.width,
+        height: preview.height,
+        frames: vec![ImageAnimationFrame {
+            rgba_bytes: preview.rgba_bytes,
+            delay_ms: DEFAULT_ANIMATION_FRAME_DELAY_MS,
+        }],
+        total_frame_count: 1,
+        loop_count: Some(1),
+        truncated: false,
+        static_fallback: false,
+        notice,
+    })));
+}
+
 pub(super) async fn load_image_preview(
     client: &Client,
+    cache: &ClientImagePreviewCache,
     output: &mpsc::Sender<Update>,
     params: ImageLoadParams,
-) {
+) -> Option<ImageSiblings> {
     let session_id = client.session_id();
     let request_id = params.request_id;
+    let volume_id = params.volume_id.clone();
     let file_name = entry_name(&params.path).to_owned();
     let metadata = match client
         .execute(&inspect_image_command(session_id, &params.path))
@@ -338,7 +457,7 @@ pub(super) async fn load_image_preview(
                 file_name,
                 message: "Unexpected response while inspecting image.".into(),
             });
-            return;
+            return None;
         }
         Err(error) => {
             let _ = output.send(Update::ImageError {
@@ -346,24 +465,42 @@ pub(super) async fn load_image_preview(
                 file_name,
                 message: describe_editor_error(&error),
             });
-            return;
+            return None;
         }
     };
-    let _ = client
-        .execute(&open_image_view_command(session_id, &params.path))
-        .await;
-    let siblings = match client
-        .execute(&resolve_image_siblings_command(session_id, &params.path))
-        .await
-    {
-        Ok(CoreEvent::ImageSiblingsResolved { siblings, .. }) => Some(siblings),
-        _ => None,
+    if !params.skip_open_view {
+        let _ = client
+            .execute(&open_image_view_command(session_id, &params.path))
+            .await;
+    }
+    let siblings = match params.known_siblings.clone() {
+        Some(known) => Some(known),
+        None => match client
+            .execute(&resolve_image_siblings_command(session_id, &params.path))
+            .await
+        {
+            Ok(CoreEvent::ImageSiblingsResolved { siblings, .. }) => Some(siblings),
+            _ => None,
+        },
     };
     let request = viewer_preview_request(params.max_width, params.max_height);
     let meta = ImageViewerMetaView::from_metadata(&metadata);
     if metadata.is_animated && metadata.format.supports_animation() {
-        load_animated_image_preview(client, output, params, meta, siblings, request).await;
-        return;
+        load_animated_image_preview(client, output, params, meta, siblings.clone(), request).await;
+        return siblings;
+    }
+
+    if let Some(cached) = cache.get(&volume_id, &params.path, request, metadata.revision) {
+        send_static_image_update(
+            output,
+            request_id,
+            params.path,
+            meta,
+            siblings.clone(),
+            cached,
+            params.notice,
+        );
+        return siblings;
     }
 
     match client
@@ -375,23 +512,17 @@ pub(super) async fn load_image_preview(
         .await
     {
         Ok(CoreEvent::ImagePreviewLoaded { preview, .. }) => {
-            let _ = output.send(Update::ImageLoaded(Box::new(ImageViewUpdate {
+            let _ = cache.insert(&volume_id, &params.path, request, preview.clone());
+            send_static_image_update(
+                output,
                 request_id,
-                path: params.path,
+                params.path,
                 meta,
-                siblings,
-                width: preview.width,
-                height: preview.height,
-                frames: vec![ImageAnimationFrame {
-                    rgba_bytes: preview.rgba_bytes,
-                    delay_ms: DEFAULT_ANIMATION_FRAME_DELAY_MS,
-                }],
-                total_frame_count: 1,
-                loop_count: Some(1),
-                truncated: false,
-                static_fallback: false,
-                notice: params.notice,
-            })));
+                siblings.clone(),
+                preview,
+                params.notice,
+            );
+            siblings
         }
         Ok(_) => {
             let _ = output.send(Update::ImageError {
@@ -399,6 +530,7 @@ pub(super) async fn load_image_preview(
                 file_name,
                 message: "Unexpected response while loading image preview.".into(),
             });
+            None
         }
         Err(error) => {
             let _ = output.send(Update::ImageError {
@@ -406,14 +538,17 @@ pub(super) async fn load_image_preview(
                 file_name,
                 message: describe_editor_error(&error),
             });
+            None
         }
     }
 }
 
 pub(super) struct ImageStepParams {
     pub request_id: u64,
+    pub volume_id: VolumeId,
     pub current_path: String,
     pub direction: ImageNavigationDirection,
+    pub steps: u32,
     pub max_width: u32,
     pub max_height: u32,
     pub reduced_motion: bool,
@@ -421,72 +556,98 @@ pub(super) struct ImageStepParams {
 
 pub(super) async fn step_and_load_image(
     client: &Client,
+    cache: &ClientImagePreviewCache,
     output: &mpsc::Sender<Update>,
     params: ImageStepParams,
-) -> bool {
+) -> Option<ImageSiblings> {
     let ImageStepParams {
         request_id,
+        volume_id,
         current_path,
         direction,
+        steps,
         max_width,
         max_height,
         reduced_motion,
     } = params;
-    let cmd = step_image_sibling_command(client.session_id(), &current_path, direction);
-    match client.execute(&cmd).await {
-        Ok(CoreEvent::ImageSiblingStepped {
-            target_path: Some(next_path),
-            ..
-        }) => {
-            load_image_preview(
-                client,
-                output,
-                ImageLoadParams {
-                    request_id,
-                    path: next_path,
-                    max_width,
-                    max_height,
-                    reduced_motion,
-                    notice: None,
-                },
-            )
-            .await;
-            true
-        }
-        Ok(CoreEvent::ImageSiblingStepped {
-            target_path: None,
-            siblings,
-            ..
-        }) => {
-            let _ = output.send(Update::ImageBoundary {
-                request_id,
-                direction,
+    let total_steps = steps.max(1);
+    let mut cursor = current_path.clone();
+    let mut resolved_target: Option<String> = None;
+    let mut resolved_siblings: Option<ImageSiblings> = None;
+
+    for step_idx in 0..total_steps {
+        let cmd = step_image_sibling_command(client.session_id(), &cursor, direction);
+        match client.execute(&cmd).await {
+            Ok(CoreEvent::ImageSiblingStepped {
+                target_path: Some(next_path),
                 siblings,
-            });
-            false
-        }
-        Ok(_) => {
-            let _ = output.send(Update::ImageError {
-                request_id,
-                file_name: entry_name(&current_path).to_owned(),
-                message: "Unexpected response while navigating images.".into(),
-            });
-            false
-        }
-        Err(error) => {
-            let _ = output.send(Update::ImageError {
-                request_id,
-                file_name: entry_name(&current_path).to_owned(),
-                message: describe_editor_error(&error),
-            });
-            false
+                ..
+            }) => {
+                cursor.clone_from(&next_path);
+                resolved_target = Some(next_path);
+                resolved_siblings = Some(siblings);
+            }
+            Ok(CoreEvent::ImageSiblingStepped {
+                target_path: None,
+                siblings,
+                ..
+            }) => {
+                if step_idx == 0 {
+                    let _ = output.send(Update::ImageBoundary {
+                        request_id,
+                        direction,
+                        siblings,
+                    });
+                    return None;
+                }
+                resolved_siblings = Some(siblings);
+                break;
+            }
+            Ok(_) => {
+                let _ = output.send(Update::ImageError {
+                    request_id,
+                    file_name: entry_name(&cursor).to_owned(),
+                    message: "Unexpected response while navigating images.".into(),
+                });
+                return None;
+            }
+            Err(error) => {
+                let _ = output.send(Update::ImageError {
+                    request_id,
+                    file_name: entry_name(&cursor).to_owned(),
+                    message: describe_editor_error(&error),
+                });
+                return None;
+            }
         }
     }
+
+    let next_path = resolved_target?;
+    load_image_preview(
+        client,
+        cache,
+        output,
+        ImageLoadParams {
+            request_id,
+            volume_id,
+            path: next_path,
+            known_siblings: resolved_siblings,
+            skip_open_view: true,
+            max_width,
+            max_height,
+            reduced_motion,
+            notice: None,
+        },
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn rotate_and_reload_image(
     client: &Client,
+    cache: &ClientImagePreviewCache,
     output: &mpsc::Sender<Update>,
+    volume_id: VolumeId,
     request_id: u64,
     path: String,
     direction: RotationDirection,
@@ -498,16 +659,21 @@ pub(super) async fn rotate_and_reload_image(
     let cmd = rotate_image_command(session_id, &path, direction);
     match client.execute(&cmd).await {
         Ok(CoreEvent::ImageRotated { .. }) => {
+            cache.invalidate_path(&volume_id, &path);
             let label = match direction {
                 RotationDirection::Left90 => "Saved · rotated 90° left",
                 RotationDirection::Right90 => "Saved · rotated 90° right",
             };
-            load_image_preview(
+            let _ = load_image_preview(
                 client,
+                cache,
                 output,
                 ImageLoadParams {
                     request_id,
+                    volume_id,
                     path,
+                    known_siblings: None,
+                    skip_open_view: true,
                     max_width,
                     max_height,
                     reduced_motion: false,

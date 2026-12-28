@@ -666,4 +666,69 @@ impl StorageRoot {
         }
         self.resolve_non_root(target.relative_path())
     }
+
+    #[must_use]
+    pub fn probe_regular_file_presence(&self, relative_path: &str) -> SourcePresence {
+        if self.root_dir.symlink_metadata(".").is_err() {
+            return SourcePresence::Inaccessible;
+        }
+        let Ok(segments) = parse_non_root_segments(relative_path) else {
+            return SourcePresence::Inaccessible;
+        };
+        let Ok(mut current_dir) = clone_dir(&self.root_dir, relative_path) else {
+            return SourcePresence::Inaccessible;
+        };
+        let count = segments.len();
+        for (index, segment) in segments.iter().enumerate() {
+            let is_last = index + 1 == count;
+            match current_dir.symlink_metadata(segment) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return SourcePresence::Inaccessible;
+                    }
+                    if is_last {
+                        return if meta.is_file() {
+                            SourcePresence::Present
+                        } else {
+                            SourcePresence::DefinitelyMissing
+                        };
+                    }
+                    if !meta.is_dir() {
+                        return if self.root_dir.symlink_metadata(".").is_ok() {
+                            SourcePresence::DefinitelyMissing
+                        } else {
+                            SourcePresence::Inaccessible
+                        };
+                    }
+                    match current_dir.open_dir(segment) {
+                        Ok(next_dir) => current_dir = next_dir,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            return if self.root_dir.symlink_metadata(".").is_ok() {
+                                SourcePresence::DefinitelyMissing
+                            } else {
+                                SourcePresence::Inaccessible
+                            };
+                        }
+                        Err(_) => return SourcePresence::Inaccessible,
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return if self.root_dir.symlink_metadata(".").is_ok() {
+                        SourcePresence::DefinitelyMissing
+                    } else {
+                        SourcePresence::Inaccessible
+                    };
+                }
+                Err(_) => return SourcePresence::Inaccessible,
+            }
+        }
+        SourcePresence::Inaccessible
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourcePresence {
+    Present,
+    DefinitelyMissing,
+    Inaccessible,
 }
