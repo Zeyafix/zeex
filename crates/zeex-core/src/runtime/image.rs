@@ -1,10 +1,11 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::contracts::{CoreEvent, SessionId, ZeexError};
 use crate::image::{
-    ImageAnimationJob, ImageNavigationDirection, ImagePreviewJob, ImageSiblings, PreviewRequest,
-    RotationDirection, VideoThumbnailProvider, resolve_image_siblings, step_image_siblings,
-    step_image_siblings_by,
+    ImageAnimationJob, ImageNavigationDirection, ImagePreviewJob, ImageSiblings, OrphanPruneReport,
+    PreviewRequest, RotationDirection, ThumbnailDiskCacheSettings, ThumbnailEncoderProvider,
+    VideoThumbnailProvider, resolve_image_siblings, step_image_siblings, step_image_siblings_by,
 };
 use crate::runtime::{CoreRuntime, collect_parent_directories};
 use crate::session::FsChangeKind;
@@ -15,6 +16,87 @@ impl CoreRuntime {
         provider: Option<Arc<dyn VideoThumbnailProvider>>,
     ) -> Result<(), ZeexError> {
         self.image_engine.set_video_thumbnail_provider(provider)
+    }
+
+    pub fn set_thumbnail_encoder_provider(
+        &self,
+        provider: Option<Arc<dyn ThumbnailEncoderProvider>>,
+    ) -> Result<(), ZeexError> {
+        self.image_engine.set_thumbnail_encoder_provider(provider)
+    }
+
+    pub fn configure_thumbnail_disk_cache(
+        &mut self,
+        cache_dir: impl Into<PathBuf>,
+    ) -> Result<(), ZeexError> {
+        self.image_engine
+            .configure_thumbnail_disk_cache(cache_dir, self.thumbnail_disk_cache_settings)
+    }
+
+    pub fn enable_internal_thumbnail_disk_cache(&mut self) -> Result<(), ZeexError> {
+        let dir = self.root().internal_temp_dir().join("row_thumbs");
+        self.configure_thumbnail_disk_cache(dir)
+    }
+
+    #[must_use]
+    pub const fn thumbnail_disk_cache_settings(&self) -> ThumbnailDiskCacheSettings {
+        self.thumbnail_disk_cache_settings
+    }
+
+    pub fn prune_orphaned_thumbnails_batch(
+        &self,
+        max_paths: usize,
+    ) -> Result<OrphanPruneReport, ZeexError> {
+        self.image_engine
+            .prune_orphaned_thumbnails_batch(self.sessions.volumes(), max_paths)
+    }
+
+    pub fn flush_thumbnail_disk_cache(&self) -> Result<(), ZeexError> {
+        self.image_engine.flush_thumbnail_disk_cache()
+    }
+
+    pub fn thumbnail_disk_cache_diagnostics(
+        &self,
+    ) -> Result<crate::image::ThumbnailDiskCacheDiagnostics, ZeexError> {
+        self.image_engine.thumbnail_disk_cache_diagnostics()
+    }
+
+    pub(super) fn handle_get_thumbnail_disk_cache_status(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let status = self.image_engine.thumbnail_disk_cache_status()?;
+        Ok(CoreEvent::ThumbnailDiskCacheStatusReported { session_id, status })
+    }
+
+    pub(super) fn handle_update_thumbnail_disk_cache_settings(
+        &mut self,
+        session_id: SessionId,
+        settings: ThumbnailDiskCacheSettings,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        settings.validate()?;
+        self.thumbnail_disk_cache_settings = settings;
+        let status = self
+            .image_engine
+            .update_thumbnail_disk_cache_settings(settings)?;
+        Ok(CoreEvent::ThumbnailDiskCacheUpdated { session_id, status })
+    }
+
+    pub(super) fn handle_clear_thumbnail_disk_cache(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        let (removed_entries, freed_bytes, status) =
+            self.image_engine.clear_thumbnail_disk_cache()?;
+        Ok(CoreEvent::ThumbnailDiskCacheCleared {
+            session_id,
+            removed_entries,
+            freed_bytes,
+            status,
+        })
     }
 
     pub fn begin_image_preview(

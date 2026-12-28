@@ -2,22 +2,15 @@ package com.zeex.app
 
 import android.app.Activity
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
-import android.os.Handler
-import android.os.Looper
 import android.util.LruCache
-import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
-import java.security.MessageDigest
 import java.util.ArrayDeque
-import java.util.concurrent.Executors
 import kotlin.math.min
 
 internal const val DEFAULT_THUMBNAIL_SLOT_DP = 56
@@ -38,6 +31,7 @@ internal fun requestedThumbnailPixels(
 }
 
 internal data class ThumbnailKey(
+    val volumeId: String,
     val path: String,
     val sizeBytes: Long,
     val modifiedUnixSecs: Long,
@@ -50,95 +44,9 @@ internal data class LoadedRowThumbnail(
     val isVideo: Boolean,
 )
 
-internal class RowThumbnailDiskCache(
-    private val cacheDir: File,
-    private val maxBytes: Long = DEFAULT_DISK_CAP_BYTES,
-) {
-    private val ioExecutor = Executors.newSingleThreadExecutor()
-
-    fun readAsync(
-        key: ThumbnailKey,
-        onResult: (Bitmap?) -> Unit,
-    ) {
-        ioExecutor.execute {
-            val file = fileFor(key)
-            val bitmap =
-                if (file.isFile) {
-                    runCatching {
-                        file.setLastModified(System.currentTimeMillis())
-                        BitmapFactory.decodeFile(file.absolutePath)
-                    }.getOrNull()
-                } else {
-                    null
-                }
-            onResult(bitmap)
-        }
-    }
-
-    fun writeAsync(
-        key: ThumbnailKey,
-        bitmap: Bitmap,
-    ) {
-        if (bitmap.isRecycled) return
-        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return
-        ioExecutor.execute {
-            runCatching {
-                if (!cacheDir.exists()) cacheDir.mkdirs()
-                val target = fileFor(key)
-                val temp = File(cacheDir, "${target.name}.tmp")
-                FileOutputStream(temp).use { stream ->
-                    copy.compress(Bitmap.CompressFormat.PNG, PNG_QUALITY, stream)
-                }
-                if (!temp.renameTo(target)) {
-                    temp.delete()
-                }
-                trimIfNeeded()
-            }
-            copy.recycle()
-        }
-    }
-
-    fun clearAsync() {
-        ioExecutor.execute {
-            runCatching {
-                cacheDir.listFiles()?.forEach { it.delete() }
-            }
-        }
-    }
-
-    private fun fileFor(key: ThumbnailKey): File {
-        val kind = if (key.isVideo) "v" else "i"
-        val raw = "$kind|${key.path}|${key.sizeBytes}|${key.modifiedUnixSecs}|${key.maxSize}"
-        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
-        val hex = digest.joinToString("") { byte -> "%02x".format(byte) }
-        return File(cacheDir, "$hex.png")
-    }
-
-    private fun trimIfNeeded() {
-        val files = cacheDir.listFiles()?.filter { it.isFile } ?: return
-        var total = files.sumOf { it.length() }
-        if (total <= maxBytes) return
-        val oldestFirst = files.sortedBy { it.lastModified() }
-        for (file in oldestFirst) {
-            if (total <= maxBytes) break
-            val length = file.length()
-            if (file.delete()) {
-                total -= length
-            }
-        }
-    }
-
-    private companion object {
-        const val DEFAULT_DISK_CAP_BYTES = 16L * 1024L * 1024L
-        const val PNG_QUALITY = 100
-    }
-}
-
 internal class RowThumbnailLoader(
     private val activity: Activity,
 ) {
-    private val main = Handler(Looper.getMainLooper())
-    private val diskCache = RowThumbnailDiskCache(File(activity.cacheDir, CACHE_SUBDIR))
     private val memCache =
         object : LruCache<ThumbnailKey, LoadedRowThumbnail>(DEFAULT_MEM_CAP_BYTES) {
             override fun sizeOf(
@@ -152,6 +60,7 @@ internal class RowThumbnailLoader(
     private val failedKeys = HashSet<ThumbnailKey>()
     private var generation = 0
     private var activeRevision: String? = null
+    private var activeVolumeId: String = DEFAULT_VOLUME_ID
     private var targetSlotDp = DEFAULT_THUMBNAIL_SLOT_DP
     private var onUpdated: (() -> Unit)? = null
 
@@ -162,6 +71,12 @@ internal class RowThumbnailLoader(
     fun setTargetSlotDp(slotDp: Int) {
         if (slotDp > 0) {
             targetSlotDp = slotDp
+        }
+    }
+
+    fun setActiveVolume(volumeId: String) {
+        if (volumeId.isNotBlank()) {
+            activeVolumeId = volumeId
         }
     }
 
@@ -220,27 +135,7 @@ internal class RowThumbnailLoader(
             queuedKeys.remove(next.key)
             if (next.generation != generation || next.revision != activeRevision) continue
             inFlightKeys.add(next.key)
-            loadFromDiskOrNative(next)
-        }
-    }
-
-    private fun loadFromDiskOrNative(req: QueuedRequest) {
-        diskCache.readAsync(req.key) { diskBitmap ->
-            main.post {
-                if (req.generation != generation || req.revision != activeRevision) {
-                    inFlightKeys.remove(req.key)
-                    diskBitmap?.recycle()
-                    return@post
-                }
-                if (diskBitmap != null) {
-                    inFlightKeys.remove(req.key)
-                    memCache.put(req.key, LoadedRowThumbnail(diskBitmap, isVideo = req.key.isVideo))
-                    onUpdated?.invoke()
-                    drainQueue()
-                } else {
-                    fetchFromNative(req)
-                }
-            }
+            fetchFromNative(next)
         }
     }
 
@@ -279,12 +174,12 @@ internal class RowThumbnailLoader(
         }
         val isVideo = response?.json?.optString("mediaKind", "image") == "video"
         memCache.put(req.key, LoadedRowThumbnail(bitmap, isVideo))
-        diskCache.writeAsync(req.key, bitmap)
         onUpdated?.invoke()
     }
 
     private fun keyFor(row: BoundRow): ThumbnailKey =
         ThumbnailKey(
+            volumeId = activeVolumeId,
             path = row.path,
             sizeBytes = row.sizeBytes,
             modifiedUnixSecs = row.modifiedUnixSecs ?: -1L,
@@ -300,7 +195,7 @@ internal class RowThumbnailLoader(
     )
 
     private companion object {
-        const val CACHE_SUBDIR = "row_thumbs"
+        const val DEFAULT_VOLUME_ID = "primary"
         const val DEFAULT_MEM_CAP_BYTES = 8 * 1024 * 1024
         const val MAX_IN_FLIGHT = 2
         const val LOOKAHEAD_ROWS = 4

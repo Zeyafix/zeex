@@ -466,6 +466,13 @@ impl App {
         if msg.message != WM_KEYDOWN {
             return None;
         }
+        if self.editors.thumbnail_cache_open() {
+            if key == VK_ESCAPE {
+                let _ = self.close_thumbnail_cache_panel();
+                return Some(true);
+            }
+            return Some(false);
+        }
         if self.editors.updates_open() {
             if key == VK_ESCAPE {
                 let _ = self.close_updates_panel();

@@ -528,6 +528,7 @@ internal class FolderBrowser(
             thumbnailLoader.reset()
         }
         revision = nextRevision
+        thumbnailLoader.setActiveVolume(volumeId)
         entries?.update(window, reduced, metadataInspector, nextRevision)
         entries?.rowHeightPx?.takeIf { it > 0 }?.let { rowHeight = it }
         entries?.thumbnailSizeDp?.let { thumbnailLoader.setTargetSlotDp(it) }

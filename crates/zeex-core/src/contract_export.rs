@@ -19,7 +19,8 @@ use crate::fs::{
 use crate::image::{
     EntryThumbnail, ExifOrientation, ImageAnimation, ImageAnimationFrame, ImageChangeEvent,
     ImageFormat, ImageMetadata, ImageNavigationDirection, ImagePreview, ImageRotationReport,
-    ImageSiblings, JpegRotationMode, PreviewRequest, RotationDirection, ThumbnailMediaKind,
+    ImageSiblings, JpegRotationMode, PreviewRequest, RotationDirection, ThumbnailDiskCacheSettings,
+    ThumbnailDiskCacheStatus, ThumbnailMediaKind,
 };
 use crate::session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
@@ -103,6 +104,14 @@ fn export_media_text_and_transport_schemas(
     export_json_schema::<ImagePreview>("image-preview.schema.json", files)?;
     export_json_schema::<ThumbnailMediaKind>("thumbnail-media-kind.schema.json", files)?;
     export_json_schema::<EntryThumbnail>("entry-thumbnail.schema.json", files)?;
+    export_json_schema::<ThumbnailDiskCacheSettings>(
+        "thumbnail-disk-cache-settings.schema.json",
+        files,
+    )?;
+    export_json_schema::<ThumbnailDiskCacheStatus>(
+        "thumbnail-disk-cache-status.schema.json",
+        files,
+    )?;
     export_json_schema::<ImageAnimationFrame>("image-animation-frame.schema.json", files)?;
     export_json_schema::<ImageAnimation>("image-animation.schema.json", files)?;
     export_json_schema::<ImageChangeEvent>("image-change-event.schema.json", files)?;

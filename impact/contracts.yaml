@@ -2,6 +2,7 @@ commands:
 - approve_pc_pairing
 - cancel_conflict
 - clear_clipboard
+- clear_thumbnail_disk_cache
 - close_tab
 - close_text_document
 - copy_entries
@@ -13,6 +14,7 @@ commands:
 - get_clipboard
 - get_contract_version
 - get_text_document
+- get_thumbnail_disk_cache_status
 - inspect_directory_entries
 - inspect_image
 - list_directory
@@ -48,6 +50,7 @@ commands:
 - undo_text_document
 - update_pc_access_transport
 - update_text_document
+- update_thumbnail_disk_cache_settings
 events:
 - all_pc_sessions_revoked
 - back_handled
@@ -85,6 +88,9 @@ events:
 - text_document_saved
 - text_document_updated
 - text_window_read
+- thumbnail_disk_cache_cleared
+- thumbnail_disk_cache_status_reported
+- thumbnail_disk_cache_updated
 - transfer_completed
 - trash_emptied
 - trash_item_deleted_permanently
@@ -115,8 +121,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: ac17dbf293234997ce6452b1264a7de9c21768357a743f2e93256ded79d90ffd
-schemas: 100
+schema_sha256: 7c2c0795436e95f426706608d00bc82d15e15a8d9d4a5cdef43c7d289ed4089a
+schemas: 102
 version:
   major: 0
   minor: 4

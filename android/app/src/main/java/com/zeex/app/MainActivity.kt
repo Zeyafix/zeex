@@ -469,6 +469,7 @@ class MainActivity : Activity() {
         if (Environment.isExternalStorageManager()) {
             mediaReceiver.register(this)
             phone.refreshStatus()
+            phone.submit(request("trigger_thumbnail_orphan_check"))
             if (!overlays.isOpen) {
                 browser.load()
                 browser.volumesPanel.sync(browser.activeVolume, browser::load)

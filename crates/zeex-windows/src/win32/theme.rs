@@ -321,6 +321,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
         | editors::PC_ACCESS_BACK
+        | editors::THUMB_CACHE_BACK
         | editors::UPDATES_BACK
         | editors::OPEN_WITH_CANCEL
         | editors::ASSOC_BACK
@@ -407,6 +408,7 @@ fn button_colors(
     let danger_btn = id == operations::TRASH_EMPTY
         || id == operations::CONFLICT_OVERWRITE
         || id == editors::SETTINGS_DISCONNECT
+        || id == editors::THUMB_CACHE_CLEAR
         || id == EXIT
         || id == toolbar::TOOLBAR_DANGER
         || trash_del;
@@ -414,11 +416,17 @@ fn button_colors(
         || id == operations::PROMPT_OK
         || id == editors::TEXT_SAVE
         || id == editors::TEXT_CONFIRM_PRIMARY;
-    let secondary_accent = id == PAIR_QR || id == editors::SETTINGS_THEME_TOGGLE;
+    let secondary_accent =
+        id == PAIR_QR || id == editors::SETTINGS_THEME_TOGGLE || id == editors::THUMB_CACHE_TOGGLE;
+    let thumb_preset = (editors::THUMB_CACHE_PRESET_BASE
+        ..editors::THUMB_CACHE_PRESET_BASE + editors::THUMB_CACHE_PRESET_COUNT)
+        .contains(&id);
     let outlined = id == PAIR_DISCOVER
         || id == PAIR_MANUAL
         || id == editors::SETTINGS_ASSOCIATIONS
+        || id == editors::SETTINGS_THUMB_CACHE
         || id == editors::SETTINGS_UPDATES
+        || thumb_preset
         || id == editors::OPEN_WITH_ZEEX_ONCE
         || id == editors::OPEN_WITH_ZEEX_ALWAYS
         || id == editors::OPEN_WITH_EXTERNAL_ONCE
@@ -433,6 +441,7 @@ fn button_colors(
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
         || id == editors::PC_ACCESS_BACK
+        || id == editors::THUMB_CACHE_BACK
         || id == editors::UPDATES_BACK
         || id == operations::TRASH_BACK
         || id == operations::TRASH_OPEN
@@ -614,15 +623,22 @@ fn static_control_color(ctrl_id: usize, chrome: ChromeState) -> u32 {
     match ctrl_id {
         editors::SETTINGS_HEADING
         | editors::PC_ACCESS_HEADING
+        | editors::THUMB_CACHE_HEADING
+        | editors::THUMB_CACHE_SUMMARY
         | editors::SETTINGS_POLICY_SUMMARY
+        | editors::SETTINGS_THUMB_CACHE_INFO
         | editors::SETTINGS_UPDATES_INFO => chrome.palette.ink,
         editors::SETTINGS_APPEARANCE_HEADING
         | editors::SETTINGS_FILES_HEADING
+        | editors::SETTINGS_THUMB_CACHE_HEADING
+        | editors::THUMB_CACHE_LIMIT_HEADING
         | editors::SETTINGS_UPDATES_HEADING
         | editors::PC_ACCESS_CONNECTION_HEADING
         | editors::PC_ACCESS_POLICY_HEADING => chrome.palette.folder,
         editors::SETTINGS_DISPLAY_INFO
         | editors::SETTINGS_FILES_DESC
+        | editors::THUMB_CACHE_NOTE
+        | editors::THUMB_CACHE_STATUS
         | editors::SETTINGS_POLICY_NOTE => chrome.palette.muted,
         _ => chrome.static_text_color(),
     }

@@ -101,6 +101,26 @@ struct ImageLoadContext {
 }
 
 impl Phone {
+    pub(crate) fn start_background_orphan_sweeper(&mut self, handle: &tokio::runtime::Handle) {
+        if self.orphan_sweep_task.is_some() {
+            return;
+        }
+        let abort = self
+            .server
+            .spawn_thumbnail_orphan_sweeper(handle, Arc::clone(&self.orphan_sweep_notify));
+        self.orphan_sweep_task = Some(abort);
+    }
+
+    pub(crate) fn trigger_orphan_sweep(&self) {
+        self.orphan_sweep_notify.notify_one();
+    }
+
+    pub(crate) fn stop_background_orphan_sweeper(&mut self) {
+        if let Some(handle) = self.orphan_sweep_task.take() {
+            handle.abort();
+        }
+    }
+
     pub(crate) fn cancel_image_prefetch(&self) {
         self.image_prefetch.cancel();
     }

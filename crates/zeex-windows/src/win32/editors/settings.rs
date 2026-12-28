@@ -1,8 +1,9 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::core::{Result, w};
-use zeex_ui::{DEFAULT_FONT_SCALE_PCT, Palette};
+use zeex_core::ThumbnailDiskCacheStatus;
+use zeex_ui::{DEFAULT_FONT_SCALE_PCT, Palette, format_thumbnail_disk_cache_settings_overview};
 
-use super::super::{App, read, text};
+use super::super::{App, read, set_enabled, text};
 use super::{
     editor_button, editor_header_label, editor_label, scale_dpi, scaled_control_height,
     scaled_line_height, wrapped_line_count,
@@ -20,6 +21,9 @@ pub(in crate::win32) const SETTINGS_UPDATES: usize = 350;
 pub(in crate::win32) const SETTINGS_FILES_DESC: usize = 351;
 pub(in crate::win32) const SETTINGS_UPDATES_HEADING: usize = 352;
 pub(in crate::win32) const SETTINGS_UPDATES_INFO: usize = 353;
+pub(in crate::win32) const SETTINGS_THUMB_CACHE_HEADING: usize = 354;
+pub(in crate::win32) const SETTINGS_THUMB_CACHE_INFO: usize = 355;
+pub(in crate::win32) const SETTINGS_THUMB_CACHE: usize = 356;
 
 pub(super) struct SettingsState {
     open: bool,
@@ -31,6 +35,9 @@ pub(super) struct SettingsState {
     files_heading: HWND,
     files_desc: HWND,
     associations: HWND,
+    thumb_cache_heading: HWND,
+    thumb_cache_info: HWND,
+    thumb_cache: HWND,
     updates_heading: HWND,
     updates_info: HWND,
     updates: HWND,
@@ -52,6 +59,17 @@ impl SettingsState {
                 w!("No remembered file-open defaults yet."),
             )?,
             associations: editor_button(root, SETTINGS_ASSOCIATIONS, w!("File associations"))?,
+            thumb_cache_heading: editor_label(
+                root,
+                SETTINGS_THUMB_CACHE_HEADING,
+                w!("Thumbnail cache"),
+            )?,
+            thumb_cache_info: editor_label(
+                root,
+                SETTINGS_THUMB_CACHE_INFO,
+                w!("Connect to a phone to view and manage its thumbnail disk cache."),
+            )?,
+            thumb_cache: editor_button(root, SETTINGS_THUMB_CACHE, w!("Manage thumbnail cache"))?,
             updates_heading: editor_label(root, SETTINGS_UPDATES_HEADING, w!("Updates & about"))?,
             updates_info: editor_label(root, SETTINGS_UPDATES_INFO, w!(""))?,
             updates: editor_button(root, SETTINGS_UPDATES, w!("Check for updates"))?,
@@ -70,6 +88,7 @@ impl SettingsState {
         self.theme_toggle
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_copy(
         &self,
         palette: Palette,
@@ -77,6 +96,8 @@ impl SettingsState {
         font_scale_pct: u16,
         reduced_motion: bool,
         associations_count: usize,
+        thumb_cache_status: Option<ThumbnailDiskCacheStatus>,
+        connected: bool,
     ) {
         let is_dark = palette == Palette::DARK;
         let theme_name = if is_dark { "Dark theme" } else { "Light theme" };
@@ -110,6 +131,11 @@ impl SettingsState {
             format!("File associations ({associations_count})")
         };
         text(self.associations, &assoc_label);
+        text(
+            self.thumb_cache_info,
+            &format_thumbnail_disk_cache_settings_overview(thumb_cache_status, connected),
+        );
+        set_enabled(self.thumb_cache, connected);
         let version = crate::updater::current_version_from_env();
         text(
             self.updates_info,
@@ -132,6 +158,7 @@ impl SettingsState {
         let [pad, width, _h, button] = area;
         let display_text = read(self.display_info);
         let files_text = read(self.files_desc);
+        let thumb_cache_text = read(self.thumb_cache_info);
         let updates_text = read(self.updates_info);
         let layout = compute_settings_layout(&SettingsLayoutInput {
             client_height: rect.bottom,
@@ -142,6 +169,7 @@ impl SettingsState {
             font_scale_pct,
             display_text: &display_text,
             files_text: &files_text,
+            thumb_cache_text: &thumb_cache_text,
             updates_text: &updates_text,
         });
 
@@ -154,6 +182,9 @@ impl SettingsState {
             (self.files_heading, layout.files_heading),
             (self.files_desc, layout.files_desc),
             (self.associations, layout.associations),
+            (self.thumb_cache_heading, layout.thumb_cache_heading),
+            (self.thumb_cache_info, layout.thumb_cache_info),
+            (self.thumb_cache, layout.thumb_cache),
             (self.updates_heading, layout.updates_heading),
             (self.updates_info, layout.updates_info),
             (self.updates, layout.updates),
@@ -171,6 +202,8 @@ impl App {
             self.font_scale_pct,
             self.reduced_motion,
             self.editors.open_with.associations_count(),
+            self.editors.thumbnail_cache.current_status(),
+            self.connected_policy.is_some() || self.folder.is_some(),
         );
         self.refresh_pc_access_copy();
     }
@@ -199,6 +232,7 @@ struct SettingsLayoutInput<'a> {
     font_scale_pct: u16,
     display_text: &'a str,
     files_text: &'a str,
+    thumb_cache_text: &'a str,
     updates_text: &'a str,
 }
 
@@ -212,6 +246,9 @@ struct SettingsLayout {
     files_heading: [i32; 4],
     files_desc: [i32; 4],
     associations: [i32; 4],
+    thumb_cache_heading: [i32; 4],
+    thumb_cache_info: [i32; 4],
+    thumb_cache: [i32; 4],
     updates_heading: [i32; 4],
     updates_info: [i32; 4],
     updates: [i32; 4],
@@ -235,8 +272,8 @@ fn compute_inline_settings_layout(p: &InlineLayoutParams) -> SettingsLayout {
     let split_gap = p.pad / 2;
     let inline_btn_w = (p.form * 44 / 100).max(scale_dpi(120, p.dpi).min(p.form / 2));
     let inline_text_w = (p.form - inline_btn_w - split_gap).max(80);
-    let row_gap = (p.pad / 3).max(2);
-    let cat_gap = (p.pad / 2).max(4);
+    let row_gap = (p.pad / 4).max(2);
+    let cat_gap = (p.pad / 3).max(4);
     let row_h = p.btn_h.max(p.line_h);
     let mut y = p.top_y + p.btn_h + cat_gap;
 
@@ -250,6 +287,12 @@ fn compute_inline_settings_layout(p: &InlineLayoutParams) -> SettingsLayout {
     y += p.heading_h + row_gap;
     let files_desc = [p.left, y, inline_text_w, row_h];
     let associations = [p.left + inline_text_w + split_gap, y, inline_btn_w, p.btn_h];
+    y += row_h + cat_gap;
+
+    let thumb_cache_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + row_gap;
+    let thumb_cache_info = [p.left, y, inline_text_w, row_h];
+    let thumb_cache = [p.left + inline_text_w + split_gap, y, inline_btn_w, p.btn_h];
     y += row_h + cat_gap;
 
     let updates_heading = [p.left, y, p.form, p.heading_h];
@@ -266,10 +309,79 @@ fn compute_inline_settings_layout(p: &InlineLayoutParams) -> SettingsLayout {
         files_heading,
         files_desc,
         associations,
+        thumb_cache_heading,
+        thumb_cache_info,
+        thumb_cache,
         updates_heading,
         updates_info,
         updates,
         inline_actions: true,
+    }
+}
+
+struct StackedLayoutParams {
+    pad: i32,
+    top_y: i32,
+    left: i32,
+    form: i32,
+    icon_btn: i32,
+    heading_w: i32,
+    heading_h: i32,
+    action_w: i32,
+    btn_h: i32,
+    section_gap: i32,
+    item_gap: i32,
+    display_h: i32,
+    files_h: i32,
+    thumb_cache_h: i32,
+    updates_h: i32,
+}
+
+fn compute_stacked_settings_layout(p: &StackedLayoutParams) -> SettingsLayout {
+    let mut y = p.top_y + p.btn_h + p.section_gap;
+    let appearance_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + p.item_gap;
+    let theme_toggle = [p.left, y, p.action_w, p.btn_h];
+    y += p.btn_h + p.item_gap;
+    let display_info = [p.left, y, p.form, p.display_h];
+    y += p.display_h + p.section_gap;
+
+    let files_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + p.item_gap;
+    let files_desc = [p.left, y, p.form, p.files_h];
+    y += p.files_h + p.item_gap;
+    let associations = [p.left, y, p.action_w, p.btn_h];
+    y += p.btn_h + p.section_gap;
+
+    let thumb_cache_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + p.item_gap;
+    let thumb_cache_info = [p.left, y, p.form, p.thumb_cache_h];
+    y += p.thumb_cache_h + p.item_gap;
+    let thumb_cache = [p.left, y, p.action_w, p.btn_h];
+    y += p.btn_h + p.section_gap;
+
+    let updates_heading = [p.left, y, p.form, p.heading_h];
+    y += p.heading_h + p.item_gap;
+    let updates_info = [p.left, y, p.form, p.updates_h];
+    y += p.updates_h + p.item_gap;
+    let updates = [p.left, y, p.action_w, p.btn_h];
+
+    SettingsLayout {
+        back: [p.pad, p.top_y, p.icon_btn, p.btn_h],
+        heading: [p.pad + p.icon_btn + p.pad, p.top_y, p.heading_w, p.btn_h],
+        appearance_heading,
+        theme_toggle,
+        display_info,
+        files_heading,
+        files_desc,
+        associations,
+        thumb_cache_heading,
+        thumb_cache_info,
+        thumb_cache,
+        updates_heading,
+        updates_info,
+        updates,
+        inline_actions: false,
     }
 }
 
@@ -291,7 +403,7 @@ fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
     let section_gap = if compact {
         input.pad / 2
     } else {
-        input.pad * 2
+        (input.pad * 3) / 2
     };
     let item_gap = if compact {
         input.pad / 4
@@ -316,18 +428,26 @@ fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
     let files_h = wrapped_line_count(input.files_text, form, input.dpi, input.font_scale_pct)
         * line_h
         + block_pad;
+    let thumb_cache_h = wrapped_line_count(
+        input.thumb_cache_text,
+        form,
+        input.dpi,
+        input.font_scale_pct,
+    ) * line_h
+        + block_pad;
     let updates_h = wrapped_line_count(input.updates_text, form, input.dpi, input.font_scale_pct)
         * line_h
         + block_pad;
 
     let stacked_end = top_y
         + btn_h
-        + section_gap * 3
-        + heading_h * 3
-        + item_gap * 6
-        + btn_h * 3
+        + section_gap * 4
+        + heading_h * 4
+        + item_gap * 8
+        + btn_h * 4
         + display_h
         + files_h
+        + thumb_cache_h
         + updates_h;
     let heading_w = (input.width - icon_btn - input.pad).max(60);
 
@@ -346,41 +466,23 @@ fn compute_settings_layout(input: &SettingsLayoutInput<'_>) -> SettingsLayout {
         });
     }
 
-    let mut y = top_y + btn_h + section_gap;
-    let appearance_heading = [left, y, form, heading_h];
-    y += heading_h + item_gap;
-    let theme_toggle = [left, y, action_w, btn_h];
-    y += btn_h + item_gap;
-    let display_info = [left, y, form, display_h];
-    y += display_h + section_gap;
-
-    let files_heading = [left, y, form, heading_h];
-    y += heading_h + item_gap;
-    let files_desc = [left, y, form, files_h];
-    y += files_h + item_gap;
-    let associations = [left, y, action_w, btn_h];
-    y += btn_h + section_gap;
-
-    let updates_heading = [left, y, form, heading_h];
-    y += heading_h + item_gap;
-    let updates_info = [left, y, form, updates_h];
-    y += updates_h + item_gap;
-    let updates = [left, y, action_w, btn_h];
-
-    SettingsLayout {
-        back: [input.pad, top_y, icon_btn, btn_h],
-        heading: [input.pad + icon_btn + input.pad, top_y, heading_w, btn_h],
-        appearance_heading,
-        theme_toggle,
-        display_info,
-        files_heading,
-        files_desc,
-        associations,
-        updates_heading,
-        updates_info,
-        updates,
-        inline_actions: false,
-    }
+    compute_stacked_settings_layout(&StackedLayoutParams {
+        pad: input.pad,
+        top_y,
+        left,
+        form,
+        icon_btn,
+        heading_w,
+        heading_h,
+        action_w,
+        btn_h,
+        section_gap,
+        item_gap,
+        display_h,
+        files_h,
+        thumb_cache_h,
+        updates_h,
+    })
 }
 
 #[cfg(test)]
@@ -403,6 +505,7 @@ mod tests {
     fn settings_layout_stays_clean_and_non_overlapping_across_50_to_300_scale() {
         let display_text = "Light theme · 100% DPI · 100% text scale · Animations on";
         let files_text = "No remembered file-open defaults yet.";
+        let thumb_cache_text = "12.4 MiB / 128 MiB · 420 thumbnails · Disk cache On";
         let updates_text = "ZeEx v0.2.0 · Check GitHub Releases for newer stable versions.";
 
         for (client_w, client_h, dpi, font_scale_pct) in [
@@ -428,6 +531,7 @@ mod tests {
                 font_scale_pct,
                 display_text,
                 files_text,
+                thumb_cache_text,
                 updates_text,
             });
 
@@ -435,6 +539,10 @@ mod tests {
             if layout.inline_actions {
                 assert!(layout.display_info[0] + layout.display_info[2] <= layout.theme_toggle[0]);
                 assert!(layout.files_desc[0] + layout.files_desc[2] <= layout.associations[0]);
+                assert!(
+                    layout.thumb_cache_info[0] + layout.thumb_cache_info[2]
+                        <= layout.thumb_cache[0]
+                );
                 assert!(layout.updates_info[0] + layout.updates_info[2] <= layout.updates[0]);
                 assert_vertical_stack_non_overlapping(&[
                     layout.heading,
@@ -442,6 +550,8 @@ mod tests {
                     layout.theme_toggle,
                     layout.files_heading,
                     layout.associations,
+                    layout.thumb_cache_heading,
+                    layout.thumb_cache,
                     layout.updates_heading,
                     layout.updates,
                 ]);
@@ -454,6 +564,9 @@ mod tests {
                     layout.files_heading,
                     layout.files_desc,
                     layout.associations,
+                    layout.thumb_cache_heading,
+                    layout.thumb_cache_info,
+                    layout.thumb_cache,
                     layout.updates_heading,
                     layout.updates_info,
                     layout.updates,
