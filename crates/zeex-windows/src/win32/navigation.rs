@@ -1,26 +1,30 @@
-use super::{App, Input, control, invalidate, text};
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
+
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, RECT},
     UI::{
         Input::KeyboardAndMouse::{
-            GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END,
-            VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6,
-            VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
-            VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_Y, VK_Z,
+            GetFocus, GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+            VK_MENU, VK_OEM_COMMA, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_W,
         },
         WindowsAndMessaging::{
-            BS_OWNERDRAW, MSG, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_TABSTOP,
+            BS_OWNERDRAW, HWND_TOP, IsWindowVisible, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetWindowPos, WINDOW_STYLE, WM_KEYDOWN, WM_SYSKEYDOWN, WS_CLIPSIBLINGS, WS_TABSTOP,
         },
     },
 };
-use windows::core::{Result, w};
-use zeex_core::{ImageNavigationDirection, RotationDirection, TextDocumentSaveMode};
-use zeex_ui::{
-    Navigation, NavigationAction as Action, ROW_STYLE, TabViewKind, tabs_accessible_name,
-};
+use windows::core::{HSTRING, PCWSTR, Result, w};
+use zeex_ui::{Navigation, NavigationAction as Action, tab_overview_columns, tabs_accessible_name};
 
-use super::editors::CloseTarget;
+use super::drawing_tabs::{tile_caption_height_px, tile_preview_rect_px};
+pub(super) use super::tab_previews::register_tab_transition_class;
+use super::tab_previews::{
+    TAB_TRANSITION_CLASS, TAB_TRANSITION_MS, TabOverviewTransition, TabPreviewCache,
+    TabPreviewImage, TabTileRenderSlot, capture_with_dc, child_rect_in_root,
+    set_elliptic_close_region,
+};
+use super::{App, Input, bounds, control, invalidate, text, theme};
 
 pub(super) const TABS: usize = 110;
 pub(super) const NEW: usize = 111;
@@ -32,7 +36,8 @@ const NEXT_PAGE: usize = 116;
 pub(super) const CRUMB: usize = 120;
 pub(super) const TILE: usize = 130;
 pub(super) const CLOSE: usize = 140;
-const PAGE: usize = 6;
+const TAB_TRANSITION: usize = 155;
+pub(super) const PAGE: usize = 10;
 const TRAIL: usize = 3;
 
 pub(super) struct TabBar {
@@ -47,38 +52,59 @@ pub(super) struct TabBar {
     next_page: HWND,
     crumbs: Vec<HWND>,
     tiles: Vec<(HWND, HWND)>,
+    transition_view: HWND,
+    tile_preview_rects: RefCell<Vec<Option<RECT>>>,
+    close_rgn_sizes: RefCell<Vec<(i32, i32)>>,
+    last_columns: Cell<usize>,
     first: usize,
     page: usize,
-    transition: Option<Instant>,
+    transition: Option<TabOverviewTransition>,
 }
 
 impl TabBar {
     pub(super) fn new(root: HWND) -> Result<Self> {
-        let button = |id, name| {
+        let button = |id, name, extra: WINDOW_STYLE| {
             control(
                 root,
                 w!("BUTTON"),
                 name,
                 id,
-                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()) | extra,
             )
         };
+        let transition_class = HSTRING::from(TAB_TRANSITION_CLASS);
+        let transition_view = control(
+            root,
+            PCWSTR(transition_class.as_ptr()),
+            w!(""),
+            TAB_TRANSITION,
+            WS_CLIPSIBLINGS,
+        )?;
+        let tiles = (0..PAGE)
+            .map(|i| {
+                let close = button(CLOSE + i, w!(""), WS_CLIPSIBLINGS)?;
+                let tile = button(TILE + i, w!(""), WS_CLIPSIBLINGS)?;
+                Ok((tile, close))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             data: None,
             open: false,
-            counter: button(TABS, w!("Tabs"))?,
-            new_tab: button(NEW, w!("New tab"))?,
-            restore: button(RESTORE, w!("Reopen tab"))?,
-            earlier: button(EARLIER, w!("Earlier folders"))?,
-            later: button(LATER, w!("Later folders"))?,
-            prev_page: button(PREV_PAGE, w!("Previous"))?,
-            next_page: button(NEXT_PAGE, w!("Next"))?,
+            counter: button(TABS, w!("Tabs"), WINDOW_STYLE::default())?,
+            new_tab: button(NEW, w!("New tab"), WINDOW_STYLE::default())?,
+            restore: button(RESTORE, w!("Reopen tab"), WINDOW_STYLE::default())?,
+            earlier: button(EARLIER, w!("Earlier folders"), WINDOW_STYLE::default())?,
+            later: button(LATER, w!("Later folders"), WINDOW_STYLE::default())?,
+            prev_page: button(PREV_PAGE, w!("Previous"), WINDOW_STYLE::default())?,
+            next_page: button(NEXT_PAGE, w!("Next"), WINDOW_STYLE::default())?,
             crumbs: (0..TRAIL)
-                .map(|i| button(CRUMB + i, w!("")))
+                .map(|i| button(CRUMB + i, w!(""), WINDOW_STYLE::default()))
                 .collect::<Result<_>>()?,
-            tiles: (0..PAGE)
-                .map(|i| Ok((button(TILE + i, w!(""))?, button(CLOSE + i, w!(""))?)))
-                .collect::<Result<_>>()?,
+            tiles,
+            transition_view,
+            tile_preview_rects: RefCell::new(vec![None; PAGE]),
+            close_rgn_sizes: RefCell::new(vec![(0, 0); PAGE]),
+            last_columns: Cell::new(2),
             first: 0,
             page: 0,
             transition: None,
@@ -95,7 +121,11 @@ impl TabBar {
             text(tile, "");
             text(close, "");
         }
+        if let Ok(mut rects) = self.tile_preview_rects.try_borrow_mut() {
+            rects.fill(None);
+        }
         self.transition = None;
+        theme::set_tab_transition_preview(None);
         self.first = 0;
         self.page = 0;
     }
@@ -134,6 +164,46 @@ impl TabBar {
         })
     }
 
+    pub(super) fn page_render_slots(
+        &self,
+        cache: &TabPreviewCache,
+    ) -> Vec<Option<TabTileRenderSlot>> {
+        let Some(nav) = self.data.as_ref() else {
+            return Vec::new();
+        };
+        (0..PAGE)
+            .map(|slot| {
+                let tile = nav.tabs.get(self.page * PAGE + slot)?.clone();
+                let preview = cache.peek(&tile.id, &tile.preview_stamp).cloned();
+                Some(TabTileRenderSlot { tile, preview })
+            })
+            .collect()
+    }
+
+    pub(super) fn tile_preview_rect(&self, slot: usize) -> Option<RECT> {
+        self.tile_preview_rects
+            .try_borrow()
+            .ok()
+            .and_then(|rects| rects.get(slot).copied().flatten())
+    }
+
+    pub(super) fn raise_overlays(&self) {
+        if self.transition.is_some() {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.transition_view,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            invalidate(self.transition_view);
+        }
+    }
+
     pub(super) fn invalidate_highlights(&self) {
         invalidate(self.counter);
         for &hwnd in &self.crumbs {
@@ -154,6 +224,7 @@ impl TabBar {
             self.later,
             self.prev_page,
             self.next_page,
+            self.transition_view,
         ] {
             place(hidden, 0, 0, 1, 1, false);
         }
@@ -237,85 +308,143 @@ impl TabBar {
         place(self.later, later_x, pad, h, h, show_later);
     }
 
-    fn place_overview_grid(&self, area: [i32; 4], place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
+    fn update_close_region(&self, slot: usize, close: HWND, size: i32) {
+        if let Ok(mut sizes) = self.close_rgn_sizes.try_borrow_mut()
+            && let Some(entry) = sizes.get_mut(slot)
+            && *entry != (size, size)
+        {
+            *entry = (size, size);
+            set_elliptic_close_region(close, size);
+        }
+    }
+
+    fn place_transition_overlay(&self, place: &impl Fn(HWND, i32, i32, i32, i32, bool)) {
+        if let Some(anim) = &self.transition {
+            let rect = anim.interpolated_rect();
+            place(
+                self.transition_view,
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(16),
+                (rect.bottom - rect.top).max(16),
+                true,
+            );
+        } else {
+            place(self.transition_view, 0, 0, 1, 1, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_overview_grid(
+        &self,
+        area: [i32; 4],
+        client_height: i32,
+        dpi: u16,
+        font_scale_pct: u16,
+        place: &impl Fn(HWND, i32, i32, i32, i32, bool),
+    ) {
         let [pad, width, h, _button] = area;
         let data = self.data.as_ref();
         let count = data.map_or(0, |nav| nav.tabs.len());
         let y = h + 2 * pad;
-        let slot = width / 4;
-        place(self.new_tab, pad, y, slot, h, self.open);
+        let dpi_i = i32::from(dpi.max(96));
+        let scale_px = |dip: i32| dip * dpi_i / 96;
+        let action_gap = (pad / 2).max(scale_px(8));
+        let action_w = scale_px(148)
+            .min((width - action_gap * 3) / 4)
+            .max(scale_px(92));
+        place(self.new_tab, pad, y, action_w, h, self.open);
         place(
             self.restore,
-            pad + slot,
+            pad + action_w + action_gap,
             y,
-            slot,
+            action_w,
             h,
             self.open && data.is_some_and(|nav| nav.can_restore),
         );
         place(
             self.prev_page,
-            pad + slot * 2,
+            pad + (action_w + action_gap) * 2,
             y,
-            slot,
+            action_w,
             h,
             self.open && self.page > 0,
         );
         place(
             self.next_page,
-            pad + slot * 3,
+            pad + (action_w + action_gap) * 3,
             y,
-            slot,
+            action_w,
             h,
             self.open && (self.page + 1) * PAGE < count,
         );
-        let tile_width = (width - pad) / 2;
-        let slide = self.transition.map_or(0, |start| {
-            let elapsed = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
-            let duration = i32::from(ROW_STYLE.transition_ms);
-            pad * (duration - elapsed).max(0) / duration
+        let width_dip =
+            u32::try_from(width.max(1)).unwrap_or(1).saturating_mul(96) / u32::from(dpi.max(96));
+        let cols = tab_overview_columns(width_dip, false).max(2);
+        self.last_columns.set(cols);
+
+        let grid_top = y + h + pad;
+        let avail_h = (client_height - grid_top - pad).max(scale_px(180));
+        let visible_count = data.filter(|_| self.open).map_or(0, |nav| {
+            nav.tabs.len().saturating_sub(self.page * PAGE).min(PAGE)
         });
+        let rows = visible_count.div_ceil(cols).max(1);
+        let gap = pad.max(scale_px(12));
+        let cols_i = i32::try_from(cols).unwrap_or(2).max(1);
+        let rows_i = i32::try_from(rows).unwrap_or(1).max(1);
+        let col_w = ((width - gap * (cols_i - 1)) / cols_i).max(scale_px(120));
+        let caption_h = tile_caption_height_px(dpi, font_scale_pct);
+        let ideal_preview_h = (col_w - scale_px(8)).max(scale_px(48)) * 4 / 3;
+        let max_row_h = ((avail_h - gap * (rows_i - 1)) / rows_i).max(caption_h + scale_px(64));
+        let card_h = (ideal_preview_h + caption_h + scale_px(10)).min(max_row_h);
+        let close_sz = scale_px(28).clamp(24, 42);
+        let close_pad = scale_px(6).max(4);
+
+        let mut rects_guard = self.tile_preview_rects.try_borrow_mut().ok();
         for (i, &(tile, close)) in self.tiles.iter().enumerate() {
             let index = self.page * PAGE + i;
-            let x = if i % 2 == 0 {
-                pad
-            } else {
-                pad * 2 + tile_width
-            };
-            let row = i32::try_from(i / 2).unwrap_or_default();
-            let origin = y + h + pad + row * (h * 2 + pad) + slide;
+            let col_idx = i32::try_from(i % cols).unwrap_or(0);
+            let row_idx = i32::try_from(i / cols).unwrap_or(0);
+            let x = pad + col_idx * (col_w + gap);
+            let origin = grid_top + row_idx * (card_h + gap);
             let tab = data
                 .filter(|_| self.open)
                 .and_then(|nav| nav.tabs.get(index));
             if let Some(tab) = tab {
-                let prefix = if data.is_some_and(|nav| nav.active == tab.id) {
-                    "Active tab"
-                } else {
-                    "Tab"
+                text(tile, &tab.accessible_name);
+                text(close, &tab.close_accessible_name);
+                let pr = tile_preview_rect_px(col_w, card_h, dpi, font_scale_pct);
+                let root_pr = RECT {
+                    left: x + pr.left,
+                    top: origin + pr.top,
+                    right: x + pr.right,
+                    bottom: origin + pr.bottom,
                 };
-                let label = match (tab.view_kind, tab.dirty) {
-                    (TabViewKind::Text, true) => {
-                        format!("{prefix} {} · {} • Unsaved", index + 1, tab.title)
-                    }
-                    (TabViewKind::Text, false) => {
-                        format!("{prefix} {} · {} · Text", index + 1, tab.title)
-                    }
-                    (TabViewKind::Image, _) => {
-                        format!("{prefix} {} · {} · Image", index + 1, tab.title)
-                    }
-                    (TabViewKind::Folder, _) => format!("{prefix} {} · {}", index + 1, tab.title),
-                };
-                text(tile, &label);
-                text(close, &format!("Close tab {} · {}", index + 1, tab.title));
+                if let Some(slot_rect) = rects_guard.as_mut().and_then(|v| v.get_mut(i)) {
+                    *slot_rect = Some(root_pr);
+                }
+                let close_x = (root_pr.right - close_sz - close_pad).max(root_pr.left + 2);
+                let close_y = root_pr.top + close_pad;
+                self.update_close_region(i, close, close_sz);
+                place(tile, x, origin, col_w, card_h, true);
+                place(close, close_x, close_y, close_sz, close_sz, true);
+            } else {
+                if let Some(slot_rect) = rects_guard.as_mut().and_then(|v| v.get_mut(i)) {
+                    *slot_rect = None;
+                }
+                place(tile, 0, 0, 1, 1, false);
+                place(close, 0, 0, 1, 1, false);
             }
-            let visible = tab.is_some();
-            place(tile, x, origin, tile_width - h, 2 * h, visible);
-            place(close, x + tile_width - h, origin, h, 2 * h, visible);
         }
+        self.place_transition_overlay(place);
     }
 
     pub(super) fn place_in_editor(
         &self,
         area: [i32; 4],
+        client_height: i32,
+        dpi: u16,
+        font_scale_pct: u16,
         icon_btn: i32,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
@@ -329,13 +458,16 @@ impl TabBar {
         for &hwnd in &self.crumbs {
             place(hwnd, 0, 0, 1, 1, false);
         }
-        self.place_overview_grid(area, place);
+        self.place_overview_grid(area, client_height, dpi, font_scale_pct, place);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn place(
         &self,
         area: [i32; 4],
+        client_height: i32,
+        dpi: u16,
+        font_scale_pct: u16,
         icon_btn: i32,
         crumb_left: i32,
         crumb_right: i32,
@@ -348,11 +480,194 @@ impl TabBar {
         text(self.counter, &tabs_accessible_name(count));
         place(self.counter, pad, pad, icon_btn, h, data.is_some());
         self.place_breadcrumbs(data, pad, h, crumb_left, crumb_right, char_px, &place);
-        self.place_overview_grid(area, &place);
+        self.place_overview_grid(area, client_height, dpi, font_scale_pct, &place);
+    }
+
+    fn overview_tab_order(&self) -> Vec<HWND> {
+        let mut order = Vec::with_capacity(4 + PAGE * 2);
+        for hwnd in [
+            self.counter,
+            self.new_tab,
+            self.restore,
+            self.prev_page,
+            self.next_page,
+        ] {
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                order.push(hwnd);
+            }
+        }
+        for &(tile, close) in &self.tiles {
+            if unsafe { IsWindowVisible(tile).as_bool() } {
+                order.push(tile);
+                if unsafe { IsWindowVisible(close).as_bool() } {
+                    order.push(close);
+                }
+            }
+        }
+        order
+    }
+
+    fn handle_overview_key(&self, key: VIRTUAL_KEY, shift: bool) -> bool {
+        let focused = unsafe { GetFocus() };
+        if key == VK_TAB {
+            let order = self.overview_tab_order();
+            let Some(&first) = order.first() else {
+                return false;
+            };
+            let next = if let Some(pos) = order.iter().position(|&h| h == focused) {
+                if shift {
+                    order
+                        .get((pos + order.len() - 1) % order.len())
+                        .copied()
+                        .unwrap_or(first)
+                } else {
+                    order.get((pos + 1) % order.len()).copied().unwrap_or(first)
+                }
+            } else {
+                first
+            };
+            unsafe {
+                let _ = SetFocus(Some(next));
+            }
+            return true;
+        }
+        let tile_slot = self
+            .tiles
+            .iter()
+            .position(|&(tile, close)| tile == focused || close == focused);
+        let Some(slot) = tile_slot else {
+            return false;
+        };
+        let visible_slots = self
+            .tiles
+            .iter()
+            .filter(|&&(tile, _)| unsafe { IsWindowVisible(tile).as_bool() })
+            .count();
+        if visible_slots == 0 {
+            return false;
+        }
+        let cols = self.last_columns.get().max(1);
+        let next_slot = match key {
+            VK_LEFT => slot.saturating_sub(1),
+            VK_RIGHT => (slot + 1).min(visible_slots.saturating_sub(1)),
+            VK_UP => slot.saturating_sub(cols),
+            VK_DOWN => (slot + cols).min(visible_slots.saturating_sub(1)),
+            _ => return false,
+        };
+        if let Some(&(target, _)) = self.tiles.get(next_slot) {
+            unsafe {
+                let _ = SetFocus(Some(target));
+            }
+            return true;
+        }
+        false
     }
 }
 
 impl App {
+    fn active_content_rect(&self) -> Option<RECT> {
+        let hwnd = if self.editors.text_active() {
+            self.editors.text_input_handle()
+        } else if self.editors.image_active() {
+            self.editors.image_view_handle()
+        } else {
+            self.list
+        };
+        child_rect_in_root(hwnd, self.root).or_else(|| {
+            let root_rect = bounds(self.root);
+            let top = self.scale(64);
+            (root_rect.bottom > top + 40).then_some(RECT {
+                left: 0,
+                top,
+                right: root_rect.right,
+                bottom: root_rect.bottom,
+            })
+        })
+    }
+
+    pub(super) fn capture_active_tab_preview(&mut self) -> Option<TabPreviewImage> {
+        if self.tabs.open {
+            return None;
+        }
+        let active_tab = self
+            .tabs
+            .data
+            .as_ref()
+            .and_then(|nav| nav.tabs.iter().find(|tab| tab.id == nav.active))?
+            .clone();
+        let captured = if self.editors.text_active() {
+            let rect = bounds(self.editors.text_input_handle());
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let dpi = self.dpi;
+            let font_scale = self.font_scale_pct;
+            let palette = self.palette;
+            let content = self.editors.visible_text_preview();
+            capture_with_dc(w, h, palette.surface, false, |dc, area| {
+                theme::with_renderer(|drawing| {
+                    drawing.render_text_preview(dc, &area, dpi, font_scale, palette, &content)
+                });
+            })
+        } else if self.editors.image_active() {
+            let rect = bounds(self.editors.image_view_handle());
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let dpi = self.dpi;
+            let palette = self.palette;
+            let reduced_motion = self.reduced_motion;
+            capture_with_dc(w, h, palette.surface, true, |dc, area| {
+                self.editors
+                    .paint_image_to_dc(dc, area, dpi, palette, reduced_motion);
+            })
+        } else if let Some(folder) = self.folder.as_ref() {
+            let rect = bounds(self.list);
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let is_empty = folder.total == 0;
+            let dpi = self.dpi;
+            let font_scale = self.font_scale_pct;
+            let palette = self.palette;
+            capture_with_dc(w, h, palette.surface, false, |dc, area| {
+                if is_empty {
+                    theme::with_renderer(|drawing| {
+                        drawing.render_empty_folder_preview(dc, &area, dpi, font_scale, palette)
+                    });
+                } else {
+                    self.paint_list_to_dc(dc, area);
+                }
+            })
+        } else {
+            None
+        }?;
+        self.tab_previews
+            .insert(active_tab.id, active_tab.preview_stamp, captured.clone());
+        Some(captured)
+    }
+
+    fn start_tab_transition(
+        &mut self,
+        from_rect: RECT,
+        to_rect: RECT,
+        preview: Option<TabPreviewImage>,
+    ) {
+        if self.reduced_motion {
+            self.tabs.transition = None;
+            theme::set_tab_transition_preview(None);
+            return;
+        }
+        let Some(img) = preview else {
+            self.tabs.transition = None;
+            theme::set_tab_transition_preview(None);
+            return;
+        };
+        theme::set_tab_transition_preview(Some(img));
+        self.tabs.transition = Some(TabOverviewTransition {
+            started_at: Instant::now(),
+            from_rect,
+            to_rect,
+        });
+    }
+
     pub(super) fn show_tabs(&mut self, open: bool) {
         if open {
             self.save_active_tab_editor_viewport();
@@ -360,15 +675,37 @@ impl App {
         if self.tabs.data.is_none() {
             return;
         }
+        let mut shrink_capture: Option<(RECT, TabPreviewImage)> = None;
+        let mut expand_from: Option<(RECT, Option<TabPreviewImage>)> = None;
         if open {
             if self.editors.text_active() {
                 self.flush_pending_text_sync(true);
             }
+            let content_rect = self.active_content_rect();
+            let captured = self.capture_active_tab_preview();
+            if let (Some(from_rect), Some(img)) = (content_rect, captured) {
+                shrink_capture = Some((from_rect, img));
+            }
             self.volumes.open = false;
             self.ops.trash_open = false;
             self.clipboard.open = false;
+        } else if self.tabs.open
+            && self.tabs.transition.is_none()
+            && let Some(slot) = self.tabs.current_tile_slot()
+            && let Some(from_rect) = self.tabs.tile_preview_rect(slot)
+        {
+            let preview = self
+                .tabs
+                .data
+                .as_ref()
+                .and_then(|nav| nav.tabs.get(self.tabs.page * PAGE + slot))
+                .and_then(|tab| self.tab_previews.peek(&tab.id, &tab.preview_stamp).cloned());
+            expand_from = Some((from_rect, preview));
         }
         self.tabs.open = open;
+        if let Some(nav) = self.tabs.data.as_ref() {
+            self.tab_previews.reconcile(&nav.tabs);
+        }
         let index = self
             .tabs
             .data
@@ -376,8 +713,22 @@ impl App {
             .and_then(|nav| nav.tabs.iter().position(|tab| tab.id == nav.active))
             .unwrap_or_default();
         self.tabs.page = index / PAGE;
-        self.tabs.transition = (open && !self.reduced_motion).then(Instant::now);
         self.layout();
+
+        if open {
+            if let Some((from_rect, img)) = shrink_capture
+                && let Some(to_rect) = self.tabs.tile_preview_rect(index % PAGE)
+            {
+                self.start_tab_transition(from_rect, to_rect, Some(img));
+                self.layout();
+            }
+        } else if let Some((from_rect, preview)) = expand_from
+            && let Some(to_rect) = self.active_content_rect()
+        {
+            self.start_tab_transition(from_rect, to_rect, preview);
+            self.layout();
+        }
+
         let focus = if open {
             self.tabs
                 .tiles
@@ -394,11 +745,10 @@ impl App {
     }
 
     pub(super) fn animate_tabs(&mut self) {
-        if let Some(start) = self.tabs.transition {
-            if self.reduced_motion
-                || start.elapsed().as_millis() >= u128::from(ROW_STYLE.transition_ms)
-            {
+        if let Some(anim) = &self.tabs.transition {
+            if self.reduced_motion || anim.started_at.elapsed().as_millis() >= TAB_TRANSITION_MS {
                 self.tabs.transition = None;
+                theme::set_tab_transition_preview(None);
             }
             self.layout();
         }
@@ -410,6 +760,9 @@ impl App {
             return;
         }
         self.save_active_tab_editor_viewport();
+        if !self.tabs.open {
+            let _ = self.capture_active_tab_preview();
+        }
         if let Some(connection) = &self.connection {
             if connection
                 .input
@@ -449,11 +802,18 @@ impl App {
                 let slot = if id >= CLOSE { id - CLOSE } else { id - TILE };
                 if let Some(tab) = nav.tabs.get(self.tabs.page * PAGE + slot) {
                     let tab_id = tab.id.clone();
-                    self.navigate(if id >= CLOSE {
-                        Action::Close { id: tab_id }
+                    if id >= CLOSE {
+                        self.navigate(Action::Close { id: tab_id });
                     } else {
-                        Action::Switch { id: tab_id }
-                    });
+                        let expand_from = self.tabs.tile_preview_rect(slot);
+                        let expand_preview =
+                            self.tab_previews.get(&tab.id, &tab.preview_stamp).cloned();
+                        let expand_to = self.active_content_rect();
+                        if let (Some(from_rect), Some(to_rect)) = (expand_from, expand_to) {
+                            self.start_tab_transition(from_rect, to_rect, expand_preview);
+                        }
+                        self.navigate(Action::Switch { id: tab_id });
+                    }
                 }
                 return;
             }
@@ -511,6 +871,14 @@ impl App {
         }
         if msg.message == WM_KEYDOWN && self.tabs.open && key == VK_ESCAPE {
             self.show_tabs(false);
+            return true;
+        }
+        if msg.message == WM_KEYDOWN
+            && self.tabs.open
+            && !down(VK_CONTROL)
+            && !down(VK_MENU)
+            && self.tabs.handle_overview_key(key, down(VK_SHIFT))
+        {
             return true;
         }
         if msg.message == WM_KEYDOWN
@@ -601,107 +969,17 @@ impl App {
         true
     }
 
-    fn text_editor_shortcut(
-        &mut self,
-        msg: &MSG,
-        key: VIRTUAL_KEY,
-        down: impl Fn(VIRTUAL_KEY) -> bool,
-    ) -> bool {
-        if msg.message != WM_KEYDOWN {
-            return false;
-        }
-        if key == VK_ESCAPE {
-            if self.editors.dismiss_text_confirm() {
-                self.layout();
-            } else {
-                self.request_close_text_editor(CloseTarget::BackToFiles);
-            }
-            return true;
-        }
-        let delivered_to_input = msg.hwnd == self.editors.text_input_handle();
-        if !down(VK_CONTROL)
-            && !down(VK_SHIFT)
-            && !down(VK_MENU)
-            && matches!(key, VK_PRIOR | VK_NEXT)
-        {
-            self.editors.cancel_text_scroll();
-            if !delivered_to_input {
-                self.editors.scroll_text_page(key == VK_NEXT);
-                return true;
-            }
-            return false;
-        }
-        if !down(VK_CONTROL) {
-            return false;
-        }
-        match key {
-            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) => {
-                self.editors.cancel_text_scroll();
-                if !delivered_to_input {
-                    self.editors.scroll_text_edge(key == VK_END);
-                    return true;
-                }
-                false
-            }
-            VK_S => {
-                self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false);
-                true
-            }
-            VK_Z if down(VK_SHIFT) => {
-                self.trigger_text_redo();
-                true
-            }
-            VK_Z => {
-                self.trigger_text_undo();
-                true
-            }
-            VK_Y => {
-                self.trigger_text_redo();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn image_viewer_shortcut(
-        &mut self,
-        msg: &MSG,
-        key: VIRTUAL_KEY,
-        down: impl Fn(VIRTUAL_KEY) -> bool,
-    ) -> bool {
-        if msg.message != WM_KEYDOWN {
-            return false;
-        }
-        match key {
-            VK_ESCAPE => self.close_image_viewer(),
-            VK_OEM_4 => self.rotate_active_image(RotationDirection::Left90),
-            VK_OEM_6 => self.rotate_active_image(RotationDirection::Right90),
-            VK_LEFT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Left90),
-            VK_RIGHT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Right90),
-            VK_LEFT | VK_PRIOR => self.step_active_image(ImageNavigationDirection::Previous),
-            VK_RIGHT | VK_NEXT => self.step_active_image(ImageNavigationDirection::Next),
-            VK_OEM_PLUS | VK_ADD => self.zoom_image(true),
-            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_image(false),
-            VK_0 | VK_NUMPAD0 => self.reset_image_zoom(),
-            _ => return false,
-        }
-        true
-    }
-
     fn dismiss_navigation_overlay(&mut self) -> bool {
         if self.volumes.open {
             self.show_volumes(false);
-            return true;
-        }
-        if self.ops.trash_open {
+        } else if self.ops.trash_open {
             self.toggle_trash(false);
-            return true;
-        }
-        if self.clipboard.open {
+        } else if self.clipboard.open {
             self.toggle_clipboard(false);
-            return true;
+        } else {
+            return false;
         }
-        false
+        true
     }
 
     fn dismiss_all_navigation_overlays(&mut self) {

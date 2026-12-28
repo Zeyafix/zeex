@@ -11,11 +11,16 @@ mod updates;
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::{
-        Input::KeyboardAndMouse::SetFocus,
-        WindowsAndMessaging::{DestroyWindow, WINDOW_STYLE},
+        Input::KeyboardAndMouse::{
+            SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+            VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+            VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_Y, VK_Z,
+        },
+        WindowsAndMessaging::{DestroyWindow, MSG, WINDOW_STYLE, WM_KEYDOWN},
     },
 };
 use windows::core::{PCWSTR, Result};
+use zeex_core::{ImageNavigationDirection, RotationDirection, TextDocumentSaveMode};
 use zeex_ui::{
     DEFAULT_FONT_SCALE_PCT, FileViewerKind, NavigationAction, Palette, ROW_STYLE, file_viewer_kind,
 };
@@ -215,6 +220,26 @@ impl EditorsPanel {
 
     pub(super) fn text_input_handle(&self) -> HWND {
         self.text.input_handle()
+    }
+
+    pub(super) fn visible_text_preview(&self) -> String {
+        self.text.visible_text_preview()
+    }
+
+    pub(super) const fn image_view_handle(&self) -> HWND {
+        self.image.view_handle()
+    }
+
+    pub(super) fn paint_image_to_dc(
+        &self,
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        rect: RECT,
+        dpi: u16,
+        palette: Palette,
+        reduced_motion: bool,
+    ) {
+        self.image
+            .paint_to_dc(hdc, rect, dpi, palette, reduced_motion);
     }
 
     pub(super) fn cancel_text_scroll(&self) {
@@ -446,6 +471,93 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(super) fn text_editor_shortcut(
+        &mut self,
+        msg: &MSG,
+        key: VIRTUAL_KEY,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        if key == VK_ESCAPE {
+            if self.editors.dismiss_text_confirm() {
+                self.layout();
+            } else {
+                self.request_close_text_editor(CloseTarget::BackToFiles);
+            }
+            return true;
+        }
+        let delivered_to_input = msg.hwnd == self.editors.text_input_handle();
+        if !down(VK_CONTROL)
+            && !down(VK_SHIFT)
+            && !down(VK_MENU)
+            && matches!(key, VK_PRIOR | VK_NEXT)
+        {
+            self.editors.cancel_text_scroll();
+            if !delivered_to_input {
+                self.editors.scroll_text_page(key == VK_NEXT);
+                return true;
+            }
+            return false;
+        }
+        if !down(VK_CONTROL) {
+            return false;
+        }
+        match key {
+            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) => {
+                self.editors.cancel_text_scroll();
+                if !delivered_to_input {
+                    self.editors.scroll_text_edge(key == VK_END);
+                    return true;
+                }
+                false
+            }
+            VK_S => {
+                self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false);
+                true
+            }
+            VK_Z if down(VK_SHIFT) => {
+                self.trigger_text_redo();
+                true
+            }
+            VK_Z => {
+                self.trigger_text_undo();
+                true
+            }
+            VK_Y => {
+                self.trigger_text_redo();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn image_viewer_shortcut(
+        &mut self,
+        msg: &MSG,
+        key: VIRTUAL_KEY,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        match key {
+            VK_ESCAPE => self.close_image_viewer(),
+            VK_OEM_4 => self.rotate_active_image(RotationDirection::Left90),
+            VK_OEM_6 => self.rotate_active_image(RotationDirection::Right90),
+            VK_LEFT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Left90),
+            VK_RIGHT if down(VK_CONTROL) => self.rotate_active_image(RotationDirection::Right90),
+            VK_LEFT | VK_PRIOR => self.step_active_image(ImageNavigationDirection::Previous),
+            VK_RIGHT | VK_NEXT => self.step_active_image(ImageNavigationDirection::Next),
+            VK_OEM_PLUS | VK_ADD => self.zoom_image(true),
+            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_image(false),
+            VK_0 | VK_NUMPAD0 => self.reset_image_zoom(),
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn editors_click(&mut self, id: usize) -> bool {

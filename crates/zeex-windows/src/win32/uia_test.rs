@@ -164,7 +164,7 @@ fn verify_tab_controls(uia: &IUIAutomation, root: HWND, list: &IUIAutomationElem
     invoke(TABS, "Tabs (1)")?;
     invoke(NEW, "New tab")?;
     invoke(TABS, "Tabs (2)")?;
-    invoke(TILE, "Tab 1 · Documents")?;
+    invoke(TILE, "Tab 1, Documents, Internal storage")?;
     wait_until("switch to Documents", Duration::from_secs(5), || {
         find_by_automation_id(uia, list, "row:Documents/inside.txt")
     })?;
@@ -173,10 +173,10 @@ fn verify_tab_controls(uia: &IUIAutomation, root: HWND, list: &IUIAutomationElem
         find_by_automation_id(uia, list, "row:Documents")
     })?;
     invoke(TABS, "Tabs (2)")?;
-    invoke(CLOSE + 1, "Close tab 2 · Internal storage")?;
+    invoke(CLOSE + 1, "Close tab 2, Internal storage")?;
     invoke(RESTORE, "Reopen tab")?;
     invoke(TABS, "Tabs (2)")?;
-    invoke(TILE + 1, "Active tab 2 · Internal storage")?;
+    invoke(TILE + 1, "Active tab 2, Internal storage")?;
     Ok(())
 }
 

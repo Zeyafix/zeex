@@ -93,6 +93,7 @@
                         android:background="@color/divider"
                         android:visibility="gone" />
                     <FrameLayout
+                        android:id="@+id/list_area"
                         android:layout_width="match_parent"
                         android:layout_height="0dp"
                         android:layout_weight="1">
@@ -769,11 +770,14 @@
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
-            android:columnWidth="172sp"
-            android:numColumns="auto_fit"
-            android:horizontalSpacing="@dimen/gap"
-            android:verticalSpacing="@dimen/gap"
-            android:paddingTop="@dimen/gap" />
+            android:clipToPadding="false"
+            android:horizontalSpacing="12dp"
+            android:numColumns="2"
+            android:paddingHorizontal="4dp"
+            android:paddingTop="12dp"
+            android:paddingBottom="16dp"
+            android:stretchMode="columnWidth"
+            android:verticalSpacing="14dp" />
     </LinearLayout>
     <LinearLayout
         android:id="@+id/settings_panel"
@@ -1419,4 +1423,13 @@
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
+    <ImageView
+        android:id="@+id/tab_transition_snapshot"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clipToOutline="true"
+        android:contentDescription="@null"
+        android:importantForAccessibility="no"
+        android:scaleType="fitXY"
+        android:visibility="gone" />
 </FrameLayout>

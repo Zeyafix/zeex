@@ -3,7 +3,8 @@ package com.zeex.app
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
-import android.graphics.Typeface
+import android.graphics.Bitmap
+import android.graphics.Rect
 import android.util.AttributeSet
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -16,11 +17,14 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.GridView
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+
+private const val PREVIEW_CLIP_RADIUS_DP = 10f
 
 class TabSurface(
     context: Context,
@@ -72,11 +76,14 @@ class TabSurface(
 private fun action(type: String) = JSONObject().put("type", type)
 
 private class Tiles(
-    private val onAction: (JSONObject) -> Unit,
+    private val onSwitch: (String, View?, Bitmap?) -> Unit,
+    private val onClose: (String) -> Unit,
 ) : BaseAdapter() {
     var style: RowStyle? = null
+    var previewCache: TabPreviewCache? = null
     private var tabs = JSONArray()
     private var active = ""
+    private val placeholderIcons = HashMap<String, Bitmap>()
 
     fun update(navigation: JSONObject) {
         tabs = navigation.getJSONArray("tabs")
@@ -84,25 +91,42 @@ private class Tiles(
         notifyDataSetChanged()
     }
 
-    fun isTabDirty(id: String): Boolean {
-        for (i in 0 until tabs.length()) {
-            val item = tabs.getJSONObject(i)
-            if (item.getString("id") == id) {
-                return item.optBoolean("dirty", false)
-            }
+    fun clearIcons() {
+        for (bmp in placeholderIcons.values) {
+            if (!bmp.isRecycled) bmp.recycle()
         }
-        return false
+        placeholderIcons.clear()
     }
 
-    fun tabTitle(id: String): String {
+    fun previewStampFor(id: String): String =
+        (0 until tabs.length())
+            .map(tabs::getJSONObject)
+            .firstOrNull { it.getString("id") == id }
+            ?.optString("previewStamp", "")
+            .orEmpty()
+
+    fun liveStamps(): Map<String, String> {
+        val result = HashMap<String, String>(tabs.length())
         for (i in 0 until tabs.length()) {
             val item = tabs.getJSONObject(i)
-            if (item.getString("id") == id) {
-                return item.getString("title")
+            val id = item.optString("id", "")
+            val stamp = item.optString("previewStamp", "")
+            if (id.isNotEmpty() && stamp.isNotEmpty()) {
+                result[id] = stamp
             }
         }
-        return ""
+        return result
     }
+
+    fun tabInfo(id: String): Pair<String, Boolean> {
+        val item = (0 until tabs.length()).map(tabs::getJSONObject).firstOrNull { it.getString("id") == id }
+        return (item?.optString("title", "").orEmpty()) to (item?.optBoolean("dirty", false) ?: false)
+    }
+
+    fun positionOf(id: String?): Int =
+        (0 until tabs.length()).firstOrNull { index ->
+            tabs.getJSONObject(index).getString("id") == id
+        } ?: 0
 
     override fun getCount() = tabs.length()
 
@@ -119,59 +143,66 @@ private class Tiles(
         val tile = convertView ?: LayoutInflater.from(context).inflate(R.layout.tab_tile, parent, false)
         val item = getItem(position)
         val id = item.getString("id")
-        val title = item.getString("title")
         val viewKind = item.optString("viewKind", "folder")
-        val dirty = item.optBoolean("dirty", false)
-        val count = item.getInt("selected")
-        val current = id == active
-        val baseLabel =
-            when {
-                viewKind == "text" && dirty -> context.getString(R.string.tab_text_unsaved_name, position + 1, title)
-                viewKind == "text" -> context.getString(R.string.tab_text_name, position + 1, title)
-                viewKind == "image" -> context.getString(R.string.tab_image_name, position + 1, title)
-                else -> context.getString(R.string.tab_name, position + 1, title)
+        val current = item.optBoolean("active", id == active)
+        val preview = previewCache?.get(id, item.optString("previewStamp", ""))
+        val currentStyle = style
+
+        val openTab = tile.findViewById<View>(R.id.open_tab)
+        val previewFrame = tile.findViewById<View>(R.id.tile_preview_frame)
+        val closeButton = tile.findViewById<Button>(R.id.close_tab)
+
+        if (currentStyle != null) {
+            openTab.background = tileCardBackground(currentStyle)
+            previewFrame.background = previewFrameBackground(currentStyle)
+            previewFrame.foreground = previewFrameBorder(currentStyle, current)
+            previewFrame.outlineProvider = roundedClipOutline(PREVIEW_CLIP_RADIUS_DP * currentStyle.density)
+            previewFrame.clipToOutline = true
+            closeButton.background = closePillBackground(currentStyle)
+            closeButton.setTextColor(currentStyle.ink)
+        }
+        bindPreviewSurface(tile, viewKind, preview, currentStyle)
+        bindTileCaptions(tile, item, currentStyle)
+
+        openTab.isSelected = current
+        openTab.contentDescription =
+            item.optString("accessibleName").ifEmpty { fallbackTileAccessibleName(context, position + 1, item) }
+        openTab.setOnClickListener { onSwitch(id, previewFrame, preview) }
+
+        closeButton.contentDescription =
+            item.optString("closeAccessibleName").ifEmpty {
+                context.getString(R.string.close_tab, position + 1, item.optString("title", ""))
             }
-        tile.findViewById<Button>(R.id.open_tab).apply {
-            text = formatTileText(context, position + 1, item)
-            contentDescription =
-                if (count == 0 || viewKind != "folder") {
-                    baseLabel
-                } else {
-                    context.getString(R.string.tab_selection, baseLabel, count)
-                }
-            isSelected = current
-            setTypeface(null, if (current) Typeface.BOLD else Typeface.NORMAL)
-            setOnClickListener { onAction(action("switch").put("id", id)) }
-        }
-        tile.findViewById<Button>(R.id.close_tab).apply {
-            contentDescription = context.getString(R.string.close_tab, position + 1, title)
-            setOnClickListener { onAction(action("close").put("id", id)) }
-        }
-        style?.let { tile.setBackgroundColor(if (current) it.selected else it.surface) }
+        closeButton.setOnClickListener { onClose(id) }
+        tile.tag = id
         return tile
     }
 
-    private fun formatTileText(
-        context: Context,
-        number: Int,
-        item: JSONObject,
-    ): String {
-        val title = item.getString("title")
-        val subtitle = item.optString("subtitle", "")
-        val viewKind = item.optString("viewKind", "folder")
-        val dirty = item.optBoolean("dirty", false)
-        if (viewKind != "folder") {
-            val heading =
-                if (dirty) {
-                    context.getString(R.string.tile_title_unsaved, number, title)
-                } else {
-                    context.getString(R.string.tile_title, number, title)
-                }
-            return if (subtitle.isEmpty()) heading else "$heading\n$subtitle"
+    private fun bindPreviewSurface(
+        tile: View,
+        viewKind: String,
+        preview: Bitmap?,
+        currentStyle: RowStyle?,
+    ) {
+        val previewImage = tile.findViewById<ImageView>(R.id.tile_preview)
+        val placeholder = tile.findViewById<View>(R.id.tile_placeholder)
+        val placeholderIcon = tile.findViewById<ImageView>(R.id.tile_placeholder_icon)
+        val placeholderLabel = tile.findViewById<TextView>(R.id.tile_placeholder_label)
+        currentStyle?.let { placeholderLabel.setTextColor(it.muted) }
+        if (preview != null) {
+            previewImage.setImageBitmap(preview)
+            previewImage.visibility = View.VISIBLE
+            placeholder.visibility = View.GONE
+        } else {
+            previewImage.setImageBitmap(null)
+            previewImage.visibility = View.GONE
+            placeholder.visibility = View.VISIBLE
+            placeholderLabel.text = tilePlaceholderLabel(tile.context, viewKind)
+            if (currentStyle != null) {
+                val icon = placeholderIcons.getOrPut(viewKind) { placeholderIconBitmap(viewKind, currentStyle) }
+                placeholderIcon.setImageBitmap(icon)
+            }
         }
-        val name = context.getString(R.string.tile_title, number, title.substringAfterLast('/'))
-        val parentName = title.substringBeforeLast('/', "").substringAfterLast('/')
-        return if (parentName.isEmpty()) name else "$name\n‹ $parentName"
     }
 }
 
@@ -191,6 +222,7 @@ internal class FolderLocation(
     private val activity: Activity,
     private val navigate: (JSONObject) -> Unit,
 ) {
+    private val rootContainer = activity.findViewById<View>(android.R.id.content)
     private val trail = activity.findViewById<HorizontalScrollView>(R.id.trail)
     private val crumbs = activity.findViewById<LinearLayout>(R.id.crumbs)
     private val surface = activity.findViewById<TabSurface>(R.id.surface)
@@ -199,7 +231,12 @@ internal class FolderLocation(
     private val tabsSlot = activity.findViewById<FrameLayout>(R.id.tabs_slot)
     private val reopen = activity.findViewById<Button>(R.id.restore_tab)
     private val grid = activity.findViewById<GridView>(R.id.tiles)
-    private val tiles = Tiles(::dispatchTabAction)
+    private val transitionSnapshot = activity.findViewById<ImageView>(R.id.tab_transition_snapshot)
+    private val tiles =
+        Tiles(
+            onSwitch = { id, previewFrame, bitmap -> handleTileSelected(id, previewFrame, bitmap) },
+            onClose = { id -> dispatchTabAction(action("close").put("id", id)) },
+        )
     private var tabsButton: TabsIconButton? = null
     private var lastTabCount = 1
     private var hasNavigation = false
@@ -217,6 +254,7 @@ internal class FolderLocation(
     var onInterceptTabAction: ((JSONObject) -> Boolean)? = null
     var onBeforeOpenOverview: ((() -> Unit) -> Unit)? = null
     var onTabCountChanged: ((Int) -> Unit)? = null
+    var activeContentRectProvider: (() -> Rect?)? = null
 
     val isOverviewOpen: Boolean
         get() = overview.visibility == View.VISIBLE
@@ -227,6 +265,9 @@ internal class FolderLocation(
     val tabCount: Int
         get() = lastTabCount
 
+    val activePreviewStamp: String
+        get() = previous?.let(tiles::previewStampFor).orEmpty()
+
     init {
         trail.visibility = View.INVISIBLE
         tabsSlot.show(false)
@@ -236,16 +277,23 @@ internal class FolderLocation(
         trail.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             trail.post { trail.scrollTo(crumbs.width, 0) }
         }
+        grid.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            if (right - left != oldRight - oldLeft) {
+                syncOverviewGridColumns(activity, grid, right - left)
+            }
+        }
     }
 
-    private fun dispatchTabAction(payload: JSONObject) {
-        if (onInterceptTabAction?.invoke(payload) == true) return
-        navigate(payload)
-    }
+    var previewCache: TabPreviewCache?
+        get() = tiles.previewCache
+        set(value) {
+            tiles.previewCache = value
+        }
 
-    fun tabInfo(id: String): Pair<String, Boolean> = tiles.tabTitle(id) to tiles.isTabDirty(id)
+    fun tabInfo(id: String): Pair<String, Boolean> = tiles.tabInfo(id)
 
     fun applyStyle(style: RowStyle) {
+        tiles.clearIcons()
         tiles.style = style
         val button =
             TabsIconButton(
@@ -272,6 +320,7 @@ internal class FolderLocation(
                 onPress = { showTabs(false) },
             ),
         )
+        tiles.notifyDataSetChanged()
     }
 
     fun toggleOverview() {
@@ -293,37 +342,12 @@ internal class FolderLocation(
         return shown
     }
 
-    private fun showTabs(visible: Boolean) {
-        if (visible) {
-            activity.findViewById<View>(R.id.trash_panel).show(false)
-            activity.findViewById<View>(R.id.clipboard_panel).show(false)
-            activity.findViewById<View>(R.id.volumes_panel).show(false)
-            swipeBlocked = false
-        }
-        overview.show(visible)
-        tabsButton?.isSelected = visible
-        if (visible) {
-            grid.setSelection((0 until tiles.count).firstOrNull { tiles.getItem(it).getString("id") == previous } ?: 0)
-            revealView(overview, tiles.style?.duration)
-        }
-        bindSwipe()
-    }
-
-    private fun bindSwipe() {
-        val visible = !isOverviewOpen && hasNavigation
-        surface.switchTab =
-            if (!swipeBlocked && tiles.count > 1 && visible) {
-                { dispatchTabAction(action(it)) }
-            } else {
-                null
-            }
-    }
-
     fun renderNavigationOnly(navigation: JSONObject) {
         hasNavigation = true
         previous = navigation.getString("active")
         currentVolumeId = navigation.optString("volumeId", "primary")
         tiles.update(navigation)
+        tiles.previewCache?.reconcile(tiles.liveStamps())
         lastTabCount = tiles.count
         tabsButton?.updateCount(lastTabCount)
         onTabCountChanged?.invoke(lastTabCount)
@@ -358,11 +382,92 @@ internal class FolderLocation(
         currentPath = current
         currentVolumeId = volumeId
         tiles.update(navigation)
+        tiles.previewCache?.reconcile(tiles.liveStamps())
         lastTabCount = tiles.count
         tabsButton?.updateCount(lastTabCount)
         onTabCountChanged?.invoke(lastTabCount)
         reopen.show(navigation.getBoolean("canRestore"))
         bindSwipe()
+    }
+
+    private fun dispatchTabAction(payload: JSONObject) {
+        if (onInterceptTabAction?.invoke(payload) == true) return
+        navigate(payload)
+    }
+
+    private fun handleTileSelected(
+        id: String,
+        previewFrame: View?,
+        bitmap: Bitmap?,
+    ) {
+        val fromRect = previewFrame?.let { rectRelativeTo(it, rootContainer) }
+        val toRect = activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer)
+        val canAnimate = bitmap != null && ValueAnimator.areAnimatorsEnabled()
+        if (canAnimate && fromRect != null && toRect != null) {
+            overview.show(false)
+            tabsButton?.isSelected = false
+            bindSwipe()
+            runTabRectTransition(
+                TabTransitionSpec(
+                    snapshotView = transitionSnapshot,
+                    bitmap = bitmap,
+                    fromRect = fromRect,
+                    toRect = toRect,
+                    durationMs = tiles.style?.duration ?: DEFAULT_TAB_TRANSITION_MS,
+                    cornerRadiusPx = PREVIEW_CLIP_RADIUS_DP * (tiles.style?.density ?: 1f),
+                ),
+            )
+        }
+        dispatchTabAction(action("switch").put("id", id))
+    }
+
+    private fun showTabs(visible: Boolean) {
+        val activeId = previous
+        val fromContentRect =
+            if (visible) activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer) else null
+        val shrinkBitmap =
+            if (visible && activeId != null) {
+                tiles.previewCache?.get(activeId, tiles.previewStampFor(activeId))
+            } else {
+                null
+            }
+        if (visible) {
+            activity.findViewById<View>(R.id.trash_panel).show(false)
+            activity.findViewById<View>(R.id.clipboard_panel).show(false)
+            activity.findViewById<View>(R.id.volumes_panel).show(false)
+            swipeBlocked = false
+            syncOverviewGridColumns(activity, grid, grid.width)
+            tiles.notifyDataSetChanged()
+        }
+        overview.show(visible)
+        tabsButton?.isSelected = visible
+        if (visible) {
+            grid.setSelection(tiles.positionOf(activeId))
+            if (shrinkBitmap != null && fromContentRect != null && ValueAnimator.areAnimatorsEnabled()) {
+                val radiusPx = PREVIEW_CLIP_RADIUS_DP * (tiles.style?.density ?: 1f)
+                val duration = tiles.style?.duration ?: DEFAULT_TAB_TRANSITION_MS
+                scheduleShrinkIntoTile(grid, rootContainer, activeId) { toRect ->
+                    TabTransitionSpec(transitionSnapshot, shrinkBitmap, fromContentRect, toRect, duration, radiusPx)
+                }
+            } else {
+                revealView(overview, tiles.style?.duration)
+            }
+        } else {
+            transitionSnapshot.animate().cancel()
+            transitionSnapshot.visibility = View.GONE
+            transitionSnapshot.setImageBitmap(null)
+        }
+        bindSwipe()
+    }
+
+    private fun bindSwipe() {
+        val visible = !isOverviewOpen && hasNavigation
+        surface.switchTab =
+            if (!swipeBlocked && tiles.count > 1 && visible) {
+                { dispatchTabAction(action(it)) }
+            } else {
+                null
+            }
     }
 
     private fun renderTrail(parts: JSONArray) {
