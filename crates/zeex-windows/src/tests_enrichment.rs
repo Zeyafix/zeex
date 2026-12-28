@@ -1,11 +1,18 @@
 use std::fs;
-use std::path::Path;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use zeex_core::{DecodedVideoThumbnail, VideoThumbnailProvider};
+use zeex_core::{
+    CoreRuntime, DecodedVideoThumbnail, ThumbnailDiskCacheSettings, VideoThumbnailProvider,
+};
+use zeex_server::{
+    server::{PcAccessCoordinator, PcAccessServer},
+    transport::NetworkIdentity,
+};
 
-use super::connection::{Input, Update};
-use super::tests::{connect_manual_and_approve, fixture, folder, make_test_png, next};
+use super::connection::{Input, Pairing, Update};
+use super::tests::{Root, connect_manual_and_approve, fixture, folder, make_test_png, next};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -762,6 +769,116 @@ async fn audio_bitrate_inspects_over_pc_access_and_omits_corrupt() -> Result {
         .find(|entry| entry.relative_path == "broken.mp3")
         .ok_or("missing broken.mp3 detail")?;
     assert!(broken.audio_details.is_none());
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thumbnail_disk_cache_status_update_clear_and_error_work_over_pc_access() -> Result {
+    let root_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../temp")
+        .join(format!("windows-thumb-disk-rpc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root_path);
+    fs::create_dir_all(&root_path)?;
+    let root = Root(root_path);
+    let storage = root.0.join("storage");
+    let state_dir = root.0.join("state");
+    fs::create_dir_all(&storage)?;
+    fs::write(storage.join("sample.png"), make_test_png(48, 36))?;
+
+    let mut runtime = CoreRuntime::open_with_state_dir(&storage, &state_dir)?;
+    runtime.enable_internal_thumbnail_disk_cache()?;
+    let server = PcAccessServer::new(PcAccessCoordinator::with_state_dir(&state_dir)?, runtime);
+    let mut settings = server.settings().await;
+    settings.bind_host = Ipv4Addr::LOCALHOST.to_string();
+    settings.port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    server.update_settings(settings).await?;
+    server
+        .enable(NetworkIdentity::new(
+            "test",
+            vec![Ipv4Addr::LOCALHOST.into()],
+        )?)
+        .await?;
+    let url = format!(
+        "https://{}",
+        server.local_addr().await.ok_or("missing endpoint")?
+    );
+    let pair = Pairing::with_manual(url);
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let initial = folder(&client)?;
+
+    client.input.try_send(Input::LoadThumbnail {
+        generation: 1,
+        revision: initial.revision.clone(),
+        path: "sample.png".into(),
+        max_size: 96,
+    })?;
+    loop {
+        if let Update::ThumbnailLoaded { path, .. } = next(&client)? {
+            assert_eq!(path, "sample.png");
+            break;
+        }
+    }
+
+    client.input.try_send(Input::GetThumbnailDiskCacheStatus)?;
+    let status = loop {
+        if let Update::ThumbnailDiskCacheStatus(status) = next(&client)? {
+            break status;
+        }
+    };
+    assert!(status.entry_count >= 1);
+    assert!(status.used_bytes > 0);
+
+    let custom_limit = 2 * 1024 * 1024;
+    client
+        .input
+        .try_send(Input::UpdateThumbnailDiskCacheSettings(
+            ThumbnailDiskCacheSettings {
+                enabled: true,
+                max_bytes: custom_limit,
+            },
+        ))?;
+    let updated = loop {
+        if let Update::ThumbnailDiskCacheStatus(status) = next(&client)? {
+            break status;
+        }
+    };
+    assert_eq!(updated.max_bytes, custom_limit);
+
+    client
+        .input
+        .try_send(Input::UpdateThumbnailDiskCacheSettings(
+            ThumbnailDiskCacheSettings {
+                enabled: true,
+                max_bytes: 1,
+            },
+        ))?;
+    let err_msg = loop {
+        if let Update::ThumbnailDiskCacheError(message) = next(&client)? {
+            break message;
+        }
+    };
+    assert_ne!(err_msg, "");
+
+    client.input.try_send(Input::ClearThumbnailDiskCache)?;
+    let (removed_entries, freed_bytes, after_clear) = loop {
+        if let Update::ThumbnailDiskCacheCleared {
+            removed_entries,
+            freed_bytes,
+            status,
+        } = next(&client)?
+        {
+            break (removed_entries, freed_bytes, status);
+        }
+    };
+    assert!(removed_entries >= 1);
+    assert!(freed_bytes > 0);
+    assert_eq!(after_clear.used_bytes, 0);
 
     client.close();
     server.disable().await;

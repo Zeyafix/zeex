@@ -36,6 +36,8 @@ mod uia_tab_views_test;
 #[cfg(test)]
 mod uia_test;
 #[cfg(test)]
+mod uia_thumbnail_cache_test;
+#[cfg(test)]
 mod uia_updates_test;
 mod volumes;
 
@@ -413,8 +415,8 @@ impl App {
         self.volumes.reset();
         self.editors.reset_connected_views();
         crate::file_open_store::cleanup_temp_open_dir();
-        self.refresh_settings_copy();
         self.folder = None;
+        self.refresh_settings_copy();
         self.toolbar = None;
         self.selection_anchor = None;
         self.first_visible = 0;
@@ -478,12 +480,17 @@ impl App {
                 text(self.pc_status_btn, pc_label);
                 self.connected_policy = Some(policy);
                 self.refresh_settings_copy();
+                self.request_thumbnail_cache_status();
                 let _ = self.sync_chrome();
                 invalidate(self.pc_status_btn);
             }
             Update::Folder(folder) => {
+                let first_folder = self.folder.is_none();
                 self.pairing.clear_pending_on_folder();
                 self.display(*folder);
+                if first_folder {
+                    self.refresh_settings_copy();
+                }
             }
             Update::Navigation(navigation) => {
                 self.tab_previews.reconcile(&navigation.tabs);
@@ -540,7 +547,10 @@ impl App {
                 file_name,
                 choose_app,
             } => self.handle_external_open_ready(&local_path, &file_name, choose_app),
-            Update::TextOpened(_)
+            Update::ThumbnailDiskCacheStatus(_)
+            | Update::ThumbnailDiskCacheCleared { .. }
+            | Update::ThumbnailDiskCacheError(_)
+            | Update::TextOpened(_)
             | Update::TextWindow(_)
             | Update::TextSynced(_)
             | Update::TextRestored(_)
@@ -558,6 +568,19 @@ impl App {
 
     fn apply_editor_update(&mut self, update: Update) {
         match update {
+            Update::ThumbnailDiskCacheStatus(status) => {
+                self.handle_thumbnail_cache_status(status);
+            }
+            Update::ThumbnailDiskCacheCleared {
+                removed_entries,
+                freed_bytes,
+                status,
+            } => {
+                self.handle_thumbnail_cache_cleared(removed_entries, freed_bytes, status);
+            }
+            Update::ThumbnailDiskCacheError(message) => {
+                self.handle_thumbnail_cache_error(&message);
+            }
             Update::TextOpened(opened) => self.handle_text_opened(*opened),
             Update::TextWindow(window) => self.handle_text_window(&window),
             Update::TextSynced(snapshot) => self.handle_text_updated(&snapshot, false),

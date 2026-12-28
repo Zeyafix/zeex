@@ -658,6 +658,63 @@ impl PcAccessServer {
             .await
     }
 
+    pub async fn prune_orphaned_thumbnails_batch(
+        &self,
+        max_paths: usize,
+    ) -> Result<zeex_core::OrphanPruneReport, ZeexError> {
+        let (engine, volumes) = {
+            let runtime = self.runtime.read().await;
+            (runtime.image_engine_arc(), runtime.volumes().clone())
+        };
+        tokio::task::spawn_blocking(move || {
+            engine.prune_orphaned_thumbnails_batch(&volumes, max_paths)
+        })
+        .await
+        .map_err(|_| ZeexError::Internal {
+            detail: String::from("thumbnail orphan prune worker stopped"),
+        })?
+    }
+
+    #[must_use]
+    pub fn spawn_thumbnail_orphan_sweeper(
+        &self,
+        handle: &tokio::runtime::Handle,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> tokio::task::AbortHandle {
+        let runtime = Arc::clone(&self.runtime);
+        let task = handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            loop {
+                loop {
+                    let (engine, volumes) = {
+                        let guard = runtime.read().await;
+                        (guard.image_engine_arc(), guard.volumes().clone())
+                    };
+                    let report = tokio::task::spawn_blocking(move || {
+                        engine.prune_orphaned_thumbnails_batch(
+                            &volumes,
+                            zeex_core::DEFAULT_ORPHAN_CHECK_BATCH_SIZE,
+                        )
+                    })
+                    .await;
+                    let has_more = report
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some_and(|item| item.has_more);
+                    if !has_more {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                tokio::select! {
+                    () = notify.notified() => {}
+                    () = tokio::time::sleep(Duration::from_secs(300)) => {}
+                }
+            }
+        });
+        task.abort_handle()
+    }
+
     pub fn schedule_deferred_persist(&self) {
         self.deferred_persist.schedule();
     }
@@ -765,6 +822,24 @@ impl PcAccessServer {
                     .run_entry_thumbnail(session_id, tab_id, path, max_size)
                     .await?;
                 Ok(event)
+            }
+            CoreCommand::GetThumbnailDiskCacheStatus { session_id } => {
+                self.app_state()
+                    .run_thumbnail_disk_cache_status(session_id)
+                    .await
+            }
+            CoreCommand::UpdateThumbnailDiskCacheSettings {
+                session_id,
+                settings,
+            } => {
+                self.app_state()
+                    .run_thumbnail_disk_cache_update(session_id, settings)
+                    .await
+            }
+            CoreCommand::ClearThumbnailDiskCache { session_id } => {
+                self.app_state()
+                    .run_thumbnail_disk_cache_clear(session_id)
+                    .await
             }
             other => self.dispatch_phone_image_or_other_command(other).await,
         }

@@ -548,6 +548,7 @@ enum OffloadedCommandResult {
     Listing(Result<(DirectoryReadResult, OwnedSemaphorePermit), ZeexError>),
     Inspection(Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError>),
     Thumbnail(Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>),
+    ThumbnailDiskCache(Result<CoreEvent, ZeexError>),
     ImagePreview(
         Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>,
         Option<ResponseBudgetPermit>,
@@ -594,6 +595,28 @@ async fn run_offloaded_command(
                 .run_entry_thumbnail(session_id.clone(), tab_id.clone(), path.clone(), *max_size)
                 .await,
         ))),
+        CoreCommand::GetThumbnailDiskCacheStatus { session_id } => {
+            Ok(Some(OffloadedCommandResult::ThumbnailDiskCache(
+                state
+                    .run_thumbnail_disk_cache_status(session_id.clone())
+                    .await,
+            )))
+        }
+        CoreCommand::UpdateThumbnailDiskCacheSettings {
+            session_id,
+            settings,
+        } => Ok(Some(OffloadedCommandResult::ThumbnailDiskCache(
+            state
+                .run_thumbnail_disk_cache_update(session_id.clone(), *settings)
+                .await,
+        ))),
+        CoreCommand::ClearThumbnailDiskCache { session_id } => {
+            Ok(Some(OffloadedCommandResult::ThumbnailDiskCache(
+                state
+                    .run_thumbnail_disk_cache_clear(session_id.clone())
+                    .await,
+            )))
+        }
         CoreCommand::LoadImagePreview {
             session_id: cmd_session,
             path,
@@ -656,6 +679,7 @@ fn finish_command_dispatch(
                 Some(OffloadedCommandResult::Thumbnail(result)) => {
                     result.map(|(event, _permit)| event)
                 }
+                Some(OffloadedCommandResult::ThumbnailDiskCache(result)) => result,
                 Some(OffloadedCommandResult::ImagePreview(..)) => Err(ZeexError::Internal {
                     detail: String::from("unexpected offloaded preview state"),
                 }),

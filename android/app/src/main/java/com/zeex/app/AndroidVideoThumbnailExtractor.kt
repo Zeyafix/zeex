@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.util.Size
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.max
@@ -14,6 +15,11 @@ object AndroidVideoThumbnailExtractor {
     private const val RGBA_BYTES_PER_PIXEL = 4
     private const val MIN_DIM_PX = 32
     private const val MAX_DIM_PX = 192
+    private const val MAX_WEBP_QUALITY = 100
+    private const val OPAQUE_ALPHA = 255
+    private const val HALF_ALPHA = 127
+    private const val BYTE_MASK = 0xFF
+    private const val ALPHA_OFFSET = 3
     private const val REPRESENTATIVE_TIME_US = -1L
     private const val RIGHT_ANGLE_DEG = 90
     private const val STRAIGHT_ANGLE_DEG = 180
@@ -79,6 +85,65 @@ object AndroidVideoThumbnailExtractor {
         retriever: MediaMetadataRetriever,
         key: Int,
     ): Long = retriever.extractMetadata(key)?.toLongOrNull() ?: 0L
+
+    @JvmStatic
+    fun encodeWebpLossy(
+        width: Int,
+        height: Int,
+        rgba: ByteArray,
+        quality: Int,
+    ): ByteArray? {
+        val validDims = width in 1..MAX_DIM_PX && height in 1..MAX_DIM_PX
+        val expected = if (validDims) width * height * RGBA_BYTES_PER_PIXEL else 0
+        if (!validDims || rgba.size != expected) return null
+        val clampedQuality = quality.coerceIn(1, MAX_WEBP_QUALITY)
+        val pixels = premultiplyIfTransparent(rgba)
+        return runCatching {
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            try {
+                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
+                val out = ByteArrayOutputStream()
+                val ok = bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, clampedQuality, out)
+                if (ok) out.toByteArray() else null
+            } finally {
+                bitmap.recycle()
+            }
+        }.getOrNull()
+    }
+
+    internal fun premultiplyIfTransparent(rgba: ByteArray): ByteArray {
+        var hasAlpha = false
+        var idx = ALPHA_OFFSET
+        while (idx < rgba.size) {
+            if ((rgba[idx].toInt() and BYTE_MASK) < OPAQUE_ALPHA) {
+                hasAlpha = true
+                break
+            }
+            idx += RGBA_BYTES_PER_PIXEL
+        }
+        if (!hasAlpha) return rgba
+        val out = ByteArray(rgba.size)
+        var i = 0
+        while (i < rgba.size) {
+            val a = rgba[i + ALPHA_OFFSET].toInt() and BYTE_MASK
+            if (a == OPAQUE_ALPHA) {
+                out[i] = rgba[i]
+                out[i + 1] = rgba[i + 1]
+                out[i + 2] = rgba[i + 2]
+                out[i + ALPHA_OFFSET] = rgba[i + ALPHA_OFFSET]
+            } else if (a > 0) {
+                val r = rgba[i].toInt() and BYTE_MASK
+                val g = rgba[i + 1].toInt() and BYTE_MASK
+                val b = rgba[i + 2].toInt() and BYTE_MASK
+                out[i] = ((r * a + HALF_ALPHA) / OPAQUE_ALPHA).toByte()
+                out[i + 1] = ((g * a + HALF_ALPHA) / OPAQUE_ALPHA).toByte()
+                out[i + 2] = ((b * a + HALF_ALPHA) / OPAQUE_ALPHA).toByte()
+                out[i + ALPHA_OFFSET] = a.toByte()
+            }
+            i += RGBA_BYTES_PER_PIXEL
+        }
+        return out
+    }
 
     @JvmStatic
     fun extractPacked(

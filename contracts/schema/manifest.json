@@ -73,6 +73,8 @@
     "text-revision.schema.json",
     "text-save-report.schema.json",
     "text-window.schema.json",
+    "thumbnail-disk-cache-settings.schema.json",
+    "thumbnail-disk-cache-status.schema.json",
     "thumbnail-media-kind.schema.json",
     "transfer-entry-outcome.schema.json",
     "transport-security-mode.schema.json",

@@ -13,6 +13,9 @@ mod preview_job;
 mod siblings;
 mod svg_codec;
 mod thumbnail;
+mod thumbnail_disk_cache;
+mod thumbnail_disk_codec;
+mod thumbnail_disk_store;
 mod transform;
 mod types;
 pub(crate) mod video_meta;
@@ -20,6 +23,7 @@ mod webp_codec;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -27,7 +31,7 @@ use cap_std::fs::Metadata as CapMetadata;
 
 use crate::contracts::ZeexError;
 use crate::fs::path::parse_non_root_segments;
-use crate::fs::{StorageRoot, VolumeId};
+use crate::fs::{StorageRoot, VolumeId, VolumeRegistry};
 use crate::image::detect::{detect_supported_format, map_fs_error};
 use crate::image::gif_codec::{decode_gif_animation, decode_gif_preview, inspect_gif_header};
 use crate::image::heif_codec::{decode_heif_preview, inspect_heif_header};
@@ -48,6 +52,16 @@ pub use thumbnail::{
     EntryThumbnail, EntryThumbnailJob, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES,
     MIN_THUMBNAIL_DIMENSION, ThumbnailCache, ThumbnailCacheKey, ThumbnailCacheStats,
     ThumbnailMediaKind, VideoFormat, VideoThumbnailProvider,
+};
+pub use thumbnail_disk_cache::{
+    DEFAULT_ORPHAN_CHECK_BATCH_SIZE, DEFAULT_THUMBNAIL_DISK_CACHE_MAX_BYTES,
+    MAX_THUMBNAIL_DISK_CACHE_MAX_BYTES, MIN_THUMBNAIL_DISK_CACHE_MAX_BYTES, OrphanPruneReport,
+    ThumbnailDiskCache, ThumbnailDiskCacheDiagnostics, ThumbnailDiskCacheSettings,
+    ThumbnailDiskCacheStatus,
+};
+pub use thumbnail_disk_codec::{
+    DEFAULT_THUMBNAIL_WEBP_QUALITY, SourceFingerprint, ThumbnailDiskFormat,
+    ThumbnailEncoderProvider,
 };
 pub(crate) use types::clamp_frame_delay_ms;
 pub use types::{
@@ -72,6 +86,9 @@ pub(super) struct EngineState {
     pub(super) metadata_cache: HashMap<(VolumeId, String), (u64, ImageMetadata)>,
     pub(super) generations: HashMap<(VolumeId, String), u64>,
     pub(super) video_provider: Option<Arc<dyn VideoThumbnailProvider>>,
+    pub(super) thumbnail_encoder: Option<Arc<dyn ThumbnailEncoderProvider>>,
+    pub(super) thumbnail_disk_cache: Option<Arc<ThumbnailDiskCache>>,
+    pub(super) thumbnail_disk_settings: ThumbnailDiskCacheSettings,
 }
 
 #[derive(Debug)]
@@ -110,8 +127,154 @@ impl ImageEngine {
                 metadata_cache: HashMap::new(),
                 generations: HashMap::new(),
                 video_provider: None,
+                thumbnail_encoder: None,
+                thumbnail_disk_cache: None,
+                thumbnail_disk_settings: ThumbnailDiskCacheSettings::default(),
             }),
         }
+    }
+
+    pub fn configure_thumbnail_disk_cache(
+        &self,
+        cache_dir: impl Into<PathBuf>,
+        settings: ThumbnailDiskCacheSettings,
+    ) -> Result<(), ZeexError> {
+        settings.validate()?;
+        let disk = Arc::new(ThumbnailDiskCache::open(cache_dir, settings)?);
+        let mut guard = self.lock_state()?;
+        if let Some(encoder) = guard.thumbnail_encoder.clone() {
+            disk.set_encoder_provider(Some(encoder));
+        }
+        guard.thumbnail_disk_settings = settings;
+        guard.thumbnail_disk_cache = Some(disk);
+        Ok(())
+    }
+
+    pub fn set_thumbnail_encoder_provider(
+        &self,
+        provider: Option<Arc<dyn ThumbnailEncoderProvider>>,
+    ) -> Result<(), ZeexError> {
+        let disk = {
+            let mut guard = self.lock_state()?;
+            guard.thumbnail_encoder.clone_from(&provider);
+            guard.thumbnail_disk_cache.clone()
+        };
+        if let Some(disk_cache) = disk {
+            disk_cache.set_encoder_provider(provider);
+        }
+        Ok(())
+    }
+
+    pub fn thumbnail_disk_cache_status(&self) -> Result<ThumbnailDiskCacheStatus, ZeexError> {
+        let (disk, settings) = {
+            let guard = self.lock_state()?;
+            (
+                guard.thumbnail_disk_cache.clone(),
+                guard.thumbnail_disk_settings,
+            )
+        };
+        Ok(disk.map_or(
+            ThumbnailDiskCacheStatus {
+                enabled: settings.enabled,
+                used_bytes: 0,
+                max_bytes: settings.max_bytes,
+                entry_count: 0,
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                orphan_removals: 0,
+            },
+            |disk_cache| disk_cache.status(),
+        ))
+    }
+
+    pub fn update_thumbnail_disk_cache_settings(
+        &self,
+        settings: ThumbnailDiskCacheSettings,
+    ) -> Result<ThumbnailDiskCacheStatus, ZeexError> {
+        settings.validate()?;
+        let disk = {
+            let mut guard = self.lock_state()?;
+            guard.thumbnail_disk_settings = settings;
+            guard.thumbnail_disk_cache.clone()
+        };
+        match disk {
+            Some(disk_cache) => disk_cache.update_settings(settings),
+            None => Ok(ThumbnailDiskCacheStatus {
+                enabled: settings.enabled,
+                used_bytes: 0,
+                max_bytes: settings.max_bytes,
+                entry_count: 0,
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                orphan_removals: 0,
+            }),
+        }
+    }
+
+    pub fn clear_thumbnail_disk_cache(
+        &self,
+    ) -> Result<(u64, u64, ThumbnailDiskCacheStatus), ZeexError> {
+        let (disk, settings) = {
+            let guard = self.lock_state()?;
+            (
+                guard.thumbnail_disk_cache.clone(),
+                guard.thumbnail_disk_settings,
+            )
+        };
+        match disk {
+            Some(disk_cache) => disk_cache.clear(),
+            None => Ok((
+                0,
+                0,
+                ThumbnailDiskCacheStatus {
+                    enabled: settings.enabled,
+                    used_bytes: 0,
+                    max_bytes: settings.max_bytes,
+                    entry_count: 0,
+                    hits: 0,
+                    misses: 0,
+                    evictions: 0,
+                    orphan_removals: 0,
+                },
+            )),
+        }
+    }
+
+    pub fn flush_thumbnail_disk_cache(&self) -> Result<(), ZeexError> {
+        let disk = {
+            let guard = self.lock_state()?;
+            guard.thumbnail_disk_cache.clone()
+        };
+        if let Some(disk_cache) = disk {
+            disk_cache.flush_pending_writes();
+        }
+        Ok(())
+    }
+
+    pub fn thumbnail_disk_cache_diagnostics(
+        &self,
+    ) -> Result<ThumbnailDiskCacheDiagnostics, ZeexError> {
+        let disk = {
+            let guard = self.lock_state()?;
+            guard.thumbnail_disk_cache.clone()
+        };
+        Ok(disk.map_or_else(ThumbnailDiskCacheDiagnostics::default, |d| d.diagnostics()))
+    }
+
+    pub fn prune_orphaned_thumbnails_batch(
+        &self,
+        volumes: &VolumeRegistry,
+        max_paths: usize,
+    ) -> Result<OrphanPruneReport, ZeexError> {
+        let disk = {
+            let guard = self.lock_state()?;
+            guard.thumbnail_disk_cache.clone()
+        };
+        Ok(disk.map_or_else(OrphanPruneReport::default, |d| {
+            d.prune_orphans_batch(volumes, max_paths)
+        }))
     }
 
     #[must_use]
@@ -139,21 +302,27 @@ impl ImageEngine {
         volume_id: &VolumeId,
         relative_path: &str,
     ) -> Result<usize, ZeexError> {
-        let mut guard = self.lock_state()?;
-        let removed = guard
-            .cache
-            .invalidate_path_in_volume(volume_id, relative_path);
-        let _ = guard
-            .thumbnails
-            .invalidate_path_in_volume(volume_id, relative_path);
-        guard
-            .metadata_cache
-            .remove(&(volume_id.clone(), relative_path.to_owned()));
-        let counter = guard
-            .generations
-            .entry((volume_id.clone(), relative_path.to_owned()))
-            .or_insert(0);
-        *counter = counter.saturating_add(1);
+        let (removed, disk) = {
+            let mut guard = self.lock_state()?;
+            let removed = guard
+                .cache
+                .invalidate_path_in_volume(volume_id, relative_path);
+            let _ = guard
+                .thumbnails
+                .invalidate_path_in_volume(volume_id, relative_path);
+            guard
+                .metadata_cache
+                .remove(&(volume_id.clone(), relative_path.to_owned()));
+            let counter = guard
+                .generations
+                .entry((volume_id.clone(), relative_path.to_owned()))
+                .or_insert(0);
+            *counter = counter.saturating_add(1);
+            (removed, guard.thumbnail_disk_cache.clone())
+        };
+        if let Some(disk_cache) = disk {
+            let _ = disk_cache.invalidate_path_in_volume(volume_id, relative_path);
+        }
         Ok(removed)
     }
 
@@ -166,53 +335,56 @@ impl ImageEngine {
         volume_id: &VolumeId,
         relative_path: &str,
     ) -> Result<usize, ZeexError> {
-        let mut guard = self.lock_state()?;
-        let removed = guard
-            .cache
-            .invalidate_path_or_prefix_in_volume(volume_id, relative_path);
-        let _ = guard
-            .thumbnails
-            .invalidate_path_or_prefix_in_volume(volume_id, relative_path);
-        if relative_path.is_empty() {
-            guard
-                .metadata_cache
-                .retain(|(key_volume, _), _| key_volume != volume_id);
-        } else {
-            let meta_prefix = format!("{relative_path}/");
-            guard.metadata_cache.retain(|(key_volume, path), _| {
-                key_volume != volume_id
-                    || (path.as_str() != relative_path && !path.starts_with(&meta_prefix))
-            });
-        }
-        if relative_path.is_empty() {
-            for ((key_volume, _), counter) in &mut guard.generations {
-                if key_volume == volume_id {
-                    *counter = counter.saturating_add(1);
+        let (removed, disk) = {
+            let mut guard = self.lock_state()?;
+            let removed = guard
+                .cache
+                .invalidate_path_or_prefix_in_volume(volume_id, relative_path);
+            let _ = guard
+                .thumbnails
+                .invalidate_path_or_prefix_in_volume(volume_id, relative_path);
+            if relative_path.is_empty() {
+                guard
+                    .metadata_cache
+                    .retain(|(key_volume, _), _| key_volume != volume_id);
+                for ((key_volume, _), counter) in &mut guard.generations {
+                    if key_volume == volume_id {
+                        *counter = counter.saturating_add(1);
+                    }
+                }
+            } else {
+                let meta_prefix = format!("{relative_path}/");
+                guard.metadata_cache.retain(|(key_volume, path), _| {
+                    key_volume != volume_id
+                        || (path.as_str() != relative_path && !path.starts_with(&meta_prefix))
+                });
+                let prefix = format!("{relative_path}/");
+                let matching_keys: Vec<(VolumeId, String)> = guard
+                    .generations
+                    .keys()
+                    .filter(|(key_volume, path)| {
+                        key_volume == volume_id
+                            && (path.as_str() == relative_path || path.starts_with(&prefix))
+                    })
+                    .cloned()
+                    .collect();
+                for key in matching_keys {
+                    if let Some(counter) = guard.generations.get_mut(&key) {
+                        *counter = counter.saturating_add(1);
+                    }
+                }
+                let entry = guard
+                    .generations
+                    .entry((volume_id.clone(), relative_path.to_owned()))
+                    .or_insert(0);
+                if *entry == 0 {
+                    *entry = 1;
                 }
             }
-            return Ok(removed);
-        }
-        let prefix = format!("{relative_path}/");
-        let matching_keys: Vec<(VolumeId, String)> = guard
-            .generations
-            .keys()
-            .filter(|(key_volume, path)| {
-                key_volume == volume_id
-                    && (path.as_str() == relative_path || path.starts_with(&prefix))
-            })
-            .cloned()
-            .collect();
-        for key in matching_keys {
-            if let Some(counter) = guard.generations.get_mut(&key) {
-                *counter = counter.saturating_add(1);
-            }
-        }
-        let entry = guard
-            .generations
-            .entry((volume_id.clone(), relative_path.to_owned()))
-            .or_insert(0);
-        if *entry == 0 {
-            *entry = 1;
+            (removed, guard.thumbnail_disk_cache.clone())
+        };
+        if let Some(disk_cache) = disk {
+            let _ = disk_cache.invalidate_path_or_prefix_in_volume(volume_id, relative_path);
         }
         Ok(removed)
     }
@@ -786,7 +958,7 @@ impl ImageEngine {
         drop(file);
         let updated_meta = root.atomic_write_bytes_and_metadata(&validated, &output_bytes)?;
 
-        let (invalidated_cache_entries, new_generation) = {
+        let (invalidated_cache_entries, new_generation, disk) = {
             let mut guard = self.lock_state()?;
             let invalidated = guard
                 .cache
@@ -802,8 +974,11 @@ impl ImageEngine {
                 .entry((volume_id.clone(), canonical_relative.to_owned()))
                 .or_insert(0);
             *counter = counter.saturating_add(1);
-            (invalidated, *counter)
+            (invalidated, *counter, guard.thumbnail_disk_cache.clone())
         };
+        if let Some(disk_cache) = disk {
+            let _ = disk_cache.invalidate_path_in_volume(volume_id, canonical_relative);
+        }
 
         let revision = compute_file_revision(&updated_meta, new_generation);
 

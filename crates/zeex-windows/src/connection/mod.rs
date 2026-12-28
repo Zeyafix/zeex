@@ -13,7 +13,8 @@ use tokio::sync::mpsc::Sender;
 use zeex_core::{
     ConflictResolution, DirectoryEntryDetails, ImageAnimationFrame, ImageNavigationDirection,
     ImageSiblings, ReadOnlyTextDocument, RotationDirection, SessionAction, TextDocumentSaveMode,
-    TextEditorSnapshot, TextWindow, TrashItemId,
+    TextEditorSnapshot, TextWindow, ThumbnailDiskCacheSettings, ThumbnailDiskCacheStatus,
+    TrashItemId,
 };
 use zeex_ui::{
     ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView, Navigation,
@@ -154,6 +155,9 @@ pub(super) enum Input {
         path: String,
         max_size: u32,
     },
+    GetThumbnailDiskCacheStatus,
+    UpdateThumbnailDiskCacheSettings(ThumbnailDiskCacheSettings),
+    ClearThumbnailDiskCache,
 }
 
 pub(super) struct FolderUpdate {
@@ -191,6 +195,13 @@ pub(super) enum Update {
         revision: String,
         path: String,
     },
+    ThumbnailDiskCacheStatus(ThumbnailDiskCacheStatus),
+    ThumbnailDiskCacheCleared {
+        removed_entries: u64,
+        freed_bytes: u64,
+        status: ThumbnailDiskCacheStatus,
+    },
+    ThumbnailDiskCacheError(String),
     Volumes(Vec<StorageVolumeView>),
     Trash(Vec<TrashEntryView>),
     Conflict(ConflictDialogView),

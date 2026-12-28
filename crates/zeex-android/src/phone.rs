@@ -1,7 +1,10 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
 use zeex_core::{
     ClientKind, ConflictActualState, CoreCommand, CoreEvent, CoreRuntime, MAX_DIRECTORY_ROWS,
     MountedVolumeSpec, OpenedTextDocument, PcAccessTransportSettings, SessionId, SessionSnapshot,
@@ -61,6 +64,8 @@ pub(crate) struct Phone {
     folder: VirtualFolder,
     pending_qr: Option<QrPairingPayload>,
     pub(crate) image_prefetch: ImagePrefetchController,
+    pub(crate) orphan_sweep_notify: Arc<Notify>,
+    pub(crate) orphan_sweep_task: Option<AbortHandle>,
 }
 
 pub(crate) fn internal(error: &str) -> ZeexError {
@@ -92,17 +97,42 @@ fn serialize_toolbar_with_rename(
 }
 
 impl Phone {
+    #[cfg(test)]
     pub(crate) fn open(state: &Path, storage: &Path) -> Result<Self, ZeexError> {
-        Self::open_volumes(state, vec![MountedVolumeSpec::primary(storage)])
+        Self::open_with_cache_dir(state, state.join("row_thumbs"), storage)
     }
 
+    pub(crate) fn open_with_cache_dir(
+        state: &Path,
+        cache_dir: PathBuf,
+        storage: &Path,
+    ) -> Result<Self, ZeexError> {
+        Self::open_volumes_with_cache_dir(
+            state,
+            cache_dir,
+            vec![MountedVolumeSpec::primary(storage)],
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_volumes(
         state: &Path,
         specs: Vec<MountedVolumeSpec>,
     ) -> Result<Self, ZeexError> {
+        Self::open_volumes_with_cache_dir(state, state.join("row_thumbs"), specs)
+    }
+
+    pub(crate) fn open_volumes_with_cache_dir(
+        state: &Path,
+        cache_dir: PathBuf,
+        specs: Vec<MountedVolumeSpec>,
+    ) -> Result<Self, ZeexError> {
         let mut runtime = CoreRuntime::open_volumes_with_state_dir(specs, state)?;
         let _ = runtime.set_video_thumbnail_provider(crate::jni_video::current_provider());
+        let _ =
+            runtime.set_thumbnail_encoder_provider(crate::jni_video::current_thumbnail_encoder());
         let _ = runtime.load_persisted_state_or_recover()?;
+        let _ = runtime.configure_thumbnail_disk_cache(cache_dir);
         let session = SessionId::new("android-main")?;
         if runtime.sessions().session_snapshot(&session).is_err() {
             runtime
@@ -120,6 +150,8 @@ impl Phone {
             folder: VirtualFolder::new(),
             pending_qr: None,
             image_prefetch: ImagePrefetchController::new(),
+            orphan_sweep_notify: Arc::new(Notify::new()),
+            orphan_sweep_task: None,
         })
     }
 
@@ -156,6 +188,9 @@ impl Phone {
     ) -> Result<Value, ZeexError> {
         self.image_prefetch.cancel();
         let diff = self.server.sync_volumes(specs).await?;
+        if diff.changed {
+            self.trigger_orphan_sweep();
+        }
         let (volumes, active_volume_id) = self.volume_views().await?;
         Ok(json!({
             "volumes": volumes,

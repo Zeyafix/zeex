@@ -131,6 +131,7 @@ internal class SettingsPanel(
     private val dialogs = GeneralSettingsDialogs(activity)
     private val updates = AppUpdaterSection(activity)
     private val associations = FileAssociationsSection(activity, dialogs, fileOpen)
+    private val thumbnailCache = ThumbnailCacheSection(activity)
 
     private var binding = false
     private var openState = false
@@ -164,12 +165,14 @@ internal class SettingsPanel(
             onVisibilityChanged(true)
             associations.render()
         }
+        thumbnailCache.refresh()
         scroll.post { scroll.scrollTo(0, 0) }
     }
 
     fun closeSilently() {
         if (!openState) return
         dialogs.dismiss()
+        thumbnailCache.dismissDialogs()
         openState = false
         panel.show(false)
     }
@@ -177,6 +180,7 @@ internal class SettingsPanel(
     fun handleBack(): Boolean {
         if (!openState) return false
         dialogs.dismiss()
+        thumbnailCache.dismissDialogs()
         openState = false
         panel.show(false)
         onVisibilityChanged(false)
@@ -185,10 +189,14 @@ internal class SettingsPanel(
 
     fun onResume() {
         updates.onResume()
+        if (openState) {
+            thumbnailCache.refresh()
+        }
     }
 
     fun release() {
         dialogs.dismiss()
+        thumbnailCache.dismissDialogs()
         updates.release()
         openState = false
         panel.show(false)

@@ -131,6 +131,9 @@ pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::EntryDetails { .. }
             | Update::ThumbnailLoaded { .. }
             | Update::ThumbnailFailed { .. }
+            | Update::ThumbnailDiskCacheStatus(_)
+            | Update::ThumbnailDiskCacheCleared { .. }
+            | Update::ThumbnailDiskCacheError(_)
             | Update::Volumes(_)
             | Update::Notice(_)
             | Update::TransferProgress { .. }

@@ -913,6 +913,73 @@
                         android:textSize="14sp" />
                 </LinearLayout>
                 <TextView
+                    android:id="@+id/settings_thumb_cache_heading"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:accessibilityHeading="true"
+                    android:paddingStart="4dp"
+                    android:paddingBottom="6dp"
+                    android:text="@string/settings_thumbnail_cache_section"
+                    android:textColor="@color/folder"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="@dimen/gutter"
+                    android:background="@drawable/settings_section_bg"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="14dp"
+                    android:paddingVertical="8dp">
+                    <Switch
+                        android:id="@+id/settings_thumb_cache_enabled"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="@dimen/target"
+                        android:saveEnabled="false"
+                        android:text="@string/thumbnail_cache_enabled_label"
+                        android:textColor="@color/ink"
+                        android:textSize="16sp" />
+                    <TextView
+                        android:id="@+id/settings_thumb_cache_usage"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:paddingTop="2dp"
+                        android:textColor="@color/ink"
+                        android:textSize="13sp" />
+                    <TextView
+                        android:id="@+id/settings_thumb_cache_hint"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:paddingTop="2dp"
+                        android:paddingBottom="@dimen/gap"
+                        android:text="@string/thumbnail_cache_enabled_hint"
+                        android:textColor="@color/muted"
+                        android:textSize="13sp" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+                        <Button
+                            android:id="@+id/settings_thumb_cache_limit"
+                            style="@style/Action"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:gravity="start|center_vertical"
+                            android:text="@string/thumbnail_cache_limit_default" />
+                        <Button
+                            android:id="@+id/settings_thumb_cache_clear"
+                            style="@style/Action"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/thumbnail_cache_clear_action"
+                            android:textColor="@color/danger" />
+                    </LinearLayout>
+                </LinearLayout>
+                <TextView
                     android:id="@+id/settings_updates_heading"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

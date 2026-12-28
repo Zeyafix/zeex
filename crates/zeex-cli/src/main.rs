@@ -8,6 +8,7 @@ mod remote;
 mod session;
 mod storage;
 mod text;
+mod thumbnail_cache;
 mod update;
 
 use std::collections::BTreeMap;
@@ -385,6 +386,7 @@ enum CliCommand {
     TextClose(Box<text::TextDocumentArgs>),
     OpenImageView(Box<text::OpenImageViewArgs>),
     ReturnToFolder(Box<text::ReturnToFolderArgs>),
+    ThumbnailCache(Box<thumbnail_cache::ThumbnailCacheArgs>),
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -480,7 +482,7 @@ pub(crate) fn open_local_with_volumes(
         let specs = parse_local_volumes(root, extra_volumes, json)?;
         CoreRuntime::try_open_volumes_exclusive(specs)
     };
-    opened
+    let mut runtime = opened
         .map_err(|e| format_zeex_error(&e, json))?
         .ok_or_else(|| {
             format_cli_error(
@@ -488,7 +490,9 @@ pub(crate) fn open_local_with_volumes(
                 "another local session is using this root",
                 json,
             )
-        })
+        })?;
+    let _ = runtime.enable_internal_thumbnail_disk_cache();
+    Ok(runtime)
 }
 
 pub(crate) fn execute_persisted(
@@ -501,6 +505,8 @@ pub(crate) fn execute_persisted(
         CoreEvent::DirectoryRangeListed { .. }
             | CoreEvent::DirectoryEntriesInspected { .. }
             | CoreEvent::EntryThumbnailLoaded { .. }
+            | CoreEvent::ThumbnailDiskCacheStatusReported { .. }
+            | CoreEvent::ThumbnailDiskCacheCleared { .. }
     ) {
         runtime.save_persisted_state()?;
     }
@@ -837,6 +843,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         CliCommand::InspectEntries(args) => entries::run_inspect_entries(*args, json_mode),
         CliCommand::EntryThumbnail(args) => entries::run_entry_thumbnail(*args, json_mode),
+        CliCommand::ThumbnailCache(args) => thumbnail_cache::run_thumbnail_cache(*args, json_mode),
         CliCommand::Copy(args) => storage::run_copy(*args, json_mode),
         CliCommand::Move(args) => storage::run_move(*args, json_mode),
         CliCommand::Trash(args) => storage::run_trash(*args, json_mode),

@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 use jni::objects::{GlobalRef, JByteArray, JClass, JLongArray, JValue, JValueOwned};
 use jni::{JNIEnv, JavaVM};
 use zeex_core::{
-    AudioDetails, DecodedVideoThumbnail, ImageDimensions, MAX_THUMBNAIL_RGBA_BYTES, VideoDetails,
-    VideoThumbnailProvider,
+    AudioDetails, DecodedVideoThumbnail, ImageDimensions, MAX_THUMBNAIL_RGBA_BYTES,
+    ThumbnailEncoderProvider, VideoDetails, VideoThumbnailProvider,
 };
 
 const EXTRACTOR_CLASS_NAME: &str = "com/zeex/app/AndroidVideoThumbnailExtractor";
@@ -16,9 +16,12 @@ const METADATA_METHOD_NAME: &str = "extractMetadata";
 const METADATA_METHOD_SIG: &str = "(Ljava/lang/String;)[J";
 const AUDIO_BITRATE_METHOD_NAME: &str = "extractAudioBitrateKbps";
 const AUDIO_BITRATE_METHOD_SIG: &str = "(Ljava/lang/String;)J";
+const WEBP_ENCODE_METHOD_NAME: &str = "encodeWebpLossy";
+const WEBP_ENCODE_METHOD_SIG: &str = "(II[BI)[B";
 const PACKED_HEADER_BYTES: usize = 8;
 
 static VIDEO_PROVIDER: OnceLock<Arc<dyn VideoThumbnailProvider>> = OnceLock::new();
+static THUMBNAIL_ENCODER: OnceLock<Arc<dyn ThumbnailEncoderProvider>> = OnceLock::new();
 
 struct JniVideoThumbnailProvider {
     vm: JavaVM,
@@ -126,11 +129,71 @@ impl VideoThumbnailProvider for JniVideoThumbnailProvider {
     }
 }
 
+struct JniThumbnailEncoderProvider {
+    vm: JavaVM,
+    extractor_class: GlobalRef,
+}
+
+impl fmt::Debug for JniThumbnailEncoderProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JniThumbnailEncoderProvider")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ThumbnailEncoderProvider for JniThumbnailEncoderProvider {
+    fn encode_lossy_webp(
+        &self,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+        quality: u8,
+    ) -> Option<Vec<u8>> {
+        let jw = i32::try_from(width).ok()?;
+        let jh = i32::try_from(height).ok()?;
+        let jq = i32::from(quality);
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let jrgba = env.byte_array_from_slice(rgba_bytes).ok()?;
+        let class: &JClass<'_> = self.extractor_class.as_obj().into();
+        let result = env.call_static_method(
+            class,
+            WEBP_ENCODE_METHOD_NAME,
+            WEBP_ENCODE_METHOD_SIG,
+            &[
+                JValue::Int(jw),
+                JValue::Int(jh),
+                JValue::Object(&jrgba),
+                JValue::Int(jq),
+            ],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        let JValueOwned::Object(obj) = result.ok()? else {
+            return None;
+        };
+        if obj.is_null() {
+            return None;
+        }
+        let array = JByteArray::from(obj);
+        let encoded = env.convert_byte_array(array).ok()?;
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        Some(encoded)
+    }
+}
+
 pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
-    if VIDEO_PROVIDER.get().is_some() {
+    if VIDEO_PROVIDER.get().is_some() && THUMBNAIL_ENCODER.get().is_some() {
         return;
     }
     let Ok(vm) = env.get_java_vm() else {
+        return;
+    };
+    let Ok(vm_encoder) = env.get_java_vm() else {
         return;
     };
     let Ok(class) = env.find_class(EXTRACTOR_CLASS_NAME) else {
@@ -139,7 +202,13 @@ pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
         }
         return;
     };
-    let Ok(extractor_class) = env.new_global_ref(class) else {
+    let Ok(extractor_class) = env.new_global_ref(&class) else {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        return;
+    };
+    let Ok(encoder_class) = env.new_global_ref(class) else {
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
@@ -150,10 +219,19 @@ pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
         extractor_class,
     });
     let _ = VIDEO_PROVIDER.set(provider);
+    let encoder: Arc<dyn ThumbnailEncoderProvider> = Arc::new(JniThumbnailEncoderProvider {
+        vm: vm_encoder,
+        extractor_class: encoder_class,
+    });
+    let _ = THUMBNAIL_ENCODER.set(encoder);
 }
 
 pub(crate) fn current_provider() -> Option<Arc<dyn VideoThumbnailProvider>> {
     VIDEO_PROVIDER.get().cloned()
+}
+
+pub(crate) fn current_thumbnail_encoder() -> Option<Arc<dyn ThumbnailEncoderProvider>> {
+    THUMBNAIL_ENCODER.get().cloned()
 }
 
 pub(crate) fn parse_packed_video_thumbnail(

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::contracts::{CoreEvent, SessionId, TabId, ZeexError};
 use crate::fs::{AudioDetails, StorageRoot, ValidatedPath, VideoDetails, VolumeId};
 use crate::image::detect::{detect_supported_format, map_fs_error};
+use crate::image::thumbnail_disk_codec::SourceFingerprint;
 use crate::image::{ImageEngine, PreviewRequest};
 
 pub const DEFAULT_THUMBNAIL_MAX_DIMENSION: u32 = 160;
@@ -391,6 +392,7 @@ impl ImageEngine {
         let clamped_size = max_size.clamp(MIN_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_DIMENSION);
         let generation = self.path_generation(volume_id, canonical_relative)?;
         let revision = super::compute_file_revision(&file_meta, generation);
+        let fingerprint = SourceFingerprint::from_cap_metadata(&file_meta);
         let cache_key = ThumbnailCacheKey::for_volume(
             volume_id.clone(),
             canonical_relative,
@@ -398,12 +400,34 @@ impl ImageEngine {
             revision,
         );
 
-        {
+        let disk_cache = {
             let mut guard = self.lock_state()?;
             if let Some(cached) = guard.thumbnails.get(&cache_key) {
                 return Ok((cached, true));
             }
+            guard.thumbnail_disk_cache.clone()
+        };
+
+        if let Some(ref disk) = disk_cache
+            && let Some(from_disk) = disk.get(
+                volume_id,
+                canonical_relative,
+                clamped_size,
+                fingerprint,
+                revision,
+            )
+        {
+            self.store_thumbnail_if_current(
+                volume_id,
+                canonical_relative,
+                generation,
+                cache_key,
+                &from_disk,
+            )?;
+            return Ok((from_disk, true));
         }
+
+        let decode_guard = disk_cache.as_ref().and_then(|disk| disk.begin_decode());
 
         let thumbnail = if VideoFormat::from_path(Path::new(canonical_relative)).is_some() {
             drop(file);
@@ -423,13 +447,31 @@ impl ImageEngine {
             )?
         };
 
-        self.store_thumbnail_if_current(
-            volume_id,
-            canonical_relative,
-            generation,
-            cache_key,
-            &thumbnail,
-        )?;
+        let disk_still_valid = match (&disk_cache, &decode_guard) {
+            (Some(disk), Some(guard)) => {
+                disk.is_decode_still_valid(guard, volume_id, canonical_relative)
+            }
+            _ => true,
+        };
+        if disk_still_valid {
+            self.store_thumbnail_if_current(
+                volume_id,
+                canonical_relative,
+                generation,
+                cache_key,
+                &thumbnail,
+            )?;
+            if let (Some(disk), Some(guard)) = (disk_cache, decode_guard) {
+                disk.enqueue_write(
+                    volume_id.clone(),
+                    canonical_relative.to_owned(),
+                    clamped_size,
+                    fingerprint,
+                    &thumbnail,
+                    guard,
+                );
+            }
+        }
 
         Ok((thumbnail, false))
     }

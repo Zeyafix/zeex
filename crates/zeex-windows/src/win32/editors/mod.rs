@@ -6,6 +6,7 @@ mod richedit;
 mod settings;
 mod tab_state;
 mod text;
+mod thumbnail_cache;
 mod updates;
 
 use windows::Win32::{
@@ -49,7 +50,8 @@ pub(super) use richedit::{get_richedit_max_scroll_y, get_richedit_scroll_y};
 pub(super) use settings::{
     SETTINGS_APPEARANCE_HEADING, SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISPLAY_INFO,
     SETTINGS_FILES_DESC, SETTINGS_FILES_HEADING, SETTINGS_HEADING, SETTINGS_OPEN,
-    SETTINGS_THEME_TOGGLE, SETTINGS_UPDATES, SETTINGS_UPDATES_HEADING, SETTINGS_UPDATES_INFO,
+    SETTINGS_THEME_TOGGLE, SETTINGS_THUMB_CACHE, SETTINGS_THUMB_CACHE_HEADING,
+    SETTINGS_THUMB_CACHE_INFO, SETTINGS_UPDATES, SETTINGS_UPDATES_HEADING, SETTINGS_UPDATES_INFO,
 };
 pub(super) use text::{
     CloseTarget, TEXT_BACK, TEXT_CONFIRM_PRIMARY, TEXT_INPUT, TEXT_REDO, TEXT_SAVE, TEXT_UNDO,
@@ -58,6 +60,11 @@ pub(super) use text::{
 pub(super) use text::{
     TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_SECONDARY, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL,
     TEXT_NEXT_WINDOW, TEXT_WINDOW_LABEL,
+};
+pub(super) use thumbnail_cache::{
+    THUMB_CACHE_BACK, THUMB_CACHE_CLEAR, THUMB_CACHE_HEADING, THUMB_CACHE_LIMIT_HEADING,
+    THUMB_CACHE_NOTE, THUMB_CACHE_PRESET_BASE, THUMB_CACHE_PRESET_COUNT, THUMB_CACHE_STATUS,
+    THUMB_CACHE_SUMMARY, THUMB_CACHE_TOGGLE,
 };
 pub(super) use updates::UPDATES_BACK;
 #[cfg(test)]
@@ -139,6 +146,7 @@ pub(super) struct EditorsPanel {
     image: image::ImageViewerState,
     settings: settings::SettingsState,
     pc_access: pc_access::PcAccessState,
+    thumbnail_cache: thumbnail_cache::ThumbnailCacheState,
     updates: updates::UpdatesState,
     open_with: open_with::OpenWithState,
     tab_state: tab_state::PerTabEditorState,
@@ -151,6 +159,7 @@ impl EditorsPanel {
             image: image::ImageViewerState::new(root)?,
             settings: settings::SettingsState::new(root)?,
             pc_access: pc_access::PcAccessState::new(root)?,
+            thumbnail_cache: thumbnail_cache::ThumbnailCacheState::new(root)?,
             updates: updates::UpdatesState::new(root)?,
             open_with: open_with::OpenWithState::new(root)?,
             tab_state: tab_state::PerTabEditorState::load(),
@@ -170,8 +179,13 @@ impl EditorsPanel {
             || self.image.is_active()
             || self.settings.is_open()
             || self.pc_access.is_open()
+            || self.thumbnail_cache.is_open()
             || self.updates.is_open()
             || self.open_with.is_open()
+    }
+
+    pub(super) const fn thumbnail_cache_open(&self) -> bool {
+        self.thumbnail_cache.is_open()
     }
 
     pub(super) const fn updates_open(&self) -> bool {
@@ -214,6 +228,7 @@ impl EditorsPanel {
         self.text.reset();
         self.image.reset();
         self.pc_access.set_open(false);
+        self.thumbnail_cache.reset_connected();
         self.open_with.reset_connected();
         self.tab_state.clear_connected_session_state();
     }
@@ -282,6 +297,7 @@ impl EditorsPanel {
     ) {
         let obscured = self.settings.is_open()
             || self.pc_access.is_open()
+            || self.thumbnail_cache.is_open()
             || self.updates.is_open()
             || self.open_with.is_open()
             || tabs_open;
@@ -293,6 +309,7 @@ impl EditorsPanel {
             dpi,
             font_scale_pct,
             self.pc_access.is_open()
+                || self.thumbnail_cache.is_open()
                 || self.updates.is_open()
                 || self.open_with.is_managing()
                 || self.open_with.is_chooser_open(),
@@ -304,11 +321,14 @@ impl EditorsPanel {
             dpi,
             font_scale_pct,
             connected,
-            self.updates.is_open()
+            self.thumbnail_cache.is_open()
+                || self.updates.is_open()
                 || self.open_with.is_managing()
                 || self.open_with.is_chooser_open(),
             place,
         );
+        self.thumbnail_cache
+            .place(rect, area, dpi, font_scale_pct, place);
         self.updates.place(rect, area, dpi, font_scale_pct, place);
         self.open_with.place(area, dpi, font_scale_pct, place);
     }
@@ -373,10 +393,13 @@ impl App {
         self.editors.settings.set_open(open);
         if open {
             self.editors.pc_access.set_open(false);
+            let _ = self.editors.thumbnail_cache.close();
             self.tabs.open = false;
             self.list_focused = false;
             self.refresh_settings_copy();
+            self.request_thumbnail_cache_status();
         } else {
+            let _ = self.editors.thumbnail_cache.close();
             let _ = self.editors.open_with.close_manager();
             let _ = self.editors.updates.close();
         }
@@ -396,6 +419,7 @@ impl App {
         self.editors.pc_access.set_open(open);
         if open {
             self.editors.settings.set_open(false);
+            let _ = self.editors.thumbnail_cache.close();
             let _ = self.editors.open_with.close_manager();
             let _ = self.editors.updates.close();
             self.tabs.open = false;
@@ -471,6 +495,52 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(super) fn settings_overlay_shortcut(
+        &mut self,
+        msg: &MSG,
+        key: VIRTUAL_KEY,
+    ) -> Option<bool> {
+        if msg.message != WM_KEYDOWN {
+            return None;
+        }
+        if self.editors.thumbnail_cache_open() {
+            if key == VK_ESCAPE {
+                let _ = self.close_thumbnail_cache_panel();
+                return Some(true);
+            }
+            return Some(false);
+        }
+        if self.editors.updates_open() {
+            if key == VK_ESCAPE {
+                let _ = self.close_updates_panel();
+                return Some(true);
+            }
+            return Some(false);
+        }
+        if self.editors.open_with_open() {
+            if key == VK_ESCAPE {
+                let _ = self.dismiss_open_with();
+                return Some(true);
+            }
+            return Some(false);
+        }
+        if self.editors.pc_access_open() {
+            if key == VK_ESCAPE {
+                self.toggle_pc_access(false);
+                return Some(true);
+            }
+            return Some(false);
+        }
+        if self.editors.settings_open() {
+            if key == VK_ESCAPE {
+                self.toggle_settings(false);
+                return Some(true);
+            }
+            return Some(false);
+        }
+        None
     }
 
     pub(super) fn text_editor_shortcut(
@@ -578,6 +648,10 @@ impl App {
                 self.open_associations_manager();
                 true
             }
+            SETTINGS_THUMB_CACHE => {
+                self.open_thumbnail_cache_panel();
+                true
+            }
             SETTINGS_UPDATES => {
                 self.open_updates_panel();
                 true
@@ -592,7 +666,8 @@ impl App {
                 true
             }
             _ => {
-                self.updates_click(id)
+                self.thumbnail_cache_click(id)
+                    || self.updates_click(id)
                     || self.open_with_click(id)
                     || self.text_editor_click(id)
                     || self.image_viewer_click(id)

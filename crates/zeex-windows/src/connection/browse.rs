@@ -10,10 +10,12 @@ use zeex_core::{
 };
 use zeex_ui::{
     AcceptOutcome, FolderToolbar, Navigation, PendingRequest, RecoveryAction, StorageVolumeView,
-    TrashEntryView, VirtualFolder, clear_clipboard_command, create_directory_command,
-    create_file_command, delete_trash_item_command, empty_trash_command, inspect_entries_command,
-    list_trash_command, list_volumes_command, load_entry_thumbnail_command, move_to_trash_command,
-    paste_command, remove_clipboard_entry_command, rename_command, restore_from_trash_command,
+    TrashEntryView, VirtualFolder, clear_clipboard_command, clear_thumbnail_disk_cache_command,
+    create_directory_command, create_file_command, delete_trash_item_command, empty_trash_command,
+    get_thumbnail_disk_cache_status_command, inspect_entries_command, list_trash_command,
+    list_volumes_command, load_entry_thumbnail_command, move_to_trash_command, paste_command,
+    remove_clipboard_entry_command, rename_command, restore_from_trash_command,
+    update_thumbnail_disk_cache_settings_command,
 };
 
 use super::editors::{self, EditorRefresh};
@@ -683,6 +685,63 @@ impl BrowseState<'_> {
                 max_size,
             } => {
                 self.spawn_thumbnail_fetch(generation, revision, path, max_size);
+                Ok(())
+            }
+            Input::GetThumbnailDiskCacheStatus => {
+                let cmd = get_thumbnail_disk_cache_status_command(self.client.session_id());
+                match self.client.execute(&cmd).await {
+                    Ok(CoreEvent::ThumbnailDiskCacheStatusReported { status, .. }) => {
+                        let _ = self.output.send(Update::ThumbnailDiskCacheStatus(status));
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .output
+                            .send(Update::ThumbnailDiskCacheError(err.to_string()));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Input::UpdateThumbnailDiskCacheSettings(settings) => {
+                let cmd = update_thumbnail_disk_cache_settings_command(
+                    self.client.session_id(),
+                    settings,
+                );
+                match self.client.execute(&cmd).await {
+                    Ok(CoreEvent::ThumbnailDiskCacheUpdated { status, .. }) => {
+                        let _ = self.output.send(Update::ThumbnailDiskCacheStatus(status));
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .output
+                            .send(Update::ThumbnailDiskCacheError(err.to_string()));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Input::ClearThumbnailDiskCache => {
+                let cmd = clear_thumbnail_disk_cache_command(self.client.session_id());
+                match self.client.execute(&cmd).await {
+                    Ok(CoreEvent::ThumbnailDiskCacheCleared {
+                        removed_entries,
+                        freed_bytes,
+                        status,
+                        ..
+                    }) => {
+                        let _ = self.output.send(Update::ThumbnailDiskCacheCleared {
+                            removed_entries,
+                            freed_bytes,
+                            status,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .output
+                            .send(Update::ThumbnailDiskCacheError(err.to_string()));
+                    }
+                    _ => {}
+                }
                 Ok(())
             }
             _ => Ok(()),
