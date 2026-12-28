@@ -268,6 +268,38 @@ internal fun persistCacheToBridge(
     }
 }
 
+private fun activePreviewSourceView(
+    activity: Activity,
+    textEditor: TextEditorPanel,
+    imageViewer: ImageViewerPanel,
+): Pair<View?, Boolean> =
+    when {
+        textEditor.isOpen -> activity.findViewById<View>(R.id.editor_stage) to false
+        imageViewer.isOpen -> activity.findViewById<View>(R.id.viewer_stage) to true
+        else -> activity.findViewById<View>(R.id.list_area) to false
+    }
+
+private fun captureActivePreview(
+    activity: Activity,
+    previewCache: TabPreviewCache,
+    location: FolderLocation?,
+    sourceAndCrop: Pair<View?, Boolean>,
+) {
+    val activeId = location?.activeTabId
+    val stamp = location?.activePreviewStamp.orEmpty()
+    val (source, centerCrop) = sourceAndCrop
+    val visibleSource = source?.takeIf { it.visibility == View.VISIBLE }
+    if (activeId != null && stamp.isNotEmpty() && visibleSource != null) {
+        previewCache.captureFromView(
+            tabId = activeId,
+            stamp = stamp,
+            source = visibleSource,
+            surfaceColor = activity.getColor(R.color.surface),
+            centerCrop = centerCrop,
+        )
+    }
+}
+
 internal class TabViewCoordinator(
     private val activity: Activity,
     private val textEditor: TextEditorPanel,
@@ -275,12 +307,18 @@ internal class TabViewCoordinator(
     private val onVisibilityChanged: (Boolean, Boolean) -> Unit,
 ) {
     internal val tabCache = TabViewCache()
+    internal val previewCache = TabPreviewCache()
     private var location: FolderLocation? = null
     private var pendingDirtyCloseTabId: String? = null
     private var restoredInitialView = false
 
     fun bind(target: FolderLocation) {
         location = target
+        target.previewCache = previewCache
+        target.activeContentRectProvider = {
+            val root = activity.findViewById<View>(android.R.id.content)
+            activePreviewSourceView(activity, textEditor, imageViewer).first?.let { rectRelativeTo(it, root) }
+        }
         textEditor.scrollSaver.onSettled = { viewport ->
             val activeId = target.activeTabId
             if (activeId != null && tabCache.getText(activeId) != viewport) {
@@ -293,9 +331,12 @@ internal class TabViewCoordinator(
             imageViewer.tabCount = count
         }
         target.onBeforeOpenOverview = { showOverview ->
+            val source = activePreviewSourceView(activity, textEditor, imageViewer)
+            captureActivePreview(activity, previewCache, target, source)
             textEditor.flushForTabAction {
                 activity.phone.submitRaw(request("folder").put("first", 0).put("visible", 1)) { window ->
                     window?.optJSONObject("navigation")?.let { nav -> target.renderNavigationOnly(nav) }
+                    captureActivePreview(activity, previewCache, target, source)
                     showOverview()
                 }
             }
@@ -394,6 +435,7 @@ internal class TabViewCoordinator(
                 target.dismiss()
                 textEditor.promptCloseDirtyTab(title) {
                     tabCache.forgetTab(tabId)
+                    previewCache.forget(tabId)
                     persistCacheToBridge(activity, tabCache)
                     executeTabNavigation(target, closeAction)
                 }
@@ -407,11 +449,13 @@ internal class TabViewCoordinator(
             isActive ->
                 detachActiveViewToCache(target.activeTabId) {
                     tabCache.forgetTab(tabId)
+                    previewCache.forget(tabId)
                     persistCacheToBridge(activity, tabCache)
                     executeTabNavigation(target, closeAction)
                 }
             else -> {
                 tabCache.forgetTab(tabId)
+                previewCache.forget(tabId)
                 persistCacheToBridge(activity, tabCache)
                 executeTabNavigation(target, closeAction)
             }
@@ -422,6 +466,12 @@ internal class TabViewCoordinator(
         tabId: String?,
         onDone: () -> Unit,
     ) {
+        captureActivePreview(
+            activity,
+            previewCache,
+            location,
+            activePreviewSourceView(activity, textEditor, imageViewer),
+        )
         when {
             textEditor.isOpen ->
                 textEditor.detachForTabSwitch { saved ->
@@ -479,6 +529,7 @@ internal class TabViewCoordinator(
                         val (title, _) = target.tabInfo(activeId)
                         textEditor.promptCloseDirtyTab(title) {
                             tabCache.forgetTab(activeId)
+                            previewCache.forget(activeId)
                             persistCacheToBridge(activity, tabCache)
                             executeTabNavigation(target, JSONObject().put("type", "close").put("id", activeId))
                         }
