@@ -89,6 +89,17 @@ jobs:
         run: cargo clippy --locked -p zeex-windows --all-targets -- -D warnings
       - name: Run Windows workspace and client integration tests
         run: cargo test --locked -p zeex-core -p zeex-protocol -p zeex-client -p zeex-cli -p zeex-ui -p zeex-windows -p zeex-lint -p xtask
+      - name: Verify portable static-CRT Windows EXE imports
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p zeex-windows --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:RUSTFLAGS
+          cargo xtask verify-windows-exe target/x86_64-pc-windows-msvc/debug/ZeEx.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   android:
     name: Android Kotlin lint, JNI and ARM APKs

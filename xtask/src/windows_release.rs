@@ -31,12 +31,14 @@ const ALLOWED_OS_DLLS: &[&str] = &[
     "d2d1.dll",
     "dwrite.dll",
     "gdi32.dll",
+    "iphlpapi.dll",
     "kernel32.dll",
     "ntdll.dll",
     "ole32.dll",
     "oleaut32.dll",
     "psapi.dll",
     "shell32.dll",
+    "shlwapi.dll",
     "uiautomationcore.dll",
     "user32.dll",
     "userenv.dll",
@@ -570,6 +572,8 @@ mod tests {
                 "KERNEL32.dll",
                 "user32.dll",
                 "d2d1.dll",
+                "iphlpapi.dll",
+                "shlwapi.dll",
                 "api-ms-win-core-synch-l1-2-0.dll",
             ],
             &[],
@@ -578,6 +582,8 @@ mod tests {
         assert_eq!(verified.machine, IMAGE_FILE_MACHINE_AMD64);
         assert_eq!(verified.subsystem, IMAGE_SUBSYSTEM_WINDOWS_GUI);
         assert!(verified.imports.contains("kernel32.dll"));
+        assert!(verified.imports.contains("iphlpapi.dll"));
+        assert!(verified.imports.contains("shlwapi.dll"));
         assert!(
             verified
                 .imports
