@@ -100,7 +100,15 @@ fn find_by_automation_id(
 fn variant_string(value: &VARIANT) -> Option<String> {
     unsafe {
         if value.Anonymous.Anonymous.vt == VT_BSTR {
-            Some(value.Anonymous.Anonymous.Anonymous.bstrVal.to_string())
+            Some(
+                value
+                    .Anonymous
+                    .Anonymous
+                    .Anonymous
+                    .bstrVal
+                    .display()
+                    .to_string(),
+            )
         } else {
             None
         }
@@ -189,13 +197,13 @@ fn verify_uia_toggle_roundtrip(uia: &IUIAutomation, list: &IUIAutomationElement)
     let file_toggle = wait_until("file_toggle", Duration::from_secs(5), || {
         find_by_automation_id(uia, list, "toggle:Заявка-000.txt")
     })?;
-    let file_row_name = unsafe { file_row.CurrentName()? }.to_string();
+    let file_row_name = unsafe { file_row.CurrentName()? }.display().to_string();
     assert!(
         file_row_name.starts_with("File, Заявка-000.txt, ") && file_row_name.contains(" B"),
         "expected file row accessible name with size metadata, got: {file_row_name}"
     );
     assert_eq!(
-        unsafe { file_toggle.CurrentName()? }.to_string(),
+        unsafe { file_toggle.CurrentName()? }.display().to_string(),
         "Select Заявка-000.txt"
     );
     assert_ne!(read_runtime_id(&file_row)?, read_runtime_id(&file_toggle)?);
@@ -321,6 +329,7 @@ fn verify_pc_status_toolbar_and_backspace(
         let pc_name = uia
             .ElementFromHandle(pc_status_hwnd)?
             .CurrentName()?
+            .display()
             .to_string();
         assert!(pc_name.contains("PC access: HTTPS"));
         invoke_dialog_button(uia, root_hwnd, PC_STATUS)?;
@@ -339,7 +348,10 @@ fn verify_pc_status_toolbar_and_backspace(
             IsWindowVisible(primary_0).as_bool().then_some(())
         })?;
         assert_eq!(
-            uia.ElementFromHandle(primary_0)?.CurrentName()?.to_string(),
+            uia.ElementFromHandle(primary_0)?
+                .CurrentName()?
+                .display()
+                .to_string(),
             "Create file"
         );
 
@@ -357,6 +369,7 @@ fn verify_pc_status_toolbar_and_backspace(
         assert_eq!(
             uia.ElementFromHandle(danger_hwnd)?
                 .CurrentName()?
+                .display()
                 .to_string(),
             "Delete"
         );
@@ -401,7 +414,10 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let list = uia.ElementFromHandle(list_hwnd)?;
             assert_eq!(list.CurrentControlType()?, UIA_ListControlTypeId);
-            assert_eq!(list.CurrentAutomationId()?.to_string(), "folder-list");
+            assert_eq!(
+                list.CurrentAutomationId()?.display().to_string(),
+                "folder-list"
+            );
 
             let docs_row = wait_until("docs_row", Duration::from_secs(10), || {
                 find_by_automation_id(&uia, &list, "row:Documents")
@@ -410,9 +426,15 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
                 find_by_automation_id(&uia, &list, "toggle:Documents")
             })?;
             assert_eq!(docs_row.CurrentControlType()?, UIA_ListItemControlTypeId);
-            assert_eq!(docs_row.CurrentName()?.to_string(), "Folder, Documents");
+            assert_eq!(
+                docs_row.CurrentName()?.display().to_string(),
+                "Folder, Documents"
+            );
             assert_eq!(docs_toggle.CurrentControlType()?, UIA_CheckBoxControlTypeId);
-            assert_eq!(docs_toggle.CurrentName()?.to_string(), "Select Documents");
+            assert_eq!(
+                docs_toggle.CurrentName()?.display().to_string(),
+                "Select Documents"
+            );
 
             let row_rect = docs_row.CurrentBoundingRectangle()?;
             let toggle_rect = docs_toggle.CurrentBoundingRectangle()?;
@@ -462,7 +484,7 @@ async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() ->
             let inside = wait_until("inside_file", Duration::from_secs(5), || {
                 find_by_automation_id(&uia, &list, "row:Documents/inside.txt")
             })?;
-            let inside_name = inside.CurrentName()?.to_string();
+            let inside_name = inside.CurrentName()?.display().to_string();
             assert!(
                 inside_name.starts_with("File, inside.txt, 0 B"),
                 "unexpected file accessibility name: {inside_name}"
@@ -499,13 +521,17 @@ fn verify_empty_and_invalid_address_validation(
         invoke_qr.Invoke()?;
 
         let pair_elem = uia.ElementFromHandle(pair_hwnd)?;
-        assert_eq!(pair_elem.CurrentName()?.to_string(), "Request pairing");
-        assert_eq!(show_qr.CurrentName()?.to_string(), "Show QR code");
+        assert_eq!(
+            pair_elem.CurrentName()?.display().to_string(),
+            "Request pairing"
+        );
+        assert_eq!(show_qr.CurrentName()?.display().to_string(), "Show QR code");
         assert!(!IsWindowVisible(qr_hwnd).as_bool());
         assert!(IsWindowVisible(address_hwnd).as_bool());
         let status = uia
             .ElementFromHandle(status_hwnd)?
             .CurrentName()?
+            .display()
             .to_string();
         assert!(status.contains("https://"));
 
@@ -513,11 +539,15 @@ fn verify_empty_and_invalid_address_validation(
         let invoke_pair: IUIAutomationInvokePattern =
             pair_elem.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
         invoke_pair.Invoke()?;
-        assert_eq!(pair_elem.CurrentName()?.to_string(), "Request pairing");
+        assert_eq!(
+            pair_elem.CurrentName()?.display().to_string(),
+            "Request pairing"
+        );
         assert!(!IsWindowVisible(qr_hwnd).as_bool());
         let invalid_status = uia
             .ElementFromHandle(status_hwnd)?
             .CurrentName()?
+            .display()
             .to_string();
         assert!(invalid_status.contains("https://"));
     }
@@ -539,7 +569,13 @@ fn verify_qr_show_and_cancel(
             IsWindowVisible(qr_hwnd).as_bool().then_some(())
         })?;
         let qr_control = uia.ElementFromHandle(qr_hwnd)?;
-        assert!(qr_control.CurrentName()?.to_string().contains("QR pairing"));
+        assert!(
+            qr_control
+                .CurrentName()?
+                .display()
+                .to_string()
+                .contains("QR pairing")
+        );
 
         let cancel_btn = uia.ElementFromHandle(pair_hwnd)?;
         let invoke_cancel: IUIAutomationInvokePattern =
@@ -591,6 +627,7 @@ async fn windows_uia_pairing_validates_synchronously_shows_qr_and_sas_and_connec
                 control
                     .CurrentName()
                     .ok()?
+                    .display()
                     .to_string()
                     .contains("Trusted HTTP")
                     .then_some(())
@@ -602,6 +639,7 @@ async fn windows_uia_pairing_validates_synchronously_shows_qr_and_sas_and_connec
                 control
                     .CurrentName()
                     .ok()?
+                    .display()
                     .to_string()
                     .contains("HTTPS")
                     .then_some(())
@@ -618,7 +656,11 @@ async fn windows_uia_pairing_validates_synchronously_shows_qr_and_sas_and_connec
                 .verification_code
                 .as_deref()
                 .ok_or("missing expected sas code")?;
-            let sas_name = uia.ElementFromHandle(sas_hwnd)?.CurrentName()?.to_string();
+            let sas_name = uia
+                .ElementFromHandle(sas_hwnd)?
+                .CurrentName()?
+                .display()
+                .to_string();
             assert!(sas_name.contains(expected_code));
 
             let _ = approve_next_manual_pairing(&server).await?;
@@ -666,6 +708,7 @@ fn verify_uia_trash_restore(
         assert!(
             restore_btn
                 .CurrentName()?
+                .display()
                 .to_string()
                 .contains("000-renamed.txt")
         );
@@ -932,17 +975,17 @@ fn verify_uia_image_and_settings(
                 return None;
             }
             let title = uia.ElementFromHandle(title_hwnd).ok()?.CurrentName().ok()?;
-            title.to_string().contains("6 × 4").then_some(())
+            title.display().to_string().contains("6 × 4").then_some(())
         })?;
         invoke_dialog_button(uia, root, IMAGE_ROTATE_RIGHT)?;
         wait_until("image_rotated_right", Duration::from_secs(5), || {
             let title = uia.ElementFromHandle(title_hwnd).ok()?.CurrentName().ok()?;
-            title.to_string().contains("4 × 6").then_some(())
+            title.display().to_string().contains("4 × 6").then_some(())
         })?;
         invoke_dialog_button(uia, root, IMAGE_ROTATE_LEFT)?;
         wait_until("image_rotated_left", Duration::from_secs(5), || {
             let title = uia.ElementFromHandle(title_hwnd).ok()?.CurrentName().ok()?;
-            title.to_string().contains("6 × 4").then_some(())
+            title.display().to_string().contains("6 × 4").then_some(())
         })?;
         invoke_dialog_button(uia, root, IMAGE_BACK)?;
 
@@ -965,12 +1008,18 @@ fn verify_uia_image_and_settings(
         invoke_dialog_button(uia, root, SETTINGS_THEME_TOGGLE)?;
         wait_until("dark_theme_enabled", Duration::from_secs(5), || {
             let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
-            name.to_string().contains("Light theme").then_some(())
+            name.display()
+                .to_string()
+                .contains("Light theme")
+                .then_some(())
         })?;
         invoke_dialog_button(uia, root, SETTINGS_THEME_TOGGLE)?;
         wait_until("light_theme_restored", Duration::from_secs(5), || {
             let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
-            name.to_string().contains("Dark theme").then_some(())
+            name.display()
+                .to_string()
+                .contains("Dark theme")
+                .then_some(())
         })?;
         invoke_dialog_button(uia, root, SETTINGS_BACK)?;
         wait_until("settings_closed_to_list", Duration::from_secs(5), || {
@@ -987,10 +1036,15 @@ fn verify_uia_image_and_settings(
         let summary = uia
             .ElementFromHandle(summary_hwnd)?
             .CurrentName()?
+            .display()
             .to_string();
         assert!(summary.contains("HTTPS"));
         assert!(summary.contains("Pinned TLS SHA-256"));
-        let note = uia.ElementFromHandle(note_hwnd)?.CurrentName()?.to_string();
+        let note = uia
+            .ElementFromHandle(note_hwnd)?
+            .CurrentName()?
+            .display()
+            .to_string();
         assert!(note.contains("exclusively on the phone"));
 
         invoke_dialog_button(uia, root, PC_ACCESS_BACK)?;
@@ -1208,7 +1262,10 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
             invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
             wait_until("dark_theme_active", Duration::from_secs(5), || {
                 let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
-                name.to_string().contains("Light theme").then_some(())
+                name.display()
+                    .to_string()
+                    .contains("Light theme")
+                    .then_some(())
             })?;
             verify_minimize_restore_preserves_surface(
                 root_hwnd,
@@ -1236,7 +1293,7 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
             })?;
             wait_until("dark_image_dims_inspected", Duration::from_secs(10), || {
                 let row = find_by_automation_id(&uia, &list, "row:001-dark.png")?;
-                let name = row.CurrentName().ok()?.to_string();
+                let name = row.CurrentName().ok()?.display().to_string();
                 name.contains("6 by 4").then_some(())
             })?;
             wait_until(
@@ -1245,8 +1302,8 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
                 || {
                     let dir_row = find_by_automation_id(&uia, &list, "row:000-dir")?;
                     let empty_row = find_by_automation_id(&uia, &list, "row:000-empty")?;
-                    let dir_name = dir_row.CurrentName().ok()?.to_string();
-                    let empty_name = empty_row.CurrentName().ok()?.to_string();
+                    let dir_name = dir_row.CurrentName().ok()?.display().to_string();
+                    let empty_name = empty_row.CurrentName().ok()?.display().to_string();
                     (dir_name.contains("1 folder, 2 files") && empty_name.contains("Empty"))
                         .then_some(())
                 },
@@ -1257,7 +1314,10 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
             invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
             wait_until("light_theme_active", Duration::from_secs(5), || {
                 let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
-                name.to_string().contains("Dark theme").then_some(())
+                name.display()
+                    .to_string()
+                    .contains("Dark theme")
+                    .then_some(())
             })?;
             verify_minimize_restore_preserves_surface(
                 root_hwnd,

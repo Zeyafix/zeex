@@ -188,7 +188,7 @@ private class OperationDialogs(
                 input.windowInsetsController?.show(WindowInsets.Type.ime())
                 activity
                     .getSystemService(InputMethodManager::class.java)
-                    ?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                    ?.showSoftInput(input, 0)
             }
         }
         active = dialog

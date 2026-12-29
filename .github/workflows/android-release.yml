@@ -18,7 +18,7 @@ jobs:
     name: Build and verify signed ARM release APK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -28,10 +28,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: android-release-v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
       - name: Check Markdown policy, source comments, file size and Impact
         run: |
           set -euo pipefail
@@ -45,29 +45,29 @@ jobs:
           set -euo pipefail
           mkdir -p temp/reports/release
           cargo xtask release-notes "${TAG}" --output temp/reports/release/release-notes.md
-      - name: Accept Android SDK licenses and ensure API 36 and NDK
+      - name: Accept Android SDK licenses and ensure API 37 and NDK
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "${SDKMANAGER}" ]; then
             SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort -V | tail -n 1)"
           fi
           PACKAGES=()
-          if [ ! -d "${ANDROID_HOME}/platforms/android-36" ]; then
-            PACKAGES+=("platforms;android-36")
+          if [ ! -d "${ANDROID_HOME}/platforms/android-37.0" ]; then
+            PACKAGES+=("platforms;android-37.0")
           fi
-          if [ ! -d "${ANDROID_HOME}/build-tools/36.0.0" ]; then
-            PACKAGES+=("build-tools;36.0.0")
+          if [ ! -d "${ANDROID_HOME}/build-tools/37.0.0" ]; then
+            PACKAGES+=("build-tools;37.0.0")
           fi
           if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME}" ]; then
             if [ ! -d "${ANDROID_HOME}/ndk" ] || [ -z "$(ls -A "${ANDROID_HOME}/ndk" 2>/dev/null)" ]; then
-              PACKAGES+=("ndk;27.2.12479018")
+              PACKAGES+=("ndk;30.0.16248370")
             fi
           fi
           if [ "${#PACKAGES[@]}" -gt 0 ]; then
             yes | "${SDKMANAGER}" --licenses >/dev/null || true
             "${SDKMANAGER}" "${PACKAGES[@]}"
           fi
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
       - name: Prepare release signing keystore
         env:
           ZEEX_KEYSTORE_BASE64: ${{ secrets.ZEEX_KEYSTORE_BASE64 }}
@@ -105,7 +105,7 @@ jobs:
             unzip -p "$apk" "lib/${abi}/libzeex_android.so" > "$lib"
             readelf --dyn-syms --wide "$lib" | grep -E 'GLOBAL +DEFAULT +[0-9]+ +Java_com_zeex_app_NativeBridge_exchange__I_3B$'
           done
-          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
+          "${ANDROID_HOME}/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             version="${GITHUB_REF_NAME#v}"
           else

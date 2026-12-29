@@ -1,7 +1,7 @@
 [versions]
 agp = "9.5.3"
-ktlintGradle = "14.2.0"
-detekt = "2.0.0-alpha.7"
+ktlintGradle = "15.0.1"
+detekt = "2.0.0-alpha.8"
 junit = "4.13.2"
 
 [libraries]

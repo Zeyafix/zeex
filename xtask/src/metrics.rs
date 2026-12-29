@@ -98,7 +98,7 @@ impl<'ast> Visit<'ast> for Quality {
                 self.ignored_tests += 1;
             }
         }
-        if node.sig.unsafety.is_some() {
+        if matches!(node.sig.safety, syn::Safety::Unsafe(_)) {
             self.unsafe_declarations += 1;
         }
         if has_unsafe_attr(&node.attrs) {
@@ -108,7 +108,7 @@ impl<'ast> Visit<'ast> for Quality {
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if node.sig.unsafety.is_some() {
+        if matches!(node.sig.safety, syn::Safety::Unsafe(_)) {
             self.unsafe_declarations += 1;
         }
         if has_unsafe_attr(&node.attrs) {
@@ -118,7 +118,7 @@ impl<'ast> Visit<'ast> for Quality {
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
-        if node.sig.unsafety.is_some() {
+        if matches!(node.sig.safety, syn::Safety::Unsafe(_)) {
             self.unsafe_declarations += 1;
         }
         if has_unsafe_attr(&node.attrs) {

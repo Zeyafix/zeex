@@ -323,8 +323,8 @@ impl Drawing {
             self.stroke_action_icon(
                 volume.icon,
                 Vector2 {
-                    X: view_w * 0.5,
-                    Y: view_h * 0.42,
+                    x: view_w * 0.5,
+                    y: view_h * 0.42,
                 },
                 icon_size,
                 accent,
@@ -361,8 +361,8 @@ impl Drawing {
             self.stroke_action_icon(
                 volume.icon,
                 Vector2 {
-                    X: pad_x + icon_size * 0.5,
-                    Y: view_h * 0.5,
+                    x: pad_x + icon_size * 0.5,
+                    y: view_h * 0.5,
                 },
                 icon_size,
                 accent,
@@ -437,8 +437,8 @@ impl Drawing {
             self.stroke_action_icon(
                 volume.icon,
                 Vector2 {
-                    X: pad_x + icon_size * 0.5,
-                    Y: view_h * 0.5,
+                    x: pad_x + icon_size * 0.5,
+                    y: view_h * 0.5,
                 },
                 icon_size,
                 icon_color,
@@ -647,8 +647,8 @@ impl Drawing {
                     .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             {
                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 { X: start_x, Y: 0.0 },
-                    endPoint: Vector2 { X: end_x, Y: 0.0 },
+                    startPoint: Vector2 { x: start_x, y: 0.0 },
+                    endPoint: Vector2 { x: end_x, y: 0.0 },
                 };
                 if let Ok(grad_brush) =
                     self.dc
@@ -688,8 +688,8 @@ impl Drawing {
         .unwrap_or(0);
         let ellipse = D2D1_ELLIPSE {
             point: Vector2 {
-                X: geometry.badge_center_x,
-                Y: geometry.badge_center_y,
+                x: geometry.badge_center_x,
+                y: geometry.badge_center_y,
             },
             radiusX: geometry.badge_radius,
             radiusY: geometry.badge_radius,
@@ -703,8 +703,8 @@ impl Drawing {
         let cx = geometry.badge_center_x + f32::from(frame.icon_offset_dp_tenths) / 10.0;
         let cy = geometry.badge_center_y;
         let map_point = |x: f32, y: f32| Vector2 {
-            X: cx + (x - half) * scale,
-            Y: cy + (y - half) * scale,
+            x: cx + (x - half) * scale,
+            y: cy + (y - half) * scale,
         };
         let stroke_w = 2.2 * scale.max(0.5);
         unsafe {
