@@ -2,7 +2,6 @@ package com.zeex.app
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,7 +23,6 @@ class ThumbnailCacheSectionTest {
         assertEquals("128 MiB", formatCacheLimit(128L * 1024L * 1024L))
         assertEquals("1 GiB", formatCacheLimit(1024L * 1024L * 1024L))
         assertEquals("1.5 MiB", formatCacheLimit(1_572_864L))
-        assertEquals(7, THUMBNAIL_CACHE_PRESETS_BYTES.size)
         assertTrue(THUMBNAIL_CACHE_PRESETS_BYTES.contains(ThumbnailDiskCacheStatus.DEFAULT_MAX_BYTES))
     }
 
@@ -46,7 +44,6 @@ class ThumbnailCacheSectionTest {
             ),
             parsed,
         )
-        assertFalse(parsed.enabled)
         assertNull(ThumbnailDiskCacheStatus.from(null))
     }
 

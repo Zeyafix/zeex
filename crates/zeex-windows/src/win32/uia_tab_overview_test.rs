@@ -15,17 +15,16 @@ use windows::Win32::{
             CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
             TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_InvokePatternId,
         },
-        Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT, VK_TAB},
         WindowsAndMessaging::{
             GetDlgItem, GetWindowTextW, IsWindowVisible, PostMessageW, SetWindowTextW, WM_CLOSE,
-            WM_KEYDOWN,
         },
     },
 };
 use windows::core::HSTRING;
 
 use super::editors::{
-    IMAGE_TITLE, IMAGE_VIEW, IMAGE_ZOOM_IN, TEXT_CONFIRM_CANCEL, TEXT_DIRTY, TEXT_INPUT,
+    IMAGE_BACK, IMAGE_TITLE, IMAGE_VIEW, IMAGE_ZOOM_IN, TEXT_BACK, TEXT_CONFIRM_CANCEL,
+    TEXT_CONFIRM_SECONDARY, TEXT_DIRTY, TEXT_INPUT,
 };
 use super::navigation::{CLOSE, NEW, RESTORE, TABS, TILE};
 use super::run_for_test;
@@ -53,11 +52,13 @@ fn wait_for<T>(
     mut check: impl FnMut() -> Option<T>,
 ) -> TestResult<T> {
     let start = Instant::now();
+    let mut step_ms = 5_u64;
     while start.elapsed() < timeout {
         if let Some(value) = check() {
             return Ok(value);
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(step_ms));
+        step_ms = (step_ms * 2).min(25);
     }
     Err(format!("timed out waiting for: {label}").into())
 }
@@ -93,12 +94,6 @@ fn read_text(hwnd: HWND) -> String {
     buf.get(..count)
         .map(String::from_utf16_lossy)
         .unwrap_or_default()
-}
-
-fn send_key(hwnd: HWND, key: u16) {
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(usize::from(key)), LPARAM(0));
-    }
 }
 
 fn seed_four_overview_tabs(
@@ -166,6 +161,62 @@ fn seed_four_overview_tabs(
     }
 }
 
+fn verify_image_and_text_tab_returns(
+    uia: &IUIAutomation,
+    root_hwnd: HWND,
+    list_hwnd: HWND,
+    input_hwnd: HWND,
+    cancel_hwnd: HWND,
+    list: &IUIAutomationElement,
+) -> TestResult {
+    unsafe {
+        invoke_btn(uia, root_hwnd, TABS)?;
+        invoke_btn(uia, root_hwnd, TILE + 2)?;
+        let image_view_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(IMAGE_VIEW)?)?;
+        let image_title_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(IMAGE_TITLE)?)?;
+        wait_for(
+            "image_tab_restored_with_zoom",
+            Duration::from_secs(5),
+            || {
+                (IsWindowVisible(image_view_hwnd).as_bool()
+                    && read_text(image_title_hwnd).contains("150%"))
+                .then_some(())
+            },
+        )?;
+        invoke_btn(uia, root_hwnd, IMAGE_BACK)?;
+        wait_for(
+            "returned_to_folder_from_image",
+            Duration::from_secs(5),
+            || IsWindowVisible(list_hwnd).as_bool().then_some(()),
+        )?;
+
+        invoke_btn(uia, root_hwnd, TABS)?;
+        invoke_btn(uia, root_hwnd, TILE + 1)?;
+        wait_for("back_on_dirty_text_tab", Duration::from_secs(5), || {
+            IsWindowVisible(input_hwnd).as_bool().then_some(())
+        })?;
+        invoke_btn(uia, root_hwnd, TEXT_BACK)?;
+        wait_for("back_shows_unsaved_confirm", Duration::from_secs(5), || {
+            IsWindowVisible(cancel_hwnd).as_bool().then_some(())
+        })?;
+        invoke_btn(uia, root_hwnd, TEXT_CONFIRM_SECONDARY)?;
+        wait_for(
+            "returned_to_folder_after_discard",
+            Duration::from_secs(5),
+            || IsWindowVisible(list_hwnd).as_bool().then_some(()),
+        )?;
+
+        invoke_btn(uia, root_hwnd, TABS)?;
+        invoke_btn(uia, root_hwnd, TILE)?;
+        wait_for(
+            "switched_back_to_work_materials",
+            Duration::from_secs(5),
+            || find_by_id(uia, list, "row:Work/Materials/budget.txt"),
+        )?;
+        Ok(())
+    }
+}
+
 fn open_overview_and_verify_disambiguation(
     uia: &IUIAutomation,
     root_hwnd: HWND,
@@ -206,10 +257,6 @@ fn open_overview_and_verify_disambiguation(
             },
         )?;
 
-        send_key(tile3, VK_LEFT.0);
-        send_key(tile2, VK_RIGHT.0);
-        send_key(tile3, VK_TAB.0);
-
         invoke_btn(uia, root_hwnd, CLOSE + 3)?;
         let restore_btn = GetDlgItem(Some(root_hwnd), i32::try_from(RESTORE)?)?;
         wait_for(
@@ -245,14 +292,7 @@ fn open_overview_and_verify_disambiguation(
             },
         )?;
 
-        invoke_btn(uia, root_hwnd, TABS)?;
-        invoke_btn(uia, root_hwnd, TILE)?;
-        wait_for(
-            "switched_back_to_work_materials",
-            Duration::from_secs(5),
-            || find_by_id(uia, list, "row:Work/Materials/budget.txt"),
-        )?;
-        Ok(())
+        verify_image_and_text_tab_returns(uia, root_hwnd, list_hwnd, input_hwnd, cancel_hwnd, list)
     }
 }
 

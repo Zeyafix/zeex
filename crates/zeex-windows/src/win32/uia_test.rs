@@ -62,7 +62,7 @@ use super::uia::UiaBridge;
 use super::{EXIT, PC_STATUS, STATUS_LABEL, run_for_test, text};
 use crate::connection::Input;
 use crate::tests::{
-    approve_next_manual_pairing, fixture, make_test_png, wait_pending_manual_pairing,
+    approve_next_manual_pairing, fixture, fixture_large, make_test_png, wait_pending_manual_pairing,
 };
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -128,11 +128,13 @@ fn wait_until<T>(
     mut check: impl FnMut() -> Option<T>,
 ) -> TestResult<T> {
     let start = Instant::now();
+    let mut step_ms = 5_u64;
     while start.elapsed() < timeout {
         if let Some(value) = check() {
             return Ok(value);
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(step_ms));
+        step_ms = (step_ms * 2).min(25);
     }
     Err(format!("timed out waiting for UIA condition: {label}").into())
 }
@@ -383,7 +385,7 @@ fn verify_pc_status_toolbar_and_backspace(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_uia_exercises_open_reversible_selection_and_focus_recovery() -> TestResult {
     let _guard = UIA_TEST_LOCK.lock().await;
-    let (root_dir, server, pair) = fixture("uia").await?;
+    let (root_dir, server, pair) = fixture_large("uia").await?;
     let (ready_tx, ready_rx) = mpsc::channel();
     let gui_thread = thread::spawn(move || {
         let _ = run_for_test(Some(pair), ready_tx);

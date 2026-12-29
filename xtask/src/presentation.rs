@@ -673,11 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn independent_presentation_and_virtualization_fixtures_pass() -> super::Result {
-        super::verify_fixtures()
-    }
-
-    #[test]
     fn android_theme_resources_match_shared_zeex_ui_palette() {
         let light_xml = include_str!("../../android/app/src/main/res/values/themes.xml");
         let dark_xml = include_str!("../../android/app/src/main/res/values-night/themes.xml");

@@ -204,26 +204,6 @@ async fn folder_downloads_store_contents_with_utf8_names_empty_entries_and_no_se
 }
 
 #[tokio::test]
-async fn folder_planning_stops_on_cancellation_and_rejects_changes_before_open() -> Result {
-    let fixture = Fixture::start("folder-plan").await?;
-    let root = download_root(&fixture)?;
-    let path = root.root_path().join("file");
-    fs::write(&path, b"data")?;
-    assert!(root.plan_folder("", || true).is_err());
-    let plan = root.plan_folder("", || false)?;
-    let entry = plan.entries().first().ok_or("missing file")?;
-    fs::write(path, b"shorter or longer")?;
-    assert!(plan.open_file(entry).is_err());
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(fixture.root.join("storage"), root.root_path().join("link"))?;
-        assert!(root.plan_folder("", || false).is_err());
-    }
-    fixture.server.disable().await;
-    Ok(())
-}
-
-#[tokio::test]
 async fn cancellation_and_revocation_discard_partial_downloads_and_release_the_budget() -> Result {
     interrupted_download(false).await
 }

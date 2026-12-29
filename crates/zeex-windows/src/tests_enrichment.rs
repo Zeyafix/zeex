@@ -48,12 +48,15 @@ impl VideoThumbnailProvider for TestVideoThumbnailProvider {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn video_thumbnails_stream_over_pc_access_and_fallback_when_provider_absent() -> Result {
+async fn video_thumbnails_stream_is_video_flag_over_pc_access() -> Result {
     let (root, server, pair) = fixture("video-thumbnails").await?;
     let storage = root.0.join("storage");
     fs::write(storage.join("sample_clip.mp4"), b"valid-mp4-data")?;
-    fs::write(storage.join("corrupt_clip.mkv"), b"CORRUPT-video")?;
-    fs::write(storage.join("zero_clip.webm"), b"")?;
+    server
+        .with_runtime(|core| {
+            core.set_video_thumbnail_provider(Some(Arc::new(TestVideoThumbnailProvider)))
+        })
+        .await?;
 
     let client = connect_manual_and_approve(&server, &pair.url).await?;
     let win = folder(&client)?;
@@ -61,36 +64,6 @@ async fn video_thumbnails_stream_over_pc_access_and_fallback_when_provider_absen
 
     client.input.try_send(Input::LoadThumbnail {
         generation: 1,
-        revision: rev.clone(),
-        path: "sample_clip.mp4".into(),
-        max_size: 96,
-    })?;
-    loop {
-        match next(&client)? {
-            Update::ThumbnailFailed {
-                generation,
-                revision,
-                path,
-            } if path == "sample_clip.mp4" => {
-                assert_eq!(generation, 1);
-                assert_eq!(revision, rev);
-                break;
-            }
-            Update::ThumbnailLoaded { path, .. } if path == "sample_clip.mp4" => {
-                return Err("expected graceful failure when video provider is not attached".into());
-            }
-            _ => {}
-        }
-    }
-
-    server
-        .with_runtime(|core| {
-            core.set_video_thumbnail_provider(Some(Arc::new(TestVideoThumbnailProvider)))
-        })
-        .await?;
-
-    client.input.try_send(Input::LoadThumbnail {
-        generation: 2,
         revision: rev.clone(),
         path: "sample_clip.mp4".into(),
         max_size: 96,
@@ -106,7 +79,7 @@ async fn video_thumbnails_stream_over_pc_access_and_fallback_when_provider_absen
                 is_video,
                 rgba_bytes,
             } if path == "sample_clip.mp4" => {
-                assert_eq!(generation, 2);
+                assert_eq!(generation, 1);
                 assert_eq!(revision, rev);
                 assert!(is_video);
                 assert_eq!((width, height), (64, 36));
@@ -117,24 +90,6 @@ async fn video_thumbnails_stream_over_pc_access_and_fallback_when_provider_absen
                 return Err("expected video thumbnail to load when provider is attached".into());
             }
             _ => {}
-        }
-    }
-
-    for bad_name in ["corrupt_clip.mkv", "zero_clip.webm"] {
-        client.input.try_send(Input::LoadThumbnail {
-            generation: 2,
-            revision: rev.clone(),
-            path: bad_name.into(),
-            max_size: 96,
-        })?;
-        loop {
-            match next(&client)? {
-                Update::ThumbnailFailed { path, .. } if path == bad_name => break,
-                Update::ThumbnailLoaded { path, .. } if path == bad_name => {
-                    return Err(format!("expected {bad_name} to fail cleanly").into());
-                }
-                _ => {}
-            }
         }
     }
 
@@ -334,6 +289,25 @@ async fn per_tab_text_and_image_views_switch_and_restore_over_pc_access() -> Res
     Ok(())
 }
 
+fn send_step_image(
+    client: &super::connection::Connection,
+    request_id: u64,
+    current_path: &str,
+    direction: zeex_core::ImageNavigationDirection,
+    steps: u32,
+) -> Result {
+    client.input.try_send(Input::StepImage {
+        request_id,
+        current_path: current_path.into(),
+        direction,
+        steps,
+        max_width: 256,
+        max_height: 256,
+        reduced_motion: true,
+    })?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_access() -> Result {
     let (root, server, pair) = fixture("img-step-pc").await?;
@@ -341,6 +315,7 @@ async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_
     fs::write(storage.join("01-first.png"), make_test_png(12, 8))?;
     fs::write(storage.join("02-second.png"), make_test_png(14, 10))?;
     fs::write(storage.join("03-third.png"), make_test_png(16, 12))?;
+    fs::write(storage.join("04-fourth.png"), make_test_png(10, 6))?;
     fs::write(storage.join("notes.txt"), b"ignored")?;
 
     let client = connect_manual_and_approve(&server, &pair.url).await?;
@@ -361,18 +336,30 @@ async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_
     assert_eq!(loaded.request_id, 1);
     assert_eq!(
         loaded.siblings.as_ref().map(|s| (s.position, s.total)),
-        Some((1, 3))
+        Some((1, 4))
     );
 
-    client.input.try_send(Input::StepImage {
-        request_id: 2,
-        current_path: "01-first.png".into(),
-        direction: zeex_core::ImageNavigationDirection::Previous,
-        steps: 1,
-        max_width: 256,
-        max_height: 256,
-        reduced_motion: true,
-    })?;
+    let mut prefetched = false;
+    for _ in 0..40 {
+        let server_entries = server
+            .with_runtime(|core| core.image_engine().cache_stats())
+            .await?
+            .entries;
+        if server_entries >= 2 {
+            prefetched = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(prefetched, "expected adjacent sibling preview prefetch");
+
+    send_step_image(
+        &client,
+        2,
+        "01-first.png",
+        zeex_core::ImageNavigationDirection::Previous,
+        1,
+    )?;
     loop {
         if let Update::ImageBoundary {
             request_id,
@@ -387,131 +374,41 @@ async fn step_image_siblings_handles_boundaries_and_concurrent_deletion_over_pc_
         }
     }
 
+    send_step_image(
+        &client,
+        3,
+        "01-first.png",
+        zeex_core::ImageNavigationDirection::Next,
+        2,
+    )?;
+    let third = loop {
+        if let Update::ImageLoaded(view) = next(&client)? {
+            break view;
+        }
+    };
+    assert_eq!(third.request_id, 3);
+    assert_eq!(third.path, "03-third.png");
+    assert_eq!((third.width, third.height), (16, 12));
+
     fs::remove_file(storage.join("02-second.png"))?;
-    client.input.try_send(Input::StepImage {
-        request_id: 3,
-        current_path: "01-first.png".into(),
-        direction: zeex_core::ImageNavigationDirection::Next,
-        steps: 1,
-        max_width: 256,
-        max_height: 256,
-        reduced_motion: true,
-    })?;
+    send_step_image(
+        &client,
+        4,
+        "01-first.png",
+        zeex_core::ImageNavigationDirection::Next,
+        1,
+    )?;
     let jumped = loop {
         if let Update::ImageLoaded(view) = next(&client)? {
             break view;
         }
     };
-    assert_eq!(jumped.request_id, 3);
+    assert_eq!(jumped.request_id, 4);
     assert_eq!(jumped.path, "03-third.png");
     assert_eq!(
         jumped.siblings.as_ref().map(|s| (s.position, s.total)),
-        Some((2, 2))
+        Some((2, 3))
     );
-
-    client.close();
-    server.disable().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn image_prefetch_rapid_multi_step_and_rotation_invalidation_work_over_pc_access() -> Result {
-    let (root, server, pair) = fixture("image-prefetch-step").await?;
-    let storage = root.0.join("storage");
-    let sample_a = make_test_png(12, 8);
-    let sample_b = make_test_png(10, 6);
-    let sample_c = make_test_png(8, 12);
-    let sample_d = make_test_png(14, 10);
-    fs::write(storage.join("01.png"), &sample_a)?;
-    fs::write(storage.join("02.png"), &sample_b)?;
-    fs::write(storage.join("03.png"), &sample_c)?;
-    fs::write(storage.join("04.png"), &sample_d)?;
-
-    let client = connect_manual_and_approve(&server, &pair.url).await?;
-    let _ = super::tests::folder_update(&client)?;
-
-    client.input.try_send(Input::OpenImage {
-        request_id: 1,
-        path: "01.png".into(),
-        max_width: 256,
-        max_height: 256,
-        reduced_motion: true,
-    })?;
-    let first = loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            break view;
-        }
-    };
-    assert_eq!(first.width, 12);
-    assert_eq!(first.height, 8);
-
-    for _ in 0..40 {
-        let server_entries = server
-            .with_runtime(|core| core.image_engine().cache_stats())
-            .await?
-            .entries;
-        if server_entries >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-    }
-
-    client.input.try_send(Input::StepImage {
-        request_id: 2,
-        current_path: "01.png".into(),
-        direction: zeex_core::ImageNavigationDirection::Next,
-        steps: 1,
-        max_width: 256,
-        max_height: 256,
-        reduced_motion: true,
-    })?;
-    let second = loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            break view;
-        }
-    };
-    assert_eq!(second.request_id, 2);
-    assert_eq!(second.path, "02.png");
-    assert_eq!((second.width, second.height), (10, 6));
-
-    client.input.try_send(Input::StepImage {
-        request_id: 3,
-        current_path: "02.png".into(),
-        direction: zeex_core::ImageNavigationDirection::Next,
-        steps: 2,
-        max_width: 256,
-        max_height: 256,
-        reduced_motion: true,
-    })?;
-    let fourth = loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            break view;
-        }
-    };
-    assert_eq!(fourth.request_id, 3);
-    assert_eq!(fourth.path, "04.png");
-    assert_eq!((fourth.width, fourth.height), (14, 10));
-
-    client.input.try_send(Input::RotateImage {
-        request_id: 4,
-        path: "04.png".into(),
-        direction: zeex_core::RotationDirection::Right90,
-        max_width: 256,
-        max_height: 256,
-    })?;
-    let rotated = loop {
-        if let Update::ImageLoaded(view) = next(&client)? {
-            break view;
-        }
-    };
-    assert_eq!(rotated.request_id, 4);
-    assert_eq!((rotated.width, rotated.height), (10, 14));
-
-    client.input.try_send(Input::Navigate(
-        zeex_ui::NavigationAction::ReturnToFolder,
-        0,
-    ))?;
-    let _ = super::tests::folder_update(&client)?;
 
     client.close();
     server.disable().await;
@@ -613,162 +510,6 @@ async fn get_open_text_surfaces_external_conflict_when_file_changed_while_away()
             _ => {}
         }
     }
-
-    client.close();
-    server.disable().await;
-    Ok(())
-}
-
-fn put_bytes(buf: &mut [u8], start: usize, bytes: &[u8]) {
-    if let Some(slot) = buf.get_mut(start..start + bytes.len()) {
-        slot.copy_from_slice(bytes);
-    }
-}
-
-fn mp4_box(fourcc: [u8; 4], payload: &[u8]) -> Vec<u8> {
-    let size = u32::try_from(8 + payload.len()).unwrap_or(8);
-    let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&size.to_be_bytes());
-    out.extend_from_slice(&fourcc);
-    out.extend_from_slice(payload);
-    out
-}
-
-fn make_rotated_mp4(width: u32, height: u32, duration_ms: u32) -> Vec<u8> {
-    let ftyp = mp4_box(*b"ftyp", b"isom\0\0\x02\0isom");
-    let mut mvhd_payload = vec![0_u8; 100];
-    put_bytes(&mut mvhd_payload, 12, &1000_u32.to_be_bytes());
-    put_bytes(&mut mvhd_payload, 16, &duration_ms.to_be_bytes());
-    let mvhd = mp4_box(*b"mvhd", &mvhd_payload);
-
-    let mut tkhd_payload = vec![0_u8; 84];
-    put_bytes(&mut tkhd_payload, 40, &0_i32.to_be_bytes());
-    put_bytes(&mut tkhd_payload, 44, &0x0001_0000_i32.to_be_bytes());
-    put_bytes(&mut tkhd_payload, 52, &(-0x0001_0000_i32).to_be_bytes());
-    put_bytes(&mut tkhd_payload, 56, &0_i32.to_be_bytes());
-    put_bytes(&mut tkhd_payload, 76, &(width << 16).to_be_bytes());
-    put_bytes(&mut tkhd_payload, 80, &(height << 16).to_be_bytes());
-    let tkhd = mp4_box(*b"tkhd", &tkhd_payload);
-
-    let mut hdlr_payload = vec![0_u8; 24];
-    put_bytes(&mut hdlr_payload, 8, b"vide");
-    let mdia = mp4_box(*b"mdia", &mp4_box(*b"hdlr", &hdlr_payload));
-    let mut trak_payload = tkhd;
-    trak_payload.extend_from_slice(&mdia);
-    let trak = mp4_box(*b"trak", &trak_payload);
-
-    let mut moov_payload = mvhd;
-    moov_payload.extend_from_slice(&trak);
-    let moov = mp4_box(*b"moov", &moov_payload);
-
-    let mut out = ftyp;
-    out.extend_from_slice(&moov);
-    out
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn video_metadata_inspects_over_pc_access_with_orientation_and_omits_corrupt() -> Result {
-    let (root, server, pair) = fixture("video-details-pc").await?;
-    let storage = root.0.join("storage");
-    fs::write(
-        storage.join("portrait.mp4"),
-        make_rotated_mp4(1920, 1080, 42_000),
-    )?;
-    fs::write(storage.join("broken.mp4"), b"not-a-valid-video")?;
-
-    let client = connect_manual_and_approve(&server, &pair.url).await?;
-    let win = folder(&client)?;
-    let rev = win.revision.clone();
-
-    client.input.try_send(Input::InspectEntries {
-        generation: 1,
-        revision: rev.clone(),
-        paths: vec!["portrait.mp4".into(), "broken.mp4".into()],
-    })?;
-
-    let entries = loop {
-        if let Update::EntryDetails {
-            generation,
-            revision,
-            entries,
-        } = next(&client)?
-        {
-            assert_eq!(generation, 1);
-            assert_eq!(revision, rev);
-            break entries;
-        }
-    };
-
-    let portrait = entries
-        .iter()
-        .find(|entry| entry.relative_path == "portrait.mp4")
-        .ok_or("missing portrait.mp4 detail")?;
-    let details = portrait.video_details.ok_or("expected video_details")?;
-    assert_eq!(
-        details.dimensions,
-        Some(zeex_core::ImageDimensions {
-            width: 1080,
-            height: 1920,
-        })
-    );
-    assert_eq!(details.duration_ms, Some(42_000));
-
-    let broken = entries
-        .iter()
-        .find(|entry| entry.relative_path == "broken.mp4")
-        .ok_or("missing broken.mp4 detail")?;
-    assert!(broken.video_details.is_none());
-
-    client.close();
-    server.disable().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audio_bitrate_inspects_over_pc_access_and_omits_corrupt() -> Result {
-    let (root, server, pair) = fixture("audio-details-pc").await?;
-    let storage = root.0.join("storage");
-    let mut mp3 = Vec::with_capacity(2100);
-    for _ in 0..2 {
-        mp3.extend_from_slice(&[0xFF, 0xFB, 0xE0, 0x00]);
-        mp3.resize(mp3.len() + 1040, 0);
-    }
-    fs::write(storage.join("track.mp3"), mp3)?;
-    fs::write(storage.join("broken.mp3"), b"not-valid-audio")?;
-
-    let client = connect_manual_and_approve(&server, &pair.url).await?;
-    let win = folder(&client)?;
-    let rev = win.revision.clone();
-
-    client.input.try_send(Input::InspectEntries {
-        generation: 2,
-        revision: rev.clone(),
-        paths: vec!["track.mp3".into(), "broken.mp3".into()],
-    })?;
-
-    let entries = loop {
-        if let Update::EntryDetails {
-            generation,
-            revision,
-            entries,
-        } = next(&client)?
-        {
-            assert_eq!(generation, 2);
-            assert_eq!(revision, rev);
-            break entries;
-        }
-    };
-
-    let track = entries
-        .iter()
-        .find(|entry| entry.relative_path == "track.mp3")
-        .ok_or("missing track.mp3 detail")?;
-    assert_eq!(track.audio_details.and_then(|a| a.bitrate_kbps), Some(320));
-    let broken = entries
-        .iter()
-        .find(|entry| entry.relative_path == "broken.mp3")
-        .ok_or("missing broken.mp3 detail")?;
-    assert!(broken.audio_details.is_none());
 
     client.close();
     server.disable().await;

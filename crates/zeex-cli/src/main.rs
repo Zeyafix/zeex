@@ -23,7 +23,7 @@ use zeex_core::contract_export::render_json_schema_files;
 use zeex_core::{
     ClipboardMode, ConflictPolicy, ConflictResolution, ContractVersion, CoreCommand, CoreEvent,
     CoreRuntime, MountedVolumeSpec, PcAccessTransportSettings, PreviewRequest, RotationDirection,
-    SessionAction, SessionId, VolumeId, ZeexError, execute_seed_command,
+    SessionAction, SessionId, VolumeId, ZeexError,
 };
 use zeex_protocol::{ApiEnvelope, ApiErrorResponse, health_snapshot};
 
@@ -232,17 +232,8 @@ struct SessionArgs {
 
 #[derive(Args)]
 struct DispatchArgs {
-    #[arg(long, alias = "local", conflicts_with = "server_url")]
-    root: Option<PathBuf>,
-    #[arg(
-        long = "volume",
-        requires = "root",
-        value_name = "ID[:LABEL]=PATH",
-        help = "Additional local mounted storage volume."
-    )]
-    volumes: Vec<String>,
     #[command(flatten)]
-    remote: RemoteArgs,
+    target: CommandTargetArgs,
     #[arg(long)]
     command_json: String,
 }
@@ -686,14 +677,15 @@ fn run_dispatch(args: DispatchArgs, json_mode: bool) -> Result<(), String> {
             error.to_string()
         }
     })?;
-    if let Some(storage_root) = args.root {
-        execute_local_command_with_volumes(&storage_root, &args.volumes, command, json_mode)
-    } else if let Some(remote_config) = args.remote.config(json_mode)? {
-        let event = execute_command_with_session(&remote_config, None, |_| command)
-            .map_err(|e| format_remote_failure(&e, json_mode))?;
-        emit_core_result(Ok(event), json_mode)
-    } else {
-        emit_core_result(execute_seed_command(command), json_mode)
+    match args.target.into_target(json_mode)? {
+        ExecutionTarget::Local { root, volumes } => {
+            execute_local_command_with_volumes(&root, &volumes, command, json_mode)
+        }
+        ExecutionTarget::Remote(remote_config) => {
+            let event = execute_command_with_session(&remote_config, None, |_| command)
+                .map_err(|e| format_remote_failure(&e, json_mode))?;
+            emit_core_result(Ok(event), json_mode)
+        }
     }
 }
 

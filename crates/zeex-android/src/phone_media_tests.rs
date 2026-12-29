@@ -213,6 +213,7 @@ async fn rotation_and_disk_edits_invalidate_prefetched_previews_and_back_cancels
         .image_preview(String::from("Photos/a.png"), 512, 512, false)
         .await?;
 
+    let mut prefetched = false;
     for _ in 0..40 {
         let entries = phone
             .server
@@ -220,10 +221,12 @@ async fn rotation_and_disk_edits_invalidate_prefetched_previews_and_back_cancels
             .await?
             .entries;
         if entries >= 2 {
+            prefetched = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(prefetched);
 
     fs::write(
         storage.join("Photos/b.png"),
@@ -255,6 +258,7 @@ async fn rotation_and_disk_edits_invalidate_prefetched_previews_and_back_cancels
             512,
         )
         .await?;
+    assert_eq!(rot_header.get("cacheHit"), Some(&serde_json::json!(false)));
     assert_eq!(rot_header.get("width"), Some(&serde_json::json!(6)));
     assert_eq!(rot_header.get("height"), Some(&serde_json::json!(10)));
 

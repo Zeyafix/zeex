@@ -1,47 +1,47 @@
 xtask:
   rust_files: 10
-  rust_lines_including_tests: 4619
-  test_functions: 24
+  rust_lines_including_tests: 4562
+  test_functions: 22
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-android:
   rust_files: 18
-  rust_lines_including_tests: 7122
-  test_functions: 36
+  rust_lines_including_tests: 6913
+  test_functions: 34
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 1
 zeex-cli:
-  rust_files: 36
-  rust_lines_including_tests: 10083
-  test_functions: 48
+  rust_files: 35
+  rust_lines_including_tests: 8852
+  test_functions: 39
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-client:
   rust_files: 16
-  rust_lines_including_tests: 6219
-  test_functions: 40
-  ignored_tests: 5
+  rust_lines_including_tests: 6021
+  test_functions: 34
+  ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-core:
-  rust_files: 129
-  rust_lines_including_tests: 53414
-  test_functions: 214
+  rust_files: 130
+  rust_lines_including_tests: 53034
+  test_functions: 208
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-lint:
   rust_files: 8
-  rust_lines_including_tests: 2640
-  test_functions: 15
+  rust_lines_including_tests: 2471
+  test_functions: 12
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
@@ -55,26 +55,26 @@ zeex-protocol:
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-server:
-  rust_files: 45
-  rust_lines_including_tests: 17587
-  test_functions: 55
+  rust_files: 44
+  rust_lines_including_tests: 17081
+  test_functions: 49
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-ui:
-  rust_files: 29
-  rust_lines_including_tests: 9788
-  test_functions: 46
+  rust_files: 30
+  rust_lines_including_tests: 9404
+  test_functions: 44
   ignored_tests: 0
   unsafe_blocks: 0
   unsafe_declarations: 0
   unsafe_exports: 0
 zeex-windows:
-  rust_files: 59
-  rust_lines_including_tests: 30704
-  test_functions: 70
+  rust_files: 58
+  rust_lines_including_tests: 30111
+  test_functions: 63
   ignored_tests: 0
-  unsafe_blocks: 360
+  unsafe_blocks: 351
   unsafe_declarations: 0
   unsafe_exports: 0

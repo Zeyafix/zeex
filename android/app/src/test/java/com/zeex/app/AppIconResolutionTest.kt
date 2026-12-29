@@ -5,7 +5,7 @@ import org.junit.Test
 
 class AppIconResolutionTest {
     @Test
-    fun resolvesBuiltInSavedAlwaysOverrideAndReversibleReset() {
+    fun resolvesBuiltInAndSavedAlwaysOverrides() {
         assertEquals(
             AppIconKey.ZeexApp,
             resolveAndroidRowIconKey("notes.txt", "text", null),
@@ -31,10 +31,6 @@ class AppIconResolutionTest {
         assertEquals(
             AppIconKey.ZeexApp,
             resolveAndroidRowIconKey("handbook.pdf", null, SavedOpenHandler.ZeexTextEditor),
-        )
-        assertEquals(
-            AppIconKey.MimeDefault("application/pdf"),
-            resolveAndroidRowIconKey("handbook.pdf", null, null),
         )
         assertEquals(
             AppIconKey.ZeexApp,

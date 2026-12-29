@@ -931,11 +931,21 @@ mod tests {
     }
 
     #[test]
-    fn cross_device_error_classifier_recognizes_standard_error_kind() {
+    fn cross_device_error_classifier_recognizes_standard_and_os_errors() {
         let err = io::Error::from(io::ErrorKind::CrossesDevices);
         assert!(is_cross_device_error(&err));
         let other = io::Error::from(io::ErrorKind::NotFound);
         assert!(!is_cross_device_error(&other));
+        #[cfg(unix)]
+        {
+            assert!(is_cross_device_error(&io::Error::from_raw_os_error(18)));
+            assert!(!is_cross_device_error(&io::Error::from_raw_os_error(2)));
+        }
+        #[cfg(windows)]
+        {
+            assert!(is_cross_device_error(&io::Error::from_raw_os_error(17)));
+            assert!(!is_cross_device_error(&io::Error::from_raw_os_error(2)));
+        }
     }
 
     fn create_unit_escape_dir_link(

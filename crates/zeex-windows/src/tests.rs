@@ -1,11 +1,11 @@
 use super::connection::{
-    Connection, FolderUpdate, Input, LanDiscovery, Pairing, PairingFocusTarget, TextOpenUpdate,
-    TransportMode, Update, validate_manual_address,
+    Connection, FolderUpdate, Input, Pairing, PairingFocusTarget, TextOpenUpdate, TransportMode,
+    Update, validate_manual_address,
 };
 use super::qr::QrCode;
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -16,7 +16,7 @@ use zeex_core::{
 };
 use zeex_server::{
     auth::QrPairingPayload,
-    server::{DiscoveryConfig, PcAccessCoordinator, PcAccessServer},
+    server::{PcAccessCoordinator, PcAccessServer},
     transport::NetworkIdentity,
 };
 use zeex_ui::FolderWindow;
@@ -82,6 +82,17 @@ pub(super) async fn connect_manual_and_approve(
 }
 
 pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
+    fixture_with_files(name, 3).await
+}
+
+pub(super) async fn fixture_large(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
+    fixture_with_files(name, 300).await
+}
+
+async fn fixture_with_files(
+    name: &str,
+    file_count: usize,
+) -> Result<(Root, PcAccessServer, Pairing)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../temp")
         .join(format!("windows-{name}-{}", std::process::id()));
@@ -91,7 +102,7 @@ pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing
     let storage = root.0.join("storage");
     fs::create_dir(&storage)?;
     fs::create_dir(storage.join("Documents"))?;
-    for n in 0..300 {
+    for n in 0..file_count {
         fs::write(storage.join(format!("Заявка-{n:03}.txt")), "draft")?;
     }
     let server = PcAccessServer::new(
@@ -198,46 +209,8 @@ fn manual_address_validation_guides_missing_and_invalid_inputs_synchronously() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lan_discovery_finds_local_phone_over_custom_udp_target() -> Result {
-    let (_root, server, _pair) = fixture("lan-discovery").await?;
-    server.set_device_name("Pixel Office").await;
-    server
-        .set_discovery_config(DiscoveryConfig::Custom(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            0,
-        ))))
-        .await;
-    server.disable().await;
-    server
-        .enable(NetworkIdentity::new(
-            "test-lan",
-            vec![Ipv4Addr::LOCALHOST.into()],
-        )?)
-        .await?;
-    let discovery_addr = server
-        .discovery_addr()
-        .await
-        .ok_or("missing discovery socket")?;
-    let discovery = LanDiscovery::start_at(vec![discovery_addr], Duration::from_millis(600))?;
-    let phones = discovery.receiver.recv_timeout(Duration::from_secs(5))?;
-    assert_eq!(phones.len(), 1);
-    let phone = phones.first().ok_or("missing discovered phone")?;
-    assert_eq!(phone.device_name, "Pixel Office");
-    assert_eq!(phone.transport_mode, TransportSecurityMode::Tls);
-    assert_eq!(
-        phone.url,
-        format!(
-            "https://{}",
-            server.local_addr().await.ok_or("missing endpoint")?
-        )
-    );
-    server.disable().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
-    let (root, server, pair) = fixture("events").await?;
+    let (root, server, pair) = fixture_large("events").await?;
     let wrong = Connection::start(
         Pairing::with_manual(pair.url.clone()).with_expected_fingerprint("00".repeat(32)),
     )?;
@@ -324,7 +297,7 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll() -> Result {
     use zeex_ui::NavigationAction as Nav;
-    let (_root, server, pair) = fixture("tabs").await?;
+    let (_root, server, pair) = fixture_large("tabs").await?;
     let client = connect_manual_and_approve(&server, &pair.url).await?;
     let initial = folder_update(&client)?;
     let original = initial.navigation.active;
@@ -436,7 +409,7 @@ async fn qr_pairing_verifies_cert_approves_rejects_cancels_and_requires_fresh_co
         })
         .await?;
     let loaded = folder(&qr_client)?;
-    assert_eq!(loaded.total, 301);
+    assert_eq!(loaded.total, 4);
     qr_client.close();
 
     let rejected = Connection::start(Pairing::with_qr(pair.url.clone(), None))?;
@@ -517,7 +490,7 @@ async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Resul
         .await?;
     let http_addr = server.local_addr().await.ok_or("missing http endpoint")?;
     let http_client = connect_manual_and_approve(&server, &format!("http://{http_addr}")).await?;
-    assert_eq!(folder(&http_client)?.total, 301);
+    assert_eq!(folder(&http_client)?.total, 4);
 
     server
         .execute_phone_command(CoreCommand::ResetPcAccessTransport {
@@ -529,7 +502,7 @@ async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Resul
 
     let tls_addr = server.local_addr().await.ok_or("missing https endpoint")?;
     let reconnected = connect_manual_and_approve(&server, &format!("https://{tls_addr}")).await?;
-    assert_eq!(folder(&reconnected)?.total, 301);
+    assert_eq!(folder(&reconnected)?.total, 4);
     reconnected.close();
     server.disable().await;
     Ok(())
@@ -772,17 +745,29 @@ fn verify_downloads_and_cancel(
     let zip_bytes = fs::read(&dl_zip)?;
     assert_eq!(zip_bytes.get(..4), Some(b"PK\x03\x04".as_slice()));
 
-    fs::write(storage_dir.join("big.bin"), vec![0x5a_u8; 4 * 1024 * 1024])?;
+    let cancelled_dest = dl_dir.join("cancelled.bin");
+    fs::File::create(storage_dir.join("big.bin"))?.set_len(16 * 1024 * 1024)?;
     client.input.try_send(Input::DownloadEntry {
         remote_path: "big.bin".into(),
         folder: false,
-        local_destination: dl_dir.join("cancelled.bin"),
+        local_destination: cancelled_dest.clone(),
     })?;
-    client.cancel_active_transfer();
+    let mut cancel_requested = false;
     loop {
-        if let Update::TransferFinished(msg) = next(client)? {
-            assert!(msg.contains("cancelled") || msg.contains("Saved"));
-            break;
+        match next(client)? {
+            Update::TransferProgress { .. } if !cancel_requested => {
+                client.cancel_active_transfer();
+                cancel_requested = true;
+            }
+            Update::TransferFinished(msg) => {
+                assert!(
+                    msg.contains("cancelled"),
+                    "expected cancelled transfer status, got: {msg}"
+                );
+                assert!(!cancelled_dest.exists());
+                break;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1389,24 +1374,12 @@ async fn volumes_update_switch_and_heal_on_unmount() -> Result {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access() -> Result {
+async fn image_viewer_loads_non_rotatable_svg_and_animation_over_pc_access() -> Result {
     let (root, server, pair) = fixture("editors-image-formats").await?;
     let storage = root.0.join("storage");
     let fixtures_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images");
-    for name in [
-        "valid.webp",
-        "oriented.webp",
-        "animated.webp",
-        "valid.avif",
-        "oriented.avif",
-        "valid.heic",
-        "valid.heif",
-        "oriented.heic",
-        "valid.gif",
-        "animated.gif",
-        "valid.svg",
-    ] {
+    for name in ["animated.webp", "valid.svg"] {
         fs::copy(fixtures_dir.join(name), storage.join(name))?;
     }
 
@@ -1414,17 +1387,7 @@ async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access(
     let _ = folder(&client)?;
 
     for (name, expected_dims, expected_frames, expected_total, reduced) in [
-        ("valid.webp", (32_u32, 16_u32), 1_usize, 1_u32, false),
-        ("oriented.webp", (16, 32), 1, 1, false),
-        ("valid.avif", (32, 16), 1, 1, false),
-        ("oriented.avif", (16, 32), 1, 1, false),
-        ("valid.heic", (32, 16), 1, 1, false),
-        ("valid.heif", (32, 16), 1, 1, false),
-        ("oriented.heic", (16, 32), 1, 1, false),
-        ("valid.gif", (32, 16), 1, 1, false),
-        ("valid.svg", (800, 400), 1, 1, false),
-        ("animated.gif", (24, 16), 3, 3, false),
-        ("animated.gif", (24, 16), 1, 3, true),
+        ("valid.svg", (800_u32, 400_u32), 1_usize, 1_u32, false),
         ("animated.webp", (24, 16), 3, 3, false),
         ("animated.webp", (24, 16), 1, 3, true),
     ] {

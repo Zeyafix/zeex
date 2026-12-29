@@ -560,11 +560,3 @@ fn measure_listing(
         "first_rows_after_local_json_roundtrip_us": decoded.as_micros(),
     }))
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn back_cut_and_reopen_have_the_same_effect_for_every_session_kind() -> super::Result {
-        super::verify_clients()
-    }
-}

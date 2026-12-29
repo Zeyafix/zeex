@@ -178,6 +178,7 @@ fn bridge_exposes_toolbar_icons_trash_and_conflict_flow() -> Result<(), Box<dyn 
         initial.pointer("/toolbar/selectionMode"),
         Some(&json!(false))
     );
+    assert_eq!(initial.pointer("/toolbar/renameSelection"), None);
     assert_eq!(initial.pointer("/toolbar/danger"), Some(&json!(null)));
     assert_eq!(
         initial.pointer("/toolbar/primaryGroups/0/kind"),
@@ -196,6 +197,10 @@ fn bridge_exposes_toolbar_icons_trash_and_conflict_flow() -> Result<(), Box<dyn 
     assert_eq!(
         sel_page.pointer("/toolbar/selectionMode"),
         Some(&json!(true))
+    );
+    assert_eq!(
+        sel_page.pointer("/toolbar/renameSelection"),
+        Some(&json!({ "start": 0, "end": 4 }))
     );
     assert_eq!(
         sel_page.pointer("/toolbar/danger/id"),

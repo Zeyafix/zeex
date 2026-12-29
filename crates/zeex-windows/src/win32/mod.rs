@@ -32,8 +32,6 @@ mod uia_rename_test;
 #[cfg(test)]
 mod uia_tab_overview_test;
 #[cfg(test)]
-mod uia_tab_views_test;
-#[cfg(test)]
 mod uia_test;
 #[cfg(test)]
 mod uia_thumbnail_cache_test;
