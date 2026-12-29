@@ -9,9 +9,9 @@ use zeex_client::update::{
     UpdateClient, UpdateClientConfig, UpdateClientError, UpdateDownloadProgress,
     VerifiedUpdateDownload,
 };
-use zeex_core::{
-    APP_VERSION, AvailableRelease, DEFAULT_RELEASES_URL, UpdateCheckReport, UpdatePlatform,
-};
+#[cfg(windows)]
+use zeex_core::{APP_VERSION, DEFAULT_RELEASES_URL};
+use zeex_core::{AvailableRelease, UpdateCheckReport, UpdatePlatform};
 
 const STAGING_DIR_NAME: &str = ".zeex-update-staging";
 const BACKUP_SUFFIX: &str = ".old";
@@ -136,6 +136,7 @@ pub(crate) fn relaunch_updated_exe(exe_path: &Path) -> Result<(), String> {
         .map_err(|err| format!("could not relaunch `{}`: {err}", exe_path.display()))
 }
 
+#[cfg(windows)]
 pub(crate) fn update_config_from_env() -> UpdateClientConfig {
     let releases_url = std::env::var("ZEEX_UPDATES_URL")
         .ok()
@@ -151,6 +152,7 @@ pub(crate) fn update_config_from_env() -> UpdateClientConfig {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn current_version_from_env() -> String {
     std::env::var("ZEEX_UPDATES_CURRENT_VERSION")
         .ok()
@@ -181,10 +183,12 @@ impl UpdateWorker {
         }
     }
 
+    #[cfg(windows)]
     pub(crate) fn try_recv(&self) -> Option<UpdateWorkerEvent> {
         self.rx.try_recv().ok()
     }
 
+    #[cfg(windows)]
     pub(crate) fn cancel_download(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }

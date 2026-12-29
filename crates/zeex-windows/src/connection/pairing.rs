@@ -1,9 +1,9 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use zeex_client::{Client, Endpoint, RemoteFailure};
 #[cfg(windows)]
-use zeex_client::discover_lan_phones;
-use zeex_client::{Client, DiscoveredPhoneEndpoint, Endpoint, RemoteFailure};
+use zeex_client::{DiscoveredPhoneEndpoint, discover_lan_phones};
 
 use super::Update;
 
@@ -133,12 +133,13 @@ pub(crate) struct ManualPendingDisplay {
     pub expires_at_unix_secs: u64,
 }
 
+#[cfg(windows)]
 pub(crate) struct LanDiscovery {
     pub receiver: mpsc::Receiver<Vec<DiscoveredPhoneEndpoint>>,
 }
 
+#[cfg(windows)]
 impl LanDiscovery {
-    #[cfg(windows)]
     pub(crate) fn start(timeout: Duration) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
