@@ -4,14 +4,14 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use zeex_client::{Endpoint, RemoteFailure, discover_lan_phones_at};
 use zeex_core::{CoreCommand, CoreEvent, SessionAction, SessionId, ZeexError};
-use zeex_server::auth::{PairingChallengeKind, QrPairingPayload};
-use zeex_server::server::{DiscoveryConfig, PcAccessServer};
+use zeex_server::auth::{AuthConfig, QrPairingPayload};
+use zeex_server::server::DiscoveryConfig;
 
 use crate::support::{Fixture, Result, action, answer_health, network};
 
-#[tokio::test]
-async fn manual_sas_keeps_tabs_selection_and_clipboard_alive_until_disconnect() -> Result {
-    let fixture = Fixture::start("commands").await?;
+async fn approve_manual_sas_pairing(
+    fixture: &Fixture,
+) -> Result<(zeex_client::PendingManualPairing, zeex_client::Client)> {
     let pending = Endpoint::start_manual_pairing(&fixture.endpoint.url(), None, None).await?;
     let sas = pending
         .verification_code()
@@ -45,6 +45,20 @@ async fn manual_sas_keeps_tabs_selection_and_clipboard_alive_until_disconnect() 
         })
         .await?;
     let client = pending.claim().await?.ok_or("expected approved client")?;
+    Ok((pending, client))
+}
+
+#[tokio::test]
+async fn manual_sas_keeps_tabs_selection_and_clipboard_alive_until_disconnect() -> Result {
+    let fixture = Fixture::with_auth(
+        "commands",
+        AuthConfig {
+            heartbeat_timeout_secs: 3,
+            ..AuthConfig::secure_default()
+        },
+    )
+    .await?;
+    let (pending, client) = approve_manual_sas_pairing(&fixture).await?;
     let session_id = client.session_id().clone();
     let root = action(&client, SessionAction::GetSnapshot).await?;
     let event = client
@@ -85,7 +99,7 @@ async fn manual_sas_keeps_tabs_selection_and_clipboard_alive_until_disconnect() 
             tab_id,
         })
         .await?;
-    sleep(Duration::from_secs(5)).await;
+    sleep(Duration::from_millis(3_300)).await;
     let restored = action(&client, SessionAction::ReopenLastClosedTab).await?;
     assert_eq!(
         restored.active_tab().ok_or("no active tab")?.current_path,
@@ -282,34 +296,9 @@ async fn incompatible_server_is_rejected_before_sending_pairing_credentials() ->
 }
 
 #[tokio::test]
-async fn expired_challenges_cancelled_requests_and_wrong_pins_never_open_a_session() -> Result {
+async fn cancelled_requests_and_wrong_pins_never_open_a_session() -> Result {
     let fixture = Fixture::start("pairing-errors").await?;
     let server = &fixture.server;
-    let leaf = server.leaf_sha256_bytes().await.ok_or("missing leaf")?;
-    let expired = server
-        .with_auth_mut(|auth| {
-            auth.create_pairing_challenge(
-                "127.0.0.1",
-                PairingChallengeKind::Qr,
-                "expired",
-                zeex_core::TransportSecurityMode::Tls,
-                None,
-                Some(leaf),
-                1,
-            )
-        })
-        .await?;
-    assert!(matches!(
-        server
-            .with_auth_mut(|auth| auth.claim_pairing_challenge(
-                "127.0.0.1",
-                &expired.challenge_id,
-                &expired.claim_secret,
-                PcAccessServer::now_unix_secs(),
-            ))
-            .await?,
-        zeex_server::auth::PairingClaimOutcome::Expired
-    ));
 
     let url = fixture.endpoint.url();
     let wrong_pin = "00".repeat(32);

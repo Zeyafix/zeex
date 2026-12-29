@@ -14,7 +14,7 @@ pub use contracts::{
     CURRENT_CONTRACT_VERSION, ConflictPolicy, ConflictResolution, ContextAction, ContractVersion,
     CoreCommand, CoreEvent, DirectoryPage, DirectoryRange, MAX_DIRECTORY_ROWS,
     PcAccessTransportSettings, PcSessionInfo, PendingPcPairingInfo, SessionAction, SessionId,
-    StorageEntryKind, TabId, TransportSecurityMode, ZeexError, execute_seed_command,
+    StorageEntryKind, TabId, TransportSecurityMode, ZeexError,
 };
 pub use fs::listing::{
     DirectoryListingStats, DirectoryRead, DirectoryReadResult, DirectoryReadTimings,

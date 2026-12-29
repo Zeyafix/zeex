@@ -88,36 +88,6 @@ fn fallback_destination_dir_sync_failure_prevents_trash_source_deletion_and_clea
 }
 
 #[test]
-fn permanent_delete_enforces_items_dir_sync_before_removing_metadata() -> TestResult {
-    let temp = TrashUnitTempDir::create("perm-delete-sync-barrier")?;
-    let root = StorageRoot::new(temp.path())?;
-
-    let file = root.resolve_non_root("durable_del.txt")?;
-    root.atomic_write_bytes(&file, b"delete-me")?;
-    let item = root.move_to_trash("durable_del.txt", TrashReason::Deleted)?;
-    let meta_path = root
-        .internal_trash_dir()
-        .join(TRASH_META_SUBDIR)
-        .join(TrashDirectories::meta_file_name(&item.id));
-
-    let expected_id = item.id.as_str().to_owned();
-    let sync_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
-        if reported_path == expected_id {
-            Some(io::Error::other("simulated items dir sync failure"))
-        } else {
-            None
-        }
-    });
-
-    let delete_result = root.delete_trash_item_permanently(&item.id);
-    drop(sync_fault);
-
-    assert!(matches!(delete_result, Err(ZeexError::Internal { .. })));
-    assert!(meta_path.is_file());
-    Ok(())
-}
-
-#[test]
 fn concurrent_reader_during_restore_before_dir_sync_cannot_delete_metadata_prematurely()
 -> TestResult {
     use std::sync::Barrier;

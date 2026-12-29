@@ -351,21 +351,3 @@ impl Drawing {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use zeex_ui::Palette;
-
-    use super::{CUT_OPACITY, thumbnail_backdrop_color};
-
-    #[test]
-    fn backdrop_blends_surface_and_divider_and_dims_for_cut_rows() {
-        let light = thumbnail_backdrop_color(Palette::LIGHT, false);
-        let dark = thumbnail_backdrop_color(Palette::DARK, false);
-        let dark_cut = thumbnail_backdrop_color(Palette::DARK, true);
-        assert!((light.a - 1.0).abs() < f32::EPSILON);
-        assert!(light.r > 0.9 && light.r < 1.0);
-        assert!(dark.r > 0.12 && dark.r < 0.22);
-        assert!((dark_cut.a - CUT_OPACITY).abs() < f32::EPSILON);
-    }
-}

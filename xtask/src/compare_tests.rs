@@ -91,7 +91,6 @@ fn markdown_summarizes_quality_source_sizes_contracts_dependencies_counters_and_
             )]),
             platforms: PlatformDependencies {
                 android_library_catalog: BTreeSet::from(["androidx.core:core-ktx".to_owned()]),
-                ..PlatformDependencies::default()
             },
         }),
         perf_counters: BTreeMap::from([(
@@ -113,7 +112,6 @@ fn markdown_summarizes_quality_source_sizes_contracts_dependencies_counters_and_
                     "androidx.core:core-ktx".to_owned(),
                     "androidx.compose.ui:ui".to_owned(),
                 ]),
-                ..PlatformDependencies::default()
             },
         }),
         perf_counters: BTreeMap::from([(
@@ -166,23 +164,18 @@ fn markdown_truncates_oversized_raw_diff_within_github_comment_budget() -> Resul
 }
 
 #[test]
-fn markdown_compares_legacy_pre_migration_workspace_snapshot() -> Result {
-    let legacy_deps: DependenciesSnapshot = serde_yaml_ng::from_str(concat!(
+fn markdown_summarizes_added_removed_crates_and_optional_sections() -> Result {
+    let before_deps: DependenciesSnapshot = serde_yaml_ng::from_str(concat!(
         "cargo_direct:\n",
         "  zeex-core:\n",
-        "  - normal/ts-rs\n",
-        "  - normal/uniffi\n",
-        "  zeex-uniffi:\n",
-        "  - normal/uniffi\n",
+        "  - normal/serde\n",
+        "  zeex-old:\n",
+        "  - normal/thiserror\n",
         "platforms:\n",
         "  android_library_catalog:\n",
-        "  - net.java.dev.jna:jna\n",
-        "  web_dependencies: null\n",
-        "  web_dev_dependencies:\n",
-        "    esbuild: 0.28.2\n",
-        "    typescript: 6.0.3\n",
+        "  - junit:junit\n",
     ))?;
-    let native_deps: DependenciesSnapshot = serde_yaml_ng::from_str(concat!(
+    let after_deps: DependenciesSnapshot = serde_yaml_ng::from_str(concat!(
         "cargo_direct:\n",
         "  zeex-android:\n",
         "  - normal/jni\n",
@@ -193,7 +186,7 @@ fn markdown_compares_legacy_pre_migration_workspace_snapshot() -> Result {
     ))?;
     let before = SnapshotState {
         quality: sample_quality(1000, 20, 0),
-        dependencies: Some(legacy_deps),
+        dependencies: Some(before_deps),
         ..SnapshotState::default()
     };
     let mut after_quality = sample_quality(1100, 25, 0);
@@ -212,7 +205,7 @@ fn markdown_compares_legacy_pre_migration_workspace_snapshot() -> Result {
     let after = SnapshotState {
         quality: after_quality,
         source_size: Some(sample_source_size(16, 15, 3_556)),
-        dependencies: Some(native_deps),
+        dependencies: Some(after_deps),
         ..SnapshotState::default()
     };
     let rendered = render_markdown(
@@ -224,9 +217,8 @@ fn markdown_compares_legacy_pre_migration_workspace_snapshot() -> Result {
         "diff --git a/impact/dependencies.yaml b/impact/dependencies.yaml\n",
     )?;
     assert!(rendered.contains("Added workspace crates: `zeex-android`"));
-    assert!(rendered.contains("Removed crate `zeex-uniffi`."));
-    assert!(rendered.contains("Android catalog removed (1): `net.java.dev.jna:jna`"));
-    assert!(rendered.contains("Web dev dependencies removed (2): `esbuild`, `typescript`"));
+    assert!(rendered.contains("Removed crate `zeex-old`."));
+    assert!(rendered.contains("Android catalog removed (1): `junit:junit`"));
     assert!(rendered.contains("| Unsafe exports | - | 1 (!) | - |"));
     assert!(rendered.contains("| Owned source files | - | 158 | - |"));
     Ok(())

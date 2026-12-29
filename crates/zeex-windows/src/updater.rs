@@ -94,6 +94,14 @@ pub(crate) fn apply_portable_exe_swap(
     current_exe: &Path,
     verified_new_exe: &Path,
 ) -> Result<SwapOutcome, String> {
+    apply_portable_exe_swap_with(current_exe, verified_new_exe, move_or_copy_file)
+}
+
+fn apply_portable_exe_swap_with(
+    current_exe: &Path,
+    verified_new_exe: &Path,
+    place: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<SwapOutcome, String> {
     validate_staged_pe_file(verified_new_exe)?;
     if !current_exe.is_file() {
         return Err(format!(
@@ -107,7 +115,7 @@ pub(crate) fn apply_portable_exe_swap(
     }
     fs::rename(current_exe, &backup)
         .map_err(|err| format!("could not stage current executable backup: {err}"))?;
-    if let Err(place_err) = move_or_copy_file(verified_new_exe, current_exe) {
+    if let Err(place_err) = place(verified_new_exe, current_exe) {
         let rollback_res = fs::rename(&backup, current_exe);
         let suffix = match rollback_res {
             Ok(()) => " (restored original executable)",
@@ -295,16 +303,23 @@ mod tests {
         assert!(apply_portable_exe_swap(&current, &bad_staged).is_err());
         assert_eq!(fs::read(&current)?, b"MZ-new-portable-binary");
 
-        cleanup_stale_update_artifacts(&current);
+        let rollback_candidate = staging.join("rollback.exe");
+        fs::write(&rollback_candidate, b"MZ-rollback-candidate")?;
+        let rollback_err = apply_portable_exe_swap_with(&current, &rollback_candidate, |_, _| {
+            Err(String::from("simulated placement failure"))
+        });
+        assert!(
+            rollback_err
+                .as_ref()
+                .is_err_and(|msg| msg.contains("restored original executable"))
+        );
+        assert_eq!(fs::read(&current)?, b"MZ-new-portable-binary");
         assert!(!outcome.backup_exe.exists());
+
+        cleanup_stale_update_artifacts(&current);
         assert!(!staging.exists());
 
         assert!(relaunch_updated_exe(&dir.join("missing-binary.exe")).is_err());
-        let _ = update_config_from_env();
-        let _ = current_version_from_env();
-        let worker = UpdateWorker::new();
-        worker.cancel_download();
-        assert!(worker.try_recv().is_none());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

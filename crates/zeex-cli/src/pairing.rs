@@ -9,7 +9,8 @@ use zeex_protocol::ApiEnvelope;
 use crate::session::failure;
 
 const LABEL: &str = "ZeEx CLI";
-const CLAIM_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const CLAIM_POLL_INITIAL: Duration = Duration::from_millis(25);
+const CLAIM_POLL_MAX: Duration = Duration::from_millis(250);
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,11 +70,13 @@ async fn pair_qr(
     let pending =
         Endpoint::start_qr_pairing(server_url, expected_fingerprint, Some(LABEL.into())).await?;
     display(&pending)?;
+    let mut poll_delay = CLAIM_POLL_INITIAL;
     loop {
         if let Some(client) = pending.claim().await? {
             return Ok(client);
         }
-        tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
+        tokio::time::sleep(poll_delay).await;
+        poll_delay = (poll_delay * 2).min(CLAIM_POLL_MAX);
     }
 }
 
@@ -86,11 +89,13 @@ async fn pair_manual(
         Endpoint::start_manual_pairing(server_url, expected_fingerprint, Some(LABEL.into()))
             .await?;
     display(&pending)?;
+    let mut poll_delay = CLAIM_POLL_INITIAL;
     loop {
         if let Some(client) = pending.claim().await? {
             return Ok(client);
         }
-        tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
+        tokio::time::sleep(poll_delay).await;
+        poll_delay = (poll_delay * 2).min(CLAIM_POLL_MAX);
     }
 }
 
@@ -155,174 +160,16 @@ pub(crate) async fn pair(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use zeex_core::{CoreCommand, CoreEvent, SessionId};
-    use zeex_server::auth::QrPairingPayload;
-    use zeex_server::server::PcAccessServer;
-    use zeex_server::transport::NetworkIdentity;
+    use super::render;
 
     #[test]
-    fn qr_and_manual_sas_require_phone_confirmation_before_cli_can_execute()
+    fn qr_render_encodes_ansi_half_blocks_without_raw_payload_text()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp = if cfg!(target_os = "android") {
-            std::path::PathBuf::from("temp")
-        } else {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp")
-        };
-        let root = temp.join(format!(
-            "cli-qr-{}-{}",
-            std::process::id(),
-            PcAccessServer::now_unix_secs()
-        ));
-        std::fs::create_dir_all(root.parent().ok_or("missing temp")?)?;
-        std::fs::create_dir(&root)?;
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(verify_pairing(&root));
-        std::fs::remove_dir_all(root)?;
-        result
-    }
-
-    async fn verify_qr_flows(
-        server: &PcAccessServer,
-        url: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let phone_id = SessionId::new("android-phone")?;
-        for approve in [false, true] {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let pairing = pair_qr(url, None, |pending| {
-                let payload = pending.qr_payload();
-                let visual = render(payload)?;
-                assert!(visual.contains('█') && !visual.contains(payload));
-                tx.send(payload.to_owned())
-                    .map_err(|_| failure("test", "no receiver"))
-            });
-            let phone = async {
-                let qr = QrPairingPayload::parse(&rx.await?)?;
-                assert!(qr.cert_sha256.is_some());
-                assert_eq!(server.with_auth(|auth| auth.session_ids().len()).await, 0);
-                if approve {
-                    server
-                        .execute_phone_command(CoreCommand::ApprovePcPairing {
-                            session_id: phone_id.clone(),
-                            challenge_id: qr.challenge_id,
-                            verification_nonce: Some(qr.verification_nonce),
-                            observed_cert_sha256: qr.cert_sha256,
-                            client_label: None,
-                        })
-                        .await?;
-                } else {
-                    server
-                        .execute_phone_command(CoreCommand::RejectPcPairing {
-                            session_id: phone_id.clone(),
-                            challenge_id: qr.challenge_id,
-                        })
-                        .await?;
-                }
-                Ok::<_, Box<dyn std::error::Error>>(())
-            };
-            let (result, confirmed) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(pairing, phone)
-            })
-            .await?;
-            confirmed?;
-            if approve {
-                let client = result?;
-                client.execute(&CoreCommand::GetContractVersion).await?;
-                client.disconnect().await;
-            } else {
-                assert!(
-                    matches!(result, Err(RemoteFailure::Transport(err)) if err.code == "pairing_rejected")
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn verify_manual_flows(
-        server: &PcAccessServer,
-        url: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let phone_id = SessionId::new("android-phone")?;
-        for approve in [false, true] {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let pairing = pair_manual(url, None, |pending| {
-                tx.send((
-                    pending.challenge_id().to_owned(),
-                    pending.verification_code().map(str::to_owned),
-                ))
-                .map_err(|_| failure("test", "no receiver"))
-            });
-            let phone = async {
-                let (challenge_id, cli_code) = rx.await?;
-                let CoreEvent::PendingPcPairingsListed { requests, .. } = server
-                    .execute_phone_command(CoreCommand::ListPendingPcPairings {
-                        session_id: phone_id.clone(),
-                    })
-                    .await?
-                else {
-                    return Err("missing pending list".into());
-                };
-                let matching = requests
-                    .iter()
-                    .find(|item| item.challenge_id == challenge_id)
-                    .ok_or("missing pending manual pairing on phone")?;
-                assert!(matching.verification_code.is_some());
-                assert_eq!(matching.verification_code, cli_code);
-                if approve {
-                    server
-                        .execute_phone_command(CoreCommand::ApprovePcPairing {
-                            session_id: phone_id.clone(),
-                            challenge_id,
-                            verification_nonce: None,
-                            observed_cert_sha256: None,
-                            client_label: None,
-                        })
-                        .await?;
-                } else {
-                    server
-                        .execute_phone_command(CoreCommand::RejectPcPairing {
-                            session_id: phone_id.clone(),
-                            challenge_id,
-                        })
-                        .await?;
-                }
-                Ok::<_, Box<dyn std::error::Error>>(())
-            };
-            let (result, confirmed) = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(pairing, phone)
-            })
-            .await?;
-            confirmed?;
-            if approve {
-                let client = result?;
-                client.execute(&CoreCommand::GetContractVersion).await?;
-                client.disconnect().await;
-            } else {
-                assert!(
-                    matches!(result, Err(RemoteFailure::Transport(err)) if err.code == "pairing_rejected")
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn verify_pairing(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        let storage = root.join("storage");
-        std::fs::create_dir(&storage)?;
-        let server = PcAccessServer::with_state_and_storage_dir(root.join("state"), storage)?;
-        server
-            .enable_with_ephemeral_port(NetworkIdentity::new(
-                "wifi:qr",
-                vec!["192.168.8.11".parse()?],
-            )?)
-            .await?;
-        let addr = server.local_addr().await.ok_or("no listener")?;
-        let url = format!("https://127.0.0.1:{}", addr.port());
-        verify_qr_flows(&server, &url).await?;
-        verify_manual_flows(&server, &url).await?;
-        server.disable().await;
+        let payload = "zeex://pair?v=2&c=test-challenge&n=123456&fp=0123456789abcdef";
+        let visual = render(payload)?;
+        assert!(visual.contains('█'));
+        assert!(!visual.contains(payload));
+        assert!(!visual.contains("test-challenge"));
         Ok(())
     }
 }

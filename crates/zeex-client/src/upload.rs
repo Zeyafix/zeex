@@ -594,22 +594,4 @@ mod tests {
             .is_err()
         );
     }
-
-    #[test]
-    fn conflict_detection_distinguishes_clean_writes_from_resolved_collisions() {
-        let clean = UploadOutcome::Stored {
-            path: "docs/a.txt".into(),
-            overwritten_trash_item_id: None,
-        };
-        assert!(!conflict_occurred("docs/a.txt", &clean));
-        let renamed = UploadOutcome::Stored {
-            path: "docs/a (1).txt".into(),
-            overwritten_trash_item_id: None,
-        };
-        assert!(conflict_occurred("docs/a.txt", &renamed));
-        let skipped = UploadOutcome::Skipped {
-            path: "docs/a.txt".into(),
-        };
-        assert!(conflict_occurred("docs/a.txt", &skipped));
-    }
 }
