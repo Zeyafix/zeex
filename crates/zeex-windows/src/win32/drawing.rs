@@ -291,8 +291,8 @@ impl Drawing {
         let cx = dip(center.x);
         let cy = dip(center.y);
         let point = |(a, b): (u8, u8)| Vector2 {
-            X: cx + (f32::from(a) - half) * scale,
-            Y: cy + (f32::from(b) - half) * scale,
+            x: cx + (f32::from(a) - half) * scale,
+            y: cy + (f32::from(b) - half) * scale,
         };
         unsafe {
             self.brush.SetColor(&color(ink));
@@ -319,8 +319,8 @@ impl Drawing {
         let half = f32::from(ROW_STYLE.icon) / 2.0;
         let width = (1.9 * scale).max(1.2);
         let point = |(a, b): (u8, u8)| Vector2 {
-            X: center.X + (f32::from(a) - half) * scale,
-            Y: center.Y + (f32::from(b) - half) * scale,
+            x: center.x + (f32::from(a) - half) * scale,
+            y: center.y + (f32::from(b) - half) * scale,
         };
         unsafe {
             self.brush.SetColor(&color(ink));
@@ -425,8 +425,8 @@ impl Drawing {
         self.stroke_action_icon(
             ActionIcon::Tabs,
             Vector2 {
-                X: view_w * 0.5,
-                Y: view_h * 0.5,
+                x: view_w * 0.5,
+                y: view_h * 0.5,
             },
             icon_size,
             foreground,
@@ -488,8 +488,8 @@ impl Drawing {
         self.stroke_action_icon(
             ActionIcon::PcAccess,
             Vector2 {
-                X: view_w * 0.5,
-                Y: view_h * 0.5,
+                x: view_w * 0.5,
+                y: view_h * 0.5,
             },
             icon_size,
             foreground,
@@ -500,7 +500,7 @@ impl Drawing {
             self.brush.SetColor(&color(background));
             self.dc.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: Vector2 { X: dot_x, Y: dot_y },
+                    point: Vector2 { x: dot_x, y: dot_y },
                     radiusX: 4.5,
                     radiusY: 4.5,
                 },
@@ -509,7 +509,7 @@ impl Drawing {
             self.brush.SetColor(&color(badge_color));
             self.dc.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: Vector2 { X: dot_x, Y: dot_y },
+                    point: Vector2 { x: dot_x, y: dot_y },
                     radiusX: 3.1,
                     radiusY: 3.1,
                 },
@@ -540,10 +540,10 @@ impl Drawing {
             self.dc.Clear(Some(&color(palette.surface)));
             self.brush.SetColor(&color(palette.divider));
             self.dc.DrawLine(
-                Vector2 { X: cx, Y: inset_y },
+                Vector2 { x: cx, y: inset_y },
                 Vector2 {
-                    X: cx,
-                    Y: (view_h - inset_y).max(inset_y + 2.0),
+                    x: cx,
+                    y: (view_h - inset_y).max(inset_y + 2.0),
                 },
                 &self.brush,
                 1.0,
@@ -630,8 +630,8 @@ impl Drawing {
             self.brush.SetColor(&color(visual.foreground));
             self.dc.DrawTextLayout(
                 Vector2 {
-                    X: start_x + icon_size + gap,
-                    Y: 0.0,
+                    x: start_x + icon_size + gap,
+                    y: 0.0,
                 },
                 &layout,
                 &self.brush,
@@ -662,8 +662,8 @@ impl Drawing {
                 self.stroke_action_icon(
                     icon,
                     Vector2 {
-                        X: view_w * 0.5,
-                        Y: view_h * 0.5,
+                        x: view_w * 0.5,
+                        y: view_h * 0.5,
                     },
                     icon_size,
                     visual.foreground,
@@ -693,8 +693,8 @@ impl Drawing {
                     self.stroke_action_icon(
                         icon,
                         Vector2 {
-                            X: start_x + icon_size * 0.5,
-                            Y: view_h * 0.5,
+                            x: start_x + icon_size * 0.5,
+                            y: view_h * 0.5,
                         },
                         icon_size,
                         visual.foreground,
@@ -702,8 +702,8 @@ impl Drawing {
                     self.brush.SetColor(&color(visual.foreground));
                     self.dc.DrawTextLayout(
                         Vector2 {
-                            X: start_x + icon_size + gap,
-                            Y: 0.0,
+                            x: start_x + icon_size + gap,
+                            y: 0.0,
                         },
                         &layout,
                         &self.brush,
@@ -724,7 +724,7 @@ impl Drawing {
                     let _ = layout.SetTextAlignment(alignment);
                     self.brush.SetColor(&color(visual.foreground));
                     self.dc.DrawTextLayout(
-                        Vector2 { X: pad_x, Y: 0.0 },
+                        Vector2 { x: pad_x, y: 0.0 },
                         &layout,
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -817,8 +817,8 @@ impl Drawing {
                     self.stroke_action_icon(
                         *icon,
                         Vector2 {
-                            X: dip(center.x),
-                            Y: dip(center.y),
+                            x: dip(center.x),
+                            y: dip(center.y),
                         },
                         f32::from(*size),
                         palette.resolve(*role),
@@ -834,8 +834,8 @@ impl Drawing {
                     self.dc.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2 {
-                                X: dip(center.x),
-                                Y: dip(center.y),
+                                x: dip(center.x),
+                                y: dip(center.y),
                             },
                             radiusX: radius,
                             radiusY: radius,

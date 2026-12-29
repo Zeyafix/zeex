@@ -301,7 +301,7 @@ val configuredRustAbis: List<String> =
 
 android {
     namespace = "com.zeex.app"
-    compileSdk = 36
+    compileSdk = 37
 
     buildFeatures {
         buildConfig = true
@@ -310,7 +310,7 @@ android {
     defaultConfig {
         applicationId = "com.zeex.app"
         minSdk = 33
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 3
         versionName = "0.2.1"
         ndk {

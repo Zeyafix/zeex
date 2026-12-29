@@ -94,6 +94,7 @@ fn verify_clipboard_panel_and_clear(
                 .ok()?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             (IsWindowVisible(remove_notes).as_bool() && name.contains("notes.txt")).then_some(())
         })?;
@@ -105,6 +106,7 @@ fn verify_clipboard_panel_and_clear(
                 .ok()?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             name.contains("spec.md").then_some(())
         })?;
@@ -114,10 +116,12 @@ fn verify_clipboard_panel_and_clear(
             let notes_name = find_by_id(uia, list, "row:notes.txt")?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             let spec_name = find_by_id(uia, list, "row:spec.md")?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             (!notes_name.contains("cut to clipboard") && spec_name.contains("cut to clipboard"))
                 .then_some(())
@@ -136,6 +140,7 @@ fn verify_clipboard_panel_and_clear(
             let spec_name = find_by_id(uia, list, "row:spec.md")?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             (!spec_name.contains("cut to clipboard") && !IsWindowVisible(inspect_hwnd).as_bool())
                 .then_some(())
@@ -184,6 +189,7 @@ async fn clipboard_queue_panel_and_row_markers_work_end_to_end() -> TestResult {
                 let name = find_by_id(&uia, &list, "row:landscape_photo.png")?
                     .CurrentName()
                     .ok()?
+                    .display()
                     .to_string();
                 name.contains("128 by 86").then_some(())
             })?;
@@ -202,6 +208,7 @@ async fn clipboard_queue_panel_and_row_markers_work_end_to_end() -> TestResult {
                 let name = find_by_id(&uia, &list, "row:notes.txt")?
                     .CurrentName()
                     .ok()?
+                    .display()
                     .to_string();
                 name.contains("cut to clipboard").then_some(())
             })?;

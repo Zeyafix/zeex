@@ -192,12 +192,12 @@ impl Drawing {
                     if let [a, b] = *pair {
                         self.dc.DrawLine(
                             Vector2 {
-                                X: ox + a.0 * scale,
-                                Y: oy + a.1 * scale,
+                                x: ox + a.0 * scale,
+                                y: oy + a.1 * scale,
                             },
                             Vector2 {
-                                X: ox + b.0 * scale,
-                                Y: oy + b.1 * scale,
+                                x: ox + b.0 * scale,
+                                y: oy + b.1 * scale,
                             },
                             &self.brush,
                             stroke_w,
@@ -246,8 +246,8 @@ impl Drawing {
                     self.dc.DrawEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2 {
-                                X: ox + 9.0 * scale,
-                                Y: oy + 10.0 * scale,
+                                x: ox + 9.0 * scale,
+                                y: oy + 10.0 * scale,
                             },
                             radiusX: 1.5 * scale,
                             radiusY: 1.5 * scale,
@@ -717,8 +717,8 @@ impl Drawing {
             self.stroke_action_icon(
                 ActionIcon::Clear,
                 Vector2 {
-                    X: view_w * 0.5,
-                    Y: view_h * 0.5,
+                    x: view_w * 0.5,
+                    y: view_h * 0.5,
                 },
                 icon_size,
                 fg,

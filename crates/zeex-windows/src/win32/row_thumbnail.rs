@@ -279,20 +279,20 @@ impl Drawing {
             radiusY: 1.5,
         };
         let p_from = Vector2 {
-            X: rect.left + w * 0.44,
-            Y: rect.top + h * 0.56,
+            x: rect.left + w * 0.44,
+            y: rect.top + h * 0.56,
         };
         let p_tip = Vector2 {
-            X: rect.right - w * 0.12,
-            Y: rect.top + h * 0.12,
+            x: rect.right - w * 0.12,
+            y: rect.top + h * 0.12,
         };
         let p_h = Vector2 {
-            X: rect.right - w * 0.42,
-            Y: rect.top + h * 0.12,
+            x: rect.right - w * 0.42,
+            y: rect.top + h * 0.12,
         };
         let p_v = Vector2 {
-            X: rect.right - w * 0.12,
-            Y: rect.top + h * 0.42,
+            x: rect.right - w * 0.12,
+            y: rect.top + h * 0.42,
         };
         unsafe {
             self.brush.SetColor(&raw const glyph);
@@ -318,7 +318,7 @@ impl Drawing {
             });
             self.dc.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx, Y: cy },
+                    point: Vector2 { x: cx, y: cy },
                     radiusX: badge_r,
                     radiusY: badge_r,
                 },
@@ -331,16 +331,16 @@ impl Drawing {
                 a: opacity,
             });
             let p0 = Vector2 {
-                X: cx - badge_r * 0.28,
-                Y: cy - badge_r * 0.34,
+                x: cx - badge_r * 0.28,
+                y: cy - badge_r * 0.34,
             };
             let p1 = Vector2 {
-                X: cx + badge_r * 0.36,
-                Y: cy,
+                x: cx + badge_r * 0.36,
+                y: cy,
             };
             let p2 = Vector2 {
-                X: cx - badge_r * 0.28,
-                Y: cy + badge_r * 0.34,
+                x: cx - badge_r * 0.28,
+                y: cy + badge_r * 0.34,
             };
             self.dc
                 .DrawLine(p0, p1, &self.brush, 1.8, &self.round_stroke);

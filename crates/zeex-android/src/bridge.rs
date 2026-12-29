@@ -2,9 +2,9 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use jni::JNIEnv;
 use jni::objects::{JByteArray, JObject};
 use jni::sys::{jbyteArray, jint};
+use jni::{EnvUnowned, Outcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
@@ -567,23 +567,28 @@ fn dispatch(version: i32, input: &[u8]) -> Result<Value, ZeexError> {
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-extern "system" fn Java_com_zeex_app_NativeBridge_exchange__I_3B(
-    mut env: JNIEnv<'_>,
-    _object: JObject<'_>,
+extern "system" fn Java_com_zeex_app_NativeBridge_exchange__I_3B<'local>(
+    mut env: EnvUnowned<'local>,
+    _object: JObject<'local>,
     version: jint,
-    bytes: JByteArray<'_>,
+    bytes: JByteArray<'local>,
 ) -> jbyteArray {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::jni_video::register_from_env(&mut env);
-        let input = env.convert_byte_array(bytes).ok()?;
-        let payload = dispatch_payload(version, &input)
-            .unwrap_or_else(|error| BridgePayload::Json(error_payload(&error)));
-        let output = encode_payload(payload)?;
-        Some(env.byte_array_from_slice(&output).ok()?.into_raw())
-    }))
-    .ok()
-    .flatten()
-    .unwrap_or(std::ptr::null_mut())
+    let outcome = env
+        .with_env(|env| -> jni::errors::Result<jbyteArray> {
+            crate::jni_video::register_from_env(env);
+            let input = env.convert_byte_array(&bytes)?;
+            let payload = dispatch_payload(version, &input)
+                .unwrap_or_else(|error| BridgePayload::Json(error_payload(&error)));
+            let Some(output) = encode_payload(payload) else {
+                return Ok(std::ptr::null_mut());
+            };
+            Ok(env.byte_array_from_slice(&output)?.into_raw())
+        })
+        .into_outcome();
+    match outcome {
+        Outcome::Ok(raw) => raw,
+        Outcome::Err(_) | Outcome::Panic(_) => std::ptr::null_mut(),
+    }
 }
 
 #[cfg(test)]
