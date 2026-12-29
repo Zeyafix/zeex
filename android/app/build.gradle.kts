@@ -226,39 +226,50 @@ abstract class BuildRustAndroidTask : DefaultTask() {
         }
         outputRoot.mkdirs()
 
-        for (abi in abis.get()) {
-            val target =
-                supportedTargets[abi]
-                    ?: throw GradleException("Unsupported Android ABI: $abi")
-            val linker = File(toolchainBin, "${target.clangTriple}$targetApi-clang$linkerSuffix")
-            if (!linker.isFile) {
-                throw GradleException("NDK clang linker not found at ${linker.absolutePath}.")
+        val resolvedTargets =
+            abis.get().map { abi ->
+                val target =
+                    supportedTargets[abi]
+                        ?: throw GradleException("Unsupported Android ABI: $abi")
+                val linker = File(toolchainBin, "${target.clangTriple}$targetApi-clang$linkerSuffix")
+                if (!linker.isFile) {
+                    throw GradleException("NDK clang linker not found at ${linker.absolutePath}.")
+                }
+                target to linker
             }
+        if (resolvedTargets.isEmpty()) {
+            return
+        }
 
-            val cargoArgs =
-                mutableListOf(
-                    "build",
-                    "--locked",
-                    "-p",
-                    "zeex-android",
-                    "--lib",
-                    "--target",
-                    target.rustTriple,
-                )
-            if (isRelease) {
-                cargoArgs.add("--release")
-            }
+        val cargoArgs =
+            mutableListOf(
+                "build",
+                "--locked",
+                "-p",
+                "zeex-android",
+                "--lib",
+            )
+        if (isRelease) {
+            cargoArgs.add("--release")
+        }
+        for ((target, _) in resolvedTargets) {
+            cargoArgs.add("--target")
+            cargoArgs.add(target.rustTriple)
+        }
 
-            execOperations.exec {
-                workingDir = repoRoot
-                executable = cargo
-                args = cargoArgs
+        execOperations.exec {
+            workingDir = repoRoot
+            executable = cargo
+            args = cargoArgs
+            for ((target, linker) in resolvedTargets) {
                 environment("CARGO_TARGET_${target.cargoEnvTriple}_LINKER", linker.absolutePath)
                 environment("CARGO_TARGET_${target.cargoEnvTriple}_AR", arExecutable.absolutePath)
                 environment("CC_${target.ccEnvTriple}", linker.absolutePath)
                 environment("AR_${target.ccEnvTriple}", arExecutable.absolutePath)
             }
+        }
 
+        for ((target, _) in resolvedTargets) {
             val builtLibrary =
                 File(repoRoot, "target/${target.rustTriple}/$profileDir/libzeex_android.so")
             if (!builtLibrary.isFile) {

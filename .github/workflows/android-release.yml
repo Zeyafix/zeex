@@ -20,11 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-release-v2
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -34,22 +37,37 @@ jobs:
           set -euo pipefail
           cargo run --locked -p zeex-lint -- check
           cargo xtask impact
+      - name: Generate structured release notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p temp/reports/release
+          cargo xtask release-notes "${TAG}" --output temp/reports/release/release-notes.md
       - name: Accept Android SDK licenses and ensure API 36 and NDK
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "${SDKMANAGER}" ]; then
             SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort -V | tail -n 1)"
           fi
-          yes | "${SDKMANAGER}" --licenses >/dev/null || true
-          "${SDKMANAGER}" "platforms;android-36" "build-tools;36.0.0"
+          PACKAGES=()
+          if [ ! -d "${ANDROID_HOME}/platforms/android-36" ]; then
+            PACKAGES+=("platforms;android-36")
+          fi
+          if [ ! -d "${ANDROID_HOME}/build-tools/36.0.0" ]; then
+            PACKAGES+=("build-tools;36.0.0")
+          fi
           if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME}" ]; then
             if [ ! -d "${ANDROID_HOME}/ndk" ] || [ -z "$(ls -A "${ANDROID_HOME}/ndk" 2>/dev/null)" ]; then
-              "${SDKMANAGER}" "ndk;27.2.12479018"
+              PACKAGES+=("ndk;27.2.12479018")
             fi
           fi
+          if [ "${#PACKAGES[@]}" -gt 0 ]; then
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" "${PACKAGES[@]}"
+          fi
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-home-cache-cleanup: true
       - name: Prepare release signing keystore
         env:
           ZEEX_KEYSTORE_BASE64: ${{ secrets.ZEEX_KEYSTORE_BASE64 }}
@@ -93,10 +111,10 @@ jobs:
           else
             version="manual-${GITHUB_SHA:0:7}"
           fi
-          mkdir -p ../temp/reports/release
-          out="../temp/reports/release/ZeEx-${version}-android-arm.apk"
+          mkdir -p ../temp/reports/release/assets
+          out="../temp/reports/release/assets/ZeEx-${version}-android-arm.apk"
           cp "$apk" "$out"
-          (cd ../temp/reports/release && sha256sum "ZeEx-${version}-android-arm.apk" > "ZeEx-${version}-android-arm.apk.sha256")
+          (cd ../temp/reports/release/assets && sha256sum "ZeEx-${version}-android-arm.apk" > "ZeEx-${version}-android-arm.apk.sha256")
       - name: Remove temporary signing keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/zeex-release.jks"
@@ -104,7 +122,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: zeex-android-release-apk
-          path: temp/reports/release/ZeEx-*
+          path: temp/reports/release
           retention-days: 7
           if-no-files-found: error
 
@@ -116,33 +134,22 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Download signed APK artifact
         uses: actions/download-artifact@v8
         with:
           name: zeex-android-release-apk
-          path: release-assets
-      - name: Generate structured release notes
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          cargo run --locked -p xtask -- release-notes "${TAG}" --output "${RUNNER_TEMP}/release-notes.md"
+          path: release-bundle
       - name: Publish GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          (cd release-assets && sha256sum -c ./*.sha256)
+          test -f release-bundle/release-notes.md
+          (cd release-bundle/assets && sha256sum -c ./*.sha256)
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
-          elif ! gh release create "${TAG}" release-assets/* --notes-file "${RUNNER_TEMP}/release-notes.md" --repo "${GITHUB_REPOSITORY}"; then
+            gh release upload "${TAG}" release-bundle/assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          elif ! gh release create "${TAG}" release-bundle/assets/* --notes-file release-bundle/release-notes.md --repo "${GITHUB_REPOSITORY}"; then
             gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
-            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release upload "${TAG}" release-bundle/assets/* --clobber --repo "${GITHUB_REPOSITORY}"
           fi
