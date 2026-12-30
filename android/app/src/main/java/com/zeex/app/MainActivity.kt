@@ -6,6 +6,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.os.Environment
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.widget.FrameLayout
@@ -204,6 +205,8 @@ private class FileOverlays(
         qrScanner.onPermissionResult(granted)
     }
 
+    fun handleKeyEvent(event: KeyEvent): Boolean = !router.anyOpen && textEditor.handleKeyEvent(event)
+
     fun handleBack(): Boolean =
         qrScanner.handleBack() ||
             pcAccess.handleBack() ||
@@ -356,6 +359,26 @@ private class PendingPairingPrompter(
     }
 }
 
+private fun bindBrowserCallbacks(
+    activity: Activity,
+    browser: FolderBrowser,
+    overlays: FileOverlays,
+) {
+    overlays.coordinator.bind(browser.location)
+    browser.savedFolderScrollFor = overlays.coordinator.tabCache::getFolderScroll
+    browser.onFolderScrollSettled = { tabId, first, top ->
+        overlays.coordinator.tabCache.saveFolderScroll(tabId, first, top)
+        persistCacheToBridge(activity, overlays.coordinator.tabCache)
+    }
+    browser.onInitialNavigation = overlays.coordinator::restoreInitialActiveView
+    browser.rowAppIconFor = { row, onReady ->
+        val saved = overlays.fileOpen.store.getForFile(row.name)
+        val key = resolveAndroidRowIconKey(row.name, row.viewerKind, saved)
+        overlays.appIcons.getOrSchedule(key, onReady)
+    }
+    overlays.onFileAssociationsUpdated = browser.refreshRowIcons
+}
+
 class MainActivity : Activity() {
     private val permissions = Permissions(this)
     private val refreshCoordinator = FolderRefreshCoordinator()
@@ -415,7 +438,7 @@ class MainActivity : Activity() {
                 onOpenUnknownFile = overlays.fileOpen::openUnknownFile,
                 onStyleReady = ::applyStyle,
             )
-        bindBrowserCallbacks()
+        bindBrowserCallbacks(this, browser, overlays)
         if (Environment.isExternalStorageManager()) {
             phone.submitRaw(request("load_ui_state")) { raw ->
                 applyDecodedUiState(overlays.coordinator.tabCache, raw)
@@ -426,20 +449,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun bindBrowserCallbacks() {
-        overlays.coordinator.bind(browser.location)
-        browser.savedFolderScrollFor = overlays.coordinator.tabCache::getFolderScroll
-        browser.onFolderScrollSettled = { tabId, first, top ->
-            overlays.coordinator.tabCache.saveFolderScroll(tabId, first, top)
-            persistCacheToBridge(this, overlays.coordinator.tabCache)
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::overlays.isInitialized && overlays.handleKeyEvent(event)) {
+            return true
         }
-        browser.onInitialNavigation = overlays.coordinator::restoreInitialActiveView
-        browser.rowAppIconFor = { row, onReady ->
-            val saved = overlays.fileOpen.store.getForFile(row.name)
-            val key = resolveAndroidRowIconKey(row.name, row.viewerKind, saved)
-            overlays.appIcons.getOrSchedule(key, onReady)
-        }
-        overlays.onFileAssociationsUpdated = browser.refreshRowIcons
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onNewIntent(intent: Intent) {

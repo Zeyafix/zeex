@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod editor_scroll;
+mod editor_search;
 mod editors;
 mod file_open;
 mod icons;
@@ -21,6 +22,7 @@ mod workspace_state;
 
 pub use clipboard::*;
 pub use editor_scroll::*;
+pub use editor_search::*;
 pub use editors::*;
 pub use file_open::*;
 pub use icons::*;

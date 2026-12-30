@@ -180,6 +180,14 @@ enum Request {
         #[serde(default, rename = "maxBytes")]
         max_bytes: Option<u64>,
     },
+    SearchText {
+        content: String,
+        query: String,
+        #[serde(default, rename = "caretUtf16")]
+        caret_utf16: u32,
+        #[serde(default, rename = "windowScoped")]
+        window_scoped: bool,
+    },
     ImagePreview {
         path: String,
         #[serde(rename = "maxWidth")]
@@ -305,18 +313,18 @@ impl Process {
                 *slot = None;
                 Ok(BridgePayload::Json(json!({})))
             }
-            Request::Style => {
-                let mut value = serde_json::to_value(&zeex_ui::ROW_STYLE)
-                    .map_err(|e| internal(&e.to_string()))?;
-                if let Some(map) = value.as_object_mut() {
-                    map.insert("actionIcons".into(), json!(zeex_ui::ACTION_ICONS));
-                    map.insert(
-                        "edgeFeedback".into(),
-                        json!(zeex_ui::IMAGE_EDGE_FEEDBACK_STYLE),
-                    );
-                }
-                Ok(BridgePayload::Json(value))
-            }
+            Request::Style => Self::dispatch_style(),
+            Request::SearchText {
+                content,
+                query,
+                caret_utf16,
+                window_scoped,
+            } => Ok(Self::dispatch_search_text(
+                &content,
+                &query,
+                caret_utf16,
+                window_scoped,
+            )),
             Request::EvaluateUpdateRelease {
                 current_version,
                 release_json,
@@ -344,6 +352,58 @@ impl Process {
                     .block_on(Self::run(&mut process.phone, operation))
             }
         }
+    }
+
+    fn dispatch_style() -> Result<BridgePayload, ZeexError> {
+        let mut value =
+            serde_json::to_value(&zeex_ui::ROW_STYLE).map_err(|e| internal(&e.to_string()))?;
+        if let Some(map) = value.as_object_mut() {
+            map.insert("actionIcons".into(), json!(zeex_ui::ACTION_ICONS));
+            map.insert(
+                "edgeFeedback".into(),
+                json!(zeex_ui::IMAGE_EDGE_FEEDBACK_STYLE),
+            );
+            map.insert("editorSearch".into(), json!(zeex_ui::EDITOR_SEARCH_STYLE));
+        }
+        Ok(BridgePayload::Json(value))
+    }
+
+    fn dispatch_search_text(
+        content: &str,
+        query: &str,
+        caret_utf16: u32,
+        window_scoped: bool,
+    ) -> BridgePayload {
+        let found = zeex_core::search_text_case_insensitive(
+            content,
+            query,
+            zeex_core::DEFAULT_MAX_TEXT_SEARCH_MATCHES,
+        );
+        let active_index = zeex_ui::choose_initial_match_index(&found.matches, caret_utf16);
+        let counter_label = zeex_ui::format_match_counter_with_scope(
+            query,
+            found.matches.len(),
+            active_index,
+            found.truncated,
+            window_scoped,
+        );
+        let accessible_status = zeex_ui::format_match_accessible_status(
+            query,
+            found.matches.len(),
+            active_index,
+            found.truncated,
+            window_scoped,
+        );
+        let no_match = !query.is_empty() && found.matches.is_empty();
+        BridgePayload::Json(json!({
+            "query": query,
+            "matches": found.matches,
+            "truncated": found.truncated,
+            "activeIndex": active_index,
+            "counterLabel": counter_label,
+            "accessibleStatus": accessible_status,
+            "noMatch": no_match,
+        }))
     }
 
     fn dispatch_binary(

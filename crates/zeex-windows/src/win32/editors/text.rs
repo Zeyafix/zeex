@@ -13,6 +13,10 @@ use super::richedit::{
     scroll_richedit_to_line, set_richedit_content, set_richedit_selection,
 };
 use super::tab_state::SavedTextViewport;
+use super::text_search::{
+    TEXT_SEARCH, TEXT_SEARCH_CLEAR, TEXT_SEARCH_CLOSE, TEXT_SEARCH_NEXT, TEXT_SEARCH_PREV,
+    TextSearchBar,
+};
 use super::{editor_button, editor_header_label, editor_label, focus_control};
 use crate::connection::{TextOpenUpdate, TextWindowUpdate};
 
@@ -103,11 +107,13 @@ pub(super) struct TextEditorState {
     prev_window: HWND,
     window_label: HWND,
     next_window: HWND,
+    search: TextSearchBar,
 }
 
 impl TextEditorState {
     pub(super) fn new(root: HWND) -> Result<Self> {
         let input = create_richedit_input(root, TEXT_INPUT)?;
+        let search = TextSearchBar::new(root)?;
         Ok(Self {
             mode: None,
             confirm: None,
@@ -129,6 +135,7 @@ impl TextEditorState {
             prev_window: editor_button(root, TEXT_PREV_WINDOW, w!("Previous"))?,
             window_label: editor_label(root, TEXT_WINDOW_LABEL, w!(""))?,
             next_window: editor_button(root, TEXT_NEXT_WINDOW, w!("Next"))?,
+            search,
         })
     }
 
@@ -143,9 +150,58 @@ impl TextEditorState {
 
     pub(super) fn reset(&mut self) {
         cancel_richedit_inertia(self.input);
+        self.search.reset();
         self.mode = None;
         self.confirm = None;
         self.pending_sync = None;
+    }
+
+    pub(super) const fn can_search(&self) -> bool {
+        matches!(
+            self.mode,
+            Some(TextMode::Editable { .. } | TextMode::ReadOnly { .. })
+        )
+    }
+
+    pub(super) const fn search_open(&self) -> bool {
+        self.search.is_open()
+    }
+
+    pub(super) fn search_no_match(&self) -> bool {
+        self.search.is_no_match()
+    }
+
+    pub(super) const fn search_input_handle(&self) -> HWND {
+        self.search.query_input_handle()
+    }
+
+    pub(super) fn open_search(&mut self) -> bool {
+        if !self.can_search() {
+            return false;
+        }
+        self.search.open_and_focus();
+        true
+    }
+
+    pub(super) fn close_search(&mut self, palette: Palette) -> bool {
+        self.search
+            .close_and_clear(self.input, palette, &mut self.suppress_change)
+    }
+
+    pub(super) fn on_search_query_changed(&mut self, palette: Palette) -> bool {
+        self.search
+            .on_query_changed(self.input, palette, &mut self.suppress_change)
+    }
+
+    pub(super) fn clear_search_query(&mut self, palette: Palette) {
+        self.search
+            .clear_query(self.input, palette, &mut self.suppress_change);
+    }
+
+    pub(super) fn step_search(&mut self, forward: bool, palette: Palette) {
+        let _ = self
+            .search
+            .step(forward, self.input, palette, &mut self.suppress_change);
     }
 
     pub(super) fn dismiss_confirm(&mut self) -> bool {
@@ -230,13 +286,18 @@ impl TextEditorState {
     pub(super) fn begin_loading(&mut self, path: &str) {
         self.confirm = None;
         self.pending_sync = None;
+        self.search.reset();
         let name = entry_name(path);
         text(self.title, &format!("{name} · Loading…"));
         self.mode = Some(TextMode::Loading);
     }
 
-    pub(super) fn apply_theme(&self, palette: Palette, font_scale_pct: u16) {
+    pub(super) fn apply_theme(&mut self, palette: Palette, font_scale_pct: u16) {
+        self.suppress_change = true;
         apply_richedit_style(self.input, palette, font_scale_pct);
+        self.suppress_change = false;
+        self.search
+            .reapply_theme(self.input, palette, &mut self.suppress_change);
     }
 
     fn set_richedit_text(&mut self, value: &str, read_only: bool, palette: Palette, scale: u16) {
@@ -291,6 +352,7 @@ impl TextEditorState {
     }
 
     fn apply_opened(&mut self, opened: TextOpenUpdate, palette: Palette, scale: u16) -> HWND {
+        self.search.reset();
         match opened {
             TextOpenUpdate::Editable {
                 document_id,
@@ -332,6 +394,7 @@ impl TextEditorState {
                 self.confirm = None;
                 let has_more = window.has_more;
                 let show_pager = has_more || window.byte_offset > 0;
+                self.search.set_window_scoped(show_pager);
                 let content = window.content.clone();
                 self.mode = Some(TextMode::ReadOnly {
                     path: document.relative_path,
@@ -355,6 +418,7 @@ impl TextEditorState {
             current_offset,
             next_offset,
             has_more,
+            show_pager,
             ..
         }) = &mut self.mode
         else {
@@ -365,10 +429,15 @@ impl TextEditorState {
         *has_more = update.window.has_more;
         let can_prev = !history.is_empty();
         let can_next = *has_more;
+        *show_pager = can_prev || can_next || update.window.byte_offset > 0;
+        let window_scoped = *show_pager;
         text(self.window_label, &update.window_label);
         self.set_richedit_text(&update.window.content, true, palette, scale);
         set_enabled(self.prev_window, can_prev);
         set_enabled(self.next_window, can_next);
+        self.search.set_window_scoped(window_scoped);
+        self.search
+            .refresh_for_content(self.input, palette, true, &mut self.suppress_change);
         true
     }
 
@@ -402,6 +471,8 @@ impl TextEditorState {
         );
         if replace_text && self.pending_sync.is_none() {
             self.set_richedit_text(&snapshot.content, false, palette, scale);
+            self.search
+                .refresh_for_content(self.input, palette, false, &mut self.suppress_change);
         }
         self.sync_buttons();
         true
@@ -434,6 +505,7 @@ impl TextEditorState {
         text(self.error_label, message);
         self.confirm = None;
         self.pending_sync = None;
+        self.search.reset();
         self.mode = Some(TextMode::Error);
         self.error_back
     }
@@ -480,6 +552,7 @@ impl TextEditorState {
         left_inset: i32,
         visible: bool,
         is_editable: bool,
+        can_search: bool,
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let [pad, width, h, _button] = area;
@@ -489,7 +562,9 @@ impl TextEditorState {
         let start_x = pad + left_inset;
         place(self.back, start_x, pad, icon_btn, h, visible);
         let actions_total = if is_editable {
-            icon_btn * 3 + gap * 2
+            icon_btn * 4 + gap * 3
+        } else if can_search {
+            icon_btn
         } else {
             0
         };
@@ -511,6 +586,13 @@ impl TextEditorState {
         );
 
         let right_edge = pad + width;
+        let search_x = if is_editable {
+            right_edge - icon_btn * 4 - gap * 3
+        } else {
+            right_edge - icon_btn
+        };
+        self.search
+            .place_toggle(search_x, pad, icon_btn, h, visible && can_search, place);
         place(
             self.save,
             right_edge - icon_btn,
@@ -577,9 +659,10 @@ impl TextEditorState {
         let is_editable = matches!(self.mode, Some(TextMode::Editable { .. }));
         let is_readonly = matches!(self.mode, Some(TextMode::ReadOnly { .. }));
         let is_error = matches!(self.mode, Some(TextMode::Error));
+        let can_search = is_editable || is_readonly;
         let has_confirm = visible && self.confirm.is_some();
 
-        self.place_header(area, left_inset, visible, is_editable, place);
+        self.place_header(area, left_inset, visible, is_editable, can_search, place);
 
         let mut content_top = pad + h + pad;
         if has_confirm {
@@ -618,6 +701,10 @@ impl TextEditorState {
             place(self.confirm_secondary, 0, 0, 1, 1, false);
             place(self.confirm_cancel, 0, 0, 1, 1, false);
         }
+
+        content_top += self
+            .search
+            .place_bar(area, content_top, visible && can_search, place);
 
         let show_pager = matches!(
             self.mode,
@@ -668,7 +755,19 @@ impl TextEditorState {
 
 impl App {
     pub(in crate::win32) fn on_text_input_changed(&mut self) {
-        if self.editors.text.record_input_changed() {
+        let became_dirty = self.editors.text.record_input_changed();
+        if self.editors.text.search_open() {
+            let palette = self.palette;
+            let state = &mut self.editors.text;
+            state.search.refresh_for_content(
+                state.input,
+                palette,
+                false,
+                &mut state.suppress_change,
+            );
+            let _ = self.sync_chrome();
+        }
+        if became_dirty {
             self.layout();
         }
     }
@@ -810,6 +909,13 @@ impl App {
             TEXT_BACK | TEXT_ERROR_BACK => {
                 self.request_close_text_editor(CloseTarget::BackToFiles);
             }
+            TEXT_SEARCH => self.toggle_text_search(),
+            TEXT_SEARCH_CLEAR => self.clear_text_search_query(),
+            TEXT_SEARCH_PREV => self.step_text_search(false),
+            TEXT_SEARCH_NEXT => self.step_text_search(true),
+            TEXT_SEARCH_CLOSE => {
+                let _ = self.close_text_search();
+            }
             TEXT_UNDO => self.trigger_text_undo(),
             TEXT_REDO => self.trigger_text_redo(),
             TEXT_SAVE => self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false),
@@ -871,120 +977,5 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    fn fake_hwnd(id: usize) -> HWND {
-        HWND(std::ptr::without_provenance_mut(id))
-    }
-
-    fn fake_text_state(mode: Option<TextMode>) -> TextEditorState {
-        TextEditorState {
-            mode,
-            confirm: None,
-            suppress_change: false,
-            pending_sync: None,
-            back: fake_hwnd(1),
-            title: fake_hwnd(2),
-            dirty: fake_hwnd(3),
-            undo: fake_hwnd(4),
-            redo: fake_hwnd(5),
-            save: fake_hwnd(6),
-            banner: fake_hwnd(7),
-            confirm_primary: fake_hwnd(8),
-            confirm_secondary: fake_hwnd(9),
-            confirm_cancel: fake_hwnd(10),
-            input: fake_hwnd(11),
-            error_label: fake_hwnd(12),
-            error_back: fake_hwnd(13),
-            prev_window: fake_hwnd(14),
-            window_label: fake_hwnd(15),
-            next_window: fake_hwnd(16),
-        }
-    }
-
-    fn collect_visibility(state: &TextEditorState, settings_open: bool) -> BTreeMap<isize, bool> {
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: 824,
-            bottom: 611,
-        };
-        let out = RefCell::new(BTreeMap::new());
-        state.place(
-            rect,
-            [20, 784, 36, 124],
-            settings_open,
-            0,
-            &|hwnd, _, _, _, _, vis| {
-                out.borrow_mut().insert(hwnd.0 as isize, vis);
-            },
-        );
-        out.into_inner()
-    }
-
-    #[test]
-    fn readonly_protected_text_shows_banner_and_hides_editing_actions() {
-        let state = fake_text_state(Some(TextMode::ReadOnly {
-            path: "protected/config.txt".to_owned(),
-            history: Vec::new(),
-            current_offset: 0,
-            next_offset: 0,
-            has_more: false,
-            show_pager: false,
-        }));
-        let vis = collect_visibility(&state, false);
-        assert_eq!(vis.get(&(state.banner.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(state.input.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(state.save.0 as isize)), Some(&false));
-        assert_eq!(vis.get(&(state.undo.0 as isize)), Some(&false));
-        assert_eq!(vis.get(&(state.redo.0 as isize)), Some(&false));
-        assert_eq!(vis.get(&(state.dirty.0 as isize)), Some(&false));
-        assert_eq!(vis.get(&(state.prev_window.0 as isize)), Some(&false));
-    }
-
-    #[test]
-    fn editable_text_shows_editing_actions_and_unsaved_exit_prompt() {
-        let mut state = fake_text_state(Some(TextMode::Editable {
-            path: "notes.txt".to_owned(),
-            document_id: "doc-1".to_owned(),
-            meta_subtitle: "UTF-8".to_owned(),
-            dirty: true,
-            can_undo: true,
-            can_redo: false,
-        }));
-        let vis = collect_visibility(&state, false);
-        assert_eq!(vis.get(&(state.save.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(state.undo.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(state.redo.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(state.dirty.0 as isize)), Some(&true));
-        assert_eq!(vis.get(&(state.banner.0 as isize)), Some(&false));
-
-        state.confirm = Some(TextConfirm::UnsavedExit {
-            target: CloseTarget::BackToFiles,
-        });
-        let confirm_vis = collect_visibility(&state, false);
-        assert_eq!(confirm_vis.get(&(state.banner.0 as isize)), Some(&true));
-        assert_eq!(
-            confirm_vis.get(&(state.confirm_primary.0 as isize)),
-            Some(&true)
-        );
-        assert_eq!(
-            confirm_vis.get(&(state.confirm_secondary.0 as isize)),
-            Some(&true)
-        );
-        assert_eq!(
-            confirm_vis.get(&(state.confirm_cancel.0 as isize)),
-            Some(&true)
-        );
-
-        let hidden_by_settings = collect_visibility(&state, true);
-        assert_eq!(
-            hidden_by_settings.get(&(state.input.0 as isize)),
-            Some(&false)
-        );
-    }
-}
+#[path = "text_tests.rs"]
+mod tests;

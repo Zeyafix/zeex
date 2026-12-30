@@ -909,3 +909,67 @@ fn bridge_lists_switches_and_heals_storage_volumes() -> Result<(), Box<dyn std::
     dispatch(VERSION, br#"{"op":"close"}"#)?;
     Ok(())
 }
+
+#[test]
+fn bridge_style_and_search_text_expose_shared_icons_tokens_and_unicode_matches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = BRIDGE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let style = dispatch(VERSION, br#"{"op":"style"}"#)?;
+    assert!(
+        style
+            .pointer("/actionIcons/search")
+            .and_then(Value::as_array)
+            .is_some_and(|strokes| !strokes.is_empty())
+    );
+    assert!(
+        style
+            .pointer("/actionIcons/chevron_up")
+            .and_then(Value::as_array)
+            .is_some_and(|strokes| !strokes.is_empty())
+    );
+    assert!(
+        style
+            .pointer("/actionIcons/chevron_down")
+            .and_then(Value::as_array)
+            .is_some_and(|strokes| !strokes.is_empty())
+    );
+    assert!(style.pointer("/editorSearch/light/activeMatchBg").is_some());
+    assert!(style.pointer("/editorSearch/dark/activeMatchBg").is_some());
+
+    let search_req = serde_json::to_vec(&json!({
+        "op": "search_text",
+        "content": "Привет 🚀\nПРИВЕТ мир\nStraße",
+        "query": "привет",
+        "caretUtf16": 0,
+        "windowScoped": true,
+    }))?;
+    let search_response = dispatch(VERSION, &search_req)?;
+    assert_eq!(
+        search_response.get("counterLabel"),
+        Some(&json!("1 / 2 · Window"))
+    );
+    assert_eq!(
+        search_response.get("accessibleStatus"),
+        Some(&json!("Match 1 of 2 in current window"))
+    );
+    assert_eq!(search_response.get("noMatch"), Some(&json!(false)));
+    assert_eq!(
+        search_response
+            .pointer("/matches/1/utf16Start")
+            .and_then(Value::as_u64),
+        Some(10)
+    );
+
+    let miss_req = serde_json::to_vec(&json!({
+        "op": "search_text",
+        "content": "Привет",
+        "query": "missing",
+    }))?;
+    let miss_response = dispatch(VERSION, &miss_req)?;
+    assert_eq!(miss_response.get("counterLabel"), Some(&json!("0 / 0")));
+    assert_eq!(miss_response.get("noMatch"), Some(&json!(true)));
+    assert!(miss_response.get("activeIndex").is_some_and(Value::is_null));
+    Ok(())
+}

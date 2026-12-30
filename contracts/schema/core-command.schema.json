@@ -834,6 +834,38 @@
     {
       "type": "object",
       "properties": {
+        "maxMatches": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "query": {
+          "type": "string"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "target": {
+          "$ref": "#/$defs/TextSearchTarget"
+        },
+        "type": {
+          "type": "string",
+          "const": "search_text"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "target",
+        "query"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
@@ -1574,6 +1606,58 @@
       "enum": [
         "strict_revision",
         "force_overwrite"
+      ]
+    },
+    "TextSearchTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "documentId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "document"
+            }
+          },
+          "required": [
+            "kind",
+            "documentId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "path"
+            },
+            "maxBytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "offsetBytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        }
       ]
     },
     "ThumbnailDiskCacheSettings": {

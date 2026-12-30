@@ -1,10 +1,19 @@
+use std::error::Error;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+use std::process::Command;
 
 use serde_json::Value;
-use zeex_core::UTF8_BOM;
+use zeex_core::{CoreCommand, CoreEvent, OpenedTextDocument, TransportSecurityMode, UTF8_BOM};
+use zeex_protocol::PairingChallengeKind;
+use zeex_server::auth::{IssuedPcSession, PairingClaimOutcome, PcAuthManager};
+use zeex_server::server::PcAccessServer;
+use zeex_server::transport::NetworkIdentity;
 
-use super::support::{TempTestDir, TestResult, data_str, run_cli_json_err, run_cli_json_ok};
+use super::support::{
+    TempTestDir, TestResult, cli_binary, data_str, run_cli_json_err, run_cli_json_ok,
+};
 
 fn snapshot_content(payload: &Value) -> Option<&str> {
     payload
@@ -278,5 +287,316 @@ fn cli_text_rejects_binary_files_and_paginates_oversized_windows() -> TestResult
     }
 
     assert_eq!(reconstructed, large_text.replace("\r\n", "\n"));
+    Ok(())
+}
+
+fn pair_remote_text_session(
+    auth: &mut PcAuthManager,
+    label: &str,
+    now_unix_secs: u64,
+) -> Result<IssuedPcSession, Box<dyn Error>> {
+    let cert_bytes = [0x29_u8; 32];
+    let cert_hex = "29".repeat(32);
+    let challenge = auth.create_pairing_challenge(
+        "127.0.0.1",
+        PairingChallengeKind::Qr,
+        label,
+        TransportSecurityMode::Tls,
+        None,
+        Some(cert_bytes),
+        now_unix_secs,
+    )?;
+    let nonce = challenge
+        .verification_nonce
+        .as_deref()
+        .ok_or("missing qr nonce")?;
+    auth.approve_pairing_challenge(
+        &challenge.challenge_id,
+        Some(nonce),
+        Some(&cert_hex),
+        None,
+        Some(cert_bytes),
+        now_unix_secs,
+    )?;
+    match auth.claim_pairing_challenge(
+        "127.0.0.1",
+        &challenge.challenge_id,
+        &challenge.claim_secret,
+        now_unix_secs,
+    )? {
+        PairingClaimOutcome::Approved(issued) => Ok(issued),
+        other => Err(format!("expected approved QR claim, got {other:?}").into()),
+    }
+}
+
+async fn run_cli_json_async(args: Vec<String>) -> Result<Value, Box<dyn Error>> {
+    let output =
+        tokio::task::spawn_blocking(move || Command::new(cli_binary()).args(&args).output())
+            .await??;
+    assert!(
+        output.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn verify_cli_local_window_search(root_arg: &str) -> TestResult {
+    let windowed = run_cli_json_ok(&[
+        "--json",
+        "text-search",
+        "--local",
+        root_arg,
+        "--path",
+        "notes.txt",
+        "--query",
+        "strasse",
+        "--offset-bytes",
+        "0",
+        "--max-bytes",
+        "128",
+    ])?;
+    assert_eq!(
+        windowed
+            .pointer("/data/result/scope/kind")
+            .and_then(Value::as_str),
+        Some("file_window")
+    );
+    assert_eq!(
+        windowed
+            .pointer("/data/result/matches")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_text_search_local_supports_unsaved_document_path_and_window_bounds() -> TestResult {
+    let temp = TempTestDir::create("text-search-local")?;
+    let body = "Привет мир\r\nRocket 🚀 привет\r\nStraße STRASSE\r\n";
+    fs::write(temp.path().join("notes.txt"), body.as_bytes())?;
+    let root_arg = temp.path().to_string_lossy().into_owned();
+
+    let path_res = run_cli_json_ok(&[
+        "--json",
+        "text-search",
+        "--local",
+        &root_arg,
+        "--path",
+        "notes.txt",
+        "--query",
+        "ПРИВЕТ",
+    ])?;
+    assert_eq!(data_str(&path_res, "type"), Some("text_searched"));
+    let matches = path_res
+        .pointer("/data/result/matches")
+        .and_then(Value::as_array)
+        .ok_or("missing matches array")?;
+    assert_eq!(matches.len(), 2);
+    assert_eq!(
+        matches
+            .get(1)
+            .and_then(|m| m.get("utf16Start"))
+            .and_then(Value::as_u64),
+        Some(21)
+    );
+
+    let opened = run_cli_json_ok(&[
+        "--json",
+        "text-open",
+        "--local",
+        &root_arg,
+        "--session-id",
+        "search-local",
+        "--path",
+        "notes.txt",
+    ])?;
+    let document_id = opened
+        .pointer("/data/outcome/documentId")
+        .and_then(Value::as_str)
+        .ok_or("missing documentId")?
+        .to_owned();
+    let _ = run_cli_json_ok(&[
+        "--json",
+        "text-edit",
+        "--local",
+        &root_arg,
+        "--session-id",
+        "search-local",
+        "--document-id",
+        &document_id,
+        "--content",
+        "Привет мир\nНовый ПРИВЕТ\nПривет финал\n",
+    ])?;
+
+    let doc_res = run_cli_json_ok(&[
+        "--json",
+        "text-search",
+        "--local",
+        &root_arg,
+        "--session-id",
+        "search-local",
+        "--document-id",
+        &document_id,
+        "--query",
+        "привет",
+        "--max-matches",
+        "2",
+    ])?;
+    assert_eq!(
+        doc_res
+            .pointer("/data/result/scope/kind")
+            .and_then(Value::as_str),
+        Some("editable_document")
+    );
+    assert_eq!(
+        doc_res
+            .pointer("/data/result/matches")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        doc_res
+            .pointer("/data/result/truncated")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    verify_cli_local_window_search(&root_arg)
+}
+
+async fn verify_cli_remote_unsaved_doc_search(
+    server: &PcAccessServer,
+    server_url: &str,
+    fingerprint: &str,
+    now: u64,
+) -> TestResult {
+    let doc_session = server
+        .with_auth_mut(|auth| pair_remote_text_session(auth, "Remote Text Doc CLI", now))
+        .await?;
+    let sid = doc_session.summary.session_id.clone();
+    let CoreEvent::TextDocumentOpened {
+        outcome: OpenedTextDocument::Editable { document_id, .. },
+        ..
+    } = server
+        .with_runtime_mut(|rt| {
+            rt.execute(CoreCommand::OpenTextDocument {
+                session_id: sid.clone(),
+                path: String::from("notes.txt"),
+                max_editable_bytes: None,
+                window_bytes: None,
+            })
+        })
+        .await?
+    else {
+        return Err("expected editable doc on server".into());
+    };
+    let _ = server
+        .with_runtime_mut(|rt| {
+            rt.execute(CoreCommand::UpdateTextDocument {
+                session_id: sid,
+                document_id: document_id.clone(),
+                content: String::from("Unsaved ALPHA and alpha"),
+            })
+        })
+        .await?;
+
+    let remote_doc_res = run_cli_json_async(vec![
+        String::from("--json"),
+        String::from("text-search"),
+        String::from("--server-url"),
+        server_url.to_owned(),
+        String::from("--token"),
+        doc_session.bearer_token,
+        String::from("--tls-fingerprint"),
+        fingerprint.to_owned(),
+        String::from("--document-id"),
+        document_id,
+        String::from("--query"),
+        String::from("ALPHA"),
+    ])
+    .await?;
+    assert_eq!(
+        remote_doc_res
+            .pointer("/data/result/scope/kind")
+            .and_then(Value::as_str),
+        Some("editable_document")
+    );
+    assert_eq!(
+        remote_doc_res
+            .pointer("/data/result/matches")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_text_search_remote_matches_local_results_for_path_and_unsaved_document() -> TestResult
+{
+    let state_dir = TempTestDir::create("remote-text-search-state")?;
+    let storage_dir = TempTestDir::create("remote-text-search-storage")?;
+    let body = "Привет мир\r\nRocket 🚀 привет\r\nStraße STRASSE\r\n";
+    fs::write(storage_dir.path().join("notes.txt"), body.as_bytes())?;
+
+    let local_root = storage_dir.path().to_string_lossy().into_owned();
+    let local_res = run_cli_json_ok(&[
+        "--json",
+        "text-search",
+        "--local",
+        &local_root,
+        "--path",
+        "notes.txt",
+        "--query",
+        "привет",
+    ])?;
+
+    let server = PcAccessServer::with_state_and_storage_dir(state_dir.path(), storage_dir.path())?;
+    let network = NetworkIdentity::new(
+        "wifi:text-search",
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 8, 21))],
+    )?;
+    let _ = server.enable_with_ephemeral_port(network).await?;
+    let addr = server
+        .local_addr()
+        .await
+        .ok_or("missing bound listener addr")?;
+    let fingerprint = server
+        .leaf_sha256_fingerprint()
+        .await
+        .ok_or("missing leaf TLS fingerprint")?;
+    let server_url = format!("https://127.0.0.1:{}", addr.port());
+    let now = PcAccessServer::now_unix_secs();
+
+    let path_session = server
+        .with_auth_mut(|auth| pair_remote_text_session(auth, "Remote Text Path CLI", now))
+        .await?;
+    let remote_path_res = run_cli_json_async(vec![
+        String::from("--json"),
+        String::from("text-search"),
+        String::from("--server-url"),
+        server_url.clone(),
+        String::from("--token"),
+        path_session.bearer_token,
+        String::from("--tls-fingerprint"),
+        fingerprint.clone(),
+        String::from("--path"),
+        String::from("notes.txt"),
+        String::from("--query"),
+        String::from("привет"),
+    ])
+    .await?;
+    assert_eq!(
+        remote_path_res.pointer("/data/result"),
+        local_res.pointer("/data/result")
+    );
+
+    verify_cli_remote_unsaved_doc_search(&server, &server_url, &fingerprint, now).await?;
+
+    let _ = server.disable().await;
     Ok(())
 }

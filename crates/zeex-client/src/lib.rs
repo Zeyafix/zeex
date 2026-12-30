@@ -621,7 +621,8 @@ fn validate_reply(
         | CoreEvent::TextDocumentUpdated { session_id, .. }
         | CoreEvent::TextDocumentSaved { session_id, .. }
         | CoreEvent::TextDocumentExternalConflict { session_id, .. }
-        | CoreEvent::TextDocumentClosed { session_id, .. } => session_id,
+        | CoreEvent::TextDocumentClosed { session_id, .. }
+        | CoreEvent::TextSearched { session_id, .. } => session_id,
         _ => {
             return Err(RemoteError::new(
                 "invalid_server_response",

@@ -29,6 +29,13 @@ use windows::core::Result;
 use zeex_ui::{ActionIcon, DEFAULT_FONT_SCALE_PCT, Palette, ROW_STYLE, StorageVolumeView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextSearchChrome {
+    Closed,
+    Open,
+    NoMatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ChromeState {
     pub(super) palette: Palette,
     pub(super) dpi: u16,
@@ -39,6 +46,7 @@ pub(super) struct ChromeState {
     pub(super) tabs_count: usize,
     pub(super) tabs_open: bool,
     pub(super) pc_is_http: bool,
+    pub(super) text_search: TextSearchChrome,
 }
 
 impl ChromeState {
@@ -52,6 +60,7 @@ impl ChromeState {
         tabs_count: 0,
         tabs_open: false,
         pc_is_http: false,
+        text_search: TextSearchChrome::Closed,
     };
 
     pub(super) fn scale(self, value: i32) -> i32 {
@@ -365,6 +374,10 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_UNDO => (Some(ActionIcon::Undo), true),
         editors::TEXT_REDO => (Some(ActionIcon::Redo), true),
         editors::TEXT_SAVE => (Some(ActionIcon::Save), true),
+        editors::TEXT_SEARCH => (Some(ActionIcon::Search), true),
+        editors::TEXT_SEARCH_CLEAR | editors::TEXT_SEARCH_CLOSE => (Some(ActionIcon::Clear), true),
+        editors::TEXT_SEARCH_PREV => (Some(ActionIcon::ChevronUp), true),
+        editors::TEXT_SEARCH_NEXT => (Some(ActionIcon::ChevronDown), true),
         editors::IMAGE_PREV | navigation::EARLIER => (Some(ActionIcon::ChevronLeft), true),
         editors::IMAGE_NEXT | navigation::LATER => (Some(ActionIcon::ChevronRight), true),
         editors::IMAGE_ROTATE_LEFT => (Some(ActionIcon::RotateCcw), true),
@@ -470,8 +483,11 @@ fn button_colors(
     if assoc_label {
         return (theme.surface, theme.ink, None);
     }
+    let search_open = chrome.text_search != TextSearchChrome::Closed;
     let neutral_icon = id == editors::SETTINGS_OPEN
         || id == editors::TEXT_BACK
+        || id == editors::TEXT_SEARCH_CLOSE
+        || (id == editors::TEXT_SEARCH && !search_open)
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
         || id == editors::PC_ACCESS_BACK
@@ -484,6 +500,10 @@ fn button_colors(
     if item_state & ODS_SELECTED.0 != 0 {
         (theme.folder, theme.surface, None)
     } else if disabled {
+        (theme.surface, theme.muted, None)
+    } else if id == editors::TEXT_SEARCH && search_open {
+        (theme.selected, theme.action, Some(theme.divider))
+    } else if id == editors::TEXT_SEARCH_CLEAR {
         (theme.surface, theme.muted, None)
     } else if primary_btn {
         (theme.action, theme.surface, None)
@@ -711,6 +731,13 @@ fn static_control_color(ctrl_id: usize, chrome: ChromeState) -> u32 {
         | editors::THUMB_CACHE_NOTE
         | editors::THUMB_CACHE_STATUS
         | editors::SETTINGS_POLICY_NOTE => chrome.palette.muted,
+        editors::TEXT_SEARCH_COUNTER => {
+            if chrome.text_search == TextSearchChrome::NoMatch {
+                chrome.palette.danger
+            } else {
+                chrome.palette.muted
+            }
+        }
         _ => chrome.static_text_color(),
     }
 }
@@ -821,6 +848,7 @@ mod tests {
                 tabs_count: 1,
                 tabs_open: false,
                 pc_is_http: false,
+                text_search: TextSearchChrome::Closed,
             });
             let _ = procedure(
                 hwnd,
@@ -895,6 +923,7 @@ mod tests {
                 tabs_count: 0,
                 tabs_open: false,
                 pc_is_http: false,
+                text_search: TextSearchChrome::Closed,
             });
 
             APP.with(|state| {

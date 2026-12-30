@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TextSearchMatch",
+  "type": "object",
+  "properties": {
+    "byteEnd": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "byteStart": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "column": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "line": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "utf16End": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "utf16Start": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "byteStart",
+    "byteEnd",
+    "line",
+    "column",
+    "utf16Start",
+    "utf16End"
+  ]
+}

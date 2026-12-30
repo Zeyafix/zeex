@@ -170,6 +170,10 @@ internal class RowStyle(
 ) {
     private val palette =
         data.getJSONObject(if (context.resources.configuration.isNightModeActive) "dark" else "light")
+    private val searchPalette =
+        data
+            .optJSONObject("editorSearch")
+            ?.optJSONObject(if (context.resources.configuration.isNightModeActive) "dark" else "light")
     val density = context.resources.displayMetrics.density
     val ink = palette.color("ink")
     val folderColor = palette.color("folder")
@@ -179,6 +183,11 @@ internal class RowStyle(
     val selected = palette.color("selected")
     val danger = palette.color("danger")
     val divider = palette.color("divider")
+    val searchMatchBg = searchPalette?.color("matchBg") ?: selected
+    val searchMatchFg = searchPalette?.color("matchFg") ?: ink
+    val searchActiveMatchBg = searchPalette?.color("activeMatchBg") ?: action
+    val searchActiveMatchFg = searchPalette?.color("activeMatchFg") ?: surface
+    val searchNoMatchFg = searchPalette?.color("noMatchFg") ?: danger
     val folder = data.getJSONArray("folder").stroke()
     val file = data.getJSONArray("file").stroke()
     val video = data.getJSONArray("video").stroke()

@@ -7,11 +7,13 @@ use crate::fs::{VolumeId, VolumeRegistry};
 use crate::runtime::{CoreRuntime, collect_parent_directories, count_as_u64};
 use crate::session::{FsChangeKind, TabActiveView, ValidatedSessionManagerState};
 use crate::text::{
-    DEFAULT_MAX_EDITABLE_TEXT_BYTES, DEFAULT_TEXT_WINDOW_BYTES, MAX_EDITABLE_TEXT_BYTES_LIMIT,
+    DEFAULT_MAX_EDITABLE_TEXT_BYTES, DEFAULT_MAX_TEXT_SEARCH_MATCHES, DEFAULT_TEXT_WINDOW_BYTES,
+    MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_TEXT_SEARCH_MATCHES, MAX_TEXT_SEARCH_QUERY_BYTES,
     MAX_TEXT_WINDOW_BYTES, OpenedTextDocument, PersistedTextEditorBuffer, TextDocumentSaveMode,
-    TextEditorBuffer, TextError, TextOpenOptions, TextOpenOutcome, check_control_byte_ratio,
-    check_no_nul_bytes, check_text_revision, normalize_line_endings_to_lf,
-    open_text_document_with_options, read_text_window, save_text_document,
+    TextEditorBuffer, TextError, TextOpenOptions, TextOpenOutcome, TextSearchResult,
+    TextSearchScope, TextSearchTarget, check_control_byte_ratio, check_no_nul_bytes,
+    check_text_revision, normalize_line_endings_to_lf, open_text_document_with_options,
+    read_text_window, save_text_document, search_text_case_insensitive,
 };
 
 pub const MAX_OPEN_TEXT_MEMORY_BYTES: usize = 6 * 1024 * 1024;
@@ -195,6 +197,25 @@ fn resolve_window_bytes(
     }
 }
 
+fn resolve_max_matches(requested: Option<u32>) -> Result<u32, ZeexError> {
+    match requested {
+        None => Ok(DEFAULT_MAX_TEXT_SEARCH_MATCHES),
+        Some(0) => Err(ZeexError::ResourceLimitExceeded {
+            resource: String::from("maxMatches"),
+            limit_bytes: u64::from(MAX_TEXT_SEARCH_MATCHES),
+            reason: format!("max_matches must be between 1 and {MAX_TEXT_SEARCH_MATCHES}"),
+        }),
+        Some(value) if value > MAX_TEXT_SEARCH_MATCHES => Err(ZeexError::ResourceLimitExceeded {
+            resource: String::from("maxMatches"),
+            limit_bytes: u64::from(MAX_TEXT_SEARCH_MATCHES),
+            reason: format!(
+                "max_matches ({value}) exceeds maximum allowed limit of {MAX_TEXT_SEARCH_MATCHES}"
+            ),
+        }),
+        Some(value) => Ok(value),
+    }
+}
+
 fn validate_document_id(document_id: &str) -> Result<(), ZeexError> {
     if document_id.trim().is_empty() {
         return Err(ZeexError::InvalidIdentifier {
@@ -251,6 +272,12 @@ impl CoreRuntime {
                 session_id,
                 document_id,
             } => self.handle_close_text_document(session_id, document_id),
+            CoreCommand::SearchText {
+                session_id,
+                target,
+                query,
+                max_matches,
+            } => self.handle_search_text(session_id, target, query, max_matches),
             _ => Err(ZeexError::Internal {
                 detail: String::from("unexpected non-text command routed to text dispatcher"),
             }),
@@ -265,6 +292,25 @@ impl CoreRuntime {
                 return candidate;
             }
         }
+    }
+
+    fn owned_text_document(
+        &self,
+        session_id: &SessionId,
+        document_id: &str,
+    ) -> Result<&OpenTextDocumentEntry, ZeexError> {
+        validate_document_id(document_id)?;
+        let Some(entry) = self.open_text_documents.get(document_id) else {
+            return Err(ZeexError::NotFound {
+                path: document_id.to_owned(),
+            });
+        };
+        if entry.session_id != *session_id {
+            return Err(ZeexError::PermissionDenied {
+                path: document_id.to_owned(),
+            });
+        }
+        Ok(entry)
     }
 
     fn owned_text_document_mut(
@@ -719,5 +765,121 @@ impl CoreRuntime {
             session_id,
             document_id,
         })
+    }
+
+    pub(super) fn handle_search_text(
+        &mut self,
+        session_id: SessionId,
+        target: TextSearchTarget,
+        query: String,
+        max_matches: Option<u32>,
+    ) -> Result<CoreEvent, ZeexError> {
+        self.ensure_session(&session_id)?;
+        if query.len() > MAX_TEXT_SEARCH_QUERY_BYTES {
+            return Err(ZeexError::ResourceLimitExceeded {
+                resource: String::from("searchQuery"),
+                limit_bytes: count_as_u64(MAX_TEXT_SEARCH_QUERY_BYTES),
+                reason: format!(
+                    "search query ({} bytes) exceeds maximum allowed length of {MAX_TEXT_SEARCH_QUERY_BYTES} bytes",
+                    query.len()
+                ),
+            });
+        }
+        let effective_max_matches = resolve_max_matches(max_matches)?;
+        let result = match target {
+            TextSearchTarget::Document { document_id } => {
+                let entry = self.owned_text_document(&session_id, &document_id)?;
+                let found = search_text_case_insensitive(
+                    entry.buffer.content(),
+                    &query,
+                    effective_max_matches,
+                );
+                TextSearchResult {
+                    relative_path: entry.buffer.relative_path().to_owned(),
+                    query,
+                    scope: TextSearchScope::EditableDocument { document_id },
+                    matches: found.matches,
+                    truncated: found.truncated,
+                    max_matches: effective_max_matches,
+                }
+            }
+            TextSearchTarget::Path {
+                path,
+                offset_bytes,
+                max_bytes,
+            } => self.search_text_path(
+                &session_id,
+                &path,
+                query,
+                offset_bytes,
+                max_bytes,
+                effective_max_matches,
+            )?,
+        };
+
+        Ok(CoreEvent::TextSearched { session_id, result })
+    }
+
+    fn search_text_path(
+        &self,
+        session_id: &SessionId,
+        path: &str,
+        query: String,
+        offset_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+        max_matches: u32,
+    ) -> Result<TextSearchResult, ZeexError> {
+        let root = self.sessions.active_root(session_id)?.clone();
+        if offset_bytes.is_some() || max_bytes.is_some() {
+            let effective_max_bytes = resolve_window_bytes(path, max_bytes, "max_bytes")?;
+            let window =
+                read_text_window(&root, path, offset_bytes.unwrap_or(0), effective_max_bytes)
+                    .map_err(map_text_error)?;
+            return Ok(build_window_search_result(window, query, max_matches));
+        }
+
+        match open_text_document_with_options(&root, path, TextOpenOptions::default())
+            .map_err(map_text_error)?
+        {
+            TextOpenOutcome::Editable(document) => {
+                let found = search_text_case_insensitive(&document.content, &query, max_matches);
+                Ok(TextSearchResult {
+                    relative_path: document.relative_path,
+                    query,
+                    scope: TextSearchScope::FileFull,
+                    matches: found.matches,
+                    truncated: found.truncated,
+                    max_matches,
+                })
+            }
+            TextOpenOutcome::ReadOnlyTooLarge(document)
+            | TextOpenOutcome::ReadOnlyProtected(document) => {
+                let window =
+                    read_text_window(&root, &document.relative_path, 0, DEFAULT_TEXT_WINDOW_BYTES)
+                        .map_err(map_text_error)?;
+                Ok(build_window_search_result(window, query, max_matches))
+            }
+        }
+    }
+}
+
+fn build_window_search_result(
+    window: crate::text::TextWindow,
+    query: String,
+    max_matches: u32,
+) -> TextSearchResult {
+    let found = search_text_case_insensitive(&window.content, &query, max_matches);
+    TextSearchResult {
+        relative_path: window.relative_path,
+        query,
+        scope: TextSearchScope::FileWindow {
+            byte_offset: window.byte_offset,
+            next_byte_offset: window.next_byte_offset,
+            total_bytes: window.total_bytes,
+            has_more: window.has_more,
+        },
+        matches: found.matches,
+        truncated: found.truncated,
+        max_matches,
     }
 }

@@ -9,7 +9,8 @@ use zeex_core::{
     DEFAULT_MAX_EDITABLE_TEXT_BYTES, FsChangeKind, INTERNAL_TEMP_DIR_NAME,
     LOCAL_RUNTIME_STATE_FILE_NAME, LineEndingStyle, MAX_EDITABLE_TEXT_BYTES_LIMIT,
     MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES, MAX_TEXT_WINDOW_BYTES, OpenedTextDocument,
-    SessionEvent, SessionId, TextDocumentSaveMode, TrashReason, UTF8_BOM, ZeexError,
+    SessionEvent, SessionId, TextDocumentSaveMode, TextSearchScope, TextSearchTarget, TrashReason,
+    UTF8_BOM, ZeexError,
 };
 
 use super::support::{TempTestDir, TestResult, read_file, write_file};
@@ -666,5 +667,194 @@ fn text_commands_enforce_hard_ceilings_and_reversible_aggregate_memory_budget() 
 
     let reloaded = CoreRuntime::open_persisted(temp.path())?;
     assert_eq!(reloaded.open_text_document_count(), 3);
+    Ok(())
+}
+
+#[test]
+fn search_text_command_searches_unsaved_buffer_without_mutating_state() -> TestResult {
+    let temp = TempTestDir::create("text-search-runtime")?;
+    let mut runtime = CoreRuntime::open(temp.path())?;
+    let session = SessionId::new("search-session")?;
+    let other_session = SessionId::new("other-session")?;
+
+    write_file(
+        &runtime,
+        "notes.txt",
+        "Начало\r\nПривет мир\r\n🚀 Café\r\n".as_bytes(),
+    )?;
+
+    let CoreEvent::TextDocumentOpened {
+        outcome:
+            OpenedTextDocument::Editable {
+                document_id,
+                snapshot: initial_snap,
+            },
+        ..
+    } = runtime.execute(CoreCommand::OpenTextDocument {
+        session_id: session.clone(),
+        path: String::from("notes.txt"),
+        max_editable_bytes: None,
+        window_bytes: None,
+    })?
+    else {
+        return Err("expected editable notes.txt".into());
+    };
+    assert!(!initial_snap.is_dirty);
+
+    let CoreEvent::TextSearched {
+        result: clean_res, ..
+    } = runtime.execute(CoreCommand::SearchText {
+        session_id: session.clone(),
+        target: TextSearchTarget::Document {
+            document_id: document_id.clone(),
+        },
+        query: String::from("ПРИВЕТ"),
+        max_matches: None,
+    })?
+    else {
+        return Err("expected TextSearched for clean document".into());
+    };
+    assert_eq!(clean_res.relative_path, "notes.txt");
+    assert_eq!(
+        clean_res.scope,
+        TextSearchScope::EditableDocument {
+            document_id: document_id.clone(),
+        }
+    );
+    assert_eq!(clean_res.matches.len(), 1);
+    assert_eq!(
+        clean_res.matches.first().map(|m| (m.line, m.column)),
+        Some((2, 1))
+    );
+
+    let CoreEvent::TextDocumentUpdated {
+        snapshot: after_clean_search,
+        ..
+    } = runtime.execute(CoreCommand::GetTextDocument {
+        session_id: session.clone(),
+        document_id: document_id.clone(),
+    })?
+    else {
+        return Err("expected TextDocumentUpdated".into());
+    };
+    assert!(!after_clean_search.is_dirty);
+    assert!(!after_clean_search.can_undo);
+    assert!(!after_clean_search.can_redo);
+
+    let _ = runtime.execute(CoreCommand::UpdateTextDocument {
+        session_id: session.clone(),
+        document_id: document_id.clone(),
+        content: String::from("Начало\nПривет мир\nНесохраненный ПРИВЕТ\n🚀 CAFÉ"),
+    })?;
+    let CoreEvent::TextSearched {
+        result: unsaved_res,
+        ..
+    } = runtime.execute(CoreCommand::SearchText {
+        session_id: session,
+        target: TextSearchTarget::Document {
+            document_id: document_id.clone(),
+        },
+        query: String::from("привет"),
+        max_matches: None,
+    })?
+    else {
+        return Err("expected TextSearched on unsaved buffer".into());
+    };
+    assert_eq!(unsaved_res.matches.len(), 2);
+    assert_eq!(
+        unsaved_res.matches.get(1).map(|m| (m.line, m.column)),
+        Some((3, 15))
+    );
+
+    let unauthorized = runtime.execute(CoreCommand::SearchText {
+        session_id: other_session,
+        target: TextSearchTarget::Document { document_id },
+        query: String::from("привет"),
+        max_matches: None,
+    });
+    assert!(matches!(
+        unauthorized,
+        Err(ZeexError::PermissionDenied { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn search_text_command_supports_full_path_windows_and_limits() -> TestResult {
+    let temp = TempTestDir::create("text-search-windows")?;
+    let mut runtime = CoreRuntime::open(temp.path())?;
+    let session = SessionId::new("search-window-session")?;
+
+    write_file(
+        &runtime,
+        "notes.txt",
+        "Начало\r\nПривет мир\r\n🚀 Café\r\n".as_bytes(),
+    )?;
+
+    let CoreEvent::TextSearched {
+        result: path_full, ..
+    } = runtime.execute(CoreCommand::SearchText {
+        session_id: session.clone(),
+        target: TextSearchTarget::Path {
+            path: String::from("notes.txt"),
+            offset_bytes: None,
+            max_bytes: None,
+        },
+        query: String::from("café"),
+        max_matches: None,
+    })?
+    else {
+        return Err("expected TextSearched for path full".into());
+    };
+    assert_eq!(path_full.scope, TextSearchScope::FileFull);
+    assert_eq!(path_full.matches.len(), 1);
+    assert_eq!(
+        path_full.matches.first().map(|m| (m.line, m.column)),
+        Some((3, 3))
+    );
+
+    let large_body = "Header line\n".to_owned() + &"Alpha beta gamma\n".repeat(40);
+    write_file(&runtime, "paged.txt", large_body.as_bytes())?;
+    let CoreEvent::TextSearched {
+        result: window_res, ..
+    } = runtime.execute(CoreCommand::SearchText {
+        session_id: session.clone(),
+        target: TextSearchTarget::Path {
+            path: String::from("paged.txt"),
+            offset_bytes: Some(0),
+            max_bytes: Some(128),
+        },
+        query: String::from("BETA"),
+        max_matches: Some(2),
+    })?
+    else {
+        return Err("expected TextSearched for bounded window".into());
+    };
+    assert!(matches!(
+        window_res.scope,
+        TextSearchScope::FileWindow {
+            byte_offset: 0,
+            has_more: true,
+            ..
+        }
+    ));
+    assert_eq!(window_res.matches.len(), 2);
+    assert!(window_res.truncated);
+
+    let zero_limit = runtime.execute(CoreCommand::SearchText {
+        session_id: session,
+        target: TextSearchTarget::Path {
+            path: String::from("notes.txt"),
+            offset_bytes: None,
+            max_bytes: None,
+        },
+        query: String::from("a"),
+        max_matches: Some(0),
+    });
+    assert!(matches!(
+        zero_limit,
+        Err(ZeexError::ResourceLimitExceeded { .. })
+    ));
+
     Ok(())
 }

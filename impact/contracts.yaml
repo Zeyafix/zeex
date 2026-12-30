@@ -44,6 +44,7 @@ commands:
 - revoke_pc_session
 - rotate_image
 - save_text_document
+- search_text
 - session
 - set_clipboard
 - step_image_sibling
@@ -87,6 +88,7 @@ events:
 - text_document_opened
 - text_document_saved
 - text_document_updated
+- text_searched
 - text_window_read
 - thumbnail_disk_cache_cleared
 - thumbnail_disk_cache_status_reported
@@ -121,8 +123,8 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: 7c2c0795436e95f426706608d00bc82d15e15a8d9d4a5cdef43c7d289ed4089a
-schemas: 102
+schema_sha256: fe1a1634abd59e2a1ae400733bb2ac326cb93712c04f17e948dada9de17cfc51
+schemas: 106
 version:
   major: 0
   minor: 4

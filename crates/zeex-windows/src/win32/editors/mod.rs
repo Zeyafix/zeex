@@ -6,6 +6,7 @@ mod richedit;
 mod settings;
 mod tab_state;
 mod text;
+mod text_search;
 mod thumbnail_cache;
 mod updates;
 
@@ -13,9 +14,9 @@ use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::{
         Input::KeyboardAndMouse::{
-            SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-            VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
-            VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_Y, VK_Z,
+            SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END, VK_ESCAPE, VK_F, VK_F3,
+            VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_MINUS,
+            VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_Y, VK_Z,
         },
         WindowsAndMessaging::{DestroyWindow, MSG, WINDOW_STYLE, WM_KEYDOWN},
     },
@@ -46,7 +47,9 @@ pub(super) use pc_access::{
 };
 pub(super) use richedit::init_richedit;
 #[cfg(test)]
-pub(super) use richedit::{get_richedit_max_scroll_y, get_richedit_scroll_y};
+pub(super) use richedit::{
+    get_richedit_char_back_color, get_richedit_max_scroll_y, get_richedit_scroll_y,
+};
 pub(super) use settings::{
     SETTINGS_APPEARANCE_HEADING, SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISPLAY_INFO,
     SETTINGS_FILES_DESC, SETTINGS_FILES_HEADING, SETTINGS_HEADING, SETTINGS_OPEN,
@@ -60,6 +63,10 @@ pub(super) use text::{
 pub(super) use text::{
     TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_SECONDARY, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL,
     TEXT_NEXT_WINDOW, TEXT_WINDOW_LABEL,
+};
+pub(super) use text_search::{
+    TEXT_SEARCH, TEXT_SEARCH_CLEAR, TEXT_SEARCH_CLOSE, TEXT_SEARCH_COUNTER, TEXT_SEARCH_INPUT,
+    TEXT_SEARCH_NEXT, TEXT_SEARCH_PREV,
 };
 pub(super) use thumbnail_cache::{
     THUMB_CACHE_BACK, THUMB_CACHE_CLEAR, THUMB_CACHE_HEADING, THUMB_CACHE_LIMIT_HEADING,
@@ -224,6 +231,18 @@ impl EditorsPanel {
         self.text.dismiss_confirm()
     }
 
+    pub(super) const fn text_search_open(&self) -> bool {
+        self.text.search_open()
+    }
+
+    pub(super) fn text_search_no_match(&self) -> bool {
+        self.text.search_no_match()
+    }
+
+    pub(super) const fn text_search_input_handle(&self) -> HWND {
+        self.text.search_input_handle()
+    }
+
     pub(super) fn reset_connected_views(&mut self) {
         self.text.reset();
         self.image.reset();
@@ -279,7 +298,7 @@ impl EditorsPanel {
         }
     }
 
-    pub(super) fn apply_theme(&self, palette: Palette, font_scale_pct: u16) {
+    pub(super) fn apply_theme(&mut self, palette: Palette, font_scale_pct: u16) {
         self.text.apply_theme(palette, font_scale_pct);
     }
 
@@ -555,9 +574,18 @@ impl App {
         if key == VK_ESCAPE {
             if self.editors.dismiss_text_confirm() {
                 self.layout();
-            } else {
+            } else if !self.close_text_search() {
                 self.request_close_text_editor(CloseTarget::BackToFiles);
             }
+            return true;
+        }
+        let in_search_input = msg.hwnd == self.editors.text_search_input_handle();
+        if key == VK_RETURN && in_search_input && !down(VK_CONTROL) && !down(VK_MENU) {
+            self.step_text_search(!down(VK_SHIFT));
+            return true;
+        }
+        if key == VK_F3 && self.editors.text_search_open() && !down(VK_CONTROL) && !down(VK_MENU) {
+            self.step_text_search(!down(VK_SHIFT));
             return true;
         }
         let delivered_to_input = msg.hwnd == self.editors.text_input_handle();
@@ -577,7 +605,11 @@ impl App {
             return false;
         }
         match key {
-            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) => {
+            VK_F if !down(VK_SHIFT) && !down(VK_MENU) => {
+                self.open_text_search();
+                true
+            }
+            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) && !in_search_input => {
                 self.editors.cancel_text_scroll();
                 if !delivered_to_input {
                     self.editors.scroll_text_edge(key == VK_END);
@@ -589,15 +621,15 @@ impl App {
                 self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false);
                 true
             }
-            VK_Z if down(VK_SHIFT) => {
+            VK_Z if !in_search_input && down(VK_SHIFT) => {
                 self.trigger_text_redo();
                 true
             }
-            VK_Z => {
+            VK_Z if !in_search_input => {
                 self.trigger_text_undo();
                 true
             }
-            VK_Y => {
+            VK_Y if !in_search_input => {
                 self.trigger_text_redo();
                 true
             }

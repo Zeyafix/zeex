@@ -30,7 +30,8 @@ use crate::session::{
 };
 use crate::text::{
     ConflictActualState, LineEndingStyle, OpenedTextDocument, ReadOnlyTextDocument,
-    TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextWindow,
+    TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextSearchMatch,
+    TextSearchResult, TextSearchScope, TextSearchTarget, TextWindow,
 };
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, TransferEntryOutcome,
@@ -125,6 +126,10 @@ fn export_media_text_and_transport_schemas(
     export_json_schema::<TextWindow>("text-window.schema.json", files)?;
     export_json_schema::<OpenedTextDocument>("opened-text-document.schema.json", files)?;
     export_json_schema::<TextSaveReport>("text-save-report.schema.json", files)?;
+    export_json_schema::<TextSearchMatch>("text-search-match.schema.json", files)?;
+    export_json_schema::<TextSearchTarget>("text-search-target.schema.json", files)?;
+    export_json_schema::<TextSearchScope>("text-search-scope.schema.json", files)?;
+    export_json_schema::<TextSearchResult>("text-search-result.schema.json", files)?;
     export_json_schema::<TransportSecurityMode>("transport-security-mode.schema.json", files)?;
     export_json_schema::<PcAccessTransportSettings>(
         "pc-access-transport-settings.schema.json",

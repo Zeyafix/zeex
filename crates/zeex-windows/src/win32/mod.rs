@@ -34,6 +34,8 @@ mod uia_tab_overview_test;
 #[cfg(test)]
 mod uia_test;
 #[cfg(test)]
+mod uia_text_search_test;
+#[cfg(test)]
 mod uia_thumbnail_cache_test;
 #[cfg(test)]
 mod uia_updates_test;
@@ -337,13 +339,21 @@ impl App {
             tabs_count,
             tabs_open: self.tabs.open,
             pc_is_http,
+            text_search: if !self.editors.text_search_open() {
+                theme::TextSearchChrome::Closed
+            } else if self.editors.text_search_no_match() {
+                theme::TextSearchChrome::NoMatch
+            } else {
+                theme::TextSearchChrome::Open
+            },
         })
     }
 
     fn repaint_all_visible(&self) {
         let address_input = self.pairing.address_input();
+        let search_input = self.editors.text_search_input_handle();
         self.layout_state.repaint_visible(self.root, |hwnd| {
-            hwnd == address_input || self.ops.needs_theme_erase(hwnd)
+            hwnd == address_input || hwnd == search_input || self.ops.needs_theme_erase(hwnd)
         });
     }
 
@@ -722,6 +732,8 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         app.pairing.sync_transport_mode();
                     } else if id == editors::TEXT_INPUT {
                         app.on_text_input_changed();
+                    } else if id == editors::TEXT_SEARCH_INPUT {
+                        app.on_text_search_query_changed();
                     } else {
                         return None;
                     }
