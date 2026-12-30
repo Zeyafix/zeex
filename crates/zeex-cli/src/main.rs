@@ -375,6 +375,7 @@ enum CliCommand {
     TextRedo(Box<text::TextDocumentArgs>),
     TextSave(Box<text::TextSaveArgs>),
     TextClose(Box<text::TextDocumentArgs>),
+    TextSearch(Box<text::TextSearchArgs>),
     OpenImageView(Box<text::OpenImageViewArgs>),
     ReturnToFolder(Box<text::ReturnToFolderArgs>),
     ThumbnailCache(Box<thumbnail_cache::ThumbnailCacheArgs>),
@@ -498,6 +499,7 @@ pub(crate) fn execute_persisted(
             | CoreEvent::EntryThumbnailLoaded { .. }
             | CoreEvent::ThumbnailDiskCacheStatusReported { .. }
             | CoreEvent::ThumbnailDiskCacheCleared { .. }
+            | CoreEvent::TextSearched { .. }
     ) {
         runtime.save_persisted_state()?;
     }
@@ -761,6 +763,7 @@ fn run_text_or_image(command: CliCommand, json_mode: bool) -> Result<(), String>
         CliCommand::TextRedo(args) => text::run_text_redo(*args, json_mode),
         CliCommand::TextSave(args) => text::run_text_save(*args, json_mode),
         CliCommand::TextClose(args) => text::run_text_close(*args, json_mode),
+        CliCommand::TextSearch(args) => text::run_text_search(*args, json_mode),
         CliCommand::OpenImageView(args) => text::run_open_image_view(*args, json_mode),
         CliCommand::ReturnToFolder(args) => text::run_return_to_folder(*args, json_mode),
         _ => Ok(()),

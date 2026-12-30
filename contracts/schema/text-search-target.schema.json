@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TextSearchTarget",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "const": "document"
+        }
+      },
+      "required": [
+        "kind",
+        "documentId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "path"
+        },
+        "maxBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "offsetBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "path"
+      ]
+    }
+  ]
+}

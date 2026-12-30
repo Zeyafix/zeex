@@ -67,12 +67,15 @@ pub use session::{
 };
 pub use text::{
     BINARY_PROBE_BYTES, ConflictActualState, DEFAULT_MAX_EDITABLE_TEXT_BYTES,
-    DEFAULT_MAX_UNDO_MEMORY_BYTES, DEFAULT_TEXT_WINDOW_BYTES, LineEndingStyle,
-    MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, OpenedTextDocument,
+    DEFAULT_MAX_TEXT_SEARCH_MATCHES, DEFAULT_MAX_UNDO_MEMORY_BYTES, DEFAULT_TEXT_WINDOW_BYTES,
+    LineEndingStyle, MAX_EDITABLE_TEXT_BYTES_LIMIT, MAX_TEXT_SEARCH_MATCHES,
+    MAX_TEXT_SEARCH_QUERY_BYTES, MAX_TEXT_WINDOW_BYTES, MAX_UNDO_HISTORY, OpenedTextDocument,
     ReadOnlyTextDocument, TextBufferLimits, TextDocument, TextDocumentSaveMode, TextEditorBuffer,
     TextEditorSnapshot, TextError, TextOpenOptions, TextOpenOutcome, TextRevision, TextSaveMode,
-    TextSaveReport, TextSaveRequest, TextWindow, UTF8_BOM, check_text_revision, is_txt_file_name,
+    TextSaveReport, TextSaveRequest, TextSearchMatch, TextSearchMatches, TextSearchResult,
+    TextSearchScope, TextSearchTarget, TextWindow, UTF8_BOM, check_text_revision, is_txt_file_name,
     open_text_document, open_text_document_with_options, read_text_window, save_text_document,
+    search_text_case_insensitive,
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,

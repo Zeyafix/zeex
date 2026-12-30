@@ -663,6 +663,7 @@ fn presentation() -> Result<String> {
     let toolbars = sample_toolbar_snapshots()?;
     Ok(serde_yaml_ng::to_string(&json!({
         "style": ROW_STYLE,
+        "editor_search_style": zeex_ui::EDITOR_SEARCH_STYLE,
         "action_icons": action_icons,
         "toolbars": toolbars,
         "rows": rows,

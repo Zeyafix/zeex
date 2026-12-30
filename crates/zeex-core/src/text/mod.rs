@@ -3,6 +3,7 @@ mod document;
 mod error;
 mod format;
 mod revision;
+mod search;
 
 pub(crate) use buffer::PersistedTextEditorBuffer;
 pub use buffer::{
@@ -23,3 +24,8 @@ pub(crate) use format::{
 };
 pub use revision::TextRevision;
 pub(crate) use revision::hash_bytes_hex;
+pub use search::{
+    DEFAULT_MAX_TEXT_SEARCH_MATCHES, MAX_TEXT_SEARCH_MATCHES, MAX_TEXT_SEARCH_QUERY_BYTES,
+    TextSearchMatch, TextSearchMatches, TextSearchResult, TextSearchScope, TextSearchTarget,
+    search_text_case_insensitive,
+};

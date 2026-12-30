@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
-use clap::Args;
-use zeex_core::{CoreCommand, TextDocumentSaveMode};
+use clap::{ArgGroup, Args};
+use zeex_core::{CoreCommand, TextDocumentSaveMode, TextSearchTarget};
 
 use crate::{
-    CommandTargetArgs, execute_local_command, execute_target_session_command, parse_session_id,
+    CommandTargetArgs, execute_local_command, execute_target_session_command, format_cli_error,
+    parse_session_id,
 };
 
 #[derive(Args)]
@@ -80,6 +81,31 @@ pub(crate) struct TextGetArgs {
 }
 
 #[derive(Args)]
+#[command(group(
+    ArgGroup::new("search_source")
+        .required(true)
+        .args(["document_id", "path"])
+))]
+pub(crate) struct TextSearchArgs {
+    #[command(flatten)]
+    pub(crate) target: CommandTargetArgs,
+    #[arg(long)]
+    pub(crate) session_id: Option<String>,
+    #[arg(long, conflicts_with_all = ["offset_bytes", "max_bytes"])]
+    pub(crate) document_id: Option<String>,
+    #[arg(long)]
+    pub(crate) path: Option<String>,
+    #[arg(long)]
+    pub(crate) query: String,
+    #[arg(long)]
+    pub(crate) offset_bytes: Option<u64>,
+    #[arg(long)]
+    pub(crate) max_bytes: Option<u64>,
+    #[arg(long)]
+    pub(crate) max_matches: Option<u32>,
+}
+
+#[derive(Args)]
 pub(crate) struct OpenImageViewArgs {
     #[command(flatten)]
     pub(crate) target: CommandTargetArgs,
@@ -110,6 +136,46 @@ pub(crate) fn run_text_get(args: TextGetArgs, json_mode: bool) -> Result<(), Str
         |session| CoreCommand::GetTextDocument {
             session_id: session,
             document_id,
+        },
+        json_mode,
+    )
+}
+
+pub(crate) fn run_text_search(args: TextSearchArgs, json_mode: bool) -> Result<(), String> {
+    let TextSearchArgs {
+        target,
+        session_id,
+        document_id,
+        path,
+        query,
+        offset_bytes,
+        max_bytes,
+        max_matches,
+    } = args;
+    let search_target = if let Some(document_id) = document_id {
+        TextSearchTarget::Document { document_id }
+    } else if let Some(path) = path {
+        TextSearchTarget::Path {
+            path,
+            offset_bytes,
+            max_bytes,
+        }
+    } else {
+        return Err(format_cli_error(
+            "invalid_arguments",
+            "expected either --document-id or --path",
+            json_mode,
+        ));
+    };
+    let execution_target = target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        session_id.as_deref(),
+        |session| CoreCommand::SearchText {
+            session_id: session,
+            target: search_target,
+            query,
+            max_matches,
         },
         json_mode,
     )

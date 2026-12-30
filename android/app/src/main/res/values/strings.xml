@@ -96,6 +96,12 @@
     <string name="undo_text_action">Undo</string>
     <string name="redo_text_action">Redo</string>
     <string name="save_file_action">Save file</string>
+    <string name="find_in_file">Find in file</string>
+    <string name="find_in_file_hint">Find in file…</string>
+    <string name="clear_search_action">Clear search</string>
+    <string name="previous_match_action">Previous match</string>
+    <string name="next_match_action">Next match</string>
+    <string name="close_find_bar_action">Close find bar</string>
     <string name="unsaved_indicator">Unsaved</string>
     <string name="file_saved">File saved</string>
     <string name="unsaved_changes_title">Unsaved changes</string>

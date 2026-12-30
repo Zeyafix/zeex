@@ -16,7 +16,7 @@ use crate::session::{
 };
 use crate::text::{
     ConflictActualState, OpenedTextDocument, TextDocumentSaveMode, TextEditorSnapshot,
-    TextRevision, TextSaveReport, TextWindow,
+    TextRevision, TextSaveReport, TextSearchResult, TextSearchTarget, TextWindow,
 };
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, TransferEntryOutcome, TrashItemId,
@@ -614,6 +614,15 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    SearchText {
+        session_id: SessionId,
+        target: TextSearchTarget,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_matches: Option<u32>,
+    },
+
+    #[serde(rename_all = "camelCase")]
     UpdatePcAccessTransport {
         session_id: SessionId,
         settings: PcAccessTransportSettings,
@@ -799,6 +808,7 @@ impl CoreCommand {
             | Self::RedoTextDocument { session_id, .. }
             | Self::SaveTextDocument { session_id, .. }
             | Self::CloseTextDocument { session_id, .. }
+            | Self::SearchText { session_id, .. }
             | Self::UpdatePcAccessTransport { session_id, .. }
             | Self::ResetPcAccessTransport { session_id }
             | Self::ListPendingPcPairings { session_id }
@@ -842,6 +852,7 @@ impl CoreCommand {
             | Self::LoadImageAnimation { .. }
             | Self::ResolveImageSiblings { .. }
             | Self::GetTextDocument { .. }
+            | Self::SearchText { .. }
             | Self::ListPendingPcPairings { .. }
             | Self::ListPcSessions { .. } => false,
             Self::Session { action, .. } => !matches!(action, SessionAction::GetSnapshot),
@@ -1067,6 +1078,12 @@ pub enum CoreEvent {
     TextDocumentClosed {
         session_id: SessionId,
         document_id: String,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TextSearched {
+        session_id: SessionId,
+        result: TextSearchResult,
     },
 
     #[serde(rename_all = "camelCase")]

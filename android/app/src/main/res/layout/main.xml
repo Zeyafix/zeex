@@ -473,14 +473,131 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal" />
             <FrameLayout
+                android:id="@+id/editor_search_slot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+            <FrameLayout
                 android:id="@+id/editor_tabs_slot"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />
         </LinearLayout>
         <View
+            android:id="@+id/editor_actions_divider"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/divider"
+            android:visibility="gone" />
+        <LinearLayout
+            android:id="@+id/editor_actions_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="@dimen/gap"
+            android:visibility="gone">
+            <TextView
+                android:id="@+id/editor_dirty_compact"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:paddingHorizontal="@dimen/gap"
+                android:text="@string/unsaved_indicator"
+                android:textColor="@color/folder"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+            <LinearLayout
+                android:id="@+id/editor_actions_compact"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal" />
+        </LinearLayout>
+        <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
             android:background="@color/divider" />
+        <LinearLayout
+            android:id="@+id/editor_find_bar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/surface"
+            android:gravity="center_vertical"
+            android:orientation="vertical"
+            android:paddingHorizontal="@dimen/gap"
+            android:paddingVertical="4dp"
+            android:visibility="gone">
+            <LinearLayout
+                android:id="@+id/editor_find_input_row"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <EditText
+                    android:id="@+id/editor_find_input"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:contentDescription="@string/find_in_file"
+                    android:hint="@string/find_in_file_hint"
+                    android:imeOptions="actionSearch|flagNoExtractUi"
+                    android:inputType="text|textNoSuggestions"
+                    android:minHeight="@dimen/target"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="4dp"
+                    android:saveEnabled="false"
+                    android:singleLine="true"
+                    android:textColor="@color/ink"
+                    android:textColorHint="@color/muted"
+                    android:textSize="15sp" />
+                <FrameLayout
+                    android:id="@+id/editor_find_clear_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:visibility="gone" />
+            </LinearLayout>
+            <LinearLayout
+                android:id="@+id/editor_find_controls_row"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:id="@+id/editor_find_counter"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:accessibilityLiveRegion="polite"
+                    android:ellipsize="end"
+                    android:fontFamily="monospace"
+                    android:paddingHorizontal="@dimen/gap"
+                    android:singleLine="true"
+                    android:textColor="@color/muted"
+                    android:textSize="13sp" />
+                <FrameLayout
+                    android:id="@+id/editor_find_prev_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <FrameLayout
+                    android:id="@+id/editor_find_next_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+                <FrameLayout
+                    android:id="@+id/editor_find_close_slot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+        </LinearLayout>
+        <View
+            android:id="@+id/editor_find_divider"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/divider"
+            android:visibility="gone" />
         <TextView
             android:id="@+id/editor_readonly_banner"
             android:layout_width="match_parent"
