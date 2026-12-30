@@ -139,7 +139,7 @@ internal class AppIconCache(
         pm: PackageManager,
         mimeType: String,
     ): Drawable? {
-        val probeUri = Uri.parse("content://${appContext.packageName}.fileprovider/probe")
+        val probeUri = Uri.parse("content://${ZeExFileProvider.authority(appContext)}/probe")
         val contentIntent =
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(probeUri, mimeType)

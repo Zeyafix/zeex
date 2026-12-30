@@ -241,9 +241,10 @@
     <string name="thumbnail_cache_cleared">Thumbnail cache cleared</string>
     <string name="thumbnail_cache_update_failed">Could not update thumbnail cache settings.</string>
     <string name="thumbnail_cache_storage_required">Allow file access to manage the thumbnail cache.</string>
-    <string name="settings_version_value">ZeEx v%1$s</string>
+    <string name="settings_version_value">%1$s v%2$s</string>
     <string name="check_for_updates">Check for updates</string>
     <string name="update_idle_status">Check GitHub Releases for newer stable versions.</string>
+    <string name="update_debug_status">ZeEx Debug is installed separately. Install stable releases from GitHub as ZeEx.</string>
     <string name="update_checking_status">Checking for updates…</string>
     <string name="update_up_to_date">ZeEx v%1$s is up to date.</string>
     <string name="update_available_status">Update available: v%1$s</string>
