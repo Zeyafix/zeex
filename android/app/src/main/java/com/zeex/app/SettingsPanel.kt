@@ -165,6 +165,7 @@ internal class SettingsPanel(
             onVisibilityChanged(true)
             associations.render()
         }
+        updates.sync()
         thumbnailCache.refresh()
         scroll.post { scroll.scrollTo(0, 0) }
     }
@@ -188,7 +189,7 @@ internal class SettingsPanel(
     }
 
     fun onResume() {
-        updates.onResume()
+        updates.sync()
         if (openState) {
             thumbnailCache.refresh()
         }

@@ -91,14 +91,32 @@ jobs:
           ZEEX_KEY_ALIAS: ${{ secrets.ZEEX_KEY_ALIAS }}
           ZEEX_KEY_PASSWORD: ${{ secrets.ZEEX_KEY_PASSWORD }}
         run: ./gradlew :app:ktlintCheck :app:detektDebug :app:assembleRelease --no-daemon
-      - name: Verify JNI signature, packaged libraries and APK signature
+      - name: Verify release identity, JNI signature, packaged libraries and APK signature
         working-directory: android
         run: |
           set -euo pipefail
           class_file="$(find app/build/intermediates/built_in_kotlinc/release -name NativeBridge.class -print -quit)"
           javap -private -s "$class_file" | grep -F -A1 'native byte[] exchange(int, byte[]);' | grep -F 'descriptor: (I[B)[B'
+          build_config="$(find app/build/intermediates/javac/release -name BuildConfig.class -print -quit)"
+          javap -constants "$build_config" | grep -Fq 'DEBUG = false'
+          javap -constants "$build_config" | grep -Fq 'APPLICATION_ID = "com.zeex.app"'
+          javap -constants "$build_config" | grep -Fq 'BUILD_TYPE = "release"'
           apk="app/build/outputs/apk/release/app-release.apk"
           test -f "$apk"
+          aapt2="${ANDROID_HOME}/build-tools/37.0.0/aapt2"
+          badging="$("$aapt2" dump badging "$apk")"
+          printf '%s\n' "$badging" | grep -Fq "package: name='com.zeex.app'"
+          printf '%s\n' "$badging" | grep -Fq "application-label:'ZeEx'"
+          manifest="$("$aapt2" dump xmltree "$apk" --file AndroidManifest.xml)"
+          printf '%s\n' "$manifest" | grep -Fq 'authorities(0x01010018)="com.zeex.app.fileprovider"'
+          if printf '%s\n' "$manifest" | grep -Fq 'debuggable(0x0101000f)=true'; then
+            echo "Release APK must not be debuggable" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$manifest" | grep -Fq 'networkSecurityConfig('; then
+            echo "Release APK must not include debug networkSecurityConfig" >&2
+            exit 1
+          fi
           test "$(unzip -Z1 "$apk" | grep -c '^lib/.*\.so$')" -eq 2
           for abi in arm64-v8a armeabi-v7a; do
             lib="${RUNNER_TEMP}/release-${abi}.so"

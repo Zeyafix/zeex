@@ -170,7 +170,9 @@ class ZeExFileProvider : ContentProvider() {
     }
 
     companion object {
-        fun authority(context: Context): String = "${context.packageName}.fileprovider"
+        fun authorityForPackage(packageName: String): String = "$packageName.fileprovider"
+
+        fun authority(context: Context): String = authorityForPackage(context.packageName)
 
         fun buildUpdateApkUri(
             context: Context,
