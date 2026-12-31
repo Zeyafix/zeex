@@ -54,7 +54,8 @@ fn check_selection(runtime: &mut CoreRuntime, view: FolderView<'_>) -> Result {
         (view.select_many(paths.clone()), 2, false),
         (view.clear_selection(), 0, false),
         (view.select_all(), 2, false),
-        (view.back(), 0, false),
+        (view.back(), 2, false),
+        (view.clear_selection(), 0, false),
         (
             view.toggle_selection(paths.get(1).ok_or("missing file")?.clone()),
             1,

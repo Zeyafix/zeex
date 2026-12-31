@@ -251,6 +251,13 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
             .contains(&SelectionContextAction::Rename)
     );
     client.input.try_send(Input::Action(FolderWindow::back()))?;
+    let at_root = folder(&client)?;
+    assert_eq!(at_root.path, "");
+    assert_eq!(at_root.selected, 1);
+
+    client
+        .input
+        .try_send(Input::Action(FolderWindow::clear_selection()))?;
     let cleared = folder(&client)?;
     assert_eq!(cleared.selected, 0);
     assert_eq!(cleared.actions.selection_actions, Vec::new());

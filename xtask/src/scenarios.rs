@@ -54,7 +54,7 @@ struct Outcome {
     tabs_closed: usize,
     tabs_restored: usize,
     selection_actions: Vec<SelectionContextAction>,
-    back_clears_selection_first: bool,
+    back_navigates_up_with_selection: bool,
     restored_path: String,
     cut_cancelled_without_moving_file: bool,
     back_stops_at_root: bool,
@@ -112,9 +112,17 @@ fn session(case: &Scenario, client: ClientKind) -> Result<Outcome> {
         session_id: id.clone(),
         action: SessionAction::Back,
     };
-    let cleared = matches!(runtime.execute(back())?,
-        CoreEvent::BackHandled { outcome: BackActionOutcome::SelectionCleared, snapshot }
-        if snapshot.active_tab().is_some_and(|t| t.current_path == case.folder && t.selection.is_empty()));
+    let navigated_up_with_selection = matches!(runtime.execute(back())?,
+        CoreEvent::BackHandled { outcome: BackActionOutcome::NavigatedUp { path }, snapshot }
+        if path.is_empty()
+            && snapshot.active_tab().is_some_and(|t| t.current_path.is_empty() && t.selection.is_empty()));
+    let _ = session_state(
+        &mut runtime,
+        &id,
+        SessionAction::NavigateTo {
+            path: case.folder.clone(),
+        },
+    )?;
     runtime.execute(CoreCommand::CloseTab {
         session_id: id.clone(),
         tab_id,
@@ -135,7 +143,7 @@ fn session(case: &Scenario, client: ClientKind) -> Result<Outcome> {
         tabs_closed: closed.tabs.len(),
         tabs_restored: restored.tabs.len(),
         selection_actions: selected.context_actions.selection_actions,
-        back_clears_selection_first: cleared,
+        back_navigates_up_with_selection: navigated_up_with_selection,
         restored_path: restored
             .active_tab()
             .ok_or("missing restored tab")?
