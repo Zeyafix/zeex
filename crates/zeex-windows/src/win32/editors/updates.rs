@@ -68,8 +68,8 @@ pub(super) struct UpdatesState {
 impl UpdatesState {
     pub(super) fn new(root: HWND) -> Result<Self> {
         let ver = current_version_from_env();
-        let heading_text = format!("Updates · ZeEx v{ver}");
-        let heading = editor_header_label(root, UPDATES_HEADING, w!("Updates"))?;
+        let heading_text = format!("Updates & about · ZeEx v{ver}");
+        let heading = editor_header_label(root, UPDATES_HEADING, w!("Updates & about"))?;
         text(heading, &heading_text);
         let changelog_style = WS_TABSTOP
             | WS_VSCROLL
@@ -101,7 +101,7 @@ impl UpdatesState {
     pub(super) fn open(&mut self) -> HWND {
         self.open = true;
         let ver = current_version_from_env();
-        text(self.heading, &format!("Updates · ZeEx v{ver}"));
+        text(self.heading, &format!("Updates & about · ZeEx v{ver}"));
         self.sync_copy();
         self.check_btn
     }
@@ -445,7 +445,7 @@ impl App {
         }
         self.layout();
         if self.editors.settings.is_open() {
-            focus_control(self.editors.settings.toggle_handle());
+            focus_control(self.editors.settings.updates_handle());
         } else {
             self.restore_list_focus();
         }

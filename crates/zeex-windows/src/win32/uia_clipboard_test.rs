@@ -23,7 +23,9 @@ use zeex_core::SessionAction;
 use super::clipboard::{
     CLIPBOARD_BACK, CLIPBOARD_INSPECT, CLIPBOARD_PANEL_CLEAR, CLIPBOARD_REMOVE,
 };
-use super::editors::{SETTINGS_BACK, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE};
+use super::editors::{
+    APPEARANCE_BACK, SETTINGS_APPEARANCE, SETTINGS_BACK, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE,
+};
 use super::run_for_test;
 use super::uia_test::UIA_TEST_LOCK;
 use crate::connection::Input;
@@ -128,7 +130,9 @@ fn verify_clipboard_panel_and_clear(
         })?;
 
         invoke_btn(uia, root_hwnd, SETTINGS_OPEN)?;
+        invoke_btn(uia, root_hwnd, SETTINGS_APPEARANCE)?;
         invoke_btn(uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+        invoke_btn(uia, root_hwnd, APPEARANCE_BACK)?;
         invoke_btn(uia, root_hwnd, SETTINGS_BACK)?;
         wait_for("back_in_dark_list", Duration::from_secs(5), || {
             IsWindowVisible(list_hwnd).as_bool().then_some(())
@@ -147,7 +151,9 @@ fn verify_clipboard_panel_and_clear(
         })?;
 
         invoke_btn(uia, root_hwnd, SETTINGS_OPEN)?;
+        invoke_btn(uia, root_hwnd, SETTINGS_APPEARANCE)?;
         invoke_btn(uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+        invoke_btn(uia, root_hwnd, APPEARANCE_BACK)?;
         invoke_btn(uia, root_hwnd, SETTINGS_BACK)?;
         Ok(())
     }

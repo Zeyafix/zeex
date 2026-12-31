@@ -967,259 +967,433 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
                 android:padding="@dimen/gutter">
-                <TextView
-                    android:id="@+id/settings_appearance_heading"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:accessibilityHeading="true"
-                    android:paddingStart="4dp"
-                    android:paddingBottom="6dp"
-                    android:text="@string/settings_appearance"
-                    android:textColor="@color/folder"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
                 <LinearLayout
+                    android:id="@+id/settings_hub_page"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="@dimen/gutter"
-                    android:background="@drawable/settings_section_bg"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="14dp"
-                    android:paddingVertical="6dp">
-                    <Switch
-                        android:id="@+id/settings_dark_theme"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:minHeight="@dimen/target"
-                        android:saveEnabled="false"
-                        android:text="@string/dark_theme"
-                        android:textColor="@color/ink"
-                        android:textSize="16sp" />
-                </LinearLayout>
-                <TextView
-                    android:id="@+id/settings_files_heading"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:accessibilityHeading="true"
-                    android:paddingStart="4dp"
-                    android:paddingBottom="6dp"
-                    android:text="@string/settings_files_section"
-                    android:textColor="@color/folder"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="@dimen/gutter"
-                    android:background="@drawable/settings_section_bg"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="14dp"
-                    android:paddingVertical="10dp">
+                    android:orientation="vertical">
                     <LinearLayout
+                        android:id="@+id/settings_nav_appearance"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:layout_marginBottom="10dp"
+                        android:background="@drawable/settings_section_bg"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:foreground="?android:attr/selectableItemBackground"
                         android:gravity="center_vertical"
-                        android:orientation="horizontal">
-                        <TextView
-                            android:id="@+id/settings_associations_header"
+                        android:minHeight="68dp"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="14dp">
+                        <FrameLayout
+                            android:id="@+id/settings_nav_appearance_icon"
+                            android:layout_width="24dp"
+                            android:layout_height="24dp"
+                            android:layout_marginEnd="14dp"
+                            android:importantForAccessibility="no" />
+                        <LinearLayout
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="@string/settings_file_associations"
-                            android:textColor="@color/ink"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-                        <Button
-                            android:id="@+id/settings_associations_reset_all"
-                            style="@style/Action"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/reset_all_associations"
-                            android:textColor="@color/danger"
-                            android:visibility="gone" />
+                            android:orientation="vertical">
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/settings_appearance"
+                                android:textColor="@color/ink"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+                            <TextView
+                                android:id="@+id/settings_nav_appearance_summary"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingTop="2dp"
+                                android:textColor="@color/muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+                        <FrameLayout
+                            android:id="@+id/settings_nav_appearance_chevron"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginStart="8dp"
+                            android:importantForAccessibility="no" />
                     </LinearLayout>
                     <LinearLayout
-                        android:id="@+id/settings_associations_list"
+                        android:id="@+id/settings_nav_files"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="vertical" />
-                    <TextView
-                        android:id="@+id/settings_associations_empty"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:paddingTop="4dp"
-                        android:paddingBottom="2dp"
-                        android:text="@string/no_saved_file_associations"
-                        android:textColor="@color/muted"
-                        android:textSize="14sp" />
-                </LinearLayout>
-                <TextView
-                    android:id="@+id/settings_thumb_cache_heading"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:accessibilityHeading="true"
-                    android:paddingStart="4dp"
-                    android:paddingBottom="6dp"
-                    android:text="@string/settings_thumbnail_cache_section"
-                    android:textColor="@color/folder"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="@dimen/gutter"
-                    android:background="@drawable/settings_section_bg"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="14dp"
-                    android:paddingVertical="8dp">
-                    <Switch
-                        android:id="@+id/settings_thumb_cache_enabled"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:minHeight="@dimen/target"
-                        android:saveEnabled="false"
-                        android:text="@string/thumbnail_cache_enabled_label"
-                        android:textColor="@color/ink"
-                        android:textSize="16sp" />
-                    <TextView
-                        android:id="@+id/settings_thumb_cache_usage"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:fontFamily="monospace"
-                        android:paddingTop="2dp"
-                        android:textColor="@color/ink"
-                        android:textSize="13sp" />
-                    <TextView
-                        android:id="@+id/settings_thumb_cache_hint"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:paddingTop="2dp"
-                        android:paddingBottom="@dimen/gap"
-                        android:text="@string/thumbnail_cache_enabled_hint"
-                        android:textColor="@color/muted"
-                        android:textSize="13sp" />
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="10dp"
+                        android:background="@drawable/settings_section_bg"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:foreground="?android:attr/selectableItemBackground"
                         android:gravity="center_vertical"
-                        android:orientation="horizontal">
-                        <Button
-                            android:id="@+id/settings_thumb_cache_limit"
-                            style="@style/Action"
+                        android:minHeight="68dp"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="14dp">
+                        <FrameLayout
+                            android:id="@+id/settings_nav_files_icon"
+                            android:layout_width="24dp"
+                            android:layout_height="24dp"
+                            android:layout_marginEnd="14dp"
+                            android:importantForAccessibility="no" />
+                        <LinearLayout
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:gravity="start|center_vertical"
-                            android:text="@string/thumbnail_cache_limit_default" />
-                        <Button
-                            android:id="@+id/settings_thumb_cache_clear"
-                            style="@style/Action"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/thumbnail_cache_clear_action"
-                            android:textColor="@color/danger" />
+                            android:orientation="vertical">
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/settings_files_section"
+                                android:textColor="@color/ink"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+                            <TextView
+                                android:id="@+id/settings_nav_files_summary"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingTop="2dp"
+                                android:textColor="@color/muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+                        <FrameLayout
+                            android:id="@+id/settings_nav_files_chevron"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginStart="8dp"
+                            android:importantForAccessibility="no" />
                     </LinearLayout>
-                </LinearLayout>
-                <TextView
-                    android:id="@+id/settings_updates_heading"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:accessibilityHeading="true"
-                    android:paddingStart="4dp"
-                    android:paddingBottom="6dp"
-                    android:text="@string/settings_updates_section"
-                    android:textColor="@color/folder"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/settings_section_bg"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="14dp"
-                    android:paddingVertical="10dp">
                     <LinearLayout
+                        android:id="@+id/settings_nav_thumb_cache"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:layout_marginBottom="10dp"
+                        android:background="@drawable/settings_section_bg"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:foreground="?android:attr/selectableItemBackground"
                         android:gravity="center_vertical"
-                        android:orientation="horizontal">
-                        <TextView
-                            android:id="@+id/settings_version_label"
+                        android:minHeight="68dp"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="14dp">
+                        <FrameLayout
+                            android:id="@+id/settings_nav_thumb_cache_icon"
+                            android:layout_width="24dp"
+                            android:layout_height="24dp"
+                            android:layout_marginEnd="14dp"
+                            android:importantForAccessibility="no" />
+                        <LinearLayout
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:textColor="@color/ink"
-                            android:textSize="16sp"
-                            android:textStyle="bold" />
-                        <Button
-                            android:id="@+id/settings_check_updates"
-                            style="@style/Action"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/check_for_updates" />
+                            android:orientation="vertical">
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/settings_thumbnail_cache_section"
+                                android:textColor="@color/ink"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+                            <TextView
+                                android:id="@+id/settings_nav_thumb_cache_summary"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingTop="2dp"
+                                android:textColor="@color/muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+                        <FrameLayout
+                            android:id="@+id/settings_nav_thumb_cache_chevron"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginStart="8dp"
+                            android:importantForAccessibility="no" />
                     </LinearLayout>
-                    <TextView
-                        android:id="@+id/settings_update_status"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:paddingBottom="4dp"
-                        android:text="@string/update_idle_status"
-                        android:textColor="@color/muted"
-                        android:textSize="13sp" />
                     <LinearLayout
-                        android:id="@+id/settings_update_card"
+                        android:id="@+id/settings_nav_updates"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/gap"
-                        android:background="@color/selected"
+                        android:background="@drawable/settings_section_bg"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:foreground="?android:attr/selectableItemBackground"
+                        android:gravity="center_vertical"
+                        android:minHeight="68dp"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="14dp">
+                        <FrameLayout
+                            android:id="@+id/settings_nav_updates_icon"
+                            android:layout_width="24dp"
+                            android:layout_height="24dp"
+                            android:layout_marginEnd="14dp"
+                            android:importantForAccessibility="no" />
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/settings_updates_section"
+                                android:textColor="@color/ink"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+                            <TextView
+                                android:id="@+id/settings_nav_updates_summary"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingTop="2dp"
+                                android:textColor="@color/muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+                        <FrameLayout
+                            android:id="@+id/settings_nav_updates_chevron"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginStart="8dp"
+                            android:importantForAccessibility="no" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout
+                    android:id="@+id/settings_appearance_page"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/settings_section_bg"
                         android:orientation="vertical"
-                        android:padding="@dimen/gutter"
-                        android:visibility="gone">
-                        <TextView
-                            android:id="@+id/settings_update_meta"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="6dp">
+                        <Switch
+                            android:id="@+id/settings_dark_theme"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:minHeight="@dimen/target"
+                            android:saveEnabled="false"
+                            android:text="@string/dark_theme"
                             android:textColor="@color/ink"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
+                            android:textSize="16sp" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout
+                    android:id="@+id/settings_files_page"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/settings_section_bg"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="10dp">
                         <LinearLayout
-                            android:id="@+id/settings_update_changelog"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:orientation="vertical"
-                            android:paddingVertical="@dimen/gap" />
-                        <ProgressBar
-                            android:id="@+id/settings_update_progress"
-                            style="?android:attr/progressBarStyleHorizontal"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+                            <TextView
+                                android:id="@+id/settings_associations_header"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="@string/settings_file_associations"
+                                android:textColor="@color/ink"
+                                android:textSize="15sp"
+                                android:textStyle="bold" />
+                            <Button
+                                android:id="@+id/settings_associations_reset_all"
+                                style="@style/Action"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/reset_all_associations"
+                                android:textColor="@color/danger"
+                                android:visibility="gone" />
+                        </LinearLayout>
+                        <LinearLayout
+                            android:id="@+id/settings_associations_list"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:max="100"
-                            android:visibility="gone" />
+                            android:orientation="vertical" />
                         <TextView
-                            android:id="@+id/settings_update_progress_label"
+                            android:id="@+id/settings_associations_empty"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:paddingBottom="@dimen/gap"
+                            android:paddingTop="4dp"
+                            android:paddingBottom="2dp"
+                            android:text="@string/no_saved_file_associations"
                             android:textColor="@color/muted"
-                            android:textSize="12sp"
-                            android:visibility="gone" />
+                            android:textSize="14sp" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout
+                    android:id="@+id/settings_thumb_cache_page"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/settings_section_bg"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="8dp">
+                        <Switch
+                            android:id="@+id/settings_thumb_cache_enabled"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:minHeight="@dimen/target"
+                            android:saveEnabled="false"
+                            android:text="@string/thumbnail_cache_enabled_label"
+                            android:textColor="@color/ink"
+                            android:textSize="16sp" />
+                        <TextView
+                            android:id="@+id/settings_thumb_cache_usage"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:paddingTop="2dp"
+                            android:textColor="@color/ink"
+                            android:textSize="13sp" />
+                        <TextView
+                            android:id="@+id/settings_thumb_cache_hint"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:paddingTop="2dp"
+                            android:paddingBottom="@dimen/gap"
+                            android:text="@string/thumbnail_cache_enabled_hint"
+                            android:textColor="@color/muted"
+                            android:textSize="13sp" />
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:gravity="end"
+                            android:gravity="center_vertical"
                             android:orientation="horizontal">
                             <Button
-                                android:id="@+id/settings_update_secondary"
+                                android:id="@+id/settings_thumb_cache_limit"
                                 style="@style/Action"
-                                android:layout_width="wrap_content"
+                                android:layout_width="0dp"
                                 android:layout_height="wrap_content"
-                                android:text="@string/update_later_action" />
+                                android:layout_weight="1"
+                                android:gravity="start|center_vertical"
+                                android:text="@string/thumbnail_cache_limit_default" />
                             <Button
-                                android:id="@+id/settings_update_primary"
+                                android:id="@+id/settings_thumb_cache_clear"
                                 style="@style/Action"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="@string/update_download_install" />
+                                android:text="@string/thumbnail_cache_clear_action"
+                                android:textColor="@color/danger" />
+                        </LinearLayout>
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout
+                    android:id="@+id/settings_updates_page"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/settings_section_bg"
+                        android:orientation="vertical"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="10dp">
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+                            <TextView
+                                android:id="@+id/settings_version_label"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:textColor="@color/ink"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+                            <Button
+                                android:id="@+id/settings_check_updates"
+                                style="@style/Action"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/check_for_updates" />
+                        </LinearLayout>
+                        <TextView
+                            android:id="@+id/settings_update_status"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:paddingBottom="4dp"
+                            android:text="@string/update_idle_status"
+                            android:textColor="@color/muted"
+                            android:textSize="13sp" />
+                        <LinearLayout
+                            android:id="@+id/settings_update_card"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="@dimen/gap"
+                            android:background="@color/selected"
+                            android:orientation="vertical"
+                            android:padding="@dimen/gutter"
+                            android:visibility="gone">
+                            <TextView
+                                android:id="@+id/settings_update_meta"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:textColor="@color/ink"
+                                android:textSize="15sp"
+                                android:textStyle="bold" />
+                            <LinearLayout
+                                android:id="@+id/settings_update_changelog"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:orientation="vertical"
+                                android:paddingVertical="@dimen/gap" />
+                            <ProgressBar
+                                android:id="@+id/settings_update_progress"
+                                style="?android:attr/progressBarStyleHorizontal"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:max="100"
+                                android:visibility="gone" />
+                            <TextView
+                                android:id="@+id/settings_update_progress_label"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingBottom="@dimen/gap"
+                                android:textColor="@color/muted"
+                                android:textSize="12sp"
+                                android:visibility="gone" />
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="end"
+                                android:orientation="horizontal">
+                                <Button
+                                    android:id="@+id/settings_update_secondary"
+                                    style="@style/Action"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/update_later_action" />
+                                <Button
+                                    android:id="@+id/settings_update_primary"
+                                    style="@style/Action"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/update_download_install" />
+                            </LinearLayout>
                         </LinearLayout>
                     </LinearLayout>
                 </LinearLayout>

@@ -92,6 +92,11 @@ private class FileOverlays(
             SettingsPanel(
                 activity = activity,
                 fileOpen = fileOpen,
+                onCategoryChanged = { category ->
+                    if (router.settingsOpen) {
+                        router.openCategory(category)
+                    }
+                },
                 onVisibilityChanged = { visible ->
                     val closedAll = if (visible) false else router.markClosed(SettingsScreenKind.Settings)
                     onChanged(isOpen, closedAll)
@@ -149,7 +154,7 @@ private class FileOverlays(
             }
             savedOverlay.settingsOpen -> {
                 router.restore(savedOverlay)
-                settings.open()
+                settings.open(savedOverlay.settingsCategory)
             }
             savedText != null -> textEditor.restore(savedText)
             savedImage != null -> imageViewer.open(savedImage)
@@ -172,7 +177,7 @@ private class FileOverlays(
             SettingsDestination.General -> {
                 if (qrScanner.isOpen) qrScanner.release()
                 pcAccess.closeSilently()
-                settings.open()
+                settings.open(null)
             }
             SettingsDestination.PcAccess -> {
                 if (qrScanner.isOpen) qrScanner.release()

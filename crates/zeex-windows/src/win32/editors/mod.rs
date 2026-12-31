@@ -1,3 +1,4 @@
+mod appearance;
 mod image;
 mod image_feedback;
 mod open_with;
@@ -29,6 +30,10 @@ use zeex_ui::{
 
 use super::{App, Input, control, create_owner_button};
 
+pub(super) use appearance::{
+    APPEARANCE_BACK, APPEARANCE_DISPLAY_HEADING, APPEARANCE_HEADING, APPEARANCE_THEME_HEADING,
+    SETTINGS_DISPLAY_INFO, SETTINGS_THEME_TOGGLE,
+};
 pub(super) use image::{
     IMAGE_BACK, IMAGE_NEXT, IMAGE_PREV, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_ZOOM_IN,
     IMAGE_ZOOM_OUT, IMAGE_ZOOM_RESET, register_image_class,
@@ -51,10 +56,8 @@ pub(super) use richedit::{
     get_richedit_char_back_color, get_richedit_max_scroll_y, get_richedit_scroll_y,
 };
 pub(super) use settings::{
-    SETTINGS_APPEARANCE_HEADING, SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISPLAY_INFO,
-    SETTINGS_FILES_DESC, SETTINGS_FILES_HEADING, SETTINGS_HEADING, SETTINGS_OPEN,
-    SETTINGS_THEME_TOGGLE, SETTINGS_THUMB_CACHE, SETTINGS_THUMB_CACHE_HEADING,
-    SETTINGS_THUMB_CACHE_INFO, SETTINGS_UPDATES, SETTINGS_UPDATES_HEADING, SETTINGS_UPDATES_INFO,
+    SETTINGS_APPEARANCE, SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_HEADING, SETTINGS_OPEN,
+    SETTINGS_THUMB_CACHE, SETTINGS_UPDATES,
 };
 pub(super) use text::{
     CloseTarget, TEXT_BACK, TEXT_CONFIRM_PRIMARY, TEXT_INPUT, TEXT_REDO, TEXT_SAVE, TEXT_UNDO,
@@ -152,6 +155,7 @@ pub(super) struct EditorsPanel {
     text: text::TextEditorState,
     image: image::ImageViewerState,
     settings: settings::SettingsState,
+    appearance: appearance::AppearanceState,
     pc_access: pc_access::PcAccessState,
     thumbnail_cache: thumbnail_cache::ThumbnailCacheState,
     updates: updates::UpdatesState,
@@ -165,6 +169,7 @@ impl EditorsPanel {
             text: text::TextEditorState::new(root)?,
             image: image::ImageViewerState::new(root)?,
             settings: settings::SettingsState::new(root)?,
+            appearance: appearance::AppearanceState::new(root)?,
             pc_access: pc_access::PcAccessState::new(root)?,
             thumbnail_cache: thumbnail_cache::ThumbnailCacheState::new(root)?,
             updates: updates::UpdatesState::new(root)?,
@@ -185,10 +190,15 @@ impl EditorsPanel {
         self.text.is_active()
             || self.image.is_active()
             || self.settings.is_open()
+            || self.appearance.is_open()
             || self.pc_access.is_open()
             || self.thumbnail_cache.is_open()
             || self.updates.is_open()
             || self.open_with.is_open()
+    }
+
+    pub(super) const fn appearance_open(&self) -> bool {
+        self.appearance.is_open()
     }
 
     pub(super) const fn thumbnail_cache_open(&self) -> bool {
@@ -315,6 +325,7 @@ impl EditorsPanel {
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let obscured = self.settings.is_open()
+            || self.appearance.is_open()
             || self.pc_access.is_open()
             || self.thumbnail_cache.is_open()
             || self.updates.is_open()
@@ -327,20 +338,24 @@ impl EditorsPanel {
             area,
             dpi,
             font_scale_pct,
-            self.pc_access.is_open()
+            self.appearance.is_open()
+                || self.pc_access.is_open()
                 || self.thumbnail_cache.is_open()
                 || self.updates.is_open()
                 || self.open_with.is_managing()
                 || self.open_with.is_chooser_open(),
             place,
         );
+        self.appearance
+            .place(rect, area, dpi, font_scale_pct, place);
         self.pc_access.place(
             rect,
             area,
             dpi,
             font_scale_pct,
             connected,
-            self.thumbnail_cache.is_open()
+            self.appearance.is_open()
+                || self.thumbnail_cache.is_open()
                 || self.updates.is_open()
                 || self.open_with.is_managing()
                 || self.open_with.is_chooser_open(),
@@ -375,6 +390,7 @@ impl App {
         self.close_active_text_remote();
         self.editors.image.reset();
         self.editors.settings.set_open(false);
+        let _ = self.editors.appearance.close();
         self.editors.pc_access.set_open(false);
         self.editors.text.begin_loading(path);
         self.tabs.open = false;
@@ -388,6 +404,7 @@ impl App {
         self.close_active_text_remote();
         self.editors.text.reset();
         self.editors.settings.set_open(false);
+        let _ = self.editors.appearance.close();
         self.editors.pc_access.set_open(false);
         let request_id = self.editors.image.begin_loading(path);
         self.tabs.open = false;
@@ -412,19 +429,23 @@ impl App {
         self.editors.settings.set_open(open);
         if open {
             self.editors.pc_access.set_open(false);
+            let _ = self.editors.appearance.close();
             let _ = self.editors.thumbnail_cache.close();
+            let _ = self.editors.open_with.close_manager();
+            let _ = self.editors.updates.close();
             self.tabs.open = false;
             self.list_focused = false;
             self.refresh_settings_copy();
             self.request_thumbnail_cache_status();
         } else {
+            let _ = self.editors.appearance.close();
             let _ = self.editors.thumbnail_cache.close();
             let _ = self.editors.open_with.close_manager();
             let _ = self.editors.updates.close();
         }
         self.layout();
         if open {
-            focus_control(self.editors.settings.toggle_handle());
+            focus_control(self.editors.settings.appearance_handle());
         } else {
             self.restore_list_focus();
         }
@@ -438,6 +459,7 @@ impl App {
         self.editors.pc_access.set_open(open);
         if open {
             self.editors.settings.set_open(false);
+            let _ = self.editors.appearance.close();
             let _ = self.editors.thumbnail_cache.close();
             let _ = self.editors.open_with.close_manager();
             let _ = self.editors.updates.close();
@@ -523,6 +545,13 @@ impl App {
     ) -> Option<bool> {
         if msg.message != WM_KEYDOWN {
             return None;
+        }
+        if self.editors.appearance_open() {
+            if key == VK_ESCAPE {
+                let _ = self.close_appearance_panel();
+                return Some(true);
+            }
+            return Some(false);
         }
         if self.editors.thumbnail_cache_open() {
             if key == VK_ESCAPE {
@@ -676,6 +705,10 @@ impl App {
                 self.toggle_pc_access(false);
                 true
             }
+            SETTINGS_APPEARANCE => {
+                self.open_appearance_panel();
+                true
+            }
             SETTINGS_ASSOCIATIONS => {
                 self.open_associations_manager();
                 true
@@ -688,17 +721,14 @@ impl App {
                 self.open_updates_panel();
                 true
             }
-            SETTINGS_THEME_TOGGLE => {
-                self.toggle_palette();
-                true
-            }
             SETTINGS_DISCONNECT => {
                 self.editors.pc_access.set_open(false);
                 self.end("Disconnected. Pair again to reconnect.");
                 true
             }
             _ => {
-                self.thumbnail_cache_click(id)
+                self.appearance_click(id)
+                    || self.thumbnail_cache_click(id)
                     || self.updates_click(id)
                     || self.open_with_click(id)
                     || self.text_editor_click(id)

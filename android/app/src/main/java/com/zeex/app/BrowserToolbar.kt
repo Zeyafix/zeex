@@ -147,6 +147,11 @@ internal class ActionIconButton(
         setOnClickListener { onPress() }
     }
 
+    fun setLabel(label: String) {
+        contentDescription = label
+        tooltipText = label
+    }
+
     fun setActionEnabled(enabled: Boolean) {
         isEnabled = enabled
         isClickable = enabled
