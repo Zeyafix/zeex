@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use zeex_core::{
-    CoreRuntime, DecodedVideoThumbnail, ThumbnailDiskCacheSettings, VideoThumbnailProvider,
+    CoreRuntime, DecodedVideoThumbnail, SessionAction, ThumbnailDiskCacheSettings,
+    VideoThumbnailProvider,
 };
 use zeex_server::{
     server::{PcAccessCoordinator, PcAccessServer},
@@ -701,6 +702,76 @@ async fn folder_scroll_restores_across_back_up_breadcrumb_multilevel_and_shrunk_
     assert_eq!(shrunk_root.window.path, "");
     assert!(shrunk_root.first < shrunk_root.window.total);
     assert!(shrunk_root.window.covers(shrunk_root.first, 16));
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_transfer_progress_and_cancel_work_over_pc_access() -> Result {
+    let (root, server, pair) = fixture("remote-transfer-cancel").await?;
+    let storage = root.0.join("storage");
+    fs::create_dir_all(storage.join("src/payload"))?;
+    fs::create_dir_all(storage.join("dst"))?;
+    let chunk = vec![b'q'; 2 * 1024 * 1024];
+    for idx in 0..48_u32 {
+        fs::write(storage.join(format!("src/payload/f-{idx:04}.bin")), &chunk)?;
+    }
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let _ = folder(&client)?;
+
+    client
+        .input
+        .try_send(Input::Action(SessionAction::NavigateTo {
+            path: "src".into(),
+        }))?;
+    let _ = folder(&client)?;
+    client
+        .input
+        .try_send(Input::Action(SessionAction::SelectMany {
+            paths: vec!["src/payload".into()],
+        }))?;
+    let _ = folder(&client)?;
+    client
+        .input
+        .try_send(Input::Action(SessionAction::CopySelected))?;
+    let _ = folder(&client)?;
+    client
+        .input
+        .try_send(Input::Action(SessionAction::NavigateTo {
+            path: "dst".into(),
+        }))?;
+    let _ = folder(&client)?;
+
+    client.input.try_send(Input::Paste)?;
+
+    let mut saw_progress = false;
+    let mut sent_cancel = false;
+    let mut cleared = false;
+    for _ in 0..200 {
+        match next(&client)? {
+            Update::RemoteTransferProgress(view) => {
+                assert_ne!(view.headline, "");
+                assert_ne!(view.accessible_status, "");
+                saw_progress = true;
+                if !sent_cancel {
+                    client.input.try_send(Input::CancelRemoteTransfer)?;
+                    sent_cancel = true;
+                }
+            }
+            Update::RemoteTransferCleared => {
+                cleared = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_progress);
+    assert!(sent_cancel);
+    assert!(cleared);
 
     client.close();
     server.disable().await;
