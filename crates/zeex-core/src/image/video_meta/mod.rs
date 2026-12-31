@@ -1,6 +1,7 @@
 mod avi;
 mod ebml;
 mod isobmff;
+mod isobmff_frag;
 
 use std::io::{Read, Seek, SeekFrom};
 
