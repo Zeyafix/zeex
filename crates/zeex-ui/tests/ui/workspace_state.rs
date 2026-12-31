@@ -107,3 +107,51 @@ fn workspace_ui_state_supports_reversibility_and_corrupt_or_oversized_recovery()
     }
     assert_eq!(many.tabs.len(), MAX_WORKSPACE_UI_TABS);
 }
+
+#[test]
+fn workspace_ui_state_scopes_folder_scroll_to_volume_and_path_with_legacy_decode() {
+    let mut state = WorkspaceUiState::default();
+    state.set_folder_scroll_for("tab-1", "primary", "", 14, -6);
+    state.set_folder_scroll_for("tab-2", "sd-card", "Photos/Summer 2026", 88, -18);
+
+    assert_eq!(
+        state.folder_scroll_for("tab-1", "primary", ""),
+        Some((14, -6))
+    );
+    assert_eq!(state.folder_scroll_for("tab-1", "primary", "Docs"), None);
+    assert_eq!(state.folder_scroll_for("tab-1", "sd-card", ""), None);
+    assert_eq!(
+        state.folder_scroll_for("tab-2", "sd-card", "Photos/Summer 2026"),
+        Some((88, -18))
+    );
+    assert_eq!(state.folder_scroll_for("tab-2", "sd-card", "Photos"), None);
+
+    let encoded = state.encode().unwrap_or_default();
+    let decoded = WorkspaceUiState::decode(&encoded);
+    assert_eq!(decoded, state);
+    assert_eq!(
+        decoded.folder_scroll_for("tab-1", "primary", ""),
+        Some((14, -6))
+    );
+    assert_eq!(
+        decoded.folder_scroll_for("tab-2", "sd-card", "Photos/Summer 2026"),
+        Some((88, -18))
+    );
+
+    let mut cleared = decoded;
+    cleared.set_folder_scroll_for("tab-1", "primary", "", 0, 0);
+    assert_eq!(cleared.folder_scroll_for("tab-1", "primary", ""), None);
+    assert!(!cleared.tabs.contains_key("tab-1"));
+
+    let legacy_raw =
+        b"zeex-workspace-ui-v1\ntheme\t1\nscroll\ttab-1\t42\t-12\ntext\ttab-1\t2\t5\t90\t0\n";
+    let legacy = WorkspaceUiState::decode(legacy_raw);
+    assert_eq!(legacy.dark_theme, Some(true));
+    assert_eq!(legacy.folder_scroll("tab-1"), Some((42, -12)));
+    assert_eq!(legacy.folder_scroll_for("tab-1", "primary", ""), None);
+    assert_eq!(legacy.folder_scroll_for("tab-1", "primary", "Docs"), None);
+    assert_eq!(
+        legacy.text_viewport("tab-1").map(|t| t.scroll_pos),
+        Some(90)
+    );
+}

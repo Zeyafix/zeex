@@ -59,7 +59,7 @@ async fn phone_persists_tabs_drafts_ui_state_and_surfaces_external_conflicts_acr
             })
             .await?;
         let mut ui = WorkspaceUiState::default();
-        ui.set_folder_scroll(&active_tab, 12, -4);
+        ui.set_folder_scroll_for(&active_tab, "primary", "Docs", 12, -4);
         ui.set_text_viewport(
             &active_tab,
             PersistedTextViewport {
@@ -85,6 +85,18 @@ async fn phone_persists_tabs_drafts_ui_state_and_surfaces_external_conflicts_acr
         .get("tabs")
         .and_then(|tabs| tabs.get(&active_tab_id))
         .ok_or("missing saved tab UI state")?;
+    assert_eq!(
+        saved_tab
+            .get("folderVolumeId")
+            .and_then(serde_json::Value::as_str),
+        Some("primary")
+    );
+    assert_eq!(
+        saved_tab
+            .get("folderPath")
+            .and_then(serde_json::Value::as_str),
+        Some("Docs")
+    );
     assert_eq!(
         saved_tab
             .get("folderFirstVisible")

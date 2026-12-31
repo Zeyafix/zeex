@@ -106,6 +106,7 @@ async fn drive_request(
         toolbar,
         volumes,
         first: folder.first_visible(),
+        restored_scroll: folder.restored_scroll(),
         window,
         scroll_to: final_scroll,
         revision_changed: any_revision_change,
@@ -487,7 +488,11 @@ impl BrowseState<'_> {
                     .execute(&action.command(self.client.session_id()))
                     .await;
                 self.snapshot = match next {
-                    Ok(CoreEvent::SessionState { snapshot }) => snapshot,
+                    Ok(
+                        CoreEvent::SessionState { snapshot }
+                        | CoreEvent::BackHandled { snapshot, .. }
+                        | CoreEvent::NavigateUpHandled { snapshot, .. },
+                    ) => snapshot,
                     other => {
                         if other.is_err() {
                             let _ = self.output.send(Update::Rejected);
@@ -499,6 +504,15 @@ impl BrowseState<'_> {
                 self.send_pending(pending).await
             }
             Input::Action(action) => {
+                if matches!(
+                    action,
+                    SessionAction::NavigateTo { .. }
+                        | SessionAction::Back
+                        | SessionAction::NavigateUp
+                        | SessionAction::NavigateToBreadcrumb { .. }
+                ) {
+                    self.folder.remember_position(self.folder.first_visible());
+                }
                 let (next, force_reload) =
                     if let Ok(next) = session(self.client.as_ref(), action).await {
                         (next, false)

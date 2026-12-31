@@ -11,8 +11,10 @@ use zeex_server::{
     transport::NetworkIdentity,
 };
 
-use super::connection::{Input, Pairing, Update};
-use super::tests::{Root, connect_manual_and_approve, fixture, folder, make_test_png, next};
+use super::connection::{FolderUpdate, Input, Pairing, Update};
+use super::tests::{
+    Root, connect_manual_and_approve, fixture, folder, folder_update, make_test_png, next,
+};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -620,6 +622,87 @@ async fn thumbnail_disk_cache_status_update_clear_and_error_work_over_pc_access(
     assert!(removed_entries >= 1);
     assert!(freed_bytes > 0);
     assert_eq!(after_clear.used_bytes, 0);
+
+    client.close();
+    server.disable().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_scroll_restores_across_back_up_breadcrumb_multilevel_and_shrunk_parent() -> Result {
+    use zeex_ui::NavigationAction as Nav;
+
+    let (root, server, pair) = fixture("scroll-restore").await?;
+    let storage = root.0.join("storage");
+    fs::create_dir_all(storage.join("000-A/000-B"))?;
+    for i in 0..320_u32 {
+        fs::write(storage.join(format!("root-{i:03}.txt")), b"r")?;
+    }
+    for i in 0..40_u32 {
+        fs::write(storage.join(format!("000-A/a-{i:02}.txt")), b"a")?;
+        fs::write(storage.join(format!("000-A/000-B/b-{i:02}.txt")), b"b")?;
+    }
+
+    let client = connect_manual_and_approve(&server, &pair.url).await?;
+    let initial = folder_update(&client)?;
+    let tab1 = initial.navigation.active;
+
+    let nav = |action: Nav, first: u32| -> Result<FolderUpdate> {
+        client.input.try_send(Input::Navigate(action, first))?;
+        folder_update(&client)
+    };
+
+    let enter_a = nav(
+        Nav::NavigateTo {
+            path: "000-A".into(),
+        },
+        270,
+    )?;
+    assert_eq!(enter_a.window.path, "000-A");
+    assert_eq!(enter_a.first, 0);
+    assert!(!enter_a.restored_scroll);
+
+    let enter_b = nav(
+        Nav::NavigateTo {
+            path: "000-A/000-B".into(),
+        },
+        18,
+    )?;
+    assert_eq!(enter_b.window.path, "000-A/000-B");
+    assert_eq!(enter_b.first, 0);
+
+    let tab2 = nav(Nav::New, 38)?;
+    assert_eq!(tab2.first, 0);
+    let back_to_tab1 = nav(Nav::Switch { id: tab1 }, 5)?;
+    assert_eq!(back_to_tab1.window.path, "000-A/000-B");
+    assert_eq!(back_to_tab1.first, 38);
+    assert!(back_to_tab1.restored_scroll);
+
+    let back_to_a = nav(Nav::Back, 38)?;
+    assert_eq!(back_to_a.window.path, "000-A");
+    assert_eq!(back_to_a.first, 18);
+    assert!(back_to_a.restored_scroll);
+
+    let up_to_root = nav(Nav::NavigateUp, 35)?;
+    assert_eq!(up_to_root.window.path, "");
+    assert_eq!(up_to_root.first, 270);
+    assert!(up_to_root.restored_scroll);
+    assert!(up_to_root.window.covers(270, 16));
+
+    let reenter_a = nav(
+        Nav::NavigateTo {
+            path: "000-A".into(),
+        },
+        270,
+    )?;
+    assert_eq!(reenter_a.first, 0);
+    for i in 20..320_u32 {
+        fs::remove_file(storage.join(format!("root-{i:03}.txt")))?;
+    }
+    let shrunk_root = nav(Nav::Breadcrumb { index: 0 }, 39)?;
+    assert_eq!(shrunk_root.window.path, "");
+    assert!(shrunk_root.first < shrunk_root.window.total);
+    assert!(shrunk_root.window.covers(shrunk_root.first, 16));
 
     client.close();
     server.disable().await;

@@ -263,7 +263,7 @@ async fn rotation_and_disk_edits_invalidate_prefetched_previews_and_back_cancels
     assert_eq!(rot_header.get("height"), Some(&serde_json::json!(10)));
 
     let _ = phone
-        .navigate(zeex_ui::NavigationAction::ReturnToFolder, 0)
+        .navigate(zeex_ui::NavigationAction::ReturnToFolder, 0, 0)
         .await?;
     phone.cancel_image_prefetch();
 
