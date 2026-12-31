@@ -198,6 +198,11 @@ internal class RowStyle(
     val target = (data.getInt("target") * density).roundToInt()
     val icon = data.getInt("icon").toFloat()
     val duration = data.getLong("transition_ms")
+    val undoBannerTimeoutMs =
+        data
+            .optLong("undoBannerTimeoutMs", UndoBannerTimer.DEFAULT_TIMEOUT_MS)
+            .takeIf { it > 0L }
+            ?: UndoBannerTimer.DEFAULT_TIMEOUT_MS
 }
 
 internal data class BoundRow(

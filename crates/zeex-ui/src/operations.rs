@@ -7,6 +7,13 @@ use zeex_core::{
 
 use crate::{ActionIcon, ClipboardView};
 
+pub const UNDO_BANNER_TIMEOUT_MS: u64 = 5_000;
+
+#[must_use]
+pub const fn is_undo_banner_expired(elapsed_ms: u64) -> bool {
+    elapsed_ms >= UNDO_BANNER_TIMEOUT_MS
+}
+
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolbarActionId {

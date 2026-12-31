@@ -2,6 +2,8 @@ package com.zeex.app
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
@@ -371,6 +373,55 @@ private class TrashPanel(
     }
 }
 
+internal class UndoBannerTimer(
+    private val postDelayed: (Runnable, Long) -> Unit,
+    private val removeCallbacks: (Runnable) -> Unit,
+    private val onShow: (String) -> Unit,
+    private val onHide: () -> Unit,
+) {
+    var timeoutMs: Long = DEFAULT_TIMEOUT_MS
+        set(value) {
+            if (value > 0L) field = value
+        }
+    private var itemIds: List<String> = emptyList()
+    private val expire = Runnable { clear() }
+
+    val currentItemIds: List<String>
+        get() = itemIds
+
+    fun show(
+        ids: List<String>,
+        message: String,
+    ) {
+        removeCallbacks(expire)
+        if (ids.isEmpty()) {
+            clear()
+            return
+        }
+        itemIds = ids
+        onShow(message)
+        postDelayed(expire, timeoutMs)
+    }
+
+    fun takeForUndo(): List<String> {
+        val ids = itemIds
+        if (ids.isEmpty()) return emptyList()
+        clear()
+        return ids
+    }
+
+    fun clear() {
+        removeCallbacks(expire)
+        if (itemIds.isEmpty()) return
+        itemIds = emptyList()
+        onHide()
+    }
+
+    companion object {
+        const val DEFAULT_TIMEOUT_MS = 5_000L
+    }
+}
+
 private class UndoStrip(
     private val activity: Activity,
     private val onRestore: (JSONObject) -> Unit,
@@ -378,13 +429,24 @@ private class UndoStrip(
     private val banner = activity.findViewById<View>(R.id.undo_banner)
     private val text = activity.findViewById<TextView>(R.id.undo_text)
     private val dismissSlot = activity.findViewById<FrameLayout>(R.id.undo_dismiss_slot)
-    private var itemIds: List<String> = emptyList()
+    private val main = Handler(Looper.getMainLooper())
+    private val timer =
+        UndoBannerTimer(
+            postDelayed = main::postDelayed,
+            removeCallbacks = main::removeCallbacks,
+            onShow = { message ->
+                text.text = message
+                banner.show(true)
+            },
+            onHide = { banner.show(false) },
+        )
 
     init {
         activity.findViewById<Button>(R.id.undo_button).setOnClickListener { trigger() }
     }
 
     fun applyStyle(style: RowStyle) {
+        timer.timeoutMs = style.undoBannerTimeoutMs
         dismissSlot.removeAllViews()
         dismissSlot.addView(
             ActionIconButton(
@@ -402,20 +464,16 @@ private class UndoStrip(
         ids: List<String>,
         message: String,
     ) {
-        itemIds = ids
-        text.text = message
-        banner.show(true)
+        timer.show(ids, message)
     }
 
     fun clear() {
-        itemIds = emptyList()
-        banner.show(false)
+        timer.clear()
     }
 
     private fun trigger() {
-        val ids = itemIds
+        val ids = timer.takeForUndo()
         if (ids.isEmpty()) return
-        clear()
         val array = JSONArray()
         for (id in ids) array.put(id)
         onRestore(
@@ -510,7 +568,10 @@ internal class FolderOperations(
         clipboard.render(toolbar?.clipboard, toolbar?.readonly == true)
     }
 
-    fun dismissDialogs() = dialogs.dismiss()
+    fun stop() {
+        dialogs.dismiss()
+        undo.clear()
+    }
 
     fun closeOverlays(): Boolean = trash.close() || clipboard.close()
 

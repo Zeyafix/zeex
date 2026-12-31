@@ -171,6 +171,10 @@ fn bridge_exposes_toolbar_icons_trash_and_conflict_flow() -> Result<(), Box<dyn 
     assert!(style.pointer("/actionIcons/scissors").is_some());
     assert!(style.pointer("/light/danger").is_some());
     assert!(style.pointer("/dark/danger").is_some());
+    assert_eq!(
+        style.get("undoBannerTimeoutMs"),
+        Some(&json!(zeex_ui::UNDO_BANNER_TIMEOUT_MS))
+    );
 
     let page = br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#;
     let initial = dispatch(VERSION, page)?;

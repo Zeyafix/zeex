@@ -1,9 +1,11 @@
+use std::time::Instant;
+
 use windows::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::ClientToScreen,
     UI::{
         Controls::{EM_SETLIMITTEXT, EM_SETSEL},
-        Input::KeyboardAndMouse::SetFocus,
+        Input::KeyboardAndMouse::{GetFocus, SetFocus},
         WindowsAndMessaging::{
             BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOHSCROLL, ES_NOHIDESEL,
             WINDOW_STYLE, WS_BORDER, WS_TABSTOP,
@@ -17,7 +19,7 @@ use zeex_core::{
 };
 use zeex_ui::{
     ConflictDialogView, FileViewerKind, FolderToolbar, TrashEntryView, entry_name,
-    file_viewer_kind, format_byte_size, rename_selection_range,
+    file_viewer_kind, format_byte_size, is_undo_banner_expired, rename_selection_range,
 };
 
 use super::shell::{
@@ -72,6 +74,48 @@ pub(super) enum PromptKind {
 pub(super) struct UndoBanner {
     pub message: String,
     pub item_ids: Vec<TrashItemId>,
+    pub shown_at: Instant,
+}
+
+impl UndoBanner {
+    pub(super) fn new(message: String, item_ids: Vec<TrashItemId>, shown_at: Instant) -> Self {
+        Self {
+            message,
+            item_ids,
+            shown_at,
+        }
+    }
+
+    pub(super) fn is_expired_at(&self, now: Instant) -> bool {
+        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.shown_at).as_millis())
+            .unwrap_or(u64::MAX);
+        is_undo_banner_expired(elapsed_ms)
+    }
+}
+
+pub(super) fn show_undo_banner(
+    slot: &mut Option<UndoBanner>,
+    message: String,
+    item_ids: Vec<TrashItemId>,
+    now: Instant,
+) {
+    if item_ids.is_empty() {
+        *slot = None;
+    } else {
+        *slot = Some(UndoBanner::new(message, item_ids, now));
+    }
+}
+
+pub(super) fn expire_undo_banner(slot: &mut Option<UndoBanner>, now: Instant) -> bool {
+    if slot
+        .as_ref()
+        .is_some_and(|banner| banner.is_expired_at(now))
+    {
+        *slot = None;
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) struct OpsPanel {
@@ -182,6 +226,14 @@ impl OpsPanel {
         self.transfer_text = None;
         self.prompt = None;
         self.conflict = None;
+    }
+
+    pub(super) fn show_undo(&mut self, message: String, item_ids: Vec<TrashItemId>, now: Instant) {
+        show_undo_banner(&mut self.undo, message, item_ids, now);
+    }
+
+    pub(super) fn expire_undo_at(&mut self, now: Instant) -> bool {
+        expire_undo_banner(&mut self.undo, now)
     }
 
     pub(super) fn overlay_active(&self) -> bool {
@@ -1008,6 +1060,22 @@ impl App {
         }
     }
 
+    pub(super) fn tick_undo_banner(&mut self, now: Instant) {
+        let banner_showing_undo = self.ops.transfer_text.is_none();
+        if !self.ops.expire_undo_at(now) {
+            return;
+        }
+        let had_banner_focus = banner_showing_undo
+            && unsafe {
+                let focused = GetFocus();
+                focused == self.ops.banner_primary || focused == self.ops.banner_secondary
+            };
+        self.layout();
+        if had_banner_focus {
+            self.restore_list_focus();
+        }
+    }
+
     pub(super) fn ops_click(&mut self, id: usize) -> bool {
         match id {
             TRASH_OPEN => self.toggle_trash(!self.ops.trash_open),
@@ -1099,5 +1167,98 @@ impl App {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use zeex_core::TrashItemId;
+    use zeex_ui::UNDO_BANNER_TIMEOUT_MS;
+
+    use super::{UndoBanner, expire_undo_banner, show_undo_banner};
+
+    fn trash_id(raw: &str) -> Result<TrashItemId, zeex_core::ZeexError> {
+        TrashItemId::new(raw)
+    }
+
+    #[test]
+    fn undo_banner_expires_at_five_second_boundary_and_clears_item_ids()
+    -> Result<(), zeex_core::ZeexError> {
+        let start = Instant::now();
+        let mut slot: Option<UndoBanner> = None;
+        show_undo_banner(
+            &mut slot,
+            "Moved \"a.txt\" to Trash".into(),
+            vec![trash_id("item-1")?],
+            start,
+        );
+
+        assert!(!expire_undo_banner(&mut slot, start));
+        assert!(!expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS - 1),
+        ));
+        assert!(slot.is_some());
+
+        assert!(expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS),
+        ));
+        assert!(slot.is_none());
+        assert!(!expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS + 1_000),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_undo_banner_updates_reset_deadline_and_manual_clear_prevents_expiry()
+    -> Result<(), zeex_core::ZeexError> {
+        let start = Instant::now();
+        let mut slot: Option<UndoBanner> = None;
+        show_undo_banner(
+            &mut slot,
+            "Moved \"first.txt\" to Trash".into(),
+            vec![trash_id("item-1")?],
+            start,
+        );
+
+        let second_start = start + Duration::from_millis(3_000);
+        show_undo_banner(
+            &mut slot,
+            "Moved 2 items to Trash".into(),
+            vec![trash_id("item-2")?, trash_id("item-3")?],
+            second_start,
+        );
+
+        assert!(!expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS),
+        ));
+        assert!(!expire_undo_banner(
+            &mut slot,
+            second_start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS - 1),
+        ));
+        let active = slot
+            .as_ref()
+            .ok_or_else(|| zeex_core::ZeexError::Internal {
+                detail: "expected active undo banner".into(),
+            })?;
+        assert_eq!(active.message, "Moved 2 items to Trash");
+        assert_eq!(active.item_ids.len(), 2);
+
+        let taken = slot.take();
+        assert!(taken.is_some());
+        assert!(!expire_undo_banner(
+            &mut slot,
+            second_start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS),
+        ));
+
+        show_undo_banner(&mut slot, "Empty".into(), Vec::new(), second_start);
+        assert!(slot.is_none());
+        Ok(())
     }
 }
