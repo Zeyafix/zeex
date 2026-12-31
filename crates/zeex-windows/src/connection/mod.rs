@@ -166,6 +166,7 @@ pub(super) struct FolderUpdate {
     pub toolbar: FolderToolbar,
     pub volumes: Vec<StorageVolumeView>,
     pub first: u32,
+    pub restored_scroll: bool,
     pub scroll_to: Option<u32>,
     pub revision_changed: bool,
 }

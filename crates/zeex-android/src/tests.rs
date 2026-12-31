@@ -1056,3 +1056,95 @@ async fn back_action_navigates_up_from_selected_subfolder_and_keeps_root_selecti
     assert_eq!(cleared.get("selected"), Some(&json!(0)));
     Ok(())
 }
+
+#[tokio::test]
+async fn phone_navigation_restores_parent_scroll_and_top_px_across_back_up_and_breadcrumb() -> Result
+{
+    let fixture = Fixture::new("scroll-restore")?;
+    let storage = fixture.0.join("storage");
+    fs::create_dir_all(storage.join("000-A/000-B"))?;
+    for i in 0..35_u32 {
+        fs::write(storage.join(format!("root-{i:02}.txt")), b"r")?;
+        fs::write(storage.join(format!("000-A/a-{i:02}.txt")), b"a")?;
+        fs::write(storage.join(format!("000-A/000-B/b-{i:02}.txt")), b"b")?;
+    }
+
+    let mut phone = fixture.phone().await?;
+    let reload = || {
+        let mut query = FolderQuery::simple(0, 16);
+        query.force_reload = true;
+        query
+    };
+
+    let root_initial = phone.folder(reload()).await?;
+    assert_eq!(root_initial.get("first"), Some(&json!(0)));
+    assert_eq!(root_initial.get("topPx"), Some(&json!(0)));
+
+    phone
+        .navigate(
+            zeex_ui::NavigationAction::NavigateTo {
+                path: "000-A".into(),
+            },
+            14,
+            -18,
+        )
+        .await?;
+    let inside_a = phone.folder(reload()).await?;
+    assert_eq!(inside_a.get("path"), Some(&json!("000-A")));
+    assert_eq!(inside_a.get("first"), Some(&json!(0)));
+    assert_eq!(inside_a.get("topPx"), Some(&json!(0)));
+    assert_eq!(inside_a.get("restoredScroll"), Some(&json!(false)));
+
+    phone
+        .navigate(
+            zeex_ui::NavigationAction::NavigateTo {
+                path: "000-A/000-B".into(),
+            },
+            9,
+            -7,
+        )
+        .await?;
+    let inside_b = phone.folder(reload()).await?;
+    assert_eq!(inside_b.get("path"), Some(&json!("000-A/000-B")));
+    assert_eq!(inside_b.get("first"), Some(&json!(0)));
+
+    phone
+        .navigate(zeex_ui::NavigationAction::Back, 34, -24)
+        .await?;
+    let back_to_a = phone.folder(reload()).await?;
+    assert_eq!(back_to_a.get("path"), Some(&json!("000-A")));
+    assert_eq!(back_to_a.get("first"), Some(&json!(9)));
+    assert_eq!(back_to_a.get("topPx"), Some(&json!(-7)));
+    assert_eq!(back_to_a.get("restoredScroll"), Some(&json!(true)));
+
+    phone
+        .navigate(zeex_ui::NavigationAction::NavigateUp, 20, -12)
+        .await?;
+    let up_to_root = phone.folder(reload()).await?;
+    assert_eq!(up_to_root.get("path"), Some(&json!("")));
+    assert_eq!(up_to_root.get("first"), Some(&json!(14)));
+    assert_eq!(up_to_root.get("topPx"), Some(&json!(-18)));
+    assert_eq!(up_to_root.get("restoredScroll"), Some(&json!(true)));
+
+    phone
+        .navigate(
+            zeex_ui::NavigationAction::NavigateTo {
+                path: "000-A".into(),
+            },
+            0,
+            0,
+        )
+        .await?;
+    let reentered_a = phone.folder(reload()).await?;
+    assert_eq!(reentered_a.get("first"), Some(&json!(0)));
+
+    phone
+        .navigate(zeex_ui::NavigationAction::Breadcrumb { index: 0 }, 30, -10)
+        .await?;
+    let crumb_root = phone.folder(reload()).await?;
+    assert_eq!(crumb_root.get("path"), Some(&json!("")));
+    assert_eq!(crumb_root.get("first"), Some(&json!(0)));
+    assert_eq!(crumb_root.get("topPx"), Some(&json!(0)));
+    assert_eq!(crumb_root.get("restoredScroll"), Some(&json!(true)));
+    Ok(())
+}

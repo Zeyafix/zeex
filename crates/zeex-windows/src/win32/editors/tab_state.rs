@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use zeex_core::{TabActiveView, TabId};
+use zeex_core::{TabActiveView, TabId, VolumeId};
 use zeex_ui::{NavigationAction, PersistedImageViewport, PersistedTextViewport, WorkspaceUiState};
 
 use super::super::{App, Input};
@@ -89,16 +89,33 @@ impl PerTabEditorState {
         save_workspace_ui_state(&self.workspace);
     }
 
-    pub(super) fn saved_folder_scroll(&self, tab_id: &TabId) -> Option<u32> {
+    pub(super) fn saved_folder_scroll(
+        &self,
+        tab_id: &TabId,
+        volume_id: &VolumeId,
+        path: &str,
+    ) -> Option<u32> {
         self.workspace
-            .folder_scroll(tab_id.as_str())
+            .folder_scroll_for(tab_id.as_str(), volume_id.as_str(), path)
             .map(|(first, _)| first)
             .filter(|&first| first > 0)
     }
 
-    pub(super) fn set_folder_scroll(&mut self, tab_id: &TabId, first_visible: u32, persist: bool) {
-        self.workspace
-            .set_folder_scroll(tab_id.as_str(), first_visible, 0);
+    pub(super) fn set_folder_scroll(
+        &mut self,
+        tab_id: &TabId,
+        volume_id: &VolumeId,
+        path: &str,
+        first_visible: u32,
+        persist: bool,
+    ) {
+        self.workspace.set_folder_scroll_for(
+            tab_id.as_str(),
+            volume_id.as_str(),
+            path,
+            first_visible,
+            0,
+        );
         if persist {
             save_workspace_ui_state(&self.workspace);
         }
@@ -196,9 +213,15 @@ impl App {
 
     pub(in crate::win32) fn persist_workspace_before_exit(&mut self) {
         if let Some(tab_id) = self.active_tab_id() {
-            self.editors
-                .tab_state
-                .set_folder_scroll(&tab_id, self.first_visible, false);
+            if let (Some(nav), Some(folder)) = (self.tabs.data.as_ref(), self.folder.as_ref()) {
+                self.editors.tab_state.set_folder_scroll(
+                    &tab_id,
+                    &nav.volume_id,
+                    &folder.path,
+                    self.first_visible,
+                    false,
+                );
+            }
             if self.editors.text.is_active() {
                 self.flush_pending_text_sync(true);
                 let viewport = self.editors.text.capture_viewport();
@@ -217,9 +240,15 @@ impl App {
         let Some(tab_id) = self.active_tab_id() else {
             return;
         };
-        self.editors
-            .tab_state
-            .set_folder_scroll(&tab_id, self.first_visible, false);
+        if let (Some(nav), Some(folder)) = (self.tabs.data.as_ref(), self.folder.as_ref()) {
+            self.editors.tab_state.set_folder_scroll(
+                &tab_id,
+                &nav.volume_id,
+                &folder.path,
+                self.first_visible,
+                false,
+            );
+        }
         if self.editors.text.is_active() {
             self.flush_pending_text_sync(true);
             let viewport = self.editors.text.capture_viewport();
@@ -236,8 +265,9 @@ impl App {
         initial: bool,
         path_changed: bool,
         update_first: u32,
+        restored_scroll: bool,
     ) {
-        if let Some(nav) = self.tabs.data.as_ref() {
+        if let (Some(nav), Some(folder)) = (self.tabs.data.as_ref(), self.folder.as_ref()) {
             let live_ids: BTreeSet<String> = nav
                 .tabs
                 .iter()
@@ -245,10 +275,24 @@ impl App {
                 .collect();
             self.editors.tab_state.retain_live_tabs(&live_ids);
             if (initial || path_changed)
+                && !restored_scroll
                 && update_first == 0
-                && let Some(saved_first) = self.editors.tab_state.saved_folder_scroll(&nav.active)
+                && let Some(saved_first) = self.editors.tab_state.saved_folder_scroll(
+                    &nav.active,
+                    &nav.volume_id,
+                    &folder.path,
+                )
             {
                 self.first_visible = saved_first;
+            }
+            if path_changed {
+                self.editors.tab_state.set_folder_scroll(
+                    &nav.active,
+                    &nav.volume_id,
+                    &folder.path,
+                    self.first_visible,
+                    false,
+                );
             }
         }
     }

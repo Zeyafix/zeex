@@ -398,8 +398,25 @@ impl App {
     }
 
     fn submit(&self, action: SessionAction) {
+        let input = match action {
+            SessionAction::NavigateTo { path } => Input::Navigate(
+                zeex_ui::NavigationAction::NavigateTo { path },
+                self.first_visible,
+            ),
+            SessionAction::Back => {
+                Input::Navigate(zeex_ui::NavigationAction::Back, self.first_visible)
+            }
+            SessionAction::NavigateUp => {
+                Input::Navigate(zeex_ui::NavigationAction::NavigateUp, self.first_visible)
+            }
+            SessionAction::NavigateToBreadcrumb { index } => Input::Navigate(
+                zeex_ui::NavigationAction::Breadcrumb { index },
+                self.first_visible,
+            ),
+            other => Input::Action(other),
+        };
         if let Some(c) = &self.connection
-            && c.input.try_send(Input::Action(action)).is_err()
+            && c.input.try_send(input).is_err()
         {
             text(self.status, "Waiting for the phone. Try again.");
         }

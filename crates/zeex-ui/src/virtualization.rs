@@ -8,6 +8,32 @@ use zeex_core::{
 use crate::{FolderSemantics, FolderView, FolderWindow, LayoutConfig, Row, RowFocusPart};
 
 const MAX_STALE_RETRIES: u8 = 3;
+pub const MAX_FOLDER_SCROLL_HISTORY_PER_TAB: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FolderScrollOffset {
+    pub first: u32,
+    pub top_px: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FolderScrollEntry {
+    volume_id: VolumeId,
+    path: String,
+    offset: FolderScrollOffset,
+}
+
+fn is_strict_descendant_path(candidate: &str, ancestor: &str) -> bool {
+    if candidate == ancestor {
+        return false;
+    }
+    if ancestor.is_empty() {
+        return true;
+    }
+    candidate
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -108,12 +134,14 @@ pub fn reconcile_focus(
 
 #[derive(Debug, Default, Clone)]
 pub struct VirtualFolder {
-    positions: HashMap<TabId, (VolumeId, String, u32)>,
+    positions: HashMap<TabId, Vec<FolderScrollEntry>>,
     tab_id: Option<TabId>,
     volume_id: Option<VolumeId>,
     path: Option<String>,
     window: Option<FolderWindow>,
     first_visible: u32,
+    top_px: i32,
+    restored_scroll: bool,
     visible_rows: u32,
     focus: Option<FocusTarget>,
     generation: u64,
@@ -179,6 +207,16 @@ impl VirtualFolder {
     }
 
     #[must_use]
+    pub const fn top_px(&self) -> i32 {
+        self.top_px
+    }
+
+    #[must_use]
+    pub const fn restored_scroll(&self) -> bool {
+        self.restored_scroll
+    }
+
+    #[must_use]
     pub const fn visible_rows(&self) -> u32 {
         self.visible_rows
     }
@@ -217,11 +255,30 @@ impl VirtualFolder {
     }
 
     pub fn remember_position(&mut self, first: u32) {
+        self.remember_scroll(first, 0);
+    }
+
+    pub fn remember_scroll(&mut self, first: u32, top_px: i32) {
         if let (Some(id), Some(volume), Some(path)) = (&self.tab_id, &self.volume_id, &self.path) {
             self.first_visible = first;
-            self.positions
-                .insert(id.clone(), (volume.clone(), path.clone(), first));
+            self.top_px = top_px;
+            let history = self.positions.entry(id.clone()).or_default();
+            history.retain(|entry| !(entry.volume_id == *volume && entry.path == *path));
+            history.push(FolderScrollEntry {
+                volume_id: volume.clone(),
+                path: path.clone(),
+                offset: FolderScrollOffset { first, top_px },
+            });
+            if history.len() > MAX_FOLDER_SCROLL_HISTORY_PER_TAB {
+                let drop_count = history.len() - MAX_FOLDER_SCROLL_HISTORY_PER_TAB;
+                history.drain(..drop_count);
+            }
         }
+    }
+
+    #[must_use]
+    pub fn remembered_history_len(&self, tab_id: &TabId) -> usize {
+        self.positions.get(tab_id).map_or(0, Vec::len)
     }
 
     #[must_use]
@@ -232,30 +289,55 @@ impl VirtualFolder {
         force_reload: bool,
     ) -> Option<PendingRequest> {
         let view = FolderView::new(session)?;
+        let open: HashSet<_> = session.tabs.iter().map(|tab| &tab.tab_id).collect();
+        self.positions.retain(|id, _| open.contains(id));
         let tab_id = view.active_tab().tab_id.clone();
         let volume_id = view.active_tab().volume_id.clone();
         let current_path = view.current_path().to_owned();
-        let location_changed = self.tab_id.as_ref() != Some(&tab_id)
-            || self.volume_id.as_ref() != Some(&volume_id)
-            || self.path.as_deref() != Some(&current_path);
+        let same_tab = self.tab_id.as_ref() == Some(&tab_id);
+        let volume_changed = self.volume_id.as_ref() != Some(&volume_id);
+        let path_changed = self.path.as_deref() != Some(&current_path);
+        let location_changed = !same_tab || volume_changed || path_changed;
         if location_changed {
-            let open: HashSet<_> = session.tabs.iter().map(|tab| &tab.tab_id).collect();
-            self.positions.retain(|id, _| open.contains(id));
-            let first = self
-                .positions
-                .remove(&tab_id)
-                .filter(|(vol, path, _)| vol == &volume_id && path == &current_path)
-                .map_or(0, |(_, _, position)| position);
+            if same_tab && volume_changed {
+                if let Some(history) = self.positions.get_mut(&tab_id) {
+                    history.retain(|entry| entry.volume_id == volume_id);
+                }
+            } else if same_tab
+                && let Some(prev) = self.path.as_deref()
+                && is_strict_descendant_path(prev, &current_path)
+                && let Some(history) = self.positions.get_mut(&tab_id)
+            {
+                history.retain(|entry| {
+                    !(entry.volume_id == volume_id
+                        && is_strict_descendant_path(&entry.path, &current_path))
+                });
+            }
+
+            let remembered = self.positions.get_mut(&tab_id).and_then(|history| {
+                let pos = history.iter().rposition(|entry| {
+                    entry.volume_id == volume_id && entry.path == current_path
+                })?;
+                Some(history.remove(pos).offset)
+            });
+
+            let (first, top_px, restored) = match remembered {
+                Some(offset) => (offset.first, offset.top_px, true),
+                None => (0, 0, false),
+            };
             self.tab_id = Some(tab_id);
             self.volume_id = Some(volume_id);
             self.path = Some(current_path);
             self.window = None;
             self.first_visible = first;
+            self.top_px = top_px;
+            self.restored_scroll = restored;
             self.focus = None;
             self.pending_target_first = None;
             self.stale_retries = 0;
             return Some(self.issue(view, first, visible_rows, None));
         }
+        self.restored_scroll = false;
         self.stale_retries = 0;
         let revision = if force_reload {
             None
@@ -281,7 +363,11 @@ impl VirtualFolder {
                 first.min(window.total.saturating_sub(1))
             }
         });
+        if clamped_first != self.first_visible {
+            self.top_px = 0;
+        }
         self.first_visible = clamped_first;
+        self.restored_scroll = false;
         self.visible_rows = visible;
         if self.is_covered(clamped_first, visible) {
             return None;
@@ -289,6 +375,79 @@ impl VirtualFolder {
         self.stale_retries = 0;
         let revision = self.window.as_ref().map(|window| window.revision.clone());
         Some(self.issue(view, clamped_first, visible, revision))
+    }
+
+    fn reconcile_viewport_bounds(
+        &mut self,
+        view: FolderView<'_>,
+        window: &FolderWindow,
+    ) -> Option<AcceptOutcome> {
+        let visible = self.visible_rows.max(1);
+        if window.total > 0 && window.rows.is_empty() {
+            let clamped = window.total.saturating_sub(visible);
+            self.first_visible = clamped;
+            self.top_px = 0;
+            self.pending_target_first = None;
+            let follow_up = self.issue(
+                view,
+                clamped,
+                self.visible_rows,
+                Some(window.revision.clone()),
+            );
+            return Some(AcceptOutcome::Accepted {
+                revision_changed: true,
+                scroll_to: Some(clamped),
+                follow_up: Some(follow_up),
+            });
+        }
+        if let Some(target_first) = self.pending_target_first.take() {
+            let clamped = if window.total == 0 {
+                0
+            } else if target_first >= window.total {
+                window.total.saturating_sub(visible)
+            } else {
+                target_first
+            };
+            if clamped != target_first {
+                self.top_px = 0;
+            }
+            self.first_visible = clamped;
+            if window.total > 0 && !window.covers(clamped, visible) {
+                let follow_up = self.issue(
+                    view,
+                    clamped,
+                    self.visible_rows,
+                    Some(window.revision.clone()),
+                );
+                return Some(AcceptOutcome::Accepted {
+                    revision_changed: true,
+                    scroll_to: Some(clamped),
+                    follow_up: Some(follow_up),
+                });
+            }
+        }
+        if window.total == 0 {
+            self.first_visible = 0;
+            self.top_px = 0;
+        } else if self.first_visible > window.total.saturating_sub(1) {
+            let clamped = window.total.saturating_sub(visible);
+            self.first_visible = clamped;
+            self.top_px = 0;
+            if !window.covers(clamped, visible) {
+                let follow_up = self.issue(
+                    view,
+                    clamped,
+                    self.visible_rows,
+                    Some(window.revision.clone()),
+                );
+                return Some(AcceptOutcome::Accepted {
+                    revision_changed: true,
+                    scroll_to: Some(clamped),
+                    follow_up: Some(follow_up),
+                });
+            }
+        }
+        None
     }
 
     #[must_use]
@@ -315,33 +474,8 @@ impl VirtualFolder {
         self.in_flight = None;
         self.stale_retries = 0;
 
-        if window.total > 0 && window.rows.is_empty() {
-            let clamped = window.total.saturating_sub(self.visible_rows.max(1));
-            self.first_visible = clamped;
-            self.pending_target_first = None;
-            let follow_up = self.issue(view, clamped, self.visible_rows, Some(window.revision));
-            return AcceptOutcome::Accepted {
-                revision_changed: true,
-                scroll_to: Some(clamped),
-                follow_up: Some(follow_up),
-            };
-        }
-
-        if let Some(target_first) = self.pending_target_first.take() {
-            let clamped = if window.total == 0 {
-                0
-            } else {
-                target_first.min(window.total.saturating_sub(self.visible_rows.max(1)))
-            };
-            self.first_visible = clamped;
-            if window.total > 0 && !window.covers(clamped, self.visible_rows.max(1)) {
-                let follow_up = self.issue(view, clamped, self.visible_rows, Some(window.revision));
-                return AcceptOutcome::Accepted {
-                    revision_changed: true,
-                    scroll_to: Some(clamped),
-                    follow_up: Some(follow_up),
-                };
-            }
+        if let Some(follow_up) = self.reconcile_viewport_bounds(view, &window) {
+            return follow_up;
         }
 
         let path_changed = self
@@ -352,15 +486,6 @@ impl VirtualFolder {
             .window
             .as_ref()
             .is_none_or(|previous| previous.revision != window.revision);
-
-        if window.total == 0 {
-            self.first_visible = 0;
-        } else {
-            let max_first = window.total.saturating_sub(1);
-            if self.first_visible > max_first {
-                self.first_visible = window.total.saturating_sub(self.visible_rows.max(1));
-            }
-        }
 
         let mut scroll_to =
             reconcile_focus(&mut self.focus, &window, path_changed, self.first_visible);

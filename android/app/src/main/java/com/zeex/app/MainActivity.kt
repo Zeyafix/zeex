@@ -365,10 +365,12 @@ private fun bindBrowserCallbacks(
     overlays: FileOverlays,
 ) {
     overlays.coordinator.bind(browser.location)
+    overlays.coordinator.currentFolderScrollProvider = { browser.currentScroll }
     browser.savedFolderScrollFor = overlays.coordinator.tabCache::getFolderScroll
-    browser.onFolderScrollSettled = { tabId, first, top ->
-        overlays.coordinator.tabCache.saveFolderScroll(tabId, first, top)
-        persistCacheToBridge(activity, overlays.coordinator.tabCache)
+    browser.onFolderScrollSettled = { tabId, scroll ->
+        if (overlays.coordinator.tabCache.saveFolderScroll(tabId, scroll)) {
+            persistCacheToBridge(activity, overlays.coordinator.tabCache)
+        }
     }
     browser.onInitialNavigation = overlays.coordinator::restoreInitialActiveView
     browser.rowAppIconFor = { row, onReady ->

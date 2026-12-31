@@ -41,6 +41,10 @@ const fn default_zoom_permille() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedTabUiState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
     #[serde(default)]
     pub folder_first_visible: u32,
     #[serde(default)]
@@ -92,6 +96,12 @@ fn clean_field(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn clean_path_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| ch != '\t' && ch != '\r' && ch != '\n')
+        .collect()
 }
 
 fn parse_history(raw: &str) -> Vec<u64> {
@@ -146,6 +156,18 @@ impl WorkspaceUiState {
                     && let (Ok(first_v), Ok(top_v)) = (first.parse::<u32>(), top.parse::<i32>())
                 {
                     self.set_folder_scroll(tab, first_v, top_v);
+                }
+            }
+            "scroll2" => {
+                if let (Some(tab), Some(first), Some(top), Some(volume_id), Some(path)) = (
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                ) && let (Ok(first_v), Ok(top_v)) = (first.parse::<u32>(), top.parse::<i32>())
+                {
+                    self.set_folder_scroll_for(tab, volume_id, path, first_v, top_v);
                 }
             }
             "text" => {
@@ -206,11 +228,24 @@ impl WorkspaceUiState {
                 continue;
             }
             if entry.folder_first_visible != 0 || entry.folder_top_px != 0 {
-                let _ = writeln!(
-                    out,
-                    "scroll\t{safe_tab}\t{}\t{}",
-                    entry.folder_first_visible, entry.folder_top_px
-                );
+                if let (Some(volume_id), Some(path)) = (&entry.folder_volume_id, &entry.folder_path)
+                {
+                    let safe_vol = clean_field(volume_id);
+                    let safe_path = clean_path_field(path);
+                    if !safe_vol.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "scroll2\t{safe_tab}\t{}\t{}\t{safe_vol}\t{safe_path}",
+                            entry.folder_first_visible, entry.folder_top_px
+                        );
+                    }
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "scroll\t{safe_tab}\t{}\t{}",
+                        entry.folder_first_visible, entry.folder_top_px
+                    );
+                }
             }
             if let Some(text) = &entry.text {
                 let hist = text
@@ -255,8 +290,42 @@ impl WorkspaceUiState {
             return;
         }
         let entry = self.tabs.entry(safe.clone()).or_default();
+        entry.folder_volume_id = None;
+        entry.folder_path = None;
         entry.folder_first_visible = first_visible;
         entry.folder_top_px = top_px;
+        if entry.is_empty() {
+            self.tabs.remove(&safe);
+        } else {
+            self.enforce_tab_cap();
+        }
+    }
+
+    pub fn set_folder_scroll_for(
+        &mut self,
+        tab_id: &str,
+        volume_id: &str,
+        path: &str,
+        first_visible: u32,
+        top_px: i32,
+    ) {
+        let safe = clean_field(tab_id);
+        let safe_vol = clean_field(volume_id);
+        if safe.is_empty() || safe_vol.is_empty() {
+            return;
+        }
+        let entry = self.tabs.entry(safe.clone()).or_default();
+        if first_visible == 0 && top_px == 0 {
+            entry.folder_volume_id = None;
+            entry.folder_path = None;
+            entry.folder_first_visible = 0;
+            entry.folder_top_px = 0;
+        } else {
+            entry.folder_volume_id = Some(safe_vol);
+            entry.folder_path = Some(clean_path_field(path));
+            entry.folder_first_visible = first_visible;
+            entry.folder_top_px = top_px;
+        }
         if entry.is_empty() {
             self.tabs.remove(&safe);
         } else {
@@ -268,6 +337,26 @@ impl WorkspaceUiState {
     pub fn folder_scroll(&self, tab_id: &str) -> Option<(u32, i32)> {
         let entry = self.tabs.get(tab_id)?;
         Some((entry.folder_first_visible, entry.folder_top_px))
+    }
+
+    #[must_use]
+    pub fn folder_scroll_for(
+        &self,
+        tab_id: &str,
+        volume_id: &str,
+        path: &str,
+    ) -> Option<(u32, i32)> {
+        let entry = self.tabs.get(tab_id)?;
+        if entry.folder_first_visible == 0 && entry.folder_top_px == 0 {
+            return None;
+        }
+        if entry.folder_volume_id.as_deref() == Some(volume_id)
+            && entry.folder_path.as_deref() == Some(path)
+        {
+            Some((entry.folder_first_visible, entry.folder_top_px))
+        } else {
+            None
+        }
     }
 
     pub fn set_text_viewport(&mut self, tab_id: &str, mut viewport: PersistedTextViewport) {
@@ -343,6 +432,22 @@ impl WorkspaceUiState {
         self.tabs.retain(|tab_id, entry| {
             if clean_field(tab_id).is_empty() {
                 return false;
+            }
+            if entry.folder_first_visible == 0 && entry.folder_top_px == 0 {
+                entry.folder_volume_id = None;
+                entry.folder_path = None;
+            } else if let Some(vol) = &mut entry.folder_volume_id {
+                *vol = clean_field(vol);
+                if vol.is_empty() {
+                    entry.folder_volume_id = None;
+                    entry.folder_path = None;
+                } else if let Some(path) = &mut entry.folder_path {
+                    *path = clean_path_field(path);
+                } else {
+                    entry.folder_volume_id = None;
+                }
+            } else {
+                entry.folder_path = None;
             }
             if let Some(text) = &mut entry.text {
                 if text.read_only_history.len() > MAX_READ_ONLY_HISTORY {

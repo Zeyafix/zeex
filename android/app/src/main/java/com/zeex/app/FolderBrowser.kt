@@ -32,11 +32,58 @@ private fun viewportDp(
 }
 
 internal data class FolderPosition(
+    val volumeId: String,
     val path: String,
     val revision: String,
     val first: Int,
     val top: Int,
 )
+
+internal data class FolderScrollTarget(
+    val first: Int,
+    val top: Int?,
+)
+
+internal data class FolderScrollContext(
+    val volumeId: String,
+    val currentPath: String,
+    val revision: String,
+    val total: Int,
+    val windowFirst: Int,
+    val windowTopPx: Int,
+    val restoredScroll: Boolean,
+    val scrollTo: Int?,
+    val saved: FolderPosition?,
+    val persistedScroll: Pair<Int, Int>?,
+    val locationChanged: Boolean,
+    val isInTouchMode: Boolean,
+    val currentFirstVisible: Int,
+)
+
+internal fun resolveFolderScrollTarget(ctx: FolderScrollContext): FolderScrollTarget? {
+    val maxIndex = (ctx.total - 1).coerceAtLeast(0)
+    return when {
+        ctx.saved != null &&
+            ctx.saved.volumeId == ctx.volumeId &&
+            ctx.saved.path == ctx.currentPath &&
+            ctx.saved.revision == ctx.revision -> {
+            FolderScrollTarget(ctx.saved.first.coerceIn(0, maxIndex), ctx.saved.top)
+        }
+        ctx.locationChanged && ctx.restoredScroll -> {
+            FolderScrollTarget(ctx.windowFirst.coerceIn(0, maxIndex), ctx.windowTopPx)
+        }
+        ctx.persistedScroll != null -> {
+            FolderScrollTarget(ctx.persistedScroll.first.coerceIn(0, maxIndex), ctx.persistedScroll.second)
+        }
+        ctx.locationChanged -> {
+            FolderScrollTarget(ctx.windowFirst.coerceIn(0, maxIndex), ctx.windowTopPx)
+        }
+        ctx.scrollTo != null && (!ctx.isInTouchMode || ctx.currentFirstVisible >= ctx.total) -> {
+            FolderScrollTarget(ctx.scrollTo.coerceIn(0, maxIndex), null)
+        }
+        else -> null
+    }
+}
 
 private class FolderKeyboard(
     private val activity: Activity,
@@ -147,30 +194,45 @@ private data class EnrichmentWindow(
     val visibleCount: Int,
 )
 
+private data class ListScrollRestore(
+    val volumeId: String,
+    val saved: FolderPosition?,
+    val persistedScroll: Pair<Int, Int>?,
+    val locationChanged: Boolean,
+)
+
 private fun applyListScrollSelection(
     files: ListView,
     window: JSONObject,
-    saved: FolderPosition?,
-    persistedScroll: Pair<Int, Int>?,
-    locationChanged: Boolean,
-) {
-    val current = window.getString("path")
-    val rev = window.getString("revision")
-    val total = window.getInt("total")
+    restore: ListScrollRestore,
+): FolderScrollTarget? {
     val scrollTo = if (window.isNull("scrollTo")) null else window.optInt("scrollTo", -1).takeIf { it >= 0 }
-    when {
-        saved != null && saved.path == current && saved.revision == rev -> {
-            files.setSelectionFromTop(saved.first, saved.top)
-        }
-        persistedScroll != null -> {
-            val clampedFirst = persistedScroll.first.coerceIn(0, (total - 1).coerceAtLeast(0))
-            files.setSelectionFromTop(clampedFirst, persistedScroll.second)
-        }
-        locationChanged -> files.setSelection(window.getInt("first"))
-        scrollTo != null && (!files.isInTouchMode || files.firstVisiblePosition >= total) -> {
-            files.setSelection(scrollTo)
+    val target =
+        resolveFolderScrollTarget(
+            FolderScrollContext(
+                volumeId = restore.volumeId,
+                currentPath = window.getString("path"),
+                revision = window.getString("revision"),
+                total = window.getInt("total"),
+                windowFirst = window.getInt("first"),
+                windowTopPx = window.optInt("topPx", 0),
+                restoredScroll = window.optBoolean("restoredScroll", false),
+                scrollTo = scrollTo,
+                saved = restore.saved,
+                persistedScroll = restore.persistedScroll,
+                locationChanged = restore.locationChanged,
+                isInTouchMode = files.isInTouchMode,
+                currentFirstVisible = files.firstVisiblePosition,
+            ),
+        )
+    if (target != null) {
+        if (target.top != null) {
+            files.setSelectionFromTop(target.first, target.top)
+        } else {
+            files.setSelection(target.first)
         }
     }
+    return target
 }
 
 private fun scheduleEnrichment(
@@ -264,8 +326,8 @@ internal class FolderBrowser(
     private var rowHeight = 1
     private var lastViewportDp: Pair<Int, Int>? = null
     internal var onInitialNavigation: ((JSONObject) -> Unit)? = null
-    internal var onFolderScrollSettled: ((String, Int, Int) -> Unit)? = null
-    internal var savedFolderScrollFor: ((String) -> Pair<Int, Int>?)? = null
+    internal var onFolderScrollSettled: ((String, ScopedFolderScroll) -> Unit)? = null
+    internal var savedFolderScrollFor: ((String, String, String) -> Pair<Int, Int>?)? = null
     internal var rowAppIconFor: ((BoundRow, () -> Unit) -> Bitmap?)? = null
     internal val refreshRowIcons: () -> Unit = { entries?.notifyDataSetChanged() }
 
@@ -303,14 +365,20 @@ internal class FolderBrowser(
 
     val position: FolderPosition?
         get() {
-            val first = files.getChildAt(0)
-            val currentPath = folder
-            val version = revision
-            return if (first != null && currentPath != null && version != null) {
-                FolderPosition(currentPath, version, files.firstVisiblePosition, first.top)
-            } else {
-                restore
-            }
+            val first = files.getChildAt(0) ?: return restore
+            val currentPath = folder ?: return restore
+            val currentVolume = activeVolume ?: return restore
+            val version = revision ?: return restore
+            return FolderPosition(currentVolume, currentPath, version, files.firstVisiblePosition, first.top)
+        }
+
+    val currentScroll: ScopedFolderScroll?
+        get() {
+            val currentPath = folder ?: return null
+            val currentVolume = activeVolume ?: return null
+            val first = files.firstVisiblePosition.coerceAtLeast(0)
+            val top = files.getChildAt(0)?.top ?: 0
+            return ScopedFolderScroll(currentVolume, currentPath, first, top)
         }
 
     fun back(): Boolean =
@@ -381,9 +449,13 @@ internal class FolderBrowser(
         loading = true
         val kind = action.getString("type")
         val first = files.firstVisiblePosition.coerceAtLeast(0)
+        val top = files.getChildAt(0)?.top ?: 0
         val input =
             if (kind in NAVIGATION) {
-                request("navigate").put("action", action).put("first", first)
+                request("navigate")
+                    .put("action", action)
+                    .put("first", first)
+                    .put("top", top)
             } else {
                 command("session") { put("action", action) }
             }
@@ -531,8 +603,19 @@ internal class FolderBrowser(
         entries?.thumbnailSizeDp?.let { thumbnailLoader.setTargetSlotDp(it) }
         val saved = restore
         restore = null
-        val persistedScroll = if (locationChanged) savedFolderScrollFor?.invoke(tab) else null
-        applyListScrollSelection(files, window, saved, persistedScroll, locationChanged)
+        val persistedScroll = if (locationChanged) savedFolderScrollFor?.invoke(tab, volumeId, current) else null
+        val applied =
+            applyListScrollSelection(
+                files,
+                window,
+                ListScrollRestore(volumeId, saved, persistedScroll, locationChanged),
+            )
+        if (locationChanged && applied != null) {
+            onFolderScrollSettled?.invoke(
+                tab,
+                ScopedFolderScroll(volumeId, current, applied.first, applied.top ?: 0),
+            )
+        }
         folder = current
         activeTab = tab
         activeVolume = volumeId
@@ -574,9 +657,8 @@ internal class FolderBrowser(
     ) {
         if (state == AbsListView.OnScrollListener.SCROLL_STATE_IDLE) {
             val tabId = activeTab ?: return
-            val first = files.firstVisiblePosition.coerceAtLeast(0)
-            val top = files.getChildAt(0)?.top ?: 0
-            onFolderScrollSettled?.invoke(tabId, first, top)
+            val scroll = currentScroll ?: return
+            onFolderScrollSettled?.invoke(tabId, scroll)
         }
     }
 
@@ -623,6 +705,9 @@ internal class FolderBrowser(
                 "restore",
                 "next",
                 "previous",
+                "navigate_to",
+                "back",
+                "navigate_up",
                 "breadcrumb",
                 "return_to_folder",
             )

@@ -96,24 +96,50 @@ internal data class SavedImageViewport(
     val rotatedOnDisk: Boolean,
 )
 
+internal data class ScopedFolderScroll(
+    val volumeId: String,
+    val path: String,
+    val first: Int,
+    val top: Int,
+)
+
 internal class TabViewCache {
-    internal val folderScrolls = HashMap<String, Pair<Int, Int>>()
+    internal val folderScrolls = HashMap<String, ScopedFolderScroll>()
     internal val textViewports = HashMap<String, SavedTextViewport>()
     internal val imageViewports = HashMap<String, SavedImageViewport>()
 
     fun saveFolderScroll(
         tabId: String,
-        first: Int,
-        top: Int,
-    ) {
-        if (first <= 0 && top == 0) {
+        scroll: ScopedFolderScroll,
+    ): Boolean {
+        val normalized =
+            if (scroll.first <= 0 && scroll.top == 0) {
+                null
+            } else {
+                scroll.copy(first = scroll.first.coerceAtLeast(0))
+            }
+        val previous = folderScrolls[tabId]
+        if (previous == normalized) return false
+        if (normalized == null) {
             folderScrolls.remove(tabId)
         } else {
-            folderScrolls[tabId] = first.coerceAtLeast(0) to top
+            folderScrolls[tabId] = normalized
         }
+        return true
     }
 
-    fun getFolderScroll(tabId: String): Pair<Int, Int>? = folderScrolls[tabId]
+    fun getFolderScroll(
+        tabId: String,
+        volumeId: String,
+        path: String,
+    ): Pair<Int, Int>? {
+        val saved = folderScrolls[tabId] ?: return null
+        return if (saved.volumeId == volumeId && saved.path == path) {
+            saved.first to saved.top
+        } else {
+            null
+        }
+    }
 
     fun saveText(
         tabId: String,
@@ -190,6 +216,26 @@ private fun decodeImageViewport(raw: JSONObject): SavedImageViewport? {
     }
 }
 
+internal fun decodeScopedFolderScroll(
+    volumeId: String?,
+    path: String?,
+    first: Int,
+    top: Int,
+): ScopedFolderScroll? {
+    val cleanVolume = volumeId?.trim().orEmpty()
+    val hasOffset = first > 0 || top != 0
+    return if (cleanVolume.isNotEmpty() && path != null && hasOffset) {
+        ScopedFolderScroll(
+            volumeId = cleanVolume,
+            path = path,
+            first = first.coerceAtLeast(0),
+            top = top,
+        )
+    } else {
+        null
+    }
+}
+
 internal fun applyDecodedUiState(
     cache: TabViewCache,
     raw: JSONObject?,
@@ -200,9 +246,18 @@ internal fun applyDecodedUiState(
         val tabId = keys.next()
         val entry = tabsObj.optJSONObject(tabId)
         if (entry != null) {
-            val first = entry.optInt("folderFirstVisible", 0)
-            val top = entry.optInt("folderTopPx", 0)
-            if (first > 0 || top != 0) cache.saveFolderScroll(tabId, first, top)
+            val rawPath =
+                if (entry.has("folderPath") && !entry.isNull("folderPath")) {
+                    entry.optString("folderPath", "")
+                } else {
+                    null
+                }
+            decodeScopedFolderScroll(
+                volumeId = entry.optString("folderVolumeId", ""),
+                path = rawPath,
+                first = entry.optInt("folderFirstVisible", 0),
+                top = entry.optInt("folderTopPx", 0),
+            )?.let { cache.saveFolderScroll(tabId, it) }
             entry.optJSONObject("text")?.let { cache.saveText(tabId, decodeTextViewport(it)) }
             entry.optJSONObject("image")?.let(::decodeImageViewport)?.let { cache.saveImage(tabId, it) }
         }
@@ -219,8 +274,10 @@ internal fun encodeTabViewCache(cache: TabViewCache): JSONObject {
         val entry = JSONObject()
         val scroll = cache.folderScrolls[tabId]
         if (scroll != null) {
+            entry.put("folderVolumeId", scroll.volumeId)
+            entry.put("folderPath", scroll.path)
             entry.put("folderFirstVisible", scroll.first.coerceAtLeast(0))
-            entry.put("folderTopPx", scroll.second)
+            entry.put("folderTopPx", scroll.top)
         }
         val text = cache.textViewports[tabId]
         if (text != null) {
@@ -311,6 +368,7 @@ internal class TabViewCoordinator(
     private var location: FolderLocation? = null
     private var pendingDirtyCloseTabId: String? = null
     private var restoredInitialView = false
+    internal var currentFolderScrollProvider: (() -> ScopedFolderScroll?)? = null
 
     fun bind(target: FolderLocation) {
         location = target
@@ -371,7 +429,15 @@ internal class TabViewCoordinator(
     fun persistLifecycleSnapshot(folderPos: FolderPosition?) {
         val activeId = location?.activeTabId
         if (activeId != null && folderPos != null) {
-            tabCache.saveFolderScroll(activeId, folderPos.first, folderPos.top)
+            tabCache.saveFolderScroll(
+                activeId,
+                ScopedFolderScroll(
+                    volumeId = folderPos.volumeId,
+                    path = folderPos.path,
+                    first = folderPos.first,
+                    top = folderPos.top,
+                ),
+            )
         }
         if (textEditor.isOpen) {
             val viewport = textEditor.scrollSaver.captureNow()
@@ -489,7 +555,13 @@ internal class TabViewCoordinator(
                 }
                 onDone()
             }
-            else -> onDone()
+            else -> {
+                val departing = currentFolderScrollProvider?.invoke()
+                if (tabId != null && departing != null && tabCache.saveFolderScroll(tabId, departing)) {
+                    persistCacheToBridge(activity, tabCache)
+                }
+                onDone()
+            }
         }
     }
 
@@ -499,7 +571,17 @@ internal class TabViewCoordinator(
     ) {
         val kind = action.optString("type")
         val previousActive = target.activeTabId
-        val payload = request("navigate").put("action", action).put("first", 0)
+        val departing =
+            if (!textEditor.isOpen && !imageViewer.isOpen) {
+                currentFolderScrollProvider?.invoke()
+            } else {
+                null
+            }
+        val payload =
+            request("navigate")
+                .put("action", action)
+                .put("first", departing?.first ?: 0)
+                .put("top", departing?.top ?: 0)
         activity.phone.submitRaw(payload) { response ->
             val navigation = response?.optJSONObject("navigation")
             if (navigation == null) {

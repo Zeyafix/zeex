@@ -898,7 +898,7 @@ impl App {
         if msg.message == WM_KEYDOWN && key == VK_ESCAPE && self.dismiss_navigation_overlay() {
             return true;
         }
-        if msg.message == WM_SYSKEYDOWN && key == VK_LEFT && down(VK_MENU) {
+        if msg.message == WM_SYSKEYDOWN && (key == VK_LEFT || key == VK_UP) && down(VK_MENU) {
             self.dismiss_all_navigation_overlays();
             self.submit(zeex_core::SessionAction::NavigateUp);
         } else if msg.message == WM_KEYDOWN && self.tabs.open && key == VK_ESCAPE {

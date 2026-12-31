@@ -142,6 +142,8 @@ enum Request {
     Navigate {
         action: zeex_ui::NavigationAction,
         first: u32,
+        #[serde(default)]
+        top: i32,
     },
     Style,
     EvaluateUpdateRelease {
@@ -475,9 +477,10 @@ impl Process {
             Request::Focus { key, path, part } => {
                 Ok(BridgePayload::Json(phone.focus(key, path.as_deref(), part)))
             }
-            Request::Navigate { action, first } => {
-                phone.navigate(action, first).await.map(BridgePayload::Json)
-            }
+            Request::Navigate { action, first, top } => phone
+                .navigate(action, first, top)
+                .await
+                .map(BridgePayload::Json),
             Request::SyncVolumes { volumes } => phone
                 .sync_volumes(parse_bridge_volumes(volumes)?)
                 .await
