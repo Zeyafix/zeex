@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::contracts::{CoreEvent, SessionId, TabId, ZeexError};
 use crate::fs::{AudioDetails, StorageRoot, ValidatedPath, VideoDetails, VolumeId};
+use crate::image::avi_decode::decode_self_contained_avi;
+use crate::image::avi_demux::{demux_avi_elementary, demux_avi_self_contained};
 use crate::image::detect::{detect_supported_format, map_fs_error};
 use crate::image::thumbnail_disk_codec::SourceFingerprint;
 use crate::image::{ImageEngine, PreviewRequest};
@@ -60,6 +62,39 @@ impl VideoFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoElementaryCodec {
+    Mpeg4,
+    Avc,
+    Hevc,
+    H263,
+    Vp8,
+    Vp9,
+}
+
+impl VideoElementaryCodec {
+    #[must_use]
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Mpeg4 => "video/mp4v-es",
+            Self::Avc => "video/avc",
+            Self::Hevc => "video/hevc",
+            Self::H263 => "video/3gpp",
+            Self::Vp8 => "video/x-vnd.on2.vp8",
+            Self::Vp9 => "video/x-vnd.on2.vp9",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementaryVideoFrame {
+    pub codec: VideoElementaryCodec,
+    pub width: u32,
+    pub height: u32,
+    pub codec_config: Vec<u8>,
+    pub frame_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedVideoThumbnail {
     pub width: u32,
@@ -73,6 +108,14 @@ pub trait VideoThumbnailProvider: Send + Sync + std::fmt::Debug {
         resolved_path: &Path,
         max_dimension: u32,
     ) -> Option<DecodedVideoThumbnail>;
+
+    fn decode_video_frame(
+        &self,
+        _frame: &ElementaryVideoFrame,
+        _max_dimension: u32,
+    ) -> Option<DecodedVideoThumbnail> {
+        None
+    }
 
     fn extract_metadata(&self, _resolved_path: &Path) -> Option<VideoDetails> {
         None
@@ -429,23 +472,25 @@ impl ImageEngine {
 
         let decode_guard = disk_cache.as_ref().and_then(|disk| disk.begin_decode());
 
-        let thumbnail = if VideoFormat::from_path(Path::new(canonical_relative)).is_some() {
-            drop(file);
-            self.decode_video_thumbnail_uncached(
-                &validated,
-                canonical_relative,
-                file_meta.len(),
-                clamped_size,
-                revision,
-            )?
-        } else {
-            self.decode_image_thumbnail_uncached(
-                &mut file,
-                canonical_relative,
-                clamped_size,
-                revision,
-            )?
-        };
+        let thumbnail =
+            if let Some(video_format) = VideoFormat::from_path(Path::new(canonical_relative)) {
+                self.decode_video_thumbnail_uncached(
+                    &mut file,
+                    video_format,
+                    &validated,
+                    canonical_relative,
+                    file_meta.len(),
+                    clamped_size,
+                    revision,
+                )?
+            } else {
+                self.decode_image_thumbnail_uncached(
+                    &mut file,
+                    canonical_relative,
+                    clamped_size,
+                    revision,
+                )?
+            };
 
         let disk_still_valid = match (&disk_cache, &decode_guard) {
             (Some(disk), Some(guard)) => {
@@ -515,8 +560,11 @@ impl ImageEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_video_thumbnail_uncached(
         &self,
+        file: &mut cap_std::fs::File,
+        video_format: VideoFormat,
         validated: &ValidatedPath,
         canonical_relative: &str,
         file_len: u64,
@@ -529,6 +577,25 @@ impl ImageEngine {
                 reason: String::from("video file is empty"),
             });
         }
+        if video_format == VideoFormat::Avi
+            && let Some(demuxed) = demux_avi_self_contained(file, file_len)
+            && let Some(decoded) = decode_self_contained_avi(
+                &demuxed,
+                canonical_relative,
+                clamped_size,
+                self.config.max_jpeg_preview_decode_bytes,
+            )
+        {
+            validate_video_thumbnail(canonical_relative, &decoded, clamped_size)?;
+            return Ok(EntryThumbnail {
+                relative_path: canonical_relative.to_owned(),
+                media_kind: ThumbnailMediaKind::Video,
+                width: decoded.width,
+                height: decoded.height,
+                revision,
+                rgba_bytes: decoded.rgba_bytes,
+            });
+        }
         let provider = {
             let guard = self.lock_state()?;
             guard.video_provider.clone()
@@ -539,8 +606,18 @@ impl ImageEngine {
                 reason: String::from("video thumbnail extractor is not available on this host"),
             });
         };
-        let Some(decoded) = provider.extract_thumbnail(validated.resolved_path(), clamped_size)
-        else {
+        let decoded = provider
+            .extract_thumbnail(validated.resolved_path(), clamped_size)
+            .or_else(|| {
+                if video_format != VideoFormat::Avi {
+                    return None;
+                }
+                let candidates = demux_avi_elementary(file, file_len)?;
+                candidates
+                    .iter()
+                    .find_map(|frame| provider.decode_video_frame(frame, clamped_size))
+            });
+        let Some(decoded) = decoded else {
             return Err(ZeexError::InvalidImageData {
                 path: canonical_relative.to_owned(),
                 reason: String::from("failed to extract video thumbnail frame"),

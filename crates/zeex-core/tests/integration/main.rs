@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod audio_details;
+mod avi_thumbnails;
 mod clipboard;
 mod contracts;
 mod entry_details;

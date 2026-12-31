@@ -7,13 +7,16 @@ use jni::signature::MethodSignature;
 use jni::strings::JNIStr;
 use jni::{Env, JavaVM, jni_sig, jni_str};
 use zeex_core::{
-    AudioDetails, DecodedVideoThumbnail, ImageDimensions, MAX_THUMBNAIL_RGBA_BYTES,
-    ThumbnailEncoderProvider, VideoDetails, VideoThumbnailProvider,
+    AudioDetails, DecodedVideoThumbnail, ElementaryVideoFrame, ImageDimensions,
+    MAX_THUMBNAIL_RGBA_BYTES, ThumbnailEncoderProvider, VideoDetails, VideoThumbnailProvider,
 };
 
 const EXTRACTOR_CLASS_NAME: &JNIStr = jni_str!("com/zeex/app/AndroidVideoThumbnailExtractor");
 const EXTRACTOR_METHOD_NAME: &JNIStr = jni_str!("extractPacked");
 const EXTRACTOR_METHOD_SIG: MethodSignature<'static, 'static> = jni_sig!("(Ljava/lang/String;I)[B");
+const ELEMENTARY_DECODE_METHOD_NAME: &JNIStr = jni_str!("decodeElementaryFramePacked");
+const ELEMENTARY_DECODE_METHOD_SIG: MethodSignature<'static, 'static> =
+    jni_sig!("(Ljava/lang/String;[I[B[B)[B");
 const METADATA_METHOD_NAME: &JNIStr = jni_str!("extractMetadata");
 const METADATA_METHOD_SIG: MethodSignature<'static, 'static> = jni_sig!("(Ljava/lang/String;)[J");
 const AUDIO_BITRATE_METHOD_NAME: &JNIStr = jni_str!("extractAudioBitrateKbps");
@@ -60,6 +63,88 @@ impl VideoThumbnailProvider for JniVideoThumbnailProvider {
                     EXTRACTOR_METHOD_NAME,
                     &EXTRACTOR_METHOD_SIG,
                     &[JValue::Object(&jpath), JValue::Int(max_dim)],
+                );
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                let Ok(JValueOwned::Object(obj)) = result else {
+                    return Ok(None);
+                };
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let Ok(array) = env.cast_local::<JByteArray>(obj) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let converted = env.convert_byte_array(&array);
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                Ok(converted.ok())
+            })
+            .ok()
+            .flatten()?;
+        parse_packed_video_thumbnail(&raw, max_dimension)
+    }
+
+    fn decode_video_frame(
+        &self,
+        frame: &ElementaryVideoFrame,
+        max_dimension: u32,
+    ) -> Option<DecodedVideoThumbnail> {
+        let jw = i32::try_from(frame.width).ok()?;
+        let jh = i32::try_from(frame.height).ok()?;
+        let max_dim = i32::try_from(max_dimension).ok()?;
+        let mime = frame.codec.mime_type();
+        let dims = [jw, jh, max_dim];
+        let raw = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<Option<Vec<u8>>> {
+                let Ok(jmime) = env.new_string(mime) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let Ok(jdims) = env.new_int_array(3) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                if jdims.set_region(env, 0, &dims).is_err() {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                }
+                let Ok(jconfig) = env.byte_array_from_slice(&frame.codec_config) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let Ok(jframe) = env.byte_array_from_slice(&frame.frame_bytes) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let result = env.call_static_method(
+                    &self.extractor_class,
+                    ELEMENTARY_DECODE_METHOD_NAME,
+                    &ELEMENTARY_DECODE_METHOD_SIG,
+                    &[
+                        JValue::Object(&jmime),
+                        JValue::Object(&jdims),
+                        JValue::Object(&jconfig),
+                        JValue::Object(&jframe),
+                    ],
                 );
                 if env.exception_check() {
                     env.exception_clear();
