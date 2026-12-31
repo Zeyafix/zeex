@@ -541,7 +541,7 @@ impl App {
             Update::Trash(items) => self.show_trash(items),
             Update::Conflict(view) => self.show_conflict(view),
             Update::UndoAvailable { message, item_ids } => {
-                self.ops.undo = Some(operations::UndoBanner { message, item_ids });
+                self.ops.show_undo(message, item_ids, Instant::now());
                 self.layout();
             }
             Update::TransferProgress {
@@ -639,6 +639,7 @@ impl App {
             self.apply_update(update);
         }
         self.flush_pending_text_sync(false);
+        self.tick_undo_banner(Instant::now());
         self.pairing.update_countdown(self.status);
         self.animate_tabs();
         self.tick_image_animation();

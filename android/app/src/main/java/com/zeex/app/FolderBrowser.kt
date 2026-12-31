@@ -328,7 +328,7 @@ internal class FolderBrowser(
         generation++
         metadataInspector.cancelInFlight()
         loading = false
-        operations.dismissDialogs()
+        operations.stop()
         observe(false)
     }
 

@@ -364,6 +364,10 @@ impl Process {
                 json!(zeex_ui::IMAGE_EDGE_FEEDBACK_STYLE),
             );
             map.insert("editorSearch".into(), json!(zeex_ui::EDITOR_SEARCH_STYLE));
+            map.insert(
+                "undoBannerTimeoutMs".into(),
+                json!(zeex_ui::UNDO_BANNER_TIMEOUT_MS),
+            );
         }
         Ok(BridgePayload::Json(value))
     }

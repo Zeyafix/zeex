@@ -8,5 +8,6 @@ mod presentation;
 mod rename_selection;
 mod row_meta;
 mod tab_views;
+mod undo_banner;
 mod virtualization;
 mod workspace_state;
