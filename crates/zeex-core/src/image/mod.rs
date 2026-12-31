@@ -1,4 +1,6 @@
 pub(crate) mod audio_meta;
+mod avi_decode;
+mod avi_demux;
 mod base64_serde;
 mod cache;
 mod detect;
@@ -49,9 +51,10 @@ pub use siblings::{
 };
 pub use thumbnail::{
     DEFAULT_THUMBNAIL_CACHE_MAX_BYTES, DEFAULT_THUMBNAIL_MAX_DIMENSION, DecodedVideoThumbnail,
-    EntryThumbnail, EntryThumbnailJob, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES,
-    MIN_THUMBNAIL_DIMENSION, ThumbnailCache, ThumbnailCacheKey, ThumbnailCacheStats,
-    ThumbnailMediaKind, VideoFormat, VideoThumbnailProvider,
+    ElementaryVideoFrame, EntryThumbnail, EntryThumbnailJob, MAX_THUMBNAIL_DIMENSION,
+    MAX_THUMBNAIL_RGBA_BYTES, MIN_THUMBNAIL_DIMENSION, ThumbnailCache, ThumbnailCacheKey,
+    ThumbnailCacheStats, ThumbnailMediaKind, VideoElementaryCodec, VideoFormat,
+    VideoThumbnailProvider,
 };
 pub use thumbnail_disk_cache::{
     DEFAULT_ORPHAN_CHECK_BATCH_SIZE, DEFAULT_THUMBNAIL_DISK_CACHE_MAX_BYTES,
