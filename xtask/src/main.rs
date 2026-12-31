@@ -82,6 +82,17 @@ enum Action {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    #[command(about = "Measure Empty Trash on many files and nested directories in release")]
+    BenchEmptyTrash {
+        #[arg(long, default_value = "run")]
+        label: String,
+        #[arg(long, default_value_t = 500, value_parser=clap::value_parser!(u32).range(10..=10_000))]
+        files: u32,
+        #[arg(long, default_value_t = 5, value_parser=clap::value_parser!(u32).range(1..=20))]
+        trees: u32,
+        #[arg(long, default_value_t = 5, value_parser=clap::value_parser!(u32).range(1..=15))]
+        samples: u32,
+    },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
 }
@@ -102,7 +113,10 @@ fn main() -> Result {
             head,
             markdown,
         } => compare::run(&base, &head, markdown),
-        Action::Bench | Action::BenchListing { .. } | Action::BenchVirtualization { .. }
+        Action::Bench
+        | Action::BenchListing { .. }
+        | Action::BenchVirtualization { .. }
+        | Action::BenchEmptyTrash { .. }
             if cfg!(debug_assertions) =>
         {
             let status = Command::new("cargo")
@@ -126,6 +140,12 @@ fn main() -> Result {
             visible,
             width,
         } => presentation::bench_virtualization(entries as usize, visible, width),
+        Action::BenchEmptyTrash {
+            label,
+            files,
+            trees,
+            samples,
+        } => scenarios::bench_empty_trash(&label, files as usize, trees as usize, samples as usize),
         Action::VerifyWindowsExe { path, write_sha256 } => {
             windows_release::verify_windows_exe(&path, write_sha256.as_deref())
         }

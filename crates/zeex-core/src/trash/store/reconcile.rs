@@ -16,6 +16,15 @@ use crate::fs::error::map_io_error;
 use crate::fs::path::{StorageRoot, parse_non_root_segments};
 use crate::trash::types::{TrashItemId, TrashItemMetadata};
 
+pub(super) const TRASH_EMPTY_ITEMS_SYNC_PATH: &str = ".zeex-trash/items";
+pub(super) const TRASH_EMPTY_META_SYNC_PATH: &str = ".zeex-trash/meta";
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EmptyTrashReport {
+    pub removed_count: u64,
+    pub invalidated_paths: Vec<String>,
+}
+
 pub(super) enum TrashPayloadStatus {
     Committed(CapMetadata),
     OrphanRemoved,
@@ -141,7 +150,7 @@ impl StorageRoot {
         }
     }
 
-    fn list_trash_locked(
+    fn collect_committed_trash_items_locked(
         &self,
         lock: &TrashLockGuard<'_>,
         dirs: &TrashDirectories,
@@ -191,7 +200,7 @@ impl StorageRoot {
             }
         }
 
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(candidate_meta_files.len());
         for (file_name, expected_id) in candidate_meta_files {
             let metadata = match read_trash_metadata_file(&dirs.meta_dir, &file_name, &expected_id)
             {
@@ -214,6 +223,16 @@ impl StorageRoot {
                 items.push(metadata);
             }
         }
+
+        Ok(items)
+    }
+
+    fn list_trash_locked(
+        &self,
+        lock: &TrashLockGuard<'_>,
+        dirs: &TrashDirectories,
+    ) -> Result<Vec<TrashItemMetadata>, ZeexError> {
+        let mut items = self.collect_committed_trash_items_locked(lock, dirs)?;
 
         items.sort_by(|left, right| {
             right
@@ -273,24 +292,39 @@ impl StorageRoot {
     }
 
     pub fn empty_trash(&self) -> Result<u64, ZeexError> {
+        self.empty_trash_with_report()
+            .map(|report| report.removed_count)
+    }
+
+    pub fn empty_trash_with_report(&self) -> Result<EmptyTrashReport, ZeexError> {
         if self.existing_trash_directories()?.is_none() {
-            return Ok(0);
+            return Ok(EmptyTrashReport::default());
         }
         let lock = self.acquire_trash_lock()?;
         let Some(dirs) = self.existing_trash_directories()? else {
-            return Ok(0);
+            return Ok(EmptyTrashReport::default());
         };
 
-        let items = self.list_trash_locked(&lock, &dirs)?;
-        let mut removed_count: u64 = 0;
-
+        let items = self.collect_committed_trash_items_locked(&lock, &dirs)?;
+        let mut removed_items = Vec::with_capacity(items.len());
         for item in items {
-            let meta_file_name = TrashDirectories::meta_file_name(&item.id);
             remove_regular_entry_in_dir(&dirs.items_dir, item.id.as_str(), item.id.as_str())?;
-            sync_dir_handle(&dirs.items_dir, item.id.as_str())?;
+            removed_items.push(item);
+        }
+        if !removed_items.is_empty() {
+            sync_dir_handle(&dirs.items_dir, TRASH_EMPTY_ITEMS_SYNC_PATH)?;
+        }
+
+        let mut removed_count: u64 = 0;
+        let mut invalidated_paths = Vec::with_capacity(removed_items.len());
+        for item in removed_items {
+            let meta_file_name = TrashDirectories::meta_file_name(&item.id);
             remove_regular_entry_in_dir(&dirs.meta_dir, &meta_file_name, item.id.as_str())?;
-            sync_dir_handle(&dirs.meta_dir, item.id.as_str())?;
             removed_count = removed_count.saturating_add(1);
+            invalidated_paths.push(item.original_relative_path);
+        }
+        if removed_count > 0 {
+            sync_dir_handle(&dirs.meta_dir, TRASH_EMPTY_META_SYNC_PATH)?;
         }
 
         let mut remaining_payload_names = Vec::new();
@@ -333,6 +367,9 @@ impl StorageRoot {
             sync_dir_handle(&dirs.items_dir, INTERNAL_TRASH_DIR_NAME)?;
         }
 
-        Ok(removed_count)
+        Ok(EmptyTrashReport {
+            removed_count,
+            invalidated_paths,
+        })
     }
 }

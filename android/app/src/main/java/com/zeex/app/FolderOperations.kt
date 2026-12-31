@@ -263,6 +263,86 @@ private class OperationDialogs(
     }
 }
 
+internal enum class TrashPanelViewMode {
+    EMPTYING,
+    EMPTY,
+    ITEMS,
+}
+
+internal data class TrashPanelRenderState(
+    val mode: TrashPanelViewMode,
+    val emptyButtonEnabled: Boolean,
+    val rowsVisible: Boolean,
+    val emptyingVisible: Boolean,
+    val emptyViewVisible: Boolean,
+)
+
+internal class TrashPanelState {
+    var isEmptying: Boolean = false
+        private set
+    var itemCount: Int = 0
+        private set
+    var listGeneration: Long = 0L
+        private set
+
+    fun beginRefresh(): Long? = if (isEmptying) null else ++listGeneration
+
+    fun applyListResult(
+        generation: Long,
+        count: Int,
+    ): Boolean {
+        val accepted = !isEmptying && generation == listGeneration
+        if (accepted) {
+            itemCount = count.coerceAtLeast(0)
+        }
+        return accepted
+    }
+
+    fun beginEmpty(): Boolean {
+        val allowed = !isEmptying && itemCount > 0
+        if (allowed) {
+            isEmptying = true
+            listGeneration++
+        }
+        return allowed
+    }
+
+    fun finishEmpty(succeeded: Boolean) {
+        isEmptying = false
+        if (succeeded) {
+            itemCount = 0
+        }
+    }
+
+    fun renderState(): TrashPanelRenderState =
+        when {
+            isEmptying ->
+                TrashPanelRenderState(
+                    mode = TrashPanelViewMode.EMPTYING,
+                    emptyButtonEnabled = false,
+                    rowsVisible = false,
+                    emptyingVisible = true,
+                    emptyViewVisible = false,
+                )
+            itemCount == 0 ->
+                TrashPanelRenderState(
+                    mode = TrashPanelViewMode.EMPTY,
+                    emptyButtonEnabled = false,
+                    rowsVisible = false,
+                    emptyingVisible = false,
+                    emptyViewVisible = true,
+                )
+            else ->
+                TrashPanelRenderState(
+                    mode = TrashPanelViewMode.ITEMS,
+                    emptyButtonEnabled = true,
+                    rowsVisible = true,
+                    emptyingVisible = false,
+                    emptyViewVisible = false,
+                )
+        }
+}
+
 private class TrashPanel(
     private val activity: Activity,
     private val dialogs: OperationDialogs,
@@ -275,7 +355,9 @@ private class TrashPanel(
     private val backSlot = activity.findViewById<FrameLayout>(R.id.trash_back_slot)
     private val list = activity.findViewById<ListView>(R.id.trash_list)
     private val emptyView = activity.findViewById<View>(R.id.trash_empty_view)
+    private val emptyingView = activity.findViewById<View>(R.id.trash_emptying_view)
     private val emptyButton = activity.findViewById<Button>(R.id.trash_empty_action)
+    private val state = TrashPanelState()
     private val adapter = TrashAdapter(::restoreItem, ::confirmDeletePermanent)
 
     val isOpen: Boolean
@@ -284,6 +366,7 @@ private class TrashPanel(
     init {
         list.adapter = adapter
         emptyButton.setOnClickListener { confirmEmpty() }
+        renderState()
     }
 
     fun applyStyle(style: RowStyle) {
@@ -304,7 +387,10 @@ private class TrashPanel(
         panel.show(true)
         folderContent.visibility = View.INVISIBLE
         onOpenStateChanged(true)
-        refresh()
+        renderState()
+        if (!state.isEmptying) {
+            refresh()
+        }
     }
 
     fun close(): Boolean {
@@ -316,21 +402,32 @@ private class TrashPanel(
     }
 
     fun refresh() {
+        val generation = state.beginRefresh() ?: return
         activity.phone.submitRaw(request("trash")) { response ->
-            if (!isOpen || showCommandError(activity, response)) return@submitRaw
+            if (!isOpen || state.isEmptying || showCommandError(activity, response)) return@submitRaw
             val array = response?.optJSONArray("items") ?: JSONArray()
             val items = ArrayList<TrashItemRow>(array.length())
             for (i in 0 until array.length()) {
                 items.add(TrashItemRow.from(array.getJSONObject(i)))
             }
-            adapter.update(items)
-            emptyView.show(items.isEmpty())
-            emptyButton.isEnabled = items.isNotEmpty()
-            emptyButton.alpha = if (items.isEmpty()) DISABLED_ALPHA else 1f
+            if (state.applyListResult(generation, items.size)) {
+                adapter.update(items)
+                renderState()
+            }
         }
     }
 
+    private fun renderState() {
+        val render = state.renderState()
+        list.show(render.rowsVisible)
+        emptyView.show(render.emptyViewVisible)
+        emptyingView.show(render.emptyingVisible)
+        emptyButton.isEnabled = render.emptyButtonEnabled
+        emptyButton.alpha = if (render.emptyButtonEnabled) 1f else DISABLED_ALPHA
+    }
+
     private fun restoreItem(item: TrashItemRow) {
+        if (state.isEmptying) return
         val payload =
             command("restore_from_trash") {
                 put("itemIds", JSONArray().put(item.id))
@@ -340,6 +437,7 @@ private class TrashPanel(
     }
 
     private fun confirmDeletePermanent(item: TrashItemRow) {
+        if (state.isEmptying) return
         dialogs.showConfirm(
             titleRes = R.string.delete_permanently,
             message = activity.getString(R.string.delete_permanent_confirm, item.name),
@@ -353,15 +451,24 @@ private class TrashPanel(
     }
 
     private fun confirmEmpty() {
+        if (state.isEmptying || state.itemCount <= 0) return
         dialogs.showConfirm(
             titleRes = R.string.empty_trash,
             message = activity.getString(R.string.empty_trash_confirm),
             confirmRes = R.string.empty_trash,
         ) {
+            if (!state.beginEmpty()) return@showConfirm
+            renderState()
             activity.phone.submitRaw(command("empty_trash")) { response ->
-                if (!showCommandError(activity, response)) {
+                val failed = showCommandError(activity, response)
+                state.finishEmpty(succeeded = !failed)
+                if (!failed) {
+                    adapter.update(emptyList())
                     onClearUndo()
                     Toast.makeText(activity, R.string.trash_emptied, Toast.LENGTH_SHORT).show()
+                }
+                renderState()
+                if (isOpen) {
                     refresh()
                 }
             }

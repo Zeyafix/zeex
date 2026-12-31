@@ -10,8 +10,8 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use zeex_core::{ContractVersion, CoreCommand, CoreEvent, CoreRuntime, SessionId, ZeexError};
 use zeex_core::{
-    DirectoryReadResult, EntryInspectionResult, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES,
-    MIN_THUMBNAIL_DIMENSION,
+    DirectoryReadResult, EmptyTrashCompletion, EntryInspectionResult, MAX_THUMBNAIL_DIMENSION,
+    MAX_THUMBNAIL_RGBA_BYTES, MIN_THUMBNAIL_DIMENSION,
 };
 use zeex_protocol::{
     CancelPairingChallengeRequest, ClaimPairingChallengeRequest, CreatePairingChallengeRequest,
@@ -549,6 +549,7 @@ enum OffloadedCommandResult {
     Inspection(Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError>),
     Thumbnail(Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>),
     ThumbnailDiskCache(Result<CoreEvent, ZeexError>),
+    EmptyTrash(Result<EmptyTrashCompletion, ZeexError>),
     ImagePreview(
         Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>,
         Option<ResponseBudgetPermit>,
@@ -617,6 +618,9 @@ async fn run_offloaded_command(
                     .await,
             )))
         }
+        CoreCommand::EmptyTrash { session_id } => Ok(Some(OffloadedCommandResult::EmptyTrash(
+            state.run_empty_trash(session_id.clone()).await,
+        ))),
         CoreCommand::LoadImagePreview {
             session_id: cmd_session,
             path,
@@ -680,6 +684,15 @@ fn finish_command_dispatch(
                     result.map(|(event, _permit)| event)
                 }
                 Some(OffloadedCommandResult::ThumbnailDiskCache(result)) => result,
+                Some(OffloadedCommandResult::EmptyTrash(result)) => {
+                    let event =
+                        result.and_then(|completion| runtime.finish_empty_trash(completion));
+                    if event.is_ok() && runtime.has_state_dir() {
+                        state.deferred_persist.schedule();
+                    }
+                    state.ws_hub.runtime_changed();
+                    event
+                }
                 Some(OffloadedCommandResult::ImagePreview(..)) => Err(ZeexError::Internal {
                     detail: String::from("unexpected offloaded preview state"),
                 }),

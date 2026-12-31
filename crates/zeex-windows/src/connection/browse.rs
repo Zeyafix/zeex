@@ -426,11 +426,11 @@ impl BrowseState<'_> {
             }
             Input::EmptyTrash => {
                 let cmd = empty_trash_command(self.client.session_id());
-                if let Err(error) = self.client.execute(&cmd).await {
-                    let _ = self.output.send(Update::Notice(error.to_string()));
-                } else {
-                    let _ = self.output.send(Update::Notice("Trash emptied.".into()));
-                }
+                let (ok, message) = match self.client.execute(&cmd).await {
+                    Ok(_) => (true, String::from("Trash emptied.")),
+                    Err(error) => (false, error.to_string()),
+                };
+                let _ = self.output.send(Update::TrashEmptyFinished { ok, message });
                 self.refresh_trash().await
             }
             Input::ResolveConflict(resolution) => {

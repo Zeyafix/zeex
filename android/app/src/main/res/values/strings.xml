@@ -79,6 +79,7 @@
     <string name="trash_title">Trash</string>
     <string name="trash_back">Back</string>
     <string name="empty_trash">Empty Trash</string>
+    <string name="emptying_trash">Emptying Trash…</string>
     <string name="trash_empty">Trash is empty</string>
     <string name="restore_action">Restore</string>
     <string name="delete_permanently">Delete permanently</string>

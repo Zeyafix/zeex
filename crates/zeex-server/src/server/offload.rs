@@ -1,7 +1,7 @@
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use zeex_core::{
-    CoreEvent, DirectoryRange, DirectoryReadResult, EntryInspectionResult, PreviewRequest,
-    SessionId, TabId, ThumbnailDiskCacheSettings, ZeexError,
+    CoreEvent, DirectoryRange, DirectoryReadResult, EmptyTrashCompletion, EntryInspectionResult,
+    PreviewRequest, SessionId, TabId, ThumbnailDiskCacheSettings, ZeexError,
 };
 
 use crate::server::router::AppState;
@@ -222,5 +222,20 @@ impl AppState {
             freed_bytes,
             status,
         })
+    }
+
+    pub(super) async fn run_empty_trash(
+        &self,
+        session_id: SessionId,
+    ) -> Result<EmptyTrashCompletion, ZeexError> {
+        let job = {
+            let mut runtime = self.runtime.write().await;
+            runtime.begin_empty_trash(session_id)?
+        };
+        tokio::task::spawn_blocking(move || job.run())
+            .await
+            .map_err(|_| ZeexError::Internal {
+                detail: String::from("empty trash worker stopped"),
+            })?
     }
 }

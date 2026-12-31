@@ -7,5 +7,6 @@ mod storage;
 mod tests;
 mod transactions;
 
+pub use reconcile::EmptyTrashReport;
 pub use storage::TRASH_LOCK_FILE_NAME;
 pub(crate) use storage::TrashStoreCoordinator;

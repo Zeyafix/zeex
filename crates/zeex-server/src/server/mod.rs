@@ -841,6 +841,19 @@ impl PcAccessServer {
                     .run_thumbnail_disk_cache_clear(session_id)
                     .await
             }
+            CoreCommand::EmptyTrash { session_id } => {
+                let completion = self.app_state().run_empty_trash(session_id).await?;
+                let (event, should_persist) = self
+                    .with_runtime_mut(|runtime| {
+                        let event = runtime.finish_empty_trash(completion)?;
+                        Ok::<_, ZeexError>((event, runtime.has_state_dir()))
+                    })
+                    .await?;
+                if should_persist {
+                    self.schedule_deferred_persist();
+                }
+                Ok(event)
+            }
             other => self.dispatch_phone_image_or_other_command(other).await,
         }
     }
