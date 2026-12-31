@@ -646,6 +646,19 @@ async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Res
     })?;
     let renamed = folder_update(&client)?;
     assert!(renamed.window.rows.iter().any(|r| r.name == "note.txt"));
+    assert_eq!(renamed.window.selected, 0);
+    assert!(!renamed.toolbar.selection_mode);
+    assert_eq!(renamed.toolbar.selected_paths, Vec::<String>::new());
+
+    client
+        .input
+        .try_send(Input::Action(SessionAction::SelectOnly {
+            path: "Work/note.txt".into(),
+        }))?;
+    let reselected = folder_update(&client)?;
+    assert_eq!(reselected.window.selected, 1);
+    assert!(reselected.toolbar.selection_mode);
+    assert_eq!(reselected.toolbar.selected_paths, vec!["Work/note.txt"]);
 
     client
         .input

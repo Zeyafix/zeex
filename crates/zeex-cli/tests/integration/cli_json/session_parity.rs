@@ -225,6 +225,50 @@ fn overwrite_and_restore(session: &mut Session, root: &Path) -> TestResult {
     Ok(())
 }
 
+fn verify_rename_clears_selection(session: &mut Session) -> TestResult {
+    let action = |kind| json!({"type":"session","action":{"type":kind}});
+    session.request(&json!({"type":"create_directory","path":"new"}))?;
+    session.request(&json!({"type":"create_file","path":"new/name.txt"}))?;
+    session.request(&json!({"type":"session","action":{"type":"navigate_to","path":"new"}}))?;
+    session.request(
+        &json!({"type":"session","action":{"type":"select_only","path":"new/name.txt"}}),
+    )?;
+    session.request(
+        &json!({"type":"rename_entry","fromPath":"new/name.txt","toPath":"new/renamed.txt"}),
+    )?;
+    let after_rename = session.request(&action("get_snapshot"))?;
+    let active_id = after_rename
+        .pointer("/snapshot/activeTabId")
+        .and_then(Value::as_str)
+        .ok_or("missing active tab id after rename")?;
+    let active_tab = after_rename
+        .pointer("/snapshot/tabs")
+        .and_then(Value::as_array)
+        .and_then(|tabs| {
+            tabs.iter()
+                .find(|tab| tab.get("tabId").and_then(Value::as_str) == Some(active_id))
+        })
+        .ok_or("missing active tab after rename")?;
+    assert_eq!(
+        active_tab.pointer("/selection/selectedPaths"),
+        Some(&json!([]))
+    );
+    assert_eq!(
+        after_rename.pointer("/snapshot/contextActions/selectionActions"),
+        Some(&json!([]))
+    );
+    let reselected = session.request(
+        &json!({"type":"session","action":{"type":"select_only","path":"new/renamed.txt"}}),
+    )?;
+    assert_eq!(
+        reselected.pointer("/snapshot/tabs/1/selection/selectedPaths"),
+        Some(&json!(["new/renamed.txt"]))
+    );
+    session.request(&action("clear_selection"))?;
+    session.request(&json!({"type":"session","action":{"type":"navigate_to","path":"docs"}}))?;
+    Ok(())
+}
+
 fn exercise(session: &mut Session, root: &Path) -> TestResult {
     let tab = session
         .request(&json!({"type":"open_tab","path":"docs"}))?
@@ -279,11 +323,7 @@ fn exercise(session: &mut Session, root: &Path) -> TestResult {
             .ok_or("missing restored tab")?,
         "docs"
     );
-    session.request(&json!({"type":"create_directory","path":"new"}))?;
-    session.request(&json!({"type":"create_file","path":"new/name.txt"}))?;
-    session.request(
-        &json!({"type":"rename_entry","fromPath":"new/name.txt","toPath":"new/renamed.txt"}),
-    )?;
+    verify_rename_clears_selection(session)?;
     session
         .request(&json!({"type":"session","action":{"type":"select_only","path":"docs/b.txt"}}))?;
     session.request(&action("cut_selected"))?;
