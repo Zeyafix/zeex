@@ -6,7 +6,7 @@ use super::drawing_tabs::TabTileVisualState;
 use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
-use super::tab_previews::{TabPreviewImage, TabTileRenderSlot};
+use super::tab_previews::{TabTileRenderSlot, TabTransitionPreviewState};
 use super::{
     EXIT, PC_STATUS, bounds, clipboard, editors, invalidate, navigation, operations, read, toolbar,
     volumes,
@@ -159,7 +159,7 @@ thread_local! {
     static TOOLBAR_CHROME: RefCell<(Vec<ActionIcon>, Option<ActionIcon>)> = const { RefCell::new((Vec::new(), None)) };
     static OPEN_WITH_ICONS: RefCell<OpenWithChromeIcons> = RefCell::new(OpenWithChromeIcons::default());
     static TAB_TILES_CHROME: RefCell<Vec<Option<TabTileRenderSlot>>> = const { RefCell::new(Vec::new()) };
-    static TAB_TRANSITION_PREVIEW: RefCell<Option<TabPreviewImage>> = const { RefCell::new(None) };
+    static TAB_TRANSITION_PREVIEW: RefCell<Option<TabTransitionPreviewState>> = const { RefCell::new(None) };
 }
 
 pub(super) fn sync_tab_tiles_chrome(slots: Vec<Option<TabTileRenderSlot>>) {
@@ -170,7 +170,7 @@ pub(super) fn sync_tab_tiles_chrome(slots: Vec<Option<TabTileRenderSlot>>) {
     });
 }
 
-pub(super) fn set_tab_transition_preview(preview: Option<TabPreviewImage>) {
+pub(super) fn set_tab_transition_preview(preview: Option<TabTransitionPreviewState>) {
     TAB_TRANSITION_PREVIEW.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = preview;
@@ -178,7 +178,17 @@ pub(super) fn set_tab_transition_preview(preview: Option<TabPreviewImage>) {
     });
 }
 
-pub(super) fn current_tab_transition_preview() -> Option<TabPreviewImage> {
+pub(super) fn update_tab_transition_corner_radius(radius_dip: f32) {
+    TAB_TRANSITION_PREVIEW.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut()
+            && let Some(state) = guard.as_mut()
+        {
+            state.corner_radius_dip = radius_dip;
+        }
+    });
+}
+
+pub(super) fn current_tab_transition_preview() -> Option<TabTransitionPreviewState> {
     TAB_TRANSITION_PREVIEW.with(|slot| slot.try_borrow().ok().and_then(|guard| guard.clone()))
 }
 

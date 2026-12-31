@@ -1607,13 +1607,10 @@
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
-    <ImageView
+    <com.zeex.app.TabTransitionOverlayView
         android:id="@+id/tab_transition_snapshot"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:clipToOutline="true"
-        android:contentDescription="@null"
         android:importantForAccessibility="no"
-        android:scaleType="fitXY"
         android:visibility="gone" />
 </FrameLayout>

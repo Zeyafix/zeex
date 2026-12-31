@@ -15,14 +15,16 @@ use windows::Win32::{
     },
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
-use zeex_ui::{Navigation, NavigationAction as Action, tab_overview_columns, tabs_accessible_name};
+use zeex_ui::{
+    Navigation, NavigationAction as Action, TabViewKind, tab_overview_columns, tabs_accessible_name,
+};
 
 use super::drawing_tabs::{tile_caption_height_px, tile_preview_rect_px};
 pub(super) use super::tab_previews::register_tab_transition_class;
 use super::tab_previews::{
-    TAB_TRANSITION_CLASS, TAB_TRANSITION_MS, TabOverviewTransition, TabPreviewCache,
-    TabPreviewImage, TabTileRenderSlot, capture_with_dc, child_rect_in_root,
-    set_elliptic_close_region,
+    TAB_TRANSITION_CLASS, TAB_TRANSITION_CORNER_RADIUS_DIP, TAB_TRANSITION_MS,
+    TabOverviewTransition, TabPreviewCache, TabPreviewImage, TabTileRenderSlot,
+    TabTransitionPreviewState, capture_with_dc, child_rect_in_root, set_elliptic_close_region,
 };
 use super::{App, Input, bounds, control, invalidate, text, theme};
 
@@ -565,24 +567,47 @@ impl TabBar {
 }
 
 impl App {
-    fn active_content_rect(&self) -> Option<RECT> {
-        let hwnd = if self.editors.text_active() {
+    fn active_view_kind(&self) -> TabViewKind {
+        if self.editors.text_active() {
+            TabViewKind::Text
+        } else if self.editors.image_active() {
+            TabViewKind::Image
+        } else {
+            TabViewKind::Folder
+        }
+    }
+
+    fn content_rect_for_view_kind(&self, view_kind: TabViewKind) -> Option<RECT> {
+        let target_hwnd = match view_kind {
+            TabViewKind::Text if self.editors.text_active() => {
+                Some(self.editors.text_input_handle())
+            }
+            TabViewKind::Image if self.editors.image_active() => {
+                Some(self.editors.image_view_handle())
+            }
+            TabViewKind::Folder if !self.editors.overlay_active() => Some(self.list),
+            _ => None,
+        };
+        let active_hwnd = if self.editors.text_active() {
             self.editors.text_input_handle()
         } else if self.editors.image_active() {
             self.editors.image_view_handle()
         } else {
             self.list
         };
-        child_rect_in_root(hwnd, self.root).or_else(|| {
-            let root_rect = bounds(self.root);
-            let top = self.scale(64);
-            (root_rect.bottom > top + 40).then_some(RECT {
-                left: 0,
-                top,
-                right: root_rect.right,
-                bottom: root_rect.bottom,
+        target_hwnd
+            .and_then(|hwnd| child_rect_in_root(hwnd, self.root))
+            .or_else(|| child_rect_in_root(active_hwnd, self.root))
+            .or_else(|| {
+                let root_rect = bounds(self.root);
+                let top = self.scale(64);
+                (root_rect.bottom > top + 40).then_some(RECT {
+                    left: 0,
+                    top,
+                    right: root_rect.right,
+                    bottom: root_rect.bottom,
+                })
             })
-        })
     }
 
     pub(super) fn capture_active_tab_preview(&mut self) -> Option<TabPreviewImage> {
@@ -649,22 +674,34 @@ impl App {
         from_rect: RECT,
         to_rect: RECT,
         preview: Option<TabPreviewImage>,
+        expanding: bool,
+        center_aligned: bool,
     ) {
         if self.reduced_motion {
             self.tabs.transition = None;
             theme::set_tab_transition_preview(None);
             return;
         }
-        let Some(img) = preview else {
+        let Some(image) = preview else {
             self.tabs.transition = None;
             theme::set_tab_transition_preview(None);
             return;
         };
-        theme::set_tab_transition_preview(Some(img));
+        let initial_radius = if expanding {
+            TAB_TRANSITION_CORNER_RADIUS_DIP
+        } else {
+            0.0
+        };
+        theme::set_tab_transition_preview(Some(TabTransitionPreviewState {
+            image,
+            center_aligned,
+            corner_radius_dip: initial_radius,
+        }));
         self.tabs.transition = Some(TabOverviewTransition {
             started_at: Instant::now(),
             from_rect,
             to_rect,
+            expanding,
         });
     }
 
@@ -675,16 +712,17 @@ impl App {
         if self.tabs.data.is_none() {
             return;
         }
-        let mut shrink_capture: Option<(RECT, TabPreviewImage)> = None;
-        let mut expand_from: Option<(RECT, Option<TabPreviewImage>)> = None;
+        let mut shrink_capture: Option<(RECT, TabPreviewImage, bool)> = None;
+        let mut expand_from: Option<(RECT, Option<TabPreviewImage>, TabViewKind)> = None;
         if open {
             if self.editors.text_active() {
                 self.flush_pending_text_sync(true);
             }
-            let content_rect = self.active_content_rect();
+            let active_kind = self.active_view_kind();
+            let content_rect = self.content_rect_for_view_kind(active_kind);
             let captured = self.capture_active_tab_preview();
             if let (Some(from_rect), Some(img)) = (content_rect, captured) {
-                shrink_capture = Some((from_rect, img));
+                shrink_capture = Some((from_rect, img, active_kind == TabViewKind::Image));
             }
             self.volumes.open = false;
             self.ops.trash_open = false;
@@ -694,13 +732,15 @@ impl App {
             && let Some(slot) = self.tabs.current_tile_slot()
             && let Some(from_rect) = self.tabs.tile_preview_rect(slot)
         {
-            let preview = self
+            let target_tab = self
                 .tabs
                 .data
                 .as_ref()
-                .and_then(|nav| nav.tabs.get(self.tabs.page * PAGE + slot))
+                .and_then(|nav| nav.tabs.get(self.tabs.page * PAGE + slot));
+            let view_kind = target_tab.map_or_else(|| self.active_view_kind(), |tab| tab.view_kind);
+            let preview = target_tab
                 .and_then(|tab| self.tab_previews.peek(&tab.id, &tab.preview_stamp).cloned());
-            expand_from = Some((from_rect, preview));
+            expand_from = Some((from_rect, preview, view_kind));
         }
         self.tabs.open = open;
         if let Some(nav) = self.tabs.data.as_ref() {
@@ -716,16 +756,22 @@ impl App {
         self.layout();
 
         if open {
-            if let Some((from_rect, img)) = shrink_capture
+            if let Some((from_rect, img, center_aligned)) = shrink_capture
                 && let Some(to_rect) = self.tabs.tile_preview_rect(index % PAGE)
             {
-                self.start_tab_transition(from_rect, to_rect, Some(img));
+                self.start_tab_transition(from_rect, to_rect, Some(img), false, center_aligned);
                 self.layout();
             }
-        } else if let Some((from_rect, preview)) = expand_from
-            && let Some(to_rect) = self.active_content_rect()
+        } else if let Some((from_rect, preview, view_kind)) = expand_from
+            && let Some(to_rect) = self.content_rect_for_view_kind(view_kind)
         {
-            self.start_tab_transition(from_rect, to_rect, preview);
+            self.start_tab_transition(
+                from_rect,
+                to_rect,
+                preview,
+                true,
+                view_kind == TabViewKind::Image,
+            );
             self.layout();
         }
 
@@ -749,6 +795,8 @@ impl App {
             if self.reduced_motion || anim.started_at.elapsed().as_millis() >= TAB_TRANSITION_MS {
                 self.tabs.transition = None;
                 theme::set_tab_transition_preview(None);
+            } else {
+                theme::update_tab_transition_corner_radius(anim.corner_radius_dip());
             }
             self.layout();
         }
@@ -805,12 +853,19 @@ impl App {
                     if id >= CLOSE {
                         self.navigate(Action::Close { id: tab_id });
                     } else {
+                        let view_kind = tab.view_kind;
                         let expand_from = self.tabs.tile_preview_rect(slot);
                         let expand_preview =
                             self.tab_previews.get(&tab.id, &tab.preview_stamp).cloned();
-                        let expand_to = self.active_content_rect();
+                        let expand_to = self.content_rect_for_view_kind(view_kind);
                         if let (Some(from_rect), Some(to_rect)) = (expand_from, expand_to) {
-                            self.start_tab_transition(from_rect, to_rect, expand_preview);
+                            self.start_tab_transition(
+                                from_rect,
+                                to_rect,
+                                expand_preview,
+                                true,
+                                view_kind == TabViewKind::Image,
+                            );
                         }
                         self.navigate(Action::Switch { id: tab_id });
                     }

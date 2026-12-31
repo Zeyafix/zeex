@@ -1,6 +1,7 @@
 package com.zeex.app
 
 import android.app.Activity
+import android.graphics.Rect
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -325,6 +326,38 @@ internal fun persistCacheToBridge(
     }
 }
 
+private fun resolveTargetContentRect(
+    activity: Activity,
+    overlayParent: View,
+    memory: TabContentRectMemory<Rect>,
+    targetViewKind: String,
+    activeView: View?,
+): Rect? {
+    val overlayW = overlayParent.width
+    val overlayH = overlayParent.height
+    val directViewId =
+        when (targetViewKind) {
+            "text" -> R.id.editor_stage
+            "image" -> R.id.viewer_stage
+            else -> R.id.list_area
+        }
+    val directRect =
+        activity.findViewById<View>(directViewId)?.takeIf { it.isShown }?.let { rectInOverlaySpace(it, overlayParent) }
+    val fallbackView =
+        if (targetViewKind == "text" || targetViewKind == "image") {
+            activity.findViewById<View>(R.id.surface)?.takeIf { it.isShown } ?: activeView
+        } else {
+            activeView
+        }
+    return if (directRect != null) {
+        memory.record(targetViewKind, directRect, overlayW, overlayH)
+        directRect
+    } else {
+        memory.get(targetViewKind, overlayW, overlayH)
+            ?: fallbackView?.takeIf { it.isShown }?.let { rectInOverlaySpace(it, overlayParent) }
+    }
+}
+
 private fun activePreviewSourceView(
     activity: Activity,
     textEditor: TextEditorPanel,
@@ -371,6 +404,7 @@ internal class TabViewCoordinator(
 ) {
     internal val tabCache = TabViewCache()
     internal val previewCache = TabPreviewCache()
+    private val contentRectMemory = TabContentRectMemory<Rect>()
     private var location: FolderLocation? = null
     private var pendingDirtyCloseTabId: String? = null
     private var restoredInitialView = false
@@ -379,9 +413,14 @@ internal class TabViewCoordinator(
     fun bind(target: FolderLocation) {
         location = target
         target.previewCache = previewCache
-        target.activeContentRectProvider = {
-            val root = activity.findViewById<View>(android.R.id.content)
-            activePreviewSourceView(activity, textEditor, imageViewer).first?.let { rectRelativeTo(it, root) }
+        target.contentRectProvider = { targetViewKind ->
+            resolveTargetContentRect(
+                activity = activity,
+                overlayParent = target.transitionOverlayParent,
+                memory = contentRectMemory,
+                targetViewKind = targetViewKind,
+                activeView = activePreviewSourceView(activity, textEditor, imageViewer).first,
+            )
         }
         textEditor.scrollSaver.onSettled = { viewport ->
             val activeId = target.activeTabId
@@ -396,6 +435,19 @@ internal class TabViewCoordinator(
         }
         target.onBeforeOpenOverview = { showOverview ->
             val source = activePreviewSourceView(activity, textEditor, imageViewer)
+            val activeKind =
+                when {
+                    textEditor.isOpen -> "text"
+                    imageViewer.isOpen -> "image"
+                    else -> "folder"
+                }
+            resolveTargetContentRect(
+                activity = activity,
+                overlayParent = target.transitionOverlayParent,
+                memory = contentRectMemory,
+                targetViewKind = activeKind,
+                activeView = source.first,
+            )
             captureActivePreview(activity, previewCache, target, source)
             textEditor.flushForTabAction {
                 activity.phone.submitRaw(request("folder").put("first", 0).put("visible", 1)) { window ->

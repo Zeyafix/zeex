@@ -95,7 +95,7 @@ internal fun planOverviewTileSelection(
 private fun action(type: String) = JSONObject().put("type", type)
 
 private class Tiles(
-    private val onSwitch: (String, View?, Bitmap?) -> Unit,
+    private val onSwitch: (String, String, View?, Bitmap?) -> Unit,
     private val onClose: (String) -> Unit,
 ) : BaseAdapter() {
     var style: RowStyle? = null
@@ -114,12 +114,12 @@ private class Tiles(
         placeholderIcons.clear()
     }
 
-    fun previewStampFor(id: String): String =
-        (0 until tabs.length())
-            .map(tabs::getJSONObject)
-            .firstOrNull { it.getString("id") == id }
-            ?.optString("previewStamp", "")
-            .orEmpty()
+    fun previewMetaFor(id: String): Pair<String, String> {
+        val item = (0 until tabs.length()).map(tabs::getJSONObject).firstOrNull { it.getString("id") == id }
+        val stamp = item?.optString("previewStamp", "").orEmpty()
+        val viewKind = item?.optString("viewKind", "folder").orEmpty().ifEmpty { "folder" }
+        return stamp to viewKind
+    }
 
     fun liveStamps(): Map<String, String> {
         val result = HashMap<String, String>(tabs.length())
@@ -183,7 +183,7 @@ private class Tiles(
         openTab.isSelected = current
         openTab.contentDescription =
             item.optString("accessibleName").ifEmpty { fallbackTileAccessibleName(context, position + 1, item) }
-        openTab.setOnClickListener { onSwitch(id, previewFrame, preview) }
+        openTab.setOnClickListener { onSwitch(id, viewKind, previewFrame, preview) }
 
         closeButton.contentDescription =
             item.optString("closeAccessibleName").ifEmpty {
@@ -222,23 +222,30 @@ private class Tiles(
     }
 }
 
-private fun buildTileExpandSpec(
-    snapshotView: ImageView,
-    bitmap: Bitmap?,
-    fromRect: Rect?,
-    toRect: Rect?,
-    style: RowStyle?,
-): TabTransitionSpec? {
-    val liveBitmap = bitmap?.takeUnless(Bitmap::isRecycled)
-    val hasBounds = fromRect != null && toRect != null
+private data class TileExpandInputs(
+    val overlayView: TabTransitionOverlayView,
+    val bitmap: Bitmap?,
+    val fromRect: Rect?,
+    val toRect: Rect?,
+    val viewKind: String,
+    val style: RowStyle?,
+    val fallbackSurfaceColor: Int,
+)
+
+private fun buildTileExpandSpec(inputs: TileExpandInputs): TabTransitionSpec? {
+    val liveBitmap = inputs.bitmap?.takeUnless(Bitmap::isRecycled)
+    val hasBounds = inputs.fromRect != null && inputs.toRect != null
     return if (liveBitmap != null && hasBounds && ValueAnimator.areAnimatorsEnabled()) {
         TabTransitionSpec(
-            snapshotView = snapshotView,
+            overlayView = inputs.overlayView,
             bitmap = liveBitmap,
-            fromRect = requireNotNull(fromRect),
-            toRect = requireNotNull(toRect),
-            durationMs = style?.duration ?: DEFAULT_TAB_TRANSITION_MS,
-            cornerRadiusPx = PREVIEW_CLIP_RADIUS_DP * (style?.density ?: 1f),
+            fromRect = requireNotNull(inputs.fromRect),
+            toRect = requireNotNull(inputs.toRect),
+            durationMs = inputs.style?.duration ?: DEFAULT_TAB_TRANSITION_MS,
+            startCornerRadiusPx = PREVIEW_CLIP_RADIUS_DP * (inputs.style?.density ?: 1f),
+            endCornerRadiusPx = 0f,
+            surfaceColor = inputs.style?.surface ?: inputs.fallbackSurfaceColor,
+            anchor = previewAnchorForViewKind(inputs.viewKind),
         )
     } else {
         null
@@ -269,7 +276,6 @@ internal class FolderLocation(
     private val activity: Activity,
     private val navigate: (JSONObject) -> Unit,
 ) {
-    private val rootContainer = activity.findViewById<View>(android.R.id.content)
     private val trail = activity.findViewById<HorizontalScrollView>(R.id.trail)
     private val crumbs = activity.findViewById<LinearLayout>(R.id.crumbs)
     private val surface = activity.findViewById<TabSurface>(R.id.surface)
@@ -278,10 +284,14 @@ internal class FolderLocation(
     private val tabsSlot = activity.findViewById<FrameLayout>(R.id.tabs_slot)
     private val reopen = activity.findViewById<Button>(R.id.restore_tab)
     private val grid = activity.findViewById<GridView>(R.id.tiles)
-    private val transitionSnapshot = activity.findViewById<ImageView>(R.id.tab_transition_snapshot)
+    private val transitionSnapshot = activity.findViewById<TabTransitionOverlayView>(R.id.tab_transition_snapshot)
+    internal val transitionOverlayParent: View =
+        (transitionSnapshot.parent as? View) ?: activity.findViewById(android.R.id.content)
     private val tiles =
         Tiles(
-            onSwitch = { id, previewFrame, bitmap -> handleTileSelected(id, previewFrame, bitmap) },
+            onSwitch = { id, viewKind, previewFrame, bitmap ->
+                handleTileSelected(id, viewKind, previewFrame, bitmap)
+            },
             onClose = { id -> dispatchTabAction(action("close").put("id", id)) },
         )
     private var tabsButton: TabsIconButton? = null
@@ -301,7 +311,7 @@ internal class FolderLocation(
     var onInterceptTabAction: ((JSONObject) -> Boolean)? = null
     var onBeforeOpenOverview: ((() -> Unit) -> Unit)? = null
     var onTabCountChanged: ((Int) -> Unit)? = null
-    var activeContentRectProvider: (() -> Rect?)? = null
+    var contentRectProvider: ((String) -> Rect?)? = null
 
     val isOverviewOpen: Boolean
         get() = overview.visibility == View.VISIBLE
@@ -313,7 +323,7 @@ internal class FolderLocation(
         get() = lastTabCount
 
     val activePreviewStamp: String
-        get() = previous?.let(tiles::previewStampFor).orEmpty()
+        get() = previous?.let { tiles.previewMetaFor(it).first }.orEmpty()
 
     init {
         trail.visibility = View.INVISIBLE
@@ -443,27 +453,34 @@ internal class FolderLocation(
 
     private fun handleTileSelected(
         id: String,
+        viewKind: String,
         previewFrame: View?,
         bitmap: Bitmap?,
     ) {
         val spec =
             buildTileExpandSpec(
-                snapshotView = transitionSnapshot,
-                bitmap = bitmap,
-                fromRect = previewFrame?.let { rectRelativeTo(it, rootContainer) },
-                toRect = activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer),
-                style = tiles.style,
+                TileExpandInputs(
+                    overlayView = transitionSnapshot,
+                    bitmap = bitmap,
+                    fromRect = previewFrame?.let { rectInOverlaySpace(it, transitionOverlayParent) },
+                    toRect =
+                        contentRectProvider?.invoke(viewKind)
+                            ?: rectInOverlaySpace(surface, transitionOverlayParent),
+                    viewKind = viewKind,
+                    style = tiles.style,
+                    fallbackSurfaceColor = activity.getColor(R.color.surface),
+                ),
             )
         val plan = planOverviewTileSelection(id, previous, spec != null)
         if (plan.closeOverviewImmediately) {
             overview.show(false)
             unbindTileGridPreviews(grid)
             tabsButton?.isSelected = false
-            if (!plan.runExpandTransition) clearTabTransitionSnapshot(transitionSnapshot)
+            if (!plan.runExpandTransition) transitionSnapshot.clear()
             bindSwipe()
         }
         if (plan.runExpandTransition && spec != null) {
-            runTabRectTransition(spec)
+            transitionSnapshot.start(spec)
         }
         if (plan.dispatchSwitchAction) {
             dispatchTabAction(action("switch").put("id", id))
@@ -475,13 +492,16 @@ internal class FolderLocation(
             overview.show(false)
             unbindTileGridPreviews(grid)
             tabsButton?.isSelected = false
-            clearTabTransitionSnapshot(transitionSnapshot)
+            transitionSnapshot.clear()
             bindSwipe()
             return
         }
         val activeId = previous
-        val fromContentRect = activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer)
-        val shrinkBitmap = activeId?.let { tiles.previewCache?.get(it, tiles.previewStampFor(it)) }
+        val (activeStamp, activeViewKind) = activeId?.let(tiles::previewMetaFor) ?: ("" to "folder")
+        val fromContentRect =
+            contentRectProvider?.invoke(activeViewKind)
+                ?: rectInOverlaySpace(surface, transitionOverlayParent)
+        val shrinkBitmap = activeId?.let { tiles.previewCache?.get(it, activeStamp) }
         activity.findViewById<View>(R.id.trash_panel).show(false)
         activity.findViewById<View>(R.id.clipboard_panel).show(false)
         activity.findViewById<View>(R.id.volumes_panel).show(false)
@@ -494,8 +514,20 @@ internal class FolderLocation(
         if (shrinkBitmap != null && fromContentRect != null && ValueAnimator.areAnimatorsEnabled()) {
             val radiusPx = PREVIEW_CLIP_RADIUS_DP * (tiles.style?.density ?: 1f)
             val duration = tiles.style?.duration ?: DEFAULT_TAB_TRANSITION_MS
-            scheduleShrinkIntoTile(grid, rootContainer, activeId) { toRect ->
-                TabTransitionSpec(transitionSnapshot, shrinkBitmap, fromContentRect, toRect, duration, radiusPx)
+            val surfaceColor = tiles.style?.surface ?: activity.getColor(R.color.surface)
+            val anchor = previewAnchorForViewKind(activeViewKind)
+            scheduleShrinkIntoTile(grid, transitionOverlayParent, activeId) { toRect ->
+                TabTransitionSpec(
+                    overlayView = transitionSnapshot,
+                    bitmap = shrinkBitmap,
+                    fromRect = fromContentRect,
+                    toRect = toRect,
+                    durationMs = duration,
+                    startCornerRadiusPx = 0f,
+                    endCornerRadiusPx = radiusPx,
+                    surfaceColor = surfaceColor,
+                    anchor = anchor,
+                )
             }
         } else {
             revealView(overview, tiles.style?.duration)
