@@ -421,7 +421,7 @@ pub(crate) fn parse_packed_video_metadata(values: &[i64]) -> Option<VideoDetails
         }
         _ => None,
     };
-    let duration_ms = u64::try_from(raw_dur).ok();
+    let duration_ms = u64::try_from(raw_dur).ok().filter(|&ms| ms > 0);
     (dimensions.is_some() || duration_ms.is_some()).then_some(VideoDetails {
         dimensions,
         duration_ms,
@@ -476,6 +476,17 @@ mod tests {
                 duration_ms: None,
             })
         );
+        assert_eq!(
+            parse_packed_video_metadata(&[1920, 1080, 0]),
+            Some(VideoDetails {
+                dimensions: Some(ImageDimensions {
+                    width: 1920,
+                    height: 1080,
+                }),
+                duration_ms: None,
+            })
+        );
+        assert_eq!(parse_packed_video_metadata(&[0, 0, 0]), None);
         assert_eq!(parse_packed_video_metadata(&[0, 0, -1]), None);
         assert_eq!(parse_packed_video_metadata(&[1920]), None);
     }

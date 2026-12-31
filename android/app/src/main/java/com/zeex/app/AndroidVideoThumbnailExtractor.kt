@@ -63,7 +63,7 @@ object AndroidVideoThumbnailExtractor {
         val rawHeight = retrieverLong(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
         val rotation = retrieverLong(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION).toInt()
         val rawDuration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        val durationMs = rawDuration?.takeIf { it >= 0L } ?: -1L
+        val durationMs = rawDuration?.takeIf { it > 0L } ?: -1L
         val normalizedRotation = ((rotation % STRAIGHT_ANGLE_DEG) + STRAIGHT_ANGLE_DEG) % STRAIGHT_ANGLE_DEG
         val rotated = normalizedRotation == RIGHT_ANGLE_DEG
         val width = if (rotated) rawHeight else rawWidth

@@ -18,4 +18,5 @@ mod thumbnail_disk_cache;
 mod thumbnails;
 mod trash;
 mod update;
+mod video_meta_mov;
 mod volumes;
