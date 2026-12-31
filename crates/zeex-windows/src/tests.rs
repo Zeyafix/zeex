@@ -152,6 +152,9 @@ pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::ExternalOpenReady { .. }
             | Update::UndoAvailable { .. } => {}
             Update::Trash(_) => return Err("unexpected trash update".into()),
+            Update::TrashEmptyFinished { .. } => {
+                return Err("unexpected trash empty finished update".into());
+            }
             Update::Conflict(_) => return Err("unexpected conflict".into()),
             Update::QrChallenge(_) | Update::ManualPending(_) => {
                 return Err("unexpected pairing update".into());
@@ -603,9 +606,16 @@ fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
     }
 
     client.input.try_send(Input::EmptyTrash)?;
+    let mut saw_finished = false;
     loop {
         match next(client)? {
+            Update::TrashEmptyFinished { ok, message } => {
+                assert!(ok);
+                assert_ne!(message, "");
+                saw_finished = true;
+            }
             Update::Trash(after_empty) => {
+                assert!(saw_finished);
                 assert_eq!(after_empty.len(), 0);
                 break;
             }

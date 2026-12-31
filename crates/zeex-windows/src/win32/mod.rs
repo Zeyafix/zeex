@@ -554,6 +554,7 @@ impl App {
                 }
             }
             Update::Trash(items) => self.show_trash(items),
+            Update::TrashEmptyFinished { ok, message } => self.finish_empty_trash(ok, &message),
             Update::Conflict(view) => self.show_conflict(view),
             Update::UndoAvailable { message, item_ids } => {
                 self.ops.show_undo(message, item_ids, Instant::now());

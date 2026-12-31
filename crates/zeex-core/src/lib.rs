@@ -55,8 +55,9 @@ pub use image::{
     step_image_siblings, step_image_siblings_by,
 };
 pub use runtime::{
-    CoreRuntime, LOCAL_RUNTIME_STATE_FILE_NAME, MAX_OPEN_TEXT_DOCUMENTS,
-    MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES, PersistedStateWrite, UploadOutcome,
+    CoreRuntime, EmptyTrashCompletion, EmptyTrashJob, LOCAL_RUNTIME_STATE_FILE_NAME,
+    MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES,
+    PersistedStateWrite, UploadOutcome,
 };
 pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
@@ -79,7 +80,7 @@ pub use text::{
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,
-    ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, SingleTransferOutcome,
+    ConflictPrompt, EmptyTrashReport, RestoreEntryOutcome, RestoreOutcome, SingleTransferOutcome,
     TRASH_LOCK_FILE_NAME, TransferEntryOutcome, TransferItem, TrashItemId, TrashItemMetadata,
     TrashReason, generate_non_conflicting_name,
 };

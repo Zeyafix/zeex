@@ -418,3 +418,98 @@ async fn live_https_commands_binds_session_id_and_purges_open_text_documents_on_
 
     verify_network_reset_and_disable_purge_open_text_documents(&server, client_a.addr).await
 }
+
+#[tokio::test]
+async fn offloaded_empty_trash_works_across_pc_and_phone_paths_and_leaves_runtime_responsive()
+-> TestResult {
+    let temp = TempTestDir::create("offloaded-empty-trash")?;
+    let state = temp.path().join("state");
+    let storage = temp.path().join("storage");
+    fs::create_dir_all(&state)?;
+    fs::create_dir_all(storage.join("nested_folder/sub"))?;
+    fs::write(storage.join("nested_folder/sub/inside.txt"), b"inside")?;
+    let mut pc_paths = vec![String::from("nested_folder")];
+    for idx in 0..25 {
+        let name = format!("pc_trash_{idx:02}.txt");
+        fs::write(storage.join(&name), b"pc-trash-data")?;
+        pc_paths.push(name);
+    }
+
+    let (server, pc_a) = setup_live_server(&state, &storage).await?;
+    let pc_b = create_bound_tls_client(
+        &server,
+        pc_a.addr,
+        build_tls_client(server.ca_cert_der().await)?,
+        "PC B",
+    )
+    .await?;
+
+    let _ = pc_a
+        .execute(&CoreCommand::MoveToTrash {
+            session_id: pc_a.session_id.clone(),
+            paths: pc_paths,
+        })
+        .await?;
+
+    let empty_cmd = CoreCommand::EmptyTrash {
+        session_id: pc_a.session_id.clone(),
+    };
+    let volumes_cmd = CoreCommand::ListVolumes {
+        session_id: pc_b.session_id.clone(),
+    };
+    let (empty_res, concurrent_volumes) =
+        tokio::join!(pc_a.execute(&empty_cmd), pc_b.execute(&volumes_cmd));
+    assert!(matches!(
+        empty_res?,
+        CoreEvent::TrashEmptied {
+            removed_count: 26,
+            ..
+        }
+    ));
+    assert!(matches!(
+        concurrent_volumes?,
+        CoreEvent::VolumesListed { .. }
+    ));
+
+    let listed = pc_a
+        .execute(&CoreCommand::ListTrash {
+            session_id: pc_a.session_id.clone(),
+        })
+        .await?;
+    assert!(matches!(listed, CoreEvent::TrashListed { items, .. } if items.is_empty()));
+
+    let mut phone_paths = Vec::new();
+    for idx in 0..10 {
+        let name = format!("phone_trash_{idx:02}.txt");
+        fs::write(storage.join(&name), b"phone-trash-data")?;
+        phone_paths.push(name);
+    }
+    let phone_session = SessionId::new("android-main")?;
+    let _ = server
+        .execute_phone_command(CoreCommand::MoveToTrash {
+            session_id: phone_session.clone(),
+            paths: phone_paths,
+        })
+        .await?;
+    let phone_emptied = server
+        .execute_phone_command(CoreCommand::EmptyTrash {
+            session_id: phone_session.clone(),
+        })
+        .await?;
+    assert!(matches!(
+        phone_emptied,
+        CoreEvent::TrashEmptied {
+            removed_count: 10,
+            ..
+        }
+    ));
+    let phone_listed = server
+        .execute_phone_command(CoreCommand::ListTrash {
+            session_id: phone_session,
+        })
+        .await?;
+    assert!(matches!(phone_listed, CoreEvent::TrashListed { items, .. } if items.is_empty()));
+
+    let _ = server.disable().await;
+    Ok(())
+}

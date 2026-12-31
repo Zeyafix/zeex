@@ -740,7 +740,8 @@ fn static_control_color(ctrl_id: usize, chrome: ChromeState) -> u32 {
         | editors::SETTINGS_FILES_DESC
         | editors::THUMB_CACHE_NOTE
         | editors::THUMB_CACHE_STATUS
-        | editors::SETTINGS_POLICY_NOTE => chrome.palette.muted,
+        | editors::SETTINGS_POLICY_NOTE
+        | operations::TRASH_PLACEHOLDER => chrome.palette.muted,
         editors::TEXT_SEARCH_COUNTER => {
             if chrome.text_search == TextSearchChrome::NoMatch {
                 chrome.palette.danger

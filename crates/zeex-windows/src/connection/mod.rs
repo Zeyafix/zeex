@@ -204,6 +204,10 @@ pub(super) enum Update {
     ThumbnailDiskCacheError(String),
     Volumes(Vec<StorageVolumeView>),
     Trash(Vec<TrashEntryView>),
+    TrashEmptyFinished {
+        ok: bool,
+        message: String,
+    },
     Conflict(ConflictDialogView),
     UndoAvailable {
         message: String,
