@@ -64,8 +64,18 @@ private val MIME_OVERRIDES =
         ".ogg" to "audio/ogg",
         ".flac" to "audio/flac",
         ".mp4" to "video/mp4",
+        ".m4v" to "video/mp4",
         ".mkv" to "video/x-matroska",
         ".webm" to "video/webm",
+        ".mov" to "video/quicktime",
+        ".avi" to "video/x-msvideo",
+        ".3gp" to "video/3gpp",
+        ".wmv" to "video/x-ms-wmv",
+        ".flv" to "video/x-flv",
+        ".mpg" to "video/mpeg",
+        ".mpeg" to "video/mpeg",
+        ".mts" to "video/mp2t",
+        ".m2ts" to "video/mp2t",
         ".apk" to "application/vnd.android.package-archive",
     )
 
