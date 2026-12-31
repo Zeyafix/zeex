@@ -3,9 +3,11 @@ mod pending;
 mod persistence;
 mod session;
 mod text;
+mod transfer;
 mod trash;
 mod upload;
 
+pub use transfer::{TransferJob, TransferJobOutcome};
 pub use trash::{EmptyTrashCompletion, EmptyTrashJob};
 pub use upload::UploadOutcome;
 
@@ -22,29 +24,16 @@ use crate::contracts::{
     ConflictResolution, CoreCommand, CoreEvent, PcAccessTransportSettings, SessionId, TabId,
     ZeexError,
 };
-use crate::fs::cross_volume::{copy_entries_across_volumes, move_entries_across_volumes};
 use crate::fs::{
     EntryInspectionJob, EntryInspectionResult, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH,
     MountedVolumeSpec, StorageRoot, VolumeId, VolumeRegistry, VolumeSyncDiff,
 };
 use crate::image::{EntryThumbnailJob, ImageEngine, ImageEngineConfig, ThumbnailDiskCacheSettings};
-use crate::runtime::pending::{PendingConflict, PendingConflictKind, PendingTransferBatch};
+use crate::runtime::pending::{PendingConflict, PendingConflictKind};
 use crate::runtime::text::OpenTextDocumentEntry;
-use crate::session::{
-    ClientKind, ClipboardMode, FsChangeKind, SessionClipboard, SessionManager, SessionSnapshot,
-};
-use crate::trash::{
-    BatchTransferOutcome, ConflictActionInput, ConflictOperation, TransferEntryOutcome,
-    TransferItem,
-};
-
-struct TransferBatchContext {
-    session_id: SessionId,
-    operation: ConflictOperation,
-    source_volume_id: VolumeId,
-    destination_volume_id: VolumeId,
-    clear_clipboard_on_complete: bool,
-}
+use crate::session::{ClientKind, ClipboardMode, FsChangeKind, SessionManager, SessionSnapshot};
+use crate::transfer::{ActiveTransferRegistry, TransferSource};
+use crate::trash::{ConflictOperation, TransferEntryOutcome};
 
 #[derive(Debug)]
 pub struct CoreRuntime {
@@ -53,6 +42,7 @@ pub struct CoreRuntime {
     image_dimensions_cache: Mutex<ImageDimensionsCache>,
     transport_settings: PcAccessTransportSettings,
     pub(super) thumbnail_disk_cache_settings: ThumbnailDiskCacheSettings,
+    active_transfers: Arc<ActiveTransferRegistry>,
     pending_conflicts: BTreeMap<String, PendingConflict>,
     next_conflict_sequence: u64,
     open_text_documents: BTreeMap<String, OpenTextDocumentEntry>,
@@ -104,6 +94,7 @@ impl CoreRuntime {
             image_dimensions_cache: Mutex::new(ImageDimensionsCache::default()),
             transport_settings: PcAccessTransportSettings::secure_default(),
             thumbnail_disk_cache_settings: ThumbnailDiskCacheSettings::default(),
+            active_transfers: Arc::new(ActiveTransferRegistry::new()),
             pending_conflicts: BTreeMap::new(),
             next_conflict_sequence: 0,
             open_text_documents: BTreeMap::new(),
@@ -172,6 +163,16 @@ impl CoreRuntime {
     }
 
     #[must_use]
+    pub fn active_transfers(&self) -> Arc<ActiveTransferRegistry> {
+        Arc::clone(&self.active_transfers)
+    }
+
+    #[must_use]
+    pub fn is_transfer_conflict(&self, session_id: &SessionId, conflict_id: &str) -> bool {
+        self.is_pending_transfer_conflict(session_id, conflict_id)
+    }
+
+    #[must_use]
     pub const fn transport_settings(&self) -> &PcAccessTransportSettings {
         &self.transport_settings
     }
@@ -190,6 +191,7 @@ impl CoreRuntime {
     }
 
     pub fn destroy_session(&mut self, session_id: &SessionId) -> bool {
+        self.active_transfers.cancel_session_transfers(session_id);
         self.pending_conflicts
             .retain(|_, conflict| conflict.session_id != *session_id);
         self.open_text_documents
@@ -231,6 +233,7 @@ impl CoreRuntime {
     }
 
     pub fn close_session(&mut self, session_id: &SessionId) -> Result<(), ZeexError> {
+        self.active_transfers.cancel_session_transfers(session_id);
         self.sessions.destroy_session(session_id)?;
         self.pending_conflicts
             .retain(|_, conflict| conflict.session_id != *session_id);
@@ -303,6 +306,19 @@ impl CoreRuntime {
                 self.handle_remove_clipboard_entry(session_id, &path)
             }
             CoreCommand::ClearClipboard { session_id } => self.handle_clear_clipboard(session_id),
+            other => self.execute_transfer_trash_image_or_transport(other),
+        };
+        if should_persist && result.is_ok() {
+            let _ = self.persist_if_configured();
+        }
+        result
+    }
+
+    fn execute_transfer_trash_image_or_transport(
+        &mut self,
+        command: CoreCommand,
+    ) -> Result<CoreEvent, ZeexError> {
+        match command {
             CoreCommand::CopyEntries {
                 session_id,
                 sources,
@@ -314,7 +330,6 @@ impl CoreRuntime {
                 &sources,
                 &destination_dir,
                 conflict_resolution,
-                false,
             ),
             CoreCommand::MoveEntries {
                 session_id,
@@ -327,19 +342,33 @@ impl CoreRuntime {
                 &sources,
                 &destination_dir,
                 conflict_resolution,
-                false,
             ),
             CoreCommand::PasteClipboard {
                 session_id,
                 destination_dir,
                 conflict_resolution,
             } => self.handle_paste_clipboard(session_id, &destination_dir, conflict_resolution),
+            CoreCommand::StartTransfer {
+                session_id,
+                source,
+                destination_dir,
+                conflict_resolution,
+            } => self.handle_start_transfer(
+                session_id,
+                source,
+                &destination_dir,
+                conflict_resolution,
+            ),
+            CoreCommand::GetTransferProgress {
+                session_id,
+                transfer_id,
+            } => self.handle_get_transfer_progress(session_id, transfer_id.as_deref()),
+            CoreCommand::CancelTransfer {
+                session_id,
+                transfer_id,
+            } => self.handle_cancel_transfer(session_id, transfer_id.as_deref()),
             other => self.execute_trash_image_or_transport(other),
-        };
-        if should_persist && result.is_ok() {
-            let _ = self.persist_if_configured();
         }
-        result
     }
 
     fn execute_trash_image_or_transport(
@@ -702,288 +731,7 @@ impl CoreRuntime {
         })
     }
 
-    fn handle_paste_clipboard(
-        &mut self,
-        session_id: SessionId,
-        destination_dir: &str,
-        conflict_resolution: Option<ConflictResolution>,
-    ) -> Result<CoreEvent, ZeexError> {
-        self.ensure_session(&session_id)?;
-        let clipboard = self
-            .sessions
-            .clipboard(&session_id)?
-            .filter(|clip| !clip.is_empty())
-            .ok_or_else(|| ZeexError::NotFound {
-                path: String::from("clipboard"),
-            })?;
-        let source_volume_id = clipboard.effective_volume_id(self.sessions.volumes().primary_id());
-        let destination_volume_id = self.sessions.active_volume_id(&session_id)?;
-        let (operation, clear_clipboard_on_complete) = match clipboard.mode {
-            ClipboardMode::Copy => (ConflictOperation::Copy, false),
-            ClipboardMode::Cut => (ConflictOperation::Move, true),
-        };
-        let context = TransferBatchContext {
-            session_id,
-            operation,
-            source_volume_id,
-            destination_volume_id,
-            clear_clipboard_on_complete,
-        };
-        self.handle_transfer_entries_in_context(
-            context,
-            &clipboard.entries,
-            destination_dir,
-            conflict_resolution,
-        )
-    }
-
-    fn handle_transfer_entries(
-        &mut self,
-        session_id: SessionId,
-        operation: ConflictOperation,
-        sources: &[String],
-        destination_dir: &str,
-        conflict_resolution: Option<ConflictResolution>,
-        clear_clipboard_on_complete: bool,
-    ) -> Result<CoreEvent, ZeexError> {
-        self.ensure_session(&session_id)?;
-        let volume_id = self.sessions.active_volume_id(&session_id)?;
-        let context = TransferBatchContext {
-            session_id,
-            operation,
-            source_volume_id: volume_id.clone(),
-            destination_volume_id: volume_id,
-            clear_clipboard_on_complete,
-        };
-        self.handle_transfer_entries_in_context(
-            context,
-            sources,
-            destination_dir,
-            conflict_resolution,
-        )
-    }
-
-    fn handle_transfer_entries_in_context(
-        &mut self,
-        context: TransferBatchContext,
-        sources: &[String],
-        destination_dir: &str,
-        conflict_resolution: Option<ConflictResolution>,
-    ) -> Result<CoreEvent, ZeexError> {
-        let source_root = self
-            .sessions
-            .root_for_volume(&context.source_volume_id)?
-            .clone();
-        let dest_root = self
-            .sessions
-            .root_for_volume(&context.destination_volume_id)?
-            .clone();
-        let validated_dest_dir = validate_existing_directory(&dest_root, destination_dir)?;
-        if dest_root.is_path_read_only(&validated_dest_dir) {
-            return Err(ZeexError::ReadOnlyPath {
-                path: validated_dest_dir,
-                reason: String::from("cannot write into read-only folder"),
-            });
-        }
-        let mut items = Vec::with_capacity(sources.len());
-        for source in sources {
-            let validated_source = source_root.resolve_non_root(source)?;
-            let entry_name =
-                validated_source
-                    .file_name()
-                    .ok_or_else(|| ZeexError::InvalidPath {
-                        path: source.clone(),
-                        reason: String::from("source path does not have an entry name"),
-                    })?;
-            let dest_relative = join_relative_path(&validated_dest_dir, entry_name);
-            items.push(TransferItem::new(
-                validated_source.relative_path().to_owned(),
-                dest_relative,
-            ));
-        }
-
-        let input = match conflict_resolution {
-            Some(resolution) => ConflictActionInput::Single(resolution),
-            None => ConflictActionInput::Prompt,
-        };
-        self.run_transfer_batch(context, Vec::new(), &items, input)
-    }
-
-    fn publish_transfer_effects(
-        &mut self,
-        context: &TransferBatchContext,
-        entries: &[TransferEntryOutcome],
-    ) {
-        let change_kind = match context.operation {
-            ConflictOperation::Copy => FsChangeKind::Copied,
-            ConflictOperation::Move => FsChangeKind::Moved,
-            ConflictOperation::Restore => FsChangeKind::RestoredFromTrash,
-        };
-        if context.source_volume_id == context.destination_volume_id {
-            let (affected_paths, parent_dirs) = collect_transfer_mutation_paths(entries);
-            self.invalidate_image_cache_for_paths_in_volume(
-                &context.destination_volume_id,
-                &affected_paths,
-            );
-            self.sessions.publish_fs_change_in_volume(
-                &context.session_id,
-                &context.destination_volume_id,
-                change_kind,
-                affected_paths,
-                parent_dirs,
-            );
-        } else {
-            let mutations = collect_transfer_mutation_paths_by_side(entries);
-            self.invalidate_image_cache_for_paths_in_volume(
-                &context.destination_volume_id,
-                &mutations.destination_paths,
-            );
-            self.sessions.publish_fs_change_in_volume(
-                &context.session_id,
-                &context.destination_volume_id,
-                change_kind,
-                mutations.destination_paths,
-                mutations.destination_parents,
-            );
-            self.invalidate_image_cache_for_paths_in_volume(
-                &context.source_volume_id,
-                &mutations.source_paths,
-            );
-            self.sessions.publish_fs_change_in_volume(
-                &context.session_id,
-                &context.source_volume_id,
-                change_kind,
-                mutations.source_paths,
-                mutations.source_parents,
-            );
-        }
-    }
-
-    fn execute_transfer_batch(
-        &self,
-        context: &TransferBatchContext,
-        items: &[TransferItem],
-        input: ConflictActionInput,
-    ) -> Result<BatchTransferOutcome, ZeexError> {
-        let source_root = self
-            .sessions
-            .root_for_volume(&context.source_volume_id)?
-            .clone();
-        let dest_root = self
-            .sessions
-            .root_for_volume(&context.destination_volume_id)?
-            .clone();
-        if context.source_volume_id == context.destination_volume_id {
-            match context.operation {
-                ConflictOperation::Copy => dest_root.copy_entries_with_conflicts(items, input),
-                ConflictOperation::Move => dest_root.move_entries_with_conflicts(items, input),
-                ConflictOperation::Restore => Err(ZeexError::Internal {
-                    detail: String::from("restore operation cannot execute as a transfer batch"),
-                }),
-            }
-        } else {
-            match context.operation {
-                ConflictOperation::Copy => {
-                    copy_entries_across_volumes(&source_root, &dest_root, items, input)
-                }
-                ConflictOperation::Move => {
-                    move_entries_across_volumes(&source_root, &dest_root, items, input)
-                }
-                ConflictOperation::Restore => Err(ZeexError::Internal {
-                    detail: String::from("restore operation cannot execute as a transfer batch"),
-                }),
-            }
-        }
-    }
-
-    fn run_transfer_batch(
-        &mut self,
-        context: TransferBatchContext,
-        mut prior_completed: Vec<TransferEntryOutcome>,
-        items: &[TransferItem],
-        input: ConflictActionInput,
-    ) -> Result<CoreEvent, ZeexError> {
-        let outcome = self.execute_transfer_batch(&context, items, input)?;
-
-        match outcome {
-            BatchTransferOutcome::Completed(report) => {
-                self.publish_transfer_effects(&context, &report.entries);
-                if context.clear_clipboard_on_complete {
-                    self.sessions.clear_clipboard(&context.session_id)?;
-                }
-                prior_completed.extend(report.entries);
-                Ok(CoreEvent::TransferCompleted {
-                    session_id: context.session_id,
-                    operation: context.operation,
-                    entries: prior_completed,
-                    applied_to_all_policy: report.applied_to_all_policy,
-                })
-            }
-            BatchTransferOutcome::PendingConflict {
-                completed,
-                conflict,
-                remaining,
-            } => {
-                self.publish_transfer_effects(&context, &completed);
-                if context.clear_clipboard_on_complete {
-                    let remaining_sources: Vec<String> = remaining
-                        .iter()
-                        .map(|item| item.source_relative_path.clone())
-                        .collect();
-                    let clip_volume = self
-                        .sessions
-                        .volumes()
-                        .persisted_volume_id(&context.source_volume_id);
-                    let next_clipboard = if remaining_sources.is_empty() {
-                        None
-                    } else {
-                        Some(SessionClipboard {
-                            mode: ClipboardMode::Cut,
-                            volume_id: clip_volume,
-                            entries: remaining_sources,
-                        })
-                    };
-                    self.sessions
-                        .replace_clipboard_raw(&context.session_id, next_clipboard)?;
-                }
-                prior_completed.extend(completed);
-                let completed_count = count_as_u64(prior_completed.len());
-                let remaining_items = count_as_u64(remaining.len());
-                let conflict_id = self.allocate_conflict_id();
-                let persisted_src = self
-                    .sessions
-                    .volumes()
-                    .persisted_volume_id(&context.source_volume_id);
-                let persisted_dst = self
-                    .sessions
-                    .volumes()
-                    .persisted_volume_id(&context.destination_volume_id);
-                self.pending_conflicts.insert(
-                    conflict_id.clone(),
-                    PendingConflict {
-                        session_id: context.session_id.clone(),
-                        kind: PendingConflictKind::Transfer(PendingTransferBatch {
-                            operation: context.operation,
-                            clear_clipboard_on_complete: context.clear_clipboard_on_complete,
-                            source_volume_id: persisted_src,
-                            destination_volume_id: persisted_dst,
-                            completed: prior_completed,
-                            remaining,
-                        }),
-                    },
-                );
-                Ok(CoreEvent::ConflictRequired {
-                    session_id: context.session_id,
-                    conflict_id,
-                    prompt: conflict,
-                    completed_count,
-                    remaining_items,
-                })
-            }
-        }
-    }
-
-    fn take_owned_pending_conflict(
+    pub(super) fn take_owned_pending_conflict(
         &mut self,
         session_id: &SessionId,
         conflict_id: &str,
@@ -1021,33 +769,26 @@ impl CoreRuntime {
         resolution: ConflictResolution,
     ) -> Result<CoreEvent, ZeexError> {
         self.ensure_session(&session_id)?;
+        if self.is_pending_transfer_conflict(&session_id, conflict_id) {
+            let job = self.begin_transfer_job(
+                session_id,
+                TransferSource::ResumeConflict {
+                    conflict_id: conflict_id.to_owned(),
+                    resolution,
+                },
+                "",
+                None,
+            )?;
+            let outcome = job.run();
+            return self.finish_transfer_job(outcome);
+        }
         let pending = self.take_owned_pending_conflict(&session_id, conflict_id)?;
         let rollback_copy = pending.clone();
 
         let result = match pending.kind {
-            PendingConflictKind::Transfer(batch) => {
-                let source_volume_id = self
-                    .sessions
-                    .volumes()
-                    .resolve_volume_id(batch.source_volume_id.as_ref());
-                let destination_volume_id = self
-                    .sessions
-                    .volumes()
-                    .resolve_volume_id(batch.destination_volume_id.as_ref());
-                let context = TransferBatchContext {
-                    session_id,
-                    operation: batch.operation,
-                    source_volume_id,
-                    destination_volume_id,
-                    clear_clipboard_on_complete: batch.clear_clipboard_on_complete,
-                };
-                self.run_transfer_batch(
-                    context,
-                    batch.completed,
-                    &batch.remaining,
-                    ConflictActionInput::Single(resolution),
-                )
-            }
+            PendingConflictKind::Transfer(_) => Err(ZeexError::Internal {
+                detail: String::from("transfer conflict routed to restore handler"),
+            }),
             PendingConflictKind::Restore(batch) => self.run_restore_batch(
                 session_id,
                 batch.completed,
@@ -1074,6 +815,9 @@ impl CoreRuntime {
         let operation = pending.operation();
         let completed_count = pending.completed_count();
         let cancelled_items = pending.remaining_count();
+        if let PendingConflictKind::Transfer(ref batch) = pending.kind {
+            self.finalize_deferred_sources_on_conflict_cancel(batch);
+        }
         Ok(CoreEvent::ConflictCancelled {
             session_id,
             conflict_id: conflict_id.to_owned(),

@@ -4,7 +4,8 @@ use std::sync::mpsc;
 use zeex_client::{BatchUploadOutcome, Client, RemoteFailure};
 use zeex_core::{ConflictResolution, CoreEvent, StorageRoot, TransferEntryOutcome, TrashItemId};
 use zeex_ui::{
-    ConflictDialogView, cancel_conflict_command, operation_error_message, resolve_conflict_command,
+    ConflictDialogView, TransferProgressView, cancel_conflict_command, operation_error_message,
+    resolve_conflict_command, resume_transfer_conflict_command,
 };
 
 use super::{TransferCancel, Update};
@@ -108,6 +109,25 @@ impl TransferQueue {
                     TransferRefresh::Folder
                 }
             }
+            CoreEvent::TransferCancelled {
+                rolled_back_entries,
+                restored_trash_entries,
+                ..
+            } => {
+                let message = if rolled_back_entries > 0 || restored_trash_entries > 0 {
+                    "Transfer cancelled — destination restored."
+                } else {
+                    "Transfer cancelled."
+                };
+                let _ = output.send(Update::Notice(message.into()));
+                TransferRefresh::Folder
+            }
+            CoreEvent::CommandFailed { error, .. } => {
+                let _ = output.send(Update::Notice(describe_operation_error(
+                    &RemoteFailure::Core(error),
+                )));
+                TransferRefresh::Folder
+            }
             _ => {
                 if from_trash {
                     TransferRefresh::TrashAndFolder
@@ -208,22 +228,54 @@ impl TransferQueue {
         &mut self,
         ctx: &TransferContext<'_>,
         resolution: ConflictResolution,
-    ) -> TransferRefresh {
+    ) -> (TransferRefresh, Option<String>) {
         let Some(pending) = self.pending_conflict.take() else {
-            return TransferRefresh::None;
+            return (TransferRefresh::None, None);
         };
         match pending {
             PendingConflict::Core {
                 conflict_id,
-                from_trash,
+                from_trash: false,
+            } => {
+                let cmd = resume_transfer_conflict_command(
+                    ctx.client.session_id().clone(),
+                    conflict_id,
+                    resolution,
+                );
+                match ctx.client.execute(&cmd).await {
+                    Ok(CoreEvent::TransferStarted { progress, .. }) => {
+                        let id = progress.transfer_id.clone();
+                        let _ = ctx.output.send(Update::RemoteTransferProgress(
+                            TransferProgressView::from_progress(&progress),
+                        ));
+                        (TransferRefresh::None, Some(id))
+                    }
+                    Ok(event) => (
+                        self.handle_core_transfer_event(ctx.output, event, false),
+                        None,
+                    ),
+                    Err(error) => {
+                        let _ = ctx
+                            .output
+                            .send(Update::Notice(describe_operation_error(&error)));
+                        (TransferRefresh::Folder, None)
+                    }
+                }
+            }
+            PendingConflict::Core {
+                conflict_id,
+                from_trash: true,
             } => {
                 let cmd =
                     resolve_conflict_command(ctx.client.session_id(), conflict_id, resolution);
                 match ctx.client.execute(&cmd).await {
-                    Ok(event) => self.handle_core_transfer_event(ctx.output, event, from_trash),
+                    Ok(event) => (
+                        self.handle_core_transfer_event(ctx.output, event, true),
+                        None,
+                    ),
                     Err(error) => {
                         let _ = ctx.output.send(Update::Notice(error.to_string()));
-                        TransferRefresh::Folder
+                        (TransferRefresh::Folder, None)
                     }
                 }
             }
@@ -231,7 +283,7 @@ impl TransferQueue {
                 destination_dir,
                 remaining,
                 overwritten_ids,
-            } => {
+            } => (
                 self.run_upload_queue(
                     ctx,
                     destination_dir,
@@ -239,8 +291,9 @@ impl TransferQueue {
                     Some(resolution),
                     overwritten_ids,
                 )
-                .await
-            }
+                .await,
+                None,
+            ),
         }
     }
 

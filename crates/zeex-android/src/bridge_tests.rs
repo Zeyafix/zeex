@@ -1,6 +1,6 @@
 use super::*;
 
-static BRIDGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static BRIDGE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn incompatible_or_malformed_requests_never_initialize_the_runtime() {

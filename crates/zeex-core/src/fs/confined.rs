@@ -187,6 +187,112 @@ pub(crate) fn open_regular_file_read(
     open_regular_file_read_with_metadata(parent, leaf, reported_path).map(|(file, _)| file)
 }
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn open_regular_file_read_fast(
+    parent: &Dir,
+    leaf: &str,
+    reported_path: &str,
+) -> Result<std::fs::File, ZeexError> {
+    let fd = rustix::fs::openat(
+        parent,
+        leaf,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|errno| {
+        if errno == rustix::io::Errno::LOOP {
+            ZeexError::InvalidPath {
+                path: reported_path.to_owned(),
+                reason: String::from("path escapes storage root through symlink or mount"),
+            }
+        } else {
+            map_io_error(reported_path, &io::Error::from(errno))
+        }
+    })?;
+    let file = std::fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|error| map_io_error(reported_path, &error))?;
+    if !meta.is_file() {
+        return Err(ZeexError::InvalidPath {
+            path: reported_path.to_owned(),
+            reason: String::from("target path is not a regular file"),
+        });
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+pub(crate) fn open_regular_file_read_fast(
+    parent: &Dir,
+    leaf: &str,
+    reported_path: &str,
+) -> Result<std::fs::File, ZeexError> {
+    open_regular_file_read_after_check(parent, leaf, reported_path).map(CapFile::into_std)
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn create_new_regular_file_fast(
+    parent: &Dir,
+    leaf: &str,
+    reported_path: &str,
+) -> Result<std::fs::File, io::Error> {
+    let fd = rustix::fs::openat(
+        parent,
+        leaf,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::RUSR
+            | rustix::fs::Mode::WUSR
+            | rustix::fs::Mode::RGRP
+            | rustix::fs::Mode::WGRP
+            | rustix::fs::Mode::ROTH,
+    )
+    .map_err(io::Error::from)?;
+    let _ = reported_path;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+pub(crate) fn create_new_regular_file_fast(
+    parent: &Dir,
+    leaf: &str,
+    _reported_path: &str,
+) -> Result<std::fs::File, io::Error> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    parent.open_with(leaf, &options).map(CapFile::into_std)
+}
+
+pub(crate) fn open_regular_file_read_after_check(
+    parent: &Dir,
+    leaf: &str,
+    reported_path: &str,
+) -> Result<CapFile, ZeexError> {
+    let file = parent
+        .open(leaf)
+        .map_err(|error| map_io_error(reported_path, &error))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| map_io_error(reported_path, &error))?;
+    if is_symlink_or_reparse_point(&opened_meta) {
+        return Err(ZeexError::InvalidPath {
+            path: reported_path.to_owned(),
+            reason: String::from("path escapes storage root through symlink or mount"),
+        });
+    }
+    if !opened_meta.is_file() {
+        return Err(ZeexError::InvalidPath {
+            path: reported_path.to_owned(),
+            reason: String::from("target path is not a regular file"),
+        });
+    }
+    Ok(file)
+}
+
 pub(crate) fn inspect_regular_subdir(
     parent: &Dir,
     segment: &str,

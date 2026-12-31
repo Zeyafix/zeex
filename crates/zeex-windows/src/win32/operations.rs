@@ -19,14 +19,15 @@ use zeex_core::{
 };
 use zeex_ui::{
     ConflictDialogView, FileViewerKind, FolderToolbar, TrashEntryView, entry_name,
-    file_viewer_kind, format_byte_size, is_undo_banner_expired, rename_selection_range,
+    file_viewer_kind, is_undo_banner_expired, rename_selection_range,
 };
 
 use super::shell::{
     MenuEntry, confirm_destructive, pick_download_destination, pick_upload_files,
     pick_upload_folder, show_context_menu,
 };
-use super::{App, Input, bounds, control, read, send, set_enabled, text};
+use super::transfer::{TRANSFER_PROGRESS_BAR, TransferBarState};
+use super::{App, Input, bounds, control, invalidate, read, send, set_enabled, text, theme};
 
 pub(super) const TRASH_OPEN: usize = 200;
 pub(super) const TRASH_BACK: usize = 201;
@@ -173,11 +174,12 @@ pub(super) struct OpsPanel {
     trash_prev: HWND,
     trash_next: HWND,
     trash_rows: Vec<(HWND, HWND, HWND)>,
-    banner_text: HWND,
+    pub banner_text: HWND,
+    pub transfer_bar: HWND,
     pub banner_primary: HWND,
     pub banner_secondary: HWND,
     pub undo: Option<UndoBanner>,
-    pub transfer_text: Option<String>,
+    pub transfer: Option<TransferBarState>,
     pub prompt: Option<PromptKind>,
     prompt_title: HWND,
     pub prompt_input: HWND,
@@ -250,10 +252,17 @@ impl OpsPanel {
             trash_next: button(TRASH_NEXT, w!("Next"))?,
             trash_rows,
             banner_text: label(w!(""))?,
+            transfer_bar: control(
+                root,
+                w!("BUTTON"),
+                w!("Transfer progress"),
+                TRANSFER_PROGRESS_BAR,
+                WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
+            )?,
             banner_primary: button(UNDO_BTN, w!("Undo"))?,
             banner_secondary: button(UNDO_DISMISS, w!("Dismiss"))?,
             undo: None,
-            transfer_text: None,
+            transfer: None,
             prompt: None,
             prompt_title: label(w!(""))?,
             prompt_input,
@@ -276,7 +285,7 @@ impl OpsPanel {
         self.trash_items.clear();
         self.trash_page = 0;
         self.undo = None;
-        self.transfer_text = None;
+        self.transfer = None;
         self.prompt = None;
         self.conflict = None;
     }
@@ -294,9 +303,17 @@ impl OpsPanel {
     }
 
     pub(super) fn banner_visible(&self, toolbar: Option<&FolderToolbar>) -> bool {
-        self.transfer_text.is_some()
+        self.transfer.is_some()
             || self.undo.is_some()
             || toolbar.is_some_and(|bar| bar.clipboard_count > 0)
+    }
+
+    pub(super) const fn banner_height(&self, h: i32, bar_h: i32, gap: i32) -> i32 {
+        if self.transfer.is_some() {
+            h + bar_h + gap
+        } else {
+            h + gap
+        }
     }
 
     pub(super) fn place(
@@ -325,6 +342,7 @@ impl OpsPanel {
             );
         } else {
             place(self.banner_text, 0, 0, 1, 1, false);
+            place(self.transfer_bar, 0, 0, 1, 1, false);
             place(inspect_btn, 0, 0, 1, 1, false);
             place(self.banner_primary, 0, 0, 1, 1, false);
             place(self.banner_secondary, 0, 0, 1, 1, false);
@@ -376,15 +394,27 @@ impl OpsPanel {
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let btn_w = button;
-        if let Some(progress) = &self.transfer_text {
-            text(self.banner_text, progress);
-            text(self.banner_primary, "Cancel transfer");
-            set_enabled(self.banner_primary, true);
+        if let Some(state) = &self.transfer {
+            text(self.banner_text, &state.label);
+            text(self.transfer_bar, &state.accessible_name);
+            text(self.banner_primary, "Cancel");
+            set_enabled(self.banner_primary, state.can_cancel);
+            let bar_h = (h / 3).max(8);
+            let text_w = (width - btn_w - pad).max(40);
             place(inspect_btn, 0, 0, 1, 1, false);
-            place(self.banner_text, pad, y, width - btn_w - pad, h, true);
-            place(self.banner_primary, pad + width - btn_w, y, btn_w, h, true);
+            place(self.banner_text, pad, y, text_w, h, true);
+            place(self.transfer_bar, pad, y + h, text_w, bar_h, true);
+            place(
+                self.banner_primary,
+                pad + width - btn_w,
+                y + bar_h / 2,
+                btn_w,
+                h,
+                true,
+            );
             place(self.banner_secondary, 0, 0, 1, 1, false);
         } else if let Some(undo) = &self.undo {
+            place(self.transfer_bar, 0, 0, 1, 1, false);
             let dismiss_w = (h + 4).max(36);
             text(self.banner_text, &undo.message);
             text(self.banner_primary, "Undo");
@@ -416,6 +446,7 @@ impl OpsPanel {
                 true,
             );
         } else if let Some(bar) = toolbar.filter(|b| b.clipboard_count > 0) {
+            place(self.transfer_bar, 0, 0, 1, 1, false);
             let summary = bar.clipboard.as_ref().map_or_else(
                 || {
                     let verb = match bar.clipboard_mode {
@@ -867,26 +898,27 @@ impl App {
     }
 
     pub(super) fn show_transfer_progress(&mut self, label: &str, done: u64, total: u64) {
-        let detail = if total > 0 {
-            format!(
-                "{label} · {} / {}",
-                format_byte_size(done),
-                format_byte_size(total)
-            )
-        } else {
-            label.to_owned()
-        };
-        let needs_layout = self.ops.transfer_text.is_none();
-        self.ops.transfer_text = Some(detail);
+        let prev_phase = self
+            .ops
+            .transfer
+            .as_ref()
+            .map_or(0, |existing| existing.pulse_phase_permille);
+        let mut next = TransferBarState::from_local_stream(label, done, total);
+        next.pulse_phase_permille = prev_phase;
+        let needs_layout = self.ops.transfer.is_none();
+        theme::sync_transfer_bar_chrome(next.visual());
+        self.ops.transfer = Some(next);
         if needs_layout {
             self.layout();
-        } else if let Some(msg) = &self.ops.transfer_text {
-            text(self.ops.banner_text, msg);
+        } else if let Some(state) = &self.ops.transfer {
+            text(self.ops.banner_text, &state.label);
+            text(self.ops.transfer_bar, &state.accessible_name);
+            invalidate(self.ops.transfer_bar);
         }
     }
 
     pub(super) fn finish_transfer(&mut self, message: &str) {
-        self.ops.transfer_text = None;
+        self.ops.transfer = None;
         text(self.status, message);
         self.layout();
     }
@@ -1146,7 +1178,7 @@ impl App {
     }
 
     pub(super) fn tick_undo_banner(&mut self, now: Instant) {
-        let banner_showing_undo = self.ops.transfer_text.is_none();
+        let banner_showing_undo = self.ops.transfer.is_none();
         if !self.ops.expire_undo_at(now) {
             return;
         }
@@ -1243,10 +1275,8 @@ impl App {
         }
         match id {
             UNDO_BTN => {
-                if self.ops.transfer_text.is_some() {
-                    if let Some(conn) = &self.connection {
-                        conn.cancel_active_transfer();
-                    }
+                if self.ops.transfer.is_some() {
+                    self.trigger_transfer_cancel();
                 } else if self.ops.undo.is_some() {
                     self.trigger_undo();
                 } else {
@@ -1263,11 +1293,7 @@ impl App {
             }
             CLIPBOARD_PASTE => self.send_input(Input::Paste),
             CLIPBOARD_CANCEL => self.send_input(Input::ClearClipboard),
-            TRANSFER_CANCEL => {
-                if let Some(conn) = &self.connection {
-                    conn.cancel_active_transfer();
-                }
-            }
+            TRANSFER_CANCEL => self.trigger_transfer_cancel(),
             PROMPT_OK => self.submit_prompt(),
             PROMPT_CANCEL => self.cancel_prompt(),
             CONFLICT_OVERWRITE => self.resolve_conflict_click(ConflictPolicy::Overwrite),

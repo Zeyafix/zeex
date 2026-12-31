@@ -492,8 +492,9 @@ impl App {
             place,
         );
         let has_banner = show_toolbar && self.ops.banner_visible(self.toolbar.as_ref());
+        let transfer_bar_h = (h / 3).max(8);
         let list_y = if has_banner {
-            after_toolbar_y + h + gap
+            after_toolbar_y + self.ops.banner_height(h, transfer_bar_h, gap)
         } else {
             after_toolbar_y
         };

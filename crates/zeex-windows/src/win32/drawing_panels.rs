@@ -857,6 +857,89 @@ impl Drawing {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_transfer_progress_bar(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+        percent: Option<u8>,
+        indeterminate: bool,
+        pulse_phase_permille: u16,
+    ) -> Result<()> {
+        let dpi_f = f32::from(dpi.max(1));
+        let view_w =
+            f32::from(u16::try_from((bounds.right - bounds.left).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let view_h =
+            f32::from(u16::try_from((bounds.bottom - bounds.top).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let track_h = 6.0_f32.min(view_h);
+        let top = ((view_h - track_h) / 2.0).max(0.0);
+        let bottom = top + track_h;
+        let radius = track_h / 2.0;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.0,
+                top,
+                right: view_w,
+                bottom,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(palette.surface)));
+            self.brush.SetColor(&color(palette.divider));
+            self.dc.FillRoundedRectangle(&raw const track, &self.brush);
+            self.brush.SetColor(&color(palette.folder));
+            if indeterminate {
+                let seg_w = view_w * 0.34;
+                let frac = f32::from(pulse_phase_permille.min(1000)) / 1000.0;
+                let start = -seg_w + (view_w + seg_w) * frac;
+                let left = start.clamp(0.0, view_w);
+                let right = (start + seg_w).clamp(0.0, view_w);
+                if right > left {
+                    let fill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    self.dc.FillRoundedRectangle(&raw const fill, &self.brush);
+                }
+            } else if let Some(pct) = percent
+                && pct > 0
+            {
+                let fill_w = (view_w * f32::from(pct.min(100)) / 100.0)
+                    .max(track_h)
+                    .min(view_w);
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.0,
+                        top,
+                        right: fill_w,
+                        bottom,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.dc.FillRoundedRectangle(&raw const fill, &self.brush);
+            }
+            self.dc.EndDraw(None, None)
+        }
+    }
 }
 
 fn volume_card_title(volume: &StorageVolumeView) -> String {

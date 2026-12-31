@@ -359,6 +359,9 @@ enum CliCommand {
     RemoveClipboardEntry(Box<clipboard::RemoveClipboardEntryArgs>),
     ClearClipboard(Box<clipboard::ClearClipboardArgs>),
     Paste(Box<clipboard::PasteArgs>),
+    StartTransfer(Box<clipboard::StartTransferArgs>),
+    TransferProgress(Box<clipboard::TransferControlArgs>),
+    CancelTransfer(Box<clipboard::TransferControlArgs>),
     ResolveConflict(Box<clipboard::ResolveConflictArgs>),
     CancelConflict(Box<clipboard::CancelConflictArgs>),
     ImageInspect(Box<ImageInspectArgs>),
@@ -500,6 +503,8 @@ pub(crate) fn execute_persisted(
             | CoreEvent::ThumbnailDiskCacheStatusReported { .. }
             | CoreEvent::ThumbnailDiskCacheCleared { .. }
             | CoreEvent::TextSearched { .. }
+            | CoreEvent::TransferProgressReported { .. }
+            | CoreEvent::TransferCancelRequested { .. }
     ) {
         runtime.save_persisted_state()?;
     }
@@ -513,17 +518,100 @@ fn run_local_session(
     json: bool,
 ) -> Result<(), String> {
     let session = parse_session_id(id.unwrap_or("cli-session"), json)?;
-    let mut runtime = open_local_with_volumes(root, extra_volumes, json)?;
+    let runtime = std::sync::Arc::new(std::sync::Mutex::new(open_local_with_volumes(
+        root,
+        extra_volumes,
+        json,
+    )?));
+    let active_transfers = runtime
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active_transfers();
     let mut input = std::io::stdin().lock();
     let format = |e| format_remote_failure(&e, json);
+    let mut active_worker: Option<std::thread::JoinHandle<()>> = None;
     while let Some(line) =
         session::read_line(&mut input, zeex_protocol::MAX_COMMANDS_BODY_BYTES + 2)
             .map_err(format)?
     {
         let command = session::local_command(&line, &session).map_err(format)?;
-        let event =
-            execute_persisted(&mut runtime, command).map_err(|e| format_zeex_error(&e, json))?;
+        let event = match command {
+            CoreCommand::GetTransferProgress {
+                session_id,
+                transfer_id,
+            } => {
+                let (progress, result) = active_transfers
+                    .query(&session_id, transfer_id.as_deref())
+                    .map_err(|e| format_zeex_error(&e, json))?;
+                CoreEvent::TransferProgressReported {
+                    session_id,
+                    progress,
+                    result: result.map(Box::new),
+                }
+            }
+            CoreCommand::CancelTransfer {
+                session_id,
+                transfer_id,
+            } => {
+                let (resolved_id, cancelled) = active_transfers
+                    .request_cancel(&session_id, transfer_id.as_deref())
+                    .map_err(|e| format_zeex_error(&e, json))?;
+                CoreEvent::TransferCancelRequested {
+                    session_id,
+                    transfer_id: resolved_id,
+                    cancelled,
+                }
+            }
+            CoreCommand::StartTransfer {
+                session_id,
+                source,
+                destination_dir,
+                conflict_resolution,
+            } => {
+                let job = {
+                    let mut guard = runtime
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .begin_transfer_job(
+                            session_id.clone(),
+                            source,
+                            &destination_dir,
+                            conflict_resolution,
+                        )
+                        .map_err(|e| format_zeex_error(&e, json))?
+                };
+                let progress = job.initial_progress();
+                let runtime_bg = std::sync::Arc::clone(&runtime);
+                if let Some(prev) = active_worker.take() {
+                    let _ = prev.join();
+                }
+                active_worker = Some(std::thread::spawn(move || {
+                    let outcome = job.run();
+                    let mut guard = runtime_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.finish_transfer_job(outcome).is_ok() {
+                        let _ = guard.save_persisted_state();
+                    }
+                }));
+                CoreEvent::TransferStarted {
+                    session_id,
+                    progress,
+                }
+            }
+            other => {
+                let mut guard = runtime
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                execute_persisted(&mut guard, other).map_err(|e| format_zeex_error(&e, json))?
+            }
+        };
         session::write_line(&event, json).map_err(format)?;
+    }
+    if let Some(worker) = active_worker {
+        active_transfers.cancel_session_transfers(&session);
+        let _ = worker.join();
     }
     Ok(())
 }
@@ -855,6 +943,9 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         CliCommand::ClearClipboard(args) => clipboard::run_clear_clipboard(&args, json_mode),
         CliCommand::Paste(args) => clipboard::run_paste(*args, json_mode),
+        CliCommand::StartTransfer(args) => clipboard::run_start_transfer(*args, json_mode),
+        CliCommand::TransferProgress(args) => clipboard::run_transfer_progress(*args, json_mode),
+        CliCommand::CancelTransfer(args) => clipboard::run_cancel_transfer(*args, json_mode),
         CliCommand::ResolveConflict(args) => clipboard::run_resolve_conflict(*args, json_mode),
         CliCommand::CancelConflict(args) => clipboard::run_cancel_conflict(*args, json_mode),
         other => run_text_or_image(other, json_mode),

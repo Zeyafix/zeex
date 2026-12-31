@@ -33,6 +33,7 @@ use crate::text::{
     TextDocumentSaveMode, TextEditorSnapshot, TextRevision, TextSaveReport, TextSearchMatch,
     TextSearchResult, TextSearchScope, TextSearchTarget, TextWindow,
 };
+use crate::transfer::{TransferProgress, TransferSource, TransferStatus};
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, RestoreOutcome, TransferEntryOutcome,
     TrashItemId, TrashItemMetadata, TrashReason,
@@ -193,6 +194,9 @@ pub fn render_json_schema_files() -> Result<BTreeMap<String, String>, ContractEx
     export_json_schema::<ConflictResolution>("conflict-resolution.schema.json", &mut files)?;
     export_json_schema::<ConflictPrompt>("conflict-prompt.schema.json", &mut files)?;
     export_json_schema::<TransferEntryOutcome>("transfer-entry-outcome.schema.json", &mut files)?;
+    export_json_schema::<TransferStatus>("transfer-status.schema.json", &mut files)?;
+    export_json_schema::<TransferProgress>("transfer-progress.schema.json", &mut files)?;
+    export_json_schema::<TransferSource>("transfer-source.schema.json", &mut files)?;
     export_json_schema::<RestoreEntryOutcome>("restore-entry-outcome.schema.json", &mut files)?;
     export_json_schema::<RestoreOutcome>("restore-outcome.schema.json", &mut files)?;
     export_media_text_and_transport_schemas(&mut files)?;

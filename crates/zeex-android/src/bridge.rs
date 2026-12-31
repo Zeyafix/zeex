@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use jni::objects::{JByteArray, JObject};
 use jni::sys::{jbyteArray, jint};
@@ -9,11 +9,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use zeex_core::{
-    CoreCommand, ImageNavigationDirection, MountedVolumeSpec, RotationDirection, VolumeCapacity,
-    VolumeId, ZeexError,
+    ActiveTransferRegistry, CoreCommand, CoreEvent, ImageNavigationDirection, MountedVolumeSpec,
+    RotationDirection, SessionId, VolumeCapacity, VolumeId, ZeexError,
 };
 use zeex_ui::{
-    FocusKey, RowFocusPart, image_error_message, operation_error_message, text_error_message,
+    FocusKey, RowFocusPart, TransferProgressView, image_error_message, operation_error_message,
+    text_error_message,
 };
 
 use crate::phone::{FolderQuery, Phone, internal};
@@ -21,6 +22,7 @@ use crate::phone::{FolderQuery, Phone, internal};
 const VERSION: i32 = 4;
 const BINARY_FRAME_MAGIC: u8 = 0;
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
+static ACTIVE_TRANSFERS: Mutex<Option<(SessionId, Arc<ActiveTransferRegistry>)>> = Mutex::new(None);
 
 const fn default_thumbnail_size() -> u32 {
     zeex_core::DEFAULT_THUMBNAIL_MAX_DIMENSION
@@ -269,6 +271,14 @@ enum Request {
         challenge_id: String,
         approve: bool,
     },
+    TransferProgress {
+        #[serde(default, rename = "transferId")]
+        transfer_id: Option<String>,
+    },
+    CancelTransfer {
+        #[serde(default, rename = "transferId")]
+        transfer_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -307,11 +317,19 @@ impl Process {
                         _ => Phone::open_with_cache_dir(&state, resolved_cache, &storage)?,
                     };
                     phone.start_background_orphan_sweeper(runtime.handle());
+                    let session = phone.session.clone();
+                    let transfers = phone.server.active_transfers();
                     *slot = Some(Self { phone, runtime });
+                    if let Ok(mut guard) = ACTIVE_TRANSFERS.lock() {
+                        *guard = Some((session, transfers));
+                    }
                 }
                 Ok(BridgePayload::Json(json!({"version": VERSION})))
             }
             Request::Close => {
+                if let Ok(mut guard) = ACTIVE_TRANSFERS.lock() {
+                    *guard = None;
+                }
                 *slot = None;
                 Ok(BridgePayload::Json(json!({})))
             }
@@ -589,6 +607,101 @@ impl Process {
     }
 }
 
+fn try_dispatch_lock_free(request: &Request) -> Option<Result<BridgePayload, ZeexError>> {
+    match request {
+        Request::TransferProgress { transfer_id } => {
+            Some(dispatch_transfer_progress(transfer_id.as_deref()))
+        }
+        Request::CancelTransfer { transfer_id } => {
+            Some(dispatch_cancel_transfer(transfer_id.as_deref()))
+        }
+        Request::Command { command } => match command.as_ref() {
+            CoreCommand::GetTransferProgress {
+                session_id,
+                transfer_id,
+            } => Some(dispatch_transfer_command_get(
+                session_id,
+                transfer_id.as_deref(),
+            )),
+            CoreCommand::CancelTransfer {
+                session_id,
+                transfer_id,
+            } => Some(dispatch_transfer_command_cancel(
+                session_id,
+                transfer_id.as_deref(),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn current_active_transfers() -> Result<(SessionId, Arc<ActiveTransferRegistry>), ZeexError> {
+    let guard = ACTIVE_TRANSFERS
+        .lock()
+        .map_err(|_| internal("transfer registry lock poisoned"))?;
+    guard.clone().ok_or_else(|| internal("phone is closed"))
+}
+
+fn dispatch_transfer_progress(transfer_id: Option<&str>) -> Result<BridgePayload, ZeexError> {
+    let (session_id, registry) = current_active_transfers()?;
+    let (progress, result) = registry.query(&session_id, transfer_id)?;
+    let view = progress.as_ref().map(TransferProgressView::from_progress);
+    Ok(BridgePayload::Json(json!({
+        "progress": view,
+        "result": result,
+    })))
+}
+
+fn dispatch_cancel_transfer(transfer_id: Option<&str>) -> Result<BridgePayload, ZeexError> {
+    let (session_id, registry) = current_active_transfers()?;
+    let (resolved_id, cancelled) = registry.request_cancel(&session_id, transfer_id)?;
+    Ok(BridgePayload::Json(json!({
+        "transferId": resolved_id,
+        "cancelled": cancelled,
+    })))
+}
+
+fn dispatch_transfer_command_get(
+    session_id: &SessionId,
+    transfer_id: Option<&str>,
+) -> Result<BridgePayload, ZeexError> {
+    let (phone_session, registry) = current_active_transfers()?;
+    if *session_id != phone_session {
+        return Err(ZeexError::PermissionDenied {
+            path: String::from("session"),
+        });
+    }
+    let (progress, result) = registry.query(session_id, transfer_id)?;
+    serde_json::to_value(CoreEvent::TransferProgressReported {
+        session_id: session_id.clone(),
+        progress,
+        result: result.map(Box::new),
+    })
+    .map(BridgePayload::Json)
+    .map_err(|e| internal(&e.to_string()))
+}
+
+fn dispatch_transfer_command_cancel(
+    session_id: &SessionId,
+    transfer_id: Option<&str>,
+) -> Result<BridgePayload, ZeexError> {
+    let (phone_session, registry) = current_active_transfers()?;
+    if *session_id != phone_session {
+        return Err(ZeexError::PermissionDenied {
+            path: String::from("session"),
+        });
+    }
+    let (resolved_id, cancelled) = registry.request_cancel(session_id, transfer_id)?;
+    serde_json::to_value(CoreEvent::TransferCancelRequested {
+        session_id: session_id.clone(),
+        transfer_id: resolved_id,
+        cancelled,
+    })
+    .map(BridgePayload::Json)
+    .map_err(|e| internal(&e.to_string()))
+}
+
 fn dispatch_payload(version: i32, input: &[u8]) -> Result<BridgePayload, ZeexError> {
     if version != VERSION {
         return Err(internal("incompatible Android binding"));
@@ -617,7 +730,10 @@ fn dispatch_payload(version: i32, input: &[u8]) -> Result<BridgePayload, ZeexErr
             .map_err(|_| internal("phone lock poisoned"))?;
         return Process::dispatch_binary(&mut slot, request, payload);
     }
-    let request = serde_json::from_slice(input).map_err(|e| internal(&e.to_string()))?;
+    let request: Request = serde_json::from_slice(input).map_err(|e| internal(&e.to_string()))?;
+    if let Some(result) = try_dispatch_lock_free(&request) {
+        return result;
+    }
     let mut slot = PROCESS
         .lock()
         .map_err(|_| internal("phone lock poisoned"))?;
@@ -661,3 +777,7 @@ extern "system" fn Java_com_zeex_app_NativeBridge_exchange__I_3B<'local>(
 #[cfg(test)]
 #[path = "bridge_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "transfer_tests.rs"]
+mod transfer_tests;

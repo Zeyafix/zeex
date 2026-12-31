@@ -344,6 +344,84 @@
     {
       "type": "object",
       "properties": {
+        "conflictResolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictResolution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "destinationDir": {
+          "type": "string",
+          "default": ""
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "source": {
+          "$ref": "#/$defs/TransferSource"
+        },
+        "type": {
+          "type": "string",
+          "const": "start_transfer"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "source"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transferId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "get_transfer_progress"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transferId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "cancel_transfer"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "paths": {
           "type": "array",
           "items": {
@@ -1675,6 +1753,80 @@
       "required": [
         "enabled",
         "maxBytes"
+      ]
+    },
+    "TransferSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "clipboard"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "copy_entries"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "sources"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "move_entries"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "sources"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "conflictId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "resume_conflict"
+            },
+            "resolution": {
+              "$ref": "#/$defs/ConflictResolution"
+            }
+          },
+          "required": [
+            "kind",
+            "conflictId",
+            "resolution"
+          ]
+        }
       ]
     },
     "TransportSecurityMode": {

@@ -18,6 +18,7 @@ mod tab_previews;
 mod theme;
 mod thumbnails;
 mod toolbar;
+mod transfer;
 mod uia;
 #[cfg(test)]
 mod uia_clipboard_test;
@@ -37,6 +38,8 @@ mod uia_test;
 mod uia_text_search_test;
 #[cfg(test)]
 mod uia_thumbnail_cache_test;
+#[cfg(test)]
+mod uia_transfer_test;
 #[cfg(test)]
 mod uia_updates_test;
 mod volumes;
@@ -565,6 +568,8 @@ impl App {
                 done_bytes,
                 total_bytes,
             } => self.show_transfer_progress(&label, done_bytes, total_bytes),
+            Update::RemoteTransferProgress(view) => self.show_remote_transfer_progress(&view),
+            Update::RemoteTransferCleared => self.clear_remote_transfer_progress(),
             Update::TransferFinished(message) => self.finish_transfer(&message),
             Update::ExternalOpenReady {
                 local_path,
@@ -656,6 +661,7 @@ impl App {
         }
         self.flush_pending_text_sync(false);
         self.tick_undo_banner(Instant::now());
+        self.tick_transfer_progress_bar();
         self.pairing.update_countdown(self.status);
         self.animate_tabs();
         self.tick_image_animation();

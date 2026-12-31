@@ -76,6 +76,13 @@
     <string name="clipboard_title_cut_one">Cut · 1 item</string>
     <string name="clipboard_title_cut_many">Cut · %1$d items</string>
     <string name="clipboard_readonly_suffix">%1$s · read-only</string>
+    <string name="cancel_transfer_description">Cancel active file transfer</string>
+    <string name="transfer_cancelling_headline">Cancelling…</string>
+    <string name="transfer_cancelling_detail">Restoring destination…</string>
+    <string name="transfer_cancelled_notice">Transfer cancelled</string>
+    <string name="transfer_cancelled_restored">Transfer cancelled — destination restored</string>
+    <string name="transfer_progress_description">%1$s, %2$d percent</string>
+    <string name="transfer_progress_indeterminate_description">%1$s</string>
     <string name="trash_title">Trash</string>
     <string name="trash_back">Back</string>
     <string name="empty_trash">Empty Trash</string>

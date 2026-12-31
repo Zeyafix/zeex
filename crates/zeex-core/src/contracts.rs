@@ -18,6 +18,7 @@ use crate::text::{
     ConflictActualState, OpenedTextDocument, TextDocumentSaveMode, TextEditorSnapshot,
     TextRevision, TextSaveReport, TextSearchResult, TextSearchTarget, TextWindow,
 };
+use crate::transfer::{TransferProgress, TransferSource};
 use crate::trash::{
     ConflictOperation, ConflictPrompt, RestoreEntryOutcome, TransferEntryOutcome, TrashItemId,
     TrashItemMetadata,
@@ -476,6 +477,30 @@ pub enum CoreCommand {
     },
 
     #[serde(rename_all = "camelCase")]
+    StartTransfer {
+        session_id: SessionId,
+        source: TransferSource,
+        #[serde(default)]
+        destination_dir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict_resolution: Option<ConflictResolution>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    GetTransferProgress {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer_id: Option<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    CancelTransfer {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer_id: Option<String>,
+    },
+
+    #[serde(rename_all = "camelCase")]
     MoveToTrash {
         session_id: SessionId,
         paths: Vec<String>,
@@ -787,6 +812,9 @@ impl CoreCommand {
             | Self::CopyEntries { session_id, .. }
             | Self::MoveEntries { session_id, .. }
             | Self::PasteClipboard { session_id, .. }
+            | Self::StartTransfer { session_id, .. }
+            | Self::GetTransferProgress { session_id, .. }
+            | Self::CancelTransfer { session_id, .. }
             | Self::MoveToTrash { session_id, .. }
             | Self::ListTrash { session_id }
             | Self::RestoreFromTrash { session_id, .. }
@@ -853,6 +881,8 @@ impl CoreCommand {
             | Self::ResolveImageSiblings { .. }
             | Self::GetTextDocument { .. }
             | Self::SearchText { .. }
+            | Self::GetTransferProgress { .. }
+            | Self::CancelTransfer { .. }
             | Self::ListPendingPcPairings { .. }
             | Self::ListPcSessions { .. } => false,
             Self::Session { action, .. } => !matches!(action, SessionAction::GetSnapshot),
@@ -944,6 +974,38 @@ pub enum CoreEvent {
         operation: ConflictOperation,
         entries: Vec<TransferEntryOutcome>,
         applied_to_all_policy: Option<ConflictPolicy>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TransferStarted {
+        session_id: SessionId,
+        progress: TransferProgress,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TransferProgressReported {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<TransferProgress>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Box<CoreEvent>>,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TransferCancelRequested {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer_id: Option<String>,
+        cancelled: bool,
+    },
+
+    #[serde(rename_all = "camelCase")]
+    TransferCancelled {
+        session_id: SessionId,
+        transfer_id: String,
+        operation: ConflictOperation,
+        rolled_back_entries: u64,
+        restored_trash_entries: u64,
     },
 
     #[serde(rename_all = "camelCase")]

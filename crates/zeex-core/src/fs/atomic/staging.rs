@@ -244,6 +244,7 @@ pub(crate) struct StageDirGuard {
     lock_file_name: String,
     lock_file: Option<FileLock>,
     armed: bool,
+    sync_on_drop: bool,
 }
 
 impl StageDirGuard {
@@ -261,6 +262,7 @@ impl StageDirGuard {
             lock_file_name,
             lock_file: Some(lock_file),
             armed: true,
+            sync_on_drop: true,
         }
     }
 
@@ -288,6 +290,10 @@ impl StageDirGuard {
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
+
+    pub(crate) fn skip_sync_on_drop(&mut self) {
+        self.sync_on_drop = false;
+    }
 }
 
 impl Drop for StageDirGuard {
@@ -301,8 +307,10 @@ impl Drop for StageDirGuard {
         drop(self.lock_file.take());
         if coord_lock.is_ok() {
             let _ = self.temp_dir.remove_file(&self.lock_file_name);
-            let _ = sync_dir_handle(&self.temp_dir, INTERNAL_TEMP_DIR_NAME);
-        } else if self.armed {
+            if self.sync_on_drop {
+                let _ = sync_dir_handle(&self.temp_dir, INTERNAL_TEMP_DIR_NAME);
+            }
+        } else if self.armed && self.sync_on_drop {
             let _ = sync_dir_handle(&self.temp_dir, INTERNAL_TEMP_DIR_NAME);
         }
         drop(coord_lock);
@@ -314,6 +322,7 @@ fn try_create_staging_dir_attempt(
     coord_mutex: &Arc<Mutex<()>>,
     dir_name: String,
     _coord_lock: &StagingCoordLock<'_>,
+    sync_temp_dir: bool,
 ) -> Result<Option<StageDirGuard>, ZeexError> {
     let lock_file_name = staging_lock_file_name(&dir_name);
     let lock_reported_path = format!("{INTERNAL_TEMP_DIR_NAME}/{lock_file_name}");
@@ -364,7 +373,7 @@ fn try_create_staging_dir_attempt(
                     return Err(error);
                 }
             };
-            if let Err(error) = sync_dir_handle(temp_dir, INTERNAL_TEMP_DIR_NAME) {
+            if sync_temp_dir && let Err(error) = sync_dir_handle(temp_dir, INTERNAL_TEMP_DIR_NAME) {
                 rollback_staging_dir_creation(
                     temp_dir,
                     Some(&dir_name),
@@ -374,13 +383,17 @@ fn try_create_staging_dir_attempt(
                 return Err(error);
             }
             register_active_staging_dir(&dir_name);
-            Ok(Some(StageDirGuard::new(
+            let mut guard = StageDirGuard::new(
                 guard_dir,
                 Arc::clone(coord_mutex),
                 dir_name,
                 lock_file_name,
                 stage_lock,
-            )))
+            );
+            if !sync_temp_dir {
+                guard.skip_sync_on_drop();
+            }
+            Ok(Some(guard))
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             rollback_staging_dir_creation(temp_dir, None, &lock_file_name, Some(stage_lock));
@@ -395,7 +408,18 @@ fn try_create_staging_dir_attempt(
 
 impl StorageRoot {
     pub(crate) fn create_unique_staging_dir(&self) -> Result<StageDirGuard, ZeexError> {
-        let temp_dir = self.ensure_internal_temp_dir_handle()?;
+        self.create_unique_staging_dir_with_sync(true)
+    }
+
+    pub(crate) fn create_unique_staging_dir_with_sync(
+        &self,
+        sync_temp_dir: bool,
+    ) -> Result<StageDirGuard, ZeexError> {
+        let temp_dir = if sync_temp_dir {
+            self.ensure_internal_temp_dir_handle()?
+        } else {
+            self.ensure_internal_temp_dir_handle_fast()?
+        };
         let coord_mutex = staging_coord_mutex_for_root(self.root_path());
         let coord_lock = acquire_staging_coord_lock(&coord_mutex, &temp_dir)?;
         let pid = process::id();
@@ -406,9 +430,13 @@ impl StorageRoot {
         for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
             let sequence = STAGE_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let dir_name = format!("{STAGING_DIR_PREFIX}{pid}-{nanos}-{sequence}");
-            if let Some(guard) =
-                try_create_staging_dir_attempt(&temp_dir, &coord_mutex, dir_name, &coord_lock)?
-            {
+            if let Some(guard) = try_create_staging_dir_attempt(
+                &temp_dir,
+                &coord_mutex,
+                dir_name,
+                &coord_lock,
+                sync_temp_dir,
+            )? {
                 return Ok(guard);
             }
         }
@@ -419,11 +447,27 @@ impl StorageRoot {
     }
 
     pub(crate) fn ensure_internal_temp_dir_handle(&self) -> Result<Dir, ZeexError> {
-        ensure_regular_subdir(
+        let dir = ensure_regular_subdir(
             self.root_dir(),
             INTERNAL_TEMP_DIR_NAME,
             INTERNAL_TEMP_DIR_NAME,
             "internal temp path is not a regular directory",
-        )
+        )?;
+        self.caps().temp_dir_synced.store(true, Ordering::Relaxed);
+        Ok(dir)
+    }
+
+    pub(crate) fn ensure_internal_temp_dir_handle_fast(&self) -> Result<Dir, ZeexError> {
+        if self.caps().temp_dir_synced.load(Ordering::Relaxed)
+            && let Ok(dir) = open_regular_subdir(
+                self.root_dir(),
+                INTERNAL_TEMP_DIR_NAME,
+                INTERNAL_TEMP_DIR_NAME,
+                "internal temp path is not a regular directory",
+            )
+        {
+            return Ok(dir);
+        }
+        self.ensure_internal_temp_dir_handle()
     }
 }
