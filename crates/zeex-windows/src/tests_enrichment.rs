@@ -78,12 +78,10 @@ async fn video_thumbnails_stream_is_video_flag_over_pc_access() -> Result {
                 path,
                 width,
                 height,
-                is_video,
                 rgba_bytes,
             } if path == "sample_clip.mp4" => {
                 assert_eq!(generation, 1);
                 assert_eq!(revision, rev);
-                assert!(is_video);
                 assert_eq!((width, height), (64, 36));
                 assert_eq!(rgba_bytes.len(), 64 * 36 * 4);
                 break;

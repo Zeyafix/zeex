@@ -6,7 +6,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use zeex_client::{Client, RemoteFailure, SessionUpdate};
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryRange, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot,
-    ThumbnailMediaKind, VolumeId,
+    VolumeId,
 };
 use zeex_ui::{
     AcceptOutcome, FolderToolbar, Navigation, PendingRequest, RecoveryAction, StorageVolumeView,
@@ -869,7 +869,6 @@ impl BrowseState<'_> {
                         path: thumbnail.relative_path,
                         width: thumbnail.width,
                         height: thumbnail.height,
-                        is_video: thumbnail.media_kind == ThumbnailMediaKind::Video,
                         rgba_bytes: thumbnail.rgba_bytes,
                     });
                 }
