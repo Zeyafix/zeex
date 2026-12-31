@@ -523,11 +523,13 @@ internal class FolderBrowser(
                         files.adapter = entries
                         lastViewportDp = viewportDp(activity, files)
                         fetch(restore?.first ?: 0, restore?.revision, forceReload = false)
+                        operations.syncActiveTransfer()
                     }
                 }
             }
         } else {
             fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true)
+            operations.syncActiveTransfer()
         }
     }
 

@@ -5,16 +5,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::ZeexError;
-use crate::fs::atomic::{PublishMode, StageDirGuard, stream_copy_with_buffer};
+use crate::fs::atomic::{PublishMode, StageDirGuard, TransferDurability, stream_copy_cancellable};
 use crate::fs::confined::{
     is_case_only_same_entry, is_segment_path_same_or_descendant, is_symlink_or_reparse_point,
-    open_confined_dir_owned, open_parent_for_segments, open_regular_file_read, open_regular_subdir,
-    remove_entry_in_dir, sync_dir_handle,
+    open_confined_dir_owned, open_parent_for_segments, open_regular_file_read,
+    open_regular_file_read_after_check, open_regular_subdir, remove_entry_in_dir, sync_dir_handle,
 };
 use crate::fs::error::{is_cross_device_error, map_io_error};
 use crate::fs::metadata::{StorageEntryMetadata, metadata_for_entry_in_dir};
 use crate::fs::path::{StorageRoot, ValidatedPath, parse_non_root_segments, validate_entry_name};
-use crate::fs::{INTERNAL_TEMP_DIR_NAME, STREAM_COPY_BUFFER_BYTES};
+use crate::fs::{INTERNAL_TEMP_DIR_NAME, TRANSFER_COPY_BUFFER_BYTES};
+use crate::transfer::{ActiveTransferHandle, TransferStepError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +44,8 @@ struct CopyDirectoryProgress<'a> {
     bytes_copied: u64,
     work_stack: Vec<CopyWorkItem>,
     buffer: &'a mut [u8],
+    durability: TransferDurability,
+    progress: Option<&'a ActiveTransferHandle>,
 }
 
 struct CopyWorkItem {
@@ -317,6 +320,30 @@ impl StorageRoot {
         from: &ValidatedPath,
         to: &ValidatedPath,
     ) -> Result<CopyReport, ZeexError> {
+        let mut buffer = vec![0_u8; TRANSFER_COPY_BUFFER_BYTES];
+        match self.copy_validated_entry_cancellable(
+            from,
+            to,
+            &mut buffer,
+            TransferDurability::BestEffortCopy,
+            None,
+        ) {
+            Ok(report) => Ok(report),
+            Err(TransferStepError::Error(error)) => Err(error),
+            Err(TransferStepError::Cancelled) => Err(ZeexError::Internal {
+                detail: String::from("copy unexpectedly cancelled without handle"),
+            }),
+        }
+    }
+
+    pub(crate) fn copy_validated_entry_cancellable(
+        &self,
+        from: &ValidatedPath,
+        to: &ValidatedPath,
+        buffer: &mut [u8],
+        durability: TransferDurability,
+        progress: Option<&ActiveTransferHandle>,
+    ) -> Result<CopyReport, TransferStepError> {
         let fresh_from = self.ensure_owned_non_root(from)?;
         let fresh_to = self.ensure_owned_non_root(to)?;
         let from_segments = parse_non_root_segments(fresh_from.relative_path())?;
@@ -332,7 +359,8 @@ impl StorageRoot {
             return Err(ZeexError::InvalidPath {
                 path: fresh_from.relative_path().to_owned(),
                 reason: String::from("path escapes storage root through symlink or mount"),
-            });
+            }
+            .into());
         }
 
         let (to_parent, to_leaf) =
@@ -349,24 +377,34 @@ impl StorageRoot {
             return Err(ZeexError::InvalidPath {
                 path: fresh_to.relative_path().to_owned(),
                 reason: String::from("cannot copy a directory into itself or its descendant"),
-            });
+            }
+            .into());
         }
 
         ensure_target_slot_available(&to_parent, &to_leaf, fresh_to.relative_path(), false)?;
 
-        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
-
         if from_meta.is_file() {
-            let mut source_file =
-                open_regular_file_read(&from_parent, &from_leaf, fresh_from.relative_path())?;
-            drop(to_parent);
-            let bytes_copied = self.atomic_write_to_segments_reopening(
-                &to_segments,
+            let mut source_file = open_regular_file_read_after_check(
+                &from_parent,
+                &from_leaf,
+                fresh_from.relative_path(),
+            )?;
+            let bytes_copied = self.copy_stream_into_dir_cancellable(
+                &to_parent,
+                &to_leaf,
                 fresh_to.relative_path(),
                 &mut source_file,
-                &mut buffer,
+                Some(from_meta.len()),
+                buffer,
                 PublishMode::CreateNewOnly,
+                durability,
+                true,
+                None,
+                progress,
             )?;
+            if let Some(handle) = progress {
+                handle.add_completed_entries(1);
+            }
             return Ok(CopyReport {
                 source_relative_path: fresh_from.relative_path().to_owned(),
                 destination_relative_path: fresh_to.relative_path().to_owned(),
@@ -393,19 +431,22 @@ impl StorageRoot {
                 .iter()
                 .map(|segment| (*segment).to_owned())
                 .collect();
-            return self.copy_directory_staged(
+            return self.copy_directory_staged_cancellable(
                 &source_owned,
                 fresh_from.relative_path(),
                 &dest_owned,
                 fresh_to.relative_path(),
-                &mut buffer,
+                buffer,
+                durability,
+                progress,
             );
         }
 
         Err(ZeexError::InvalidPath {
             path: fresh_from.relative_path().to_owned(),
             reason: String::from("unsupported filesystem entry type for copy"),
-        })
+        }
+        .into())
     }
 
     pub(crate) fn stage_directory_tree(
@@ -416,8 +457,36 @@ impl StorageRoot {
         dest_relative: &str,
         buffer: &mut [u8],
     ) -> Result<(StageDirGuard, CopyReport), ZeexError> {
+        match self.stage_directory_tree_cancellable(
+            source_segments,
+            source_relative,
+            dest_segments,
+            dest_relative,
+            buffer,
+            TransferDurability::DurableMove,
+            None,
+        ) {
+            Ok(result) => Ok(result),
+            Err(TransferStepError::Error(error)) => Err(error),
+            Err(TransferStepError::Cancelled) => Err(ZeexError::Internal {
+                detail: String::from("stage directory unexpectedly cancelled without handle"),
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_directory_tree_cancellable(
+        &self,
+        source_segments: Vec<String>,
+        source_relative: &str,
+        dest_segments: Vec<String>,
+        dest_relative: &str,
+        buffer: &mut [u8],
+        durability: TransferDurability,
+        progress: Option<&ActiveTransferHandle>,
+    ) -> Result<(StageDirGuard, CopyReport), TransferStepError> {
         let stage_guard = self.create_unique_staging_dir()?;
-        let mut progress = CopyDirectoryProgress {
+        let mut dir_progress = CopyDirectoryProgress {
             files_copied: 0,
             directories_created: 1,
             bytes_copied: 0,
@@ -429,19 +498,27 @@ impl StorageRoot {
                 dest_relative: dest_relative.to_owned(),
             }],
             buffer,
+            durability,
+            progress,
         };
 
         {
             let stage_root = stage_guard.open_dir()?;
             let skip_dir = stage_guard.dir_name().to_owned();
             let skip_lock = stage_guard.lock_file_name().to_owned();
-            while let Some(item) = progress.work_stack.pop() {
+            while let Some(item) = dir_progress.work_stack.pop() {
+                if dir_progress
+                    .progress
+                    .is_some_and(ActiveTransferHandle::is_cancelled)
+                {
+                    return Err(TransferStepError::Cancelled);
+                }
                 self.copy_directory_children_into_stage(
                     &stage_root,
                     &item,
                     &skip_dir,
                     &skip_lock,
-                    &mut progress,
+                    &mut dir_progress,
                 )?;
             }
             sync_dir_handle(&stage_root, dest_relative)?;
@@ -453,9 +530,9 @@ impl StorageRoot {
             CopyReport {
                 source_relative_path: source_relative.to_owned(),
                 destination_relative_path: dest_relative.to_owned(),
-                files_copied: progress.files_copied,
-                directories_created: progress.directories_created,
-                bytes_copied: progress.bytes_copied,
+                files_copied: dir_progress.files_copied,
+                directories_created: dir_progress.directories_created,
+                bytes_copied: dir_progress.bytes_copied,
             },
         ))
     }
@@ -494,13 +571,46 @@ impl StorageRoot {
         dest_relative: &str,
         buffer: &mut [u8],
     ) -> Result<CopyReport, ZeexError> {
-        let (mut stage_guard, report) = self.stage_directory_tree(
+        match self.copy_directory_staged_cancellable(
+            source_segments,
+            source_relative,
+            dest_segments,
+            dest_relative,
+            buffer,
+            TransferDurability::DurableMove,
+            None,
+        ) {
+            Ok(report) => Ok(report),
+            Err(TransferStepError::Error(error)) => Err(error),
+            Err(TransferStepError::Cancelled) => Err(ZeexError::Internal {
+                detail: String::from("directory copy unexpectedly cancelled without handle"),
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_directory_staged_cancellable(
+        &self,
+        source_segments: &[String],
+        source_relative: &str,
+        dest_segments: &[String],
+        dest_relative: &str,
+        buffer: &mut [u8],
+        durability: TransferDurability,
+        progress: Option<&ActiveTransferHandle>,
+    ) -> Result<CopyReport, TransferStepError> {
+        let (mut stage_guard, report) = self.stage_directory_tree_cancellable(
             source_segments.to_vec(),
             source_relative,
             dest_segments.to_vec(),
             dest_relative,
             buffer,
+            durability,
+            progress,
         )?;
+        if progress.is_some_and(ActiveTransferHandle::is_cancelled) {
+            return Err(TransferStepError::Cancelled);
+        }
         self.publish_staged_directory(
             &mut stage_guard,
             source_segments,
@@ -510,6 +620,7 @@ impl StorageRoot {
         Ok(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_regular_file_into_stage(
         source_dir: &Dir,
         stage_dir: &Dir,
@@ -517,22 +628,31 @@ impl StorageRoot {
         child_source_relative: &str,
         child_dest_relative: &str,
         buffer: &mut [u8],
-    ) -> Result<u64, ZeexError> {
+        durability: TransferDurability,
+        progress: Option<&ActiveTransferHandle>,
+    ) -> Result<u64, TransferStepError> {
         let mut source_file =
-            open_regular_file_read(source_dir, entry_name, child_source_relative)?;
+            open_regular_file_read_after_check(source_dir, entry_name, child_source_relative)?;
         let mut options = CapOpenOptions::new();
         options.write(true).create_new(true);
         let mut staged_file = stage_dir
             .open_with(entry_name, &options)
             .map_err(|error| map_io_error(child_dest_relative, &error))?;
-        let written = stream_copy_with_buffer(&mut source_file, &mut staged_file, buffer)
-            .map_err(|error| map_io_error(child_dest_relative, &error))?;
+        let written = stream_copy_cancellable(
+            &mut source_file,
+            &mut staged_file,
+            buffer,
+            child_dest_relative,
+            progress,
+        )?;
         staged_file
             .flush()
             .map_err(|error| map_io_error(child_dest_relative, &error))?;
-        staged_file
-            .sync_all()
-            .map_err(|error| map_io_error(child_dest_relative, &error))?;
+        if durability == TransferDurability::DurableMove {
+            staged_file
+                .sync_all()
+                .map_err(|error| map_io_error(child_dest_relative, &error))?;
+        }
         drop(staged_file);
         drop(source_file);
         Ok(written)
@@ -551,6 +671,51 @@ impl StorageRoot {
             && (entry_name == active_stage_dir || entry_name == active_stage_lock)
     }
 
+    fn stage_child_directory(
+        &self,
+        stage_dir: &Dir,
+        item: &CopyWorkItem,
+        entry_name: &str,
+        child_source_relative: String,
+        child_dest_relative: String,
+        progress: &mut CopyDirectoryProgress<'_>,
+    ) -> Result<(), TransferStepError> {
+        let mut child_source_segments = item.source_segments.clone();
+        child_source_segments.push(entry_name.to_owned());
+        let mut child_stage_segments = item.stage_segments.clone();
+        child_stage_segments.push(entry_name.to_owned());
+        let mut child_dest_segments = item.dest_segments.clone();
+        child_dest_segments.push(entry_name.to_owned());
+
+        let source_refs: Vec<&str> = child_source_segments.iter().map(String::as_str).collect();
+        let dest_refs: Vec<&str> = child_dest_segments.iter().map(String::as_str).collect();
+        if is_segment_path_same_or_descendant(
+            self.root_dir(),
+            &source_refs,
+            &dest_refs,
+            &child_source_relative,
+        )? {
+            return Err(ZeexError::InvalidPath {
+                path: child_source_relative,
+                reason: String::from("symlink cycle or recursive containment detected during copy"),
+            }
+            .into());
+        }
+
+        stage_dir
+            .create_dir(entry_name)
+            .map_err(|error| map_io_error(&child_dest_relative, &error))?;
+        progress.directories_created = progress.directories_created.saturating_add(1);
+        progress.work_stack.push(CopyWorkItem {
+            source_segments: child_source_segments,
+            source_relative: child_source_relative,
+            stage_segments: child_stage_segments,
+            dest_segments: child_dest_segments,
+            dest_relative: child_dest_relative,
+        });
+        Ok(())
+    }
+
     fn copy_directory_children_into_stage(
         &self,
         stage_root: &Dir,
@@ -558,7 +723,7 @@ impl StorageRoot {
         active_stage_dir: &str,
         active_stage_lock: &str,
         progress: &mut CopyDirectoryProgress<'_>,
-    ) -> Result<(), ZeexError> {
+    ) -> Result<(), TransferStepError> {
         let source_dir = open_confined_dir_owned(
             self.root_dir(),
             &item.source_segments,
@@ -576,6 +741,12 @@ impl StorageRoot {
             .entries()
             .map_err(|error| map_io_error(&item.source_relative, &error))?;
         for entry_result in entries {
+            if progress
+                .progress
+                .is_some_and(ActiveTransferHandle::is_cancelled)
+            {
+                return Err(TransferStepError::Cancelled);
+            }
             let entry =
                 entry_result.map_err(|error| map_io_error(&item.source_relative, &error))?;
             let entry_name =
@@ -606,10 +777,14 @@ impl StorageRoot {
                 return Err(ZeexError::InvalidPath {
                     path: child_source_relative,
                     reason: String::from("path escapes storage root through symlink or mount"),
-                });
+                }
+                .into());
             }
 
             if child_meta.is_file() {
+                if let Some(handle) = progress.progress {
+                    handle.set_active_item(Some(entry_name.clone()));
+                }
                 let written = Self::copy_regular_file_into_stage(
                     &source_dir,
                     &stage_dir,
@@ -617,50 +792,29 @@ impl StorageRoot {
                     &child_source_relative,
                     &child_dest_relative,
                     progress.buffer,
+                    progress.durability,
+                    progress.progress,
                 )?;
                 progress.files_copied = progress.files_copied.saturating_add(1);
                 progress.bytes_copied = progress.bytes_copied.saturating_add(written);
-            } else if child_meta.is_dir() {
-                let mut child_source_segments = item.source_segments.clone();
-                child_source_segments.push(entry_name.clone());
-                let mut child_stage_segments = item.stage_segments.clone();
-                child_stage_segments.push(entry_name.clone());
-                let mut child_dest_segments = item.dest_segments.clone();
-                child_dest_segments.push(entry_name.clone());
-
-                let source_refs: Vec<&str> =
-                    child_source_segments.iter().map(String::as_str).collect();
-                let dest_refs: Vec<&str> = child_dest_segments.iter().map(String::as_str).collect();
-                if is_segment_path_same_or_descendant(
-                    self.root_dir(),
-                    &source_refs,
-                    &dest_refs,
-                    &child_source_relative,
-                )? {
-                    return Err(ZeexError::InvalidPath {
-                        path: child_source_relative,
-                        reason: String::from(
-                            "symlink cycle or recursive containment detected during copy",
-                        ),
-                    });
+                if let Some(handle) = progress.progress {
+                    handle.add_completed_entries(1);
                 }
-
-                stage_dir
-                    .create_dir(&entry_name)
-                    .map_err(|error| map_io_error(&child_dest_relative, &error))?;
-                progress.directories_created = progress.directories_created.saturating_add(1);
-                progress.work_stack.push(CopyWorkItem {
-                    source_segments: child_source_segments,
-                    source_relative: child_source_relative,
-                    stage_segments: child_stage_segments,
-                    dest_segments: child_dest_segments,
-                    dest_relative: child_dest_relative,
-                });
+            } else if child_meta.is_dir() {
+                self.stage_child_directory(
+                    &stage_dir,
+                    item,
+                    &entry_name,
+                    child_source_relative,
+                    child_dest_relative,
+                    progress,
+                )?;
             } else {
                 return Err(ZeexError::InvalidPath {
                     path: child_source_relative,
                     reason: String::from("unsupported filesystem entry type for copy"),
-                });
+                }
+                .into());
             }
         }
         sync_dir_handle(&stage_dir, &item.dest_relative)?;
@@ -672,6 +826,23 @@ impl StorageRoot {
         from: &ValidatedPath,
         to: &ValidatedPath,
     ) -> Result<MoveReport, ZeexError> {
+        let mut buffer = vec![0_u8; TRANSFER_COPY_BUFFER_BYTES];
+        match self.move_via_streaming_fallback_cancellable(from, to, &mut buffer, None) {
+            Ok(report) => Ok(report),
+            Err(TransferStepError::Error(error)) => Err(error),
+            Err(TransferStepError::Cancelled) => Err(ZeexError::Internal {
+                detail: String::from("move unexpectedly cancelled without handle"),
+            }),
+        }
+    }
+
+    pub(crate) fn move_via_streaming_fallback_cancellable(
+        &self,
+        from: &ValidatedPath,
+        to: &ValidatedPath,
+        buffer: &mut [u8],
+        progress: Option<&ActiveTransferHandle>,
+    ) -> Result<MoveReport, TransferStepError> {
         let fresh_from = self.ensure_owned_non_root(from)?;
         let fresh_to = self.ensure_owned_non_root(to)?;
         let from_segments = parse_non_root_segments(fresh_from.relative_path())?;
@@ -688,12 +859,19 @@ impl StorageRoot {
             return Err(ZeexError::InvalidPath {
                 path: fresh_from.relative_path().to_owned(),
                 reason: String::from("path escapes storage root through symlink or mount"),
-            });
+            }
+            .into());
         }
         let from_is_file = from_meta.is_file();
         drop(from_parent);
 
-        let report = self.copy_validated_entry(&fresh_from, &fresh_to)?;
+        let report = self.copy_validated_entry_cancellable(
+            &fresh_from,
+            &fresh_to,
+            buffer,
+            TransferDurability::DurableMove,
+            progress,
+        )?;
 
         let (to_parent, to_leaf) =
             open_parent_for_segments(self.root_dir(), &to_segments, fresh_to.relative_path())?;
@@ -706,7 +884,8 @@ impl StorageRoot {
                     "destination size verification failed after streaming move of {}",
                     fresh_to.relative_path()
                 ),
-            });
+            }
+            .into());
         }
         drop(to_parent);
 
@@ -731,7 +910,7 @@ impl StorageRoot {
         to: &ConfinedEntryTarget<'_>,
         from_meta: &cap_std::fs::Metadata,
     ) -> Result<(), ConfinedMoveError> {
-        let mut buffer = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+        let mut buffer = vec![0_u8; TRANSFER_COPY_BUFFER_BYTES];
         if from_meta.is_file() {
             let mut source_file =
                 open_regular_file_read(from.parent_dir, from.leaf, from.reported_path)
@@ -850,6 +1029,8 @@ mod tests {
     use std::process;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::fs::STREAM_COPY_BUFFER_BYTES;
 
     use super::*;
 

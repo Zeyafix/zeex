@@ -149,6 +149,8 @@ pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::Notice(_)
             | Update::TransferProgress { .. }
             | Update::TransferFinished(_)
+            | Update::RemoteTransferProgress(_)
+            | Update::RemoteTransferCleared
             | Update::ExternalOpenReady { .. }
             | Update::UndoAvailable { .. } => {}
             Update::Trash(_) => return Err("unexpected trash update".into()),
@@ -518,9 +520,19 @@ async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Resul
     Ok(())
 }
 
+fn next_conflict(client: &Connection) -> Result<zeex_ui::ConflictDialogView> {
+    loop {
+        match next(client)? {
+            Update::Conflict(view) => return Ok(view),
+            Update::RemoteTransferProgress(_) | Update::RemoteTransferCleared => {}
+            _ => return Err("expected paste conflict".into()),
+        }
+    }
+}
+
 fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
     client.input.try_send(Input::Paste)?;
-    assert!(matches!(next(client)?, Update::Conflict(_)));
+    let _ = next_conflict(client)?;
     client
         .input
         .try_send(Input::ResolveConflict(ConflictResolution {
@@ -691,9 +703,7 @@ async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Res
     let _ = folder(&client)?;
 
     client.input.try_send(Input::Paste)?;
-    let Update::Conflict(conflict_one) = next(&client)? else {
-        return Err("expected paste conflict".into());
-    };
+    let conflict_one = next_conflict(&client)?;
     assert_eq!(
         conflict_one.suggested_rename.as_deref(),
         Some("note (1).txt")
@@ -702,7 +712,7 @@ async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Res
     assert_eq!(folder(&client)?.total, 3);
 
     client.input.try_send(Input::Paste)?;
-    assert!(matches!(next(&client)?, Update::Conflict(_)));
+    let _ = next_conflict(&client)?;
     client
         .input
         .try_send(Input::ResolveConflict(ConflictResolution {

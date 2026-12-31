@@ -18,7 +18,7 @@ use zeex_core::{
 };
 use zeex_ui::{
     ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView, Navigation,
-    NavigationAction, StorageVolumeView, TextEditorMetaView, TrashEntryView,
+    NavigationAction, StorageVolumeView, TextEditorMetaView, TransferProgressView, TrashEntryView,
 };
 
 #[allow(unused_imports)]
@@ -85,6 +85,7 @@ pub(super) enum Input {
     RemoveClipboardEntry(String),
     ClearClipboard,
     Paste,
+    CancelRemoteTransfer,
     DeleteSelected,
     ListTrash,
     RestoreTrash(Vec<TrashItemId>),
@@ -218,6 +219,8 @@ pub(super) enum Update {
         done_bytes: u64,
         total_bytes: u64,
     },
+    RemoteTransferProgress(TransferProgressView),
+    RemoteTransferCleared,
     TransferFinished(String),
     ExternalOpenReady {
         local_path: PathBuf,

@@ -523,7 +523,7 @@ impl App {
         file_name: &str,
         choose_app: bool,
     ) {
-        self.ops.transfer_text = None;
+        self.ops.transfer = None;
         let launched = shell::open_external_file(self.root, local_path, choose_app);
         let notice = if launched {
             format!(

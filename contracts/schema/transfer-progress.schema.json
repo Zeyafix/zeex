@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TransferProgress",
+  "type": "object",
+  "properties": {
+    "activeItemName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "bytesCopied": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "completedEntries": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "operation": {
+      "$ref": "#/$defs/ConflictOperation"
+    },
+    "status": {
+      "$ref": "#/$defs/TransferStatus"
+    },
+    "totalBytes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "totalEntries": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "transferId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "transferId",
+    "operation",
+    "status",
+    "bytesCopied",
+    "totalBytes",
+    "completedEntries",
+    "totalEntries"
+  ],
+  "$defs": {
+    "ConflictOperation": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "move",
+        "restore"
+      ]
+    },
+    "TransferStatus": {
+      "type": "string",
+      "enum": [
+        "scanning",
+        "running",
+        "paused_for_conflict",
+        "cancelling",
+        "completed",
+        "cancelled",
+        "failed"
+      ]
+    }
+  }
+}

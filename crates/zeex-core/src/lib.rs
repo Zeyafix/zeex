@@ -7,6 +7,7 @@ pub mod image;
 pub mod runtime;
 pub mod session;
 pub mod text;
+pub mod transfer;
 pub mod trash;
 pub mod update;
 
@@ -27,9 +28,9 @@ pub use fs::{
     ImageDimensions, ImageDimensionsCache, MAX_INSPECT_ENTRIES_BATCH, MountedVolumeSpec,
     MoveReport, PRIMARY_VOLUME_ID, PathProtection, STAGING_COORD_LOCK_FILE_NAME,
     STREAM_COPY_BUFFER_BYTES, SourcePresence, StorageEntryMetadata, StorageRoot, StorageVolumeInfo,
-    TEXT_SAVE_LOCK_FILE_NAME, ValidatedPath, VideoDetails, VolumeCapacity, VolumeId,
-    VolumeRegistry, VolumeSyncDiff, default_primary_volume_label, is_protected_internal_path,
-    validate_entry_name,
+    TEXT_SAVE_LOCK_FILE_NAME, TRANSFER_COPY_BUFFER_BYTES, ValidatedPath, VideoDetails,
+    VolumeCapacity, VolumeId, VolumeRegistry, VolumeSyncDiff, default_primary_volume_label,
+    is_protected_internal_path, validate_entry_name,
 };
 pub use image::{
     AudioFormat, DEFAULT_ANIMATION_FRAME_DELAY_MS, DEFAULT_ORPHAN_CHECK_BATCH_SIZE,
@@ -58,7 +59,7 @@ pub use image::{
 pub use runtime::{
     CoreRuntime, EmptyTrashCompletion, EmptyTrashJob, LOCAL_RUNTIME_STATE_FILE_NAME,
     MAX_OPEN_TEXT_DOCUMENTS, MAX_OPEN_TEXT_MEMORY_BYTES, MAX_RUNTIME_STATE_BYTES,
-    PersistedStateWrite, UploadOutcome,
+    PersistedStateWrite, TransferJob, TransferJobOutcome, UploadOutcome,
 };
 pub use session::{
     BackActionOutcome, BreadcrumbSegment, ClientKind, ClipboardMode, ClosedTabRecord,
@@ -78,6 +79,9 @@ pub use text::{
     TextSearchScope, TextSearchTarget, TextWindow, UTF8_BOM, check_text_revision, is_txt_file_name,
     open_text_document, open_text_document_with_options, read_text_window, save_text_document,
     search_text_case_insensitive,
+};
+pub use transfer::{
+    ActiveTransferHandle, ActiveTransferRegistry, TransferProgress, TransferSource, TransferStatus,
 };
 pub use trash::{
     BatchTransferOutcome, BatchTransferReport, ConflictActionInput, ConflictOperation,

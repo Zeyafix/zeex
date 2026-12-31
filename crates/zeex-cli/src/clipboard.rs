@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::Args;
-use zeex_core::{ConflictResolution, CoreCommand};
+use zeex_core::{ConflictResolution, CoreCommand, TransferSource};
 
 use crate::{
     CliClipboardMode, CliConflictPolicy, CommandTargetArgs, build_conflict_resolution,
@@ -82,6 +82,34 @@ pub(crate) struct CancelConflictArgs {
     pub(crate) session_id: String,
     #[arg(long)]
     pub(crate) conflict_id: String,
+}
+
+#[derive(Args)]
+pub(crate) struct StartTransferArgs {
+    #[command(flatten)]
+    pub(crate) target: CommandTargetArgs,
+    #[arg(long)]
+    pub(crate) session_id: Option<String>,
+    #[arg(long, default_value = "")]
+    pub(crate) destination_dir: String,
+    #[arg(long = "copy")]
+    pub(crate) copy_sources: Vec<String>,
+    #[arg(long = "move", conflicts_with = "copy_sources")]
+    pub(crate) move_sources: Vec<String>,
+    #[arg(long = "on-conflict", value_enum)]
+    pub(crate) on_conflict: Option<CliConflictPolicy>,
+    #[arg(long, requires = "on_conflict")]
+    pub(crate) apply_to_all: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct TransferControlArgs {
+    #[command(flatten)]
+    pub(crate) target: CommandTargetArgs,
+    #[arg(long)]
+    pub(crate) session_id: Option<String>,
+    #[arg(long)]
+    pub(crate) transfer_id: Option<String>,
 }
 
 pub(crate) fn run_set_clipboard(args: SetClipboardArgs, json_mode: bool) -> Result<(), String> {
@@ -183,6 +211,84 @@ pub(crate) fn run_cancel_conflict(args: CancelConflictArgs, json_mode: bool) -> 
         CoreCommand::CancelConflict {
             session_id: session,
             conflict_id: args.conflict_id,
+        },
+        json_mode,
+    )
+}
+
+pub(crate) fn run_start_transfer(args: StartTransferArgs, json_mode: bool) -> Result<(), String> {
+    let StartTransferArgs {
+        target,
+        session_id,
+        destination_dir,
+        copy_sources,
+        move_sources,
+        on_conflict,
+        apply_to_all,
+    } = args;
+    let source = if !copy_sources.is_empty() {
+        TransferSource::CopyEntries {
+            sources: copy_sources,
+        }
+    } else if !move_sources.is_empty() {
+        TransferSource::MoveEntries {
+            sources: move_sources,
+        }
+    } else {
+        TransferSource::Clipboard
+    };
+    let conflict_resolution = build_conflict_resolution(on_conflict, apply_to_all);
+    let execution_target = target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        session_id.as_deref(),
+        |session| CoreCommand::StartTransfer {
+            session_id: session,
+            source,
+            destination_dir,
+            conflict_resolution,
+        },
+        json_mode,
+    )
+}
+
+pub(crate) fn run_transfer_progress(
+    args: TransferControlArgs,
+    json_mode: bool,
+) -> Result<(), String> {
+    let TransferControlArgs {
+        target,
+        session_id,
+        transfer_id,
+    } = args;
+    let execution_target = target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        session_id.as_deref(),
+        |session| CoreCommand::GetTransferProgress {
+            session_id: session,
+            transfer_id,
+        },
+        json_mode,
+    )
+}
+
+pub(crate) fn run_cancel_transfer(
+    args: TransferControlArgs,
+    json_mode: bool,
+) -> Result<(), String> {
+    let TransferControlArgs {
+        target,
+        session_id,
+        transfer_id,
+    } = args;
+    let execution_target = target.into_target(json_mode)?;
+    execute_target_session_command(
+        &execution_target,
+        session_id.as_deref(),
+        |session| CoreCommand::CancelTransfer {
+            session_id: session,
+            transfer_id,
         },
         json_mode,
     )

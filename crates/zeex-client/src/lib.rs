@@ -603,6 +603,10 @@ fn validate_reply(
         | CoreEvent::EntryRenamed { session_id, .. }
         | CoreEvent::ClipboardUpdated { session_id, .. }
         | CoreEvent::TransferCompleted { session_id, .. }
+        | CoreEvent::TransferStarted { session_id, .. }
+        | CoreEvent::TransferProgressReported { session_id, .. }
+        | CoreEvent::TransferCancelRequested { session_id, .. }
+        | CoreEvent::TransferCancelled { session_id, .. }
         | CoreEvent::TrashItemsMoved { session_id, .. }
         | CoreEvent::TrashListed { session_id, .. }
         | CoreEvent::TrashRestored { session_id, .. }

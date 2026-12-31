@@ -8,6 +8,7 @@ use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
 use super::tab_previews::{TabTileRenderSlot, TabTransitionPreviewState};
+use super::transfer::{TRANSFER_PROGRESS_BAR, TransferBarVisual};
 use super::{
     EXIT, PC_STATUS, bounds, clipboard, editors, invalidate, navigation, operations, read, toolbar,
     volumes,
@@ -161,6 +162,11 @@ thread_local! {
     static OPEN_WITH_ICONS: RefCell<OpenWithChromeIcons> = RefCell::new(OpenWithChromeIcons::default());
     static TAB_TILES_CHROME: RefCell<Vec<Option<TabTileRenderSlot>>> = const { RefCell::new(Vec::new()) };
     static TAB_TRANSITION_PREVIEW: RefCell<Option<TabTransitionPreviewState>> = const { RefCell::new(None) };
+    static TRANSFER_BAR_CHROME: Cell<TransferBarVisual> = const { Cell::new(TransferBarVisual { percent: None, indeterminate: true, pulse_phase_permille: 0 }) };
+}
+
+pub(super) fn sync_transfer_bar_chrome(visual: TransferBarVisual) {
+    TRANSFER_BAR_CHROME.with(|cell| cell.set(visual));
 }
 
 pub(super) fn sync_tab_tiles_chrome(slots: Vec<Option<TabTileRenderSlot>>) {
@@ -425,7 +431,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         operations::UNDO_BTN => {
             let icon = match raw_text {
                 "Paste" => ActionIcon::ClipboardPaste,
-                "Cancel transfer" => ActionIcon::Clear,
+                "Cancel" => ActionIcon::Clear,
                 _ => ActionIcon::Undo,
             };
             (Some(icon), false)
@@ -662,6 +668,21 @@ fn draw_special_control(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -
     {
         with_renderer(|drawing| {
             drawing.render_toolbar_divider(item.hDC, &item.rcItem, chrome.dpi, chrome.palette)
+        });
+        return true;
+    }
+    if id == TRANSFER_PROGRESS_BAR {
+        let visual = TRANSFER_BAR_CHROME.with(Cell::get);
+        with_renderer(|drawing| {
+            drawing.render_transfer_progress_bar(
+                item.hDC,
+                &item.rcItem,
+                chrome.dpi,
+                chrome.palette,
+                visual.percent,
+                visual.indeterminate,
+                visual.pulse_phase_permille,
+            )
         });
         return true;
     }

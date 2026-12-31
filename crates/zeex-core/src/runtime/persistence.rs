@@ -177,6 +177,11 @@ fn validate_pending_transfer_batch(
             destination.relative_path().to_owned(),
         ));
     }
+    let mut normalized_deferred = Vec::with_capacity(batch.deferred_source_removals.len());
+    for deferred in batch.deferred_source_removals {
+        let source = source_root.resolve_non_root(&deferred)?;
+        normalized_deferred.push(source.relative_path().to_owned());
+    }
     Ok(Some(PendingTransferBatch {
         operation: batch.operation,
         clear_clipboard_on_complete: batch.clear_clipboard_on_complete,
@@ -184,6 +189,7 @@ fn validate_pending_transfer_batch(
         destination_volume_id: volumes.persisted_volume_id(&dest_volume_id),
         completed: batch.completed,
         remaining: normalized_remaining,
+        deferred_source_removals: normalized_deferred,
     }))
 }
 

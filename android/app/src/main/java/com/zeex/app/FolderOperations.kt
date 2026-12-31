@@ -617,6 +617,85 @@ private fun submitRemoveClipboardEntry(
     }
 }
 
+private fun submitMoveToTrash(
+    activity: Activity,
+    paths: List<String>,
+    undo: UndoStrip,
+    onRefreshFolder: () -> Unit,
+) {
+    if (paths.isEmpty()) return
+    val array = JSONArray()
+    for (path in paths) array.put(path)
+    activity.phone.submitRaw(command("move_to_trash") { put("paths", array) }) { response ->
+        if (!showCommandError(activity, response)) {
+            val items = response?.optJSONArray("items")
+            if (items != null && items.length() > 0) {
+                val ids = ArrayList<String>(items.length())
+                for (i in 0 until items.length()) ids.add(items.getJSONObject(i).getString("id"))
+                val firstName = items.getJSONObject(0).getString("originalName")
+                val label =
+                    if (items.length() == 1) {
+                        activity.getString(R.string.moved_to_trash_one, firstName)
+                    } else {
+                        activity.getString(R.string.moved_to_trash_many, items.length())
+                    }
+                undo.show(ids, label)
+            }
+            onRefreshFolder()
+        }
+    }
+}
+
+private fun submitCopyOrCut(
+    activity: Activity,
+    isCut: Boolean,
+    count: Int,
+    onRefreshFolder: () -> Unit,
+) {
+    val actionType = if (isCut) "cut_selected" else "copy_selected"
+    val payload = command("session") { put("action", JSONObject().put("type", actionType)) }
+    activity.phone.submitRaw(payload) { response ->
+        if (!showCommandError(activity, response)) {
+            val msgRes = if (isCut) R.string.clipboard_cut else R.string.clipboard_copied
+            Toast.makeText(activity, activity.getString(msgRes, count), Toast.LENGTH_SHORT).show()
+            onRefreshFolder()
+        }
+    }
+}
+
+private fun handleTransferCompletionEvent(
+    activity: Activity,
+    result: JSONObject,
+    undo: UndoStrip,
+    onRefreshFolder: () -> Unit,
+) {
+    when (result.optString("type")) {
+        "transfer_completed" -> {
+            val overwritten = extractOverwrittenTrashIds(result.optJSONArray("entries"))
+            if (overwritten.isNotEmpty()) {
+                undo.show(overwritten, activity.getString(R.string.overwritten_undo, overwritten.size))
+            }
+            onRefreshFolder()
+        }
+        "transfer_cancelled" -> {
+            val restored =
+                TransferProgressPolicy.describeCancelledNotice(
+                    rolledBackEntries = result.optLong("rolledBackEntries", 0L),
+                    restoredTrashEntries = result.optLong("restoredTrashEntries", 0L),
+                )
+            val noticeRes =
+                if (restored) R.string.transfer_cancelled_restored else R.string.transfer_cancelled_notice
+            Toast.makeText(activity, noticeRes, Toast.LENGTH_SHORT).show()
+            onRefreshFolder()
+        }
+        "command_failed" -> {
+            showCommandError(activity, result)
+            onRefreshFolder()
+        }
+        else -> onRefreshFolder()
+    }
+}
+
 internal class FolderOperations(
     private val activity: Activity,
     private val onRefreshFolder: () -> Unit,
@@ -625,7 +704,20 @@ internal class FolderOperations(
 ) {
     private val dialogs = OperationDialogs(activity)
     private val undo = UndoStrip(activity) { payload -> executeTransfer(payload, fromTrash = false) }
+    private val transferProgress =
+        TransferProgressController(
+            activity = activity,
+            onTerminalEvent = { result -> handleTransferCompletionEvent(activity, result, undo, onRefreshFolder) },
+            onConflictEvent = { event -> showTransferConflict(event, fromTrash = false) },
+            onActiveChanged = { active ->
+                transferActive = active
+                clipboard.render(if (active) null else lastClipboard, lastReadonly)
+            },
+        )
     private var currentDir = ""
+    private var lastClipboard: ClipboardQueueState? = null
+    private var lastReadonly = false
+    private var transferActive = false
     private val trash =
         TrashPanel(
             activity = activity,
@@ -641,15 +733,7 @@ internal class FolderOperations(
     private val clipboard: ClipboardController =
         ClipboardController(
             activity = activity,
-            onPasteHere = {
-                executeTransfer(
-                    command("paste_clipboard") {
-                        put("destinationDir", currentDir)
-                        put("conflictResolution", JSONObject.NULL)
-                    },
-                    fromTrash = false,
-                )
-            },
+            onPasteHere = { transferProgress.startClipboardPaste(currentDir) },
             onRemoveItem = { path -> submitRemoveClipboardEntry(activity, path, onRefreshFolder) },
             onClear = { submitClearClipboard(activity, onRefreshFolder) },
             onOpenStateChanged = { opened ->
@@ -665,6 +749,11 @@ internal class FolderOperations(
         trash.applyStyle(style)
         clipboard.applyStyle(style)
         undo.applyStyle(style)
+        transferProgress.applyStyle(style)
+    }
+
+    fun syncActiveTransfer() {
+        transferProgress.syncActiveTransfer()
     }
 
     fun renderClipboard(
@@ -672,10 +761,13 @@ internal class FolderOperations(
         toolbar: ToolbarState?,
     ) {
         currentDir = dir
-        clipboard.render(toolbar?.clipboard, toolbar?.readonly == true)
+        lastClipboard = toolbar?.clipboard
+        lastReadonly = toolbar?.readonly == true
+        clipboard.render(if (transferActive) null else lastClipboard, lastReadonly)
     }
 
     fun stop() {
+        transferProgress.stop()
         dialogs.dismiss()
         undo.clear()
     }
@@ -693,14 +785,7 @@ internal class FolderOperations(
         when (actionId) {
             "create_file" -> promptCreate(currentDir, isDirectory = false)
             "create_folder" -> promptCreate(currentDir, isDirectory = true)
-            "paste" ->
-                executeTransfer(
-                    command("paste_clipboard") {
-                        put("destinationDir", currentDir)
-                        put("conflictResolution", JSONObject.NULL)
-                    },
-                    fromTrash = false,
-                )
+            "paste" -> transferProgress.startClipboardPaste(currentDir)
             "cancel_clipboard" -> submitClearClipboard(activity, onRefreshFolder)
             "open_trash" -> trash.open()
         }
@@ -713,10 +798,10 @@ internal class FolderOperations(
         onNavigate: (JSONObject) -> Unit,
     ): Boolean =
         when (actionId) {
-            "copy" -> copyOrCut(isCut = false, count = selectedPaths.size)
-            "cut" -> copyOrCut(isCut = true, count = selectedPaths.size)
+            "copy" -> submitCopyOrCut(activity, isCut = false, count = selectedPaths.size, onRefreshFolder)
+            "cut" -> submitCopyOrCut(activity, isCut = true, count = selectedPaths.size, onRefreshFolder)
             "rename" -> selectedPaths.firstOrNull()?.let { promptRename(it, renameSelection) }
-            "delete" -> moveToTrash(selectedPaths)
+            "delete" -> submitMoveToTrash(activity, selectedPaths, undo, onRefreshFolder)
             "select_all" -> onNavigate(JSONObject().put("type", "select_all"))
             "clear_selection" -> onNavigate(JSONObject().put("type", "clear_selection"))
             "edit_text", "view_text" -> selectedPaths.firstOrNull()?.let { onOpenFile(it, "text") }
@@ -776,43 +861,32 @@ internal class FolderOperations(
         }
     }
 
-    private fun copyOrCut(
-        isCut: Boolean,
-        count: Int,
+    private fun showTransferConflict(
+        event: JSONObject,
+        fromTrash: Boolean,
     ) {
-        val actionType = if (isCut) "cut_selected" else "copy_selected"
-        val payload = command("session") { put("action", JSONObject().put("type", actionType)) }
-        activity.phone.submitRaw(payload) { response ->
-            if (!showCommandError(activity, response)) {
-                val msgRes = if (isCut) R.string.clipboard_cut else R.string.clipboard_copied
-                Toast.makeText(activity, activity.getString(msgRes, count), Toast.LENGTH_SHORT).show()
-                onRefreshFolder()
-            }
-        }
-    }
-
-    private fun moveToTrash(paths: List<String>) {
-        if (paths.isEmpty()) return
-        val array = JSONArray()
-        for (path in paths) array.put(path)
-        activity.phone.submitRaw(command("move_to_trash") { put("paths", array) }) { response ->
-            if (!showCommandError(activity, response)) {
-                val items = response?.optJSONArray("items")
-                if (items != null && items.length() > 0) {
-                    val ids = ArrayList<String>(items.length())
-                    for (i in 0 until items.length()) ids.add(items.getJSONObject(i).getString("id"))
-                    val firstName = items.getJSONObject(0).getString("originalName")
-                    val label =
-                        if (items.length() == 1) {
-                            activity.getString(R.string.moved_to_trash_one, firstName)
-                        } else {
-                            activity.getString(R.string.moved_to_trash_many, items.length())
-                        }
-                    undo.show(ids, label)
+        dialogs.showConflict(
+            event = event,
+            onResolve = { conflictId, policy, applyAll ->
+                if (fromTrash) {
+                    val resolution = JSONObject().put("policy", policy).put("applyToAll", applyAll)
+                    executeTransfer(
+                        command("resolve_conflict") {
+                            put("conflictId", conflictId)
+                            put("resolution", resolution)
+                        },
+                        fromTrash = true,
+                    )
+                } else {
+                    transferProgress.resumeConflict(conflictId, policy, applyAll)
                 }
-                onRefreshFolder()
-            }
-        }
+            },
+            onCancel = { conflictId ->
+                activity.phone.submitRaw(command("cancel_conflict") { put("conflictId", conflictId) }) {
+                    if (fromTrash) trash.refresh() else onRefreshFolder()
+                }
+            },
+        )
     }
 
     private fun executeTransfer(
@@ -823,32 +897,8 @@ internal class FolderOperations(
             if (showCommandError(activity, response)) return@submitRaw
             val result = response ?: return@submitRaw
             when (result.optString("type")) {
-                "conflict_required" ->
-                    dialogs.showConflict(
-                        event = result,
-                        onResolve = { conflictId, policy, applyAll ->
-                            val resolution = JSONObject().put("policy", policy).put("applyToAll", applyAll)
-                            executeTransfer(
-                                command("resolve_conflict") {
-                                    put("conflictId", conflictId)
-                                    put("resolution", resolution)
-                                },
-                                fromTrash,
-                            )
-                        },
-                        onCancel = { conflictId ->
-                            activity.phone.submitRaw(command("cancel_conflict") { put("conflictId", conflictId) }) {
-                                if (fromTrash) trash.refresh() else onRefreshFolder()
-                            }
-                        },
-                    )
-                "transfer_completed" -> {
-                    val overwritten = extractOverwrittenTrashIds(result.optJSONArray("entries"))
-                    if (overwritten.isNotEmpty()) {
-                        undo.show(overwritten, activity.getString(R.string.overwritten_undo, overwritten.size))
-                    }
-                    onRefreshFolder()
-                }
+                "conflict_required" -> showTransferConflict(result, fromTrash)
+                "transfer_completed" -> handleTransferCompletionEvent(activity, result, undo, onRefreshFolder)
                 "trash_restored" -> {
                     Toast.makeText(activity, R.string.restored_items, Toast.LENGTH_SHORT).show()
                     if (fromTrash) trash.refresh() else onRefreshFolder()

@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TransferSource",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "clipboard"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "copy_entries"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "sources"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "move_entries"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "sources"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "conflictId": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "const": "resume_conflict"
+        },
+        "resolution": {
+          "$ref": "#/$defs/ConflictResolution"
+        }
+      },
+      "required": [
+        "kind",
+        "conflictId",
+        "resolution"
+      ]
+    }
+  ],
+  "$defs": {
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "overwrite",
+        "skip",
+        "rename"
+      ]
+    },
+    "ConflictResolution": {
+      "type": "object",
+      "properties": {
+        "applyToAll": {
+          "type": "boolean"
+        },
+        "policy": {
+          "$ref": "#/$defs/ConflictPolicy"
+        }
+      },
+      "required": [
+        "policy",
+        "applyToAll"
+      ]
+    }
+  }
+}
