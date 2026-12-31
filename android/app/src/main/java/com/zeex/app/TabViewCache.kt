@@ -357,6 +357,12 @@ private fun captureActivePreview(
     }
 }
 
+internal fun shouldBypassActiveTabSwitch(
+    actionType: String,
+    targetTabId: String?,
+    activeTabId: String?,
+): Boolean = actionType == "switch" && activeTabId != null && targetTabId == activeTabId
+
 internal class TabViewCoordinator(
     private val activity: Activity,
     private val textEditor: TextEditorPanel,
@@ -478,12 +484,13 @@ internal class TabViewCoordinator(
     ): Boolean {
         val kind = action.optString("type")
         if (kind !in TAB_SWITCH_ACTIONS) return false
-        if (kind == "close") {
-            handleTabCloseAction(target, action.getString("id"))
-        } else {
-            detachActiveViewToCache(target.activeTabId) {
-                executeTabNavigation(target, action)
-            }
+        when {
+            kind == "close" -> handleTabCloseAction(target, action.getString("id"))
+            shouldBypassActiveTabSwitch(kind, action.optString("id", ""), target.activeTabId) -> target.dismiss()
+            else ->
+                detachActiveViewToCache(target.activeTabId) {
+                    executeTabNavigation(target, action)
+                }
         }
         return true
     }

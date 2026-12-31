@@ -69,4 +69,102 @@ class TabPreviewStoreTest {
         assertEquals(4, tabOverviewColumns(widthDp = 900, portraitPhone = false))
         assertEquals(5, tabOverviewColumns(widthDp = 1280, portraitPhone = false))
     }
+
+    @Test
+    fun selectingActiveTabClosesOverviewWithoutSwitchDetachOrRecapture() {
+        assertEquals(
+            OverviewTileSelectionPlan(
+                closeOverviewImmediately = true,
+                runExpandTransition = true,
+                dispatchSwitchAction = false,
+            ),
+            planOverviewTileSelection(
+                selectedTabId = "tab-1",
+                activeTabId = "tab-1",
+                canAnimateExpand = true,
+            ),
+        )
+        assertEquals(
+            OverviewTileSelectionPlan(
+                closeOverviewImmediately = true,
+                runExpandTransition = false,
+                dispatchSwitchAction = false,
+            ),
+            planOverviewTileSelection(
+                selectedTabId = "tab-1",
+                activeTabId = "tab-1",
+                canAnimateExpand = false,
+            ),
+        )
+        assertEquals(
+            OverviewTileSelectionPlan(
+                closeOverviewImmediately = true,
+                runExpandTransition = true,
+                dispatchSwitchAction = true,
+            ),
+            planOverviewTileSelection(
+                selectedTabId = "tab-2",
+                activeTabId = "tab-1",
+                canAnimateExpand = true,
+            ),
+        )
+        assertEquals(
+            OverviewTileSelectionPlan(
+                closeOverviewImmediately = true,
+                runExpandTransition = false,
+                dispatchSwitchAction = true,
+            ),
+            planOverviewTileSelection(
+                selectedTabId = "tab-2",
+                activeTabId = "tab-1",
+                canAnimateExpand = false,
+            ),
+        )
+        assertTrue(shouldBypassActiveTabSwitch("switch", "tab-1", "tab-1"))
+        assertFalse(shouldBypassActiveTabSwitch("switch", "tab-2", "tab-1"))
+        assertFalse(shouldBypassActiveTabSwitch("close", "tab-1", "tab-1"))
+        assertFalse(shouldBypassActiveTabSwitch("new", "tab-1", "tab-1"))
+        assertFalse(shouldBypassActiveTabSwitch("restore", "tab-1", "tab-1"))
+        assertFalse(shouldBypassActiveTabSwitch("switch", "tab-1", null))
+    }
+
+    @Test
+    fun defaultStoreLifecycleNeverRecyclesInUsePreviewDuringReplacementEvictionOrReconcile() {
+        class TrackedPreview(
+            var recycled: Boolean = false,
+        )
+
+        val store = TabPreviewStore<TrackedPreview>(maxBytes = 1000)
+        val activeTransition = TrackedPreview()
+        assertTrue(store.put("tab-1", "primary|Docs|folder", activeTransition, 400))
+
+        val replacement = TrackedPreview()
+        assertTrue(store.put("tab-1", "primary|Docs|folder", replacement, 400))
+        assertFalse(activeTransition.recycled)
+        assertEquals(400, store.usedBytes)
+
+        val targetTransition = TrackedPreview()
+        assertTrue(store.put("tab-2", "primary|Notes|text|Notes/todo.txt|rw|dirty", targetTransition, 400))
+        assertTrue(store.put("tab-3", "primary|Photos|image|Photos/a.png", TrackedPreview(), 400))
+        assertEquals(1, store.evictions)
+        assertEquals(800, store.usedBytes)
+        assertFalse(replacement.recycled)
+        assertFalse(targetTransition.recycled)
+
+        store.reconcile(mapOf("tab-3" to "primary|Photos|image|Photos/b.png"))
+        assertEquals(0, store.size)
+        assertEquals(0, store.usedBytes)
+        assertFalse(targetTransition.recycled)
+
+        val boundOnClear = TrackedPreview()
+        assertTrue(store.put("tab-4", "primary|Videos|folder", boundOnClear, 300))
+        store.forget("tab-4")
+        assertFalse(boundOnClear.recycled)
+        assertTrue(store.put("tab-4", "primary|Videos|folder", boundOnClear, 300))
+        store.clear()
+        assertFalse(boundOnClear.recycled)
+        assertEquals(0, store.size)
+        assertEquals(0, store.usedBytes)
+        assertEquals(16 * 1024 * 1024, DEFAULT_TAB_PREVIEW_MAX_BYTES)
+    }
 }

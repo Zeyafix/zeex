@@ -73,6 +73,25 @@ class TabSurface(
     }
 }
 
+internal data class OverviewTileSelectionPlan(
+    val closeOverviewImmediately: Boolean,
+    val runExpandTransition: Boolean,
+    val dispatchSwitchAction: Boolean,
+)
+
+internal fun planOverviewTileSelection(
+    selectedTabId: String,
+    activeTabId: String?,
+    canAnimateExpand: Boolean,
+): OverviewTileSelectionPlan {
+    val isAlreadyActive = activeTabId != null && selectedTabId == activeTabId
+    return OverviewTileSelectionPlan(
+        closeOverviewImmediately = true,
+        runExpandTransition = canAnimateExpand,
+        dispatchSwitchAction = !isAlreadyActive,
+    )
+}
+
 private fun action(type: String) = JSONObject().put("type", type)
 
 private class Tiles(
@@ -92,9 +111,6 @@ private class Tiles(
     }
 
     fun clearIcons() {
-        for (bmp in placeholderIcons.values) {
-            if (!bmp.isRecycled) bmp.recycle()
-        }
         placeholderIcons.clear()
     }
 
@@ -203,6 +219,37 @@ private class Tiles(
                 placeholderIcon.setImageBitmap(icon)
             }
         }
+    }
+}
+
+private fun buildTileExpandSpec(
+    snapshotView: ImageView,
+    bitmap: Bitmap?,
+    fromRect: Rect?,
+    toRect: Rect?,
+    style: RowStyle?,
+): TabTransitionSpec? {
+    val liveBitmap = bitmap?.takeUnless(Bitmap::isRecycled)
+    val hasBounds = fromRect != null && toRect != null
+    return if (liveBitmap != null && hasBounds && ValueAnimator.areAnimatorsEnabled()) {
+        TabTransitionSpec(
+            snapshotView = snapshotView,
+            bitmap = liveBitmap,
+            fromRect = requireNotNull(fromRect),
+            toRect = requireNotNull(toRect),
+            durationMs = style?.duration ?: DEFAULT_TAB_TRANSITION_MS,
+            cornerRadiusPx = PREVIEW_CLIP_RADIUS_DP * (style?.density ?: 1f),
+        )
+    } else {
+        null
+    }
+}
+
+private fun unbindTileGridPreviews(grid: GridView) {
+    for (idx in 0 until grid.childCount) {
+        val child = grid.getChildAt(idx)
+        child.findViewById<ImageView>(R.id.tile_preview)?.setImageBitmap(null)
+        child.findViewById<ImageView>(R.id.tile_placeholder_icon)?.setImageBitmap(null)
     }
 }
 
@@ -399,62 +446,59 @@ internal class FolderLocation(
         previewFrame: View?,
         bitmap: Bitmap?,
     ) {
-        val fromRect = previewFrame?.let { rectRelativeTo(it, rootContainer) }
-        val toRect = activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer)
-        val canAnimate = bitmap != null && ValueAnimator.areAnimatorsEnabled()
-        if (canAnimate && fromRect != null && toRect != null) {
-            overview.show(false)
-            tabsButton?.isSelected = false
-            bindSwipe()
-            runTabRectTransition(
-                TabTransitionSpec(
-                    snapshotView = transitionSnapshot,
-                    bitmap = bitmap,
-                    fromRect = fromRect,
-                    toRect = toRect,
-                    durationMs = tiles.style?.duration ?: DEFAULT_TAB_TRANSITION_MS,
-                    cornerRadiusPx = PREVIEW_CLIP_RADIUS_DP * (tiles.style?.density ?: 1f),
-                ),
+        val spec =
+            buildTileExpandSpec(
+                snapshotView = transitionSnapshot,
+                bitmap = bitmap,
+                fromRect = previewFrame?.let { rectRelativeTo(it, rootContainer) },
+                toRect = activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer),
+                style = tiles.style,
             )
+        val plan = planOverviewTileSelection(id, previous, spec != null)
+        if (plan.closeOverviewImmediately) {
+            overview.show(false)
+            unbindTileGridPreviews(grid)
+            tabsButton?.isSelected = false
+            if (!plan.runExpandTransition) clearTabTransitionSnapshot(transitionSnapshot)
+            bindSwipe()
         }
-        dispatchTabAction(action("switch").put("id", id))
+        if (plan.runExpandTransition && spec != null) {
+            runTabRectTransition(spec)
+        }
+        if (plan.dispatchSwitchAction) {
+            dispatchTabAction(action("switch").put("id", id))
+        }
     }
 
     private fun showTabs(visible: Boolean) {
-        val activeId = previous
-        val fromContentRect =
-            if (visible) activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer) else null
-        val shrinkBitmap =
-            if (visible && activeId != null) {
-                tiles.previewCache?.get(activeId, tiles.previewStampFor(activeId))
-            } else {
-                null
-            }
-        if (visible) {
-            activity.findViewById<View>(R.id.trash_panel).show(false)
-            activity.findViewById<View>(R.id.clipboard_panel).show(false)
-            activity.findViewById<View>(R.id.volumes_panel).show(false)
-            swipeBlocked = false
-            syncOverviewGridColumns(activity, grid, grid.width)
-            tiles.notifyDataSetChanged()
+        if (!visible) {
+            overview.show(false)
+            unbindTileGridPreviews(grid)
+            tabsButton?.isSelected = false
+            clearTabTransitionSnapshot(transitionSnapshot)
+            bindSwipe()
+            return
         }
-        overview.show(visible)
-        tabsButton?.isSelected = visible
-        if (visible) {
-            grid.setSelection(tiles.positionOf(activeId))
-            if (shrinkBitmap != null && fromContentRect != null && ValueAnimator.areAnimatorsEnabled()) {
-                val radiusPx = PREVIEW_CLIP_RADIUS_DP * (tiles.style?.density ?: 1f)
-                val duration = tiles.style?.duration ?: DEFAULT_TAB_TRANSITION_MS
-                scheduleShrinkIntoTile(grid, rootContainer, activeId) { toRect ->
-                    TabTransitionSpec(transitionSnapshot, shrinkBitmap, fromContentRect, toRect, duration, radiusPx)
-                }
-            } else {
-                revealView(overview, tiles.style?.duration)
+        val activeId = previous
+        val fromContentRect = activeContentRectProvider?.invoke() ?: rectRelativeTo(surface, rootContainer)
+        val shrinkBitmap = activeId?.let { tiles.previewCache?.get(it, tiles.previewStampFor(it)) }
+        activity.findViewById<View>(R.id.trash_panel).show(false)
+        activity.findViewById<View>(R.id.clipboard_panel).show(false)
+        activity.findViewById<View>(R.id.volumes_panel).show(false)
+        swipeBlocked = false
+        syncOverviewGridColumns(activity, grid, grid.width)
+        tiles.notifyDataSetChanged()
+        overview.show(true)
+        tabsButton?.isSelected = true
+        grid.setSelection(tiles.positionOf(activeId))
+        if (shrinkBitmap != null && fromContentRect != null && ValueAnimator.areAnimatorsEnabled()) {
+            val radiusPx = PREVIEW_CLIP_RADIUS_DP * (tiles.style?.density ?: 1f)
+            val duration = tiles.style?.duration ?: DEFAULT_TAB_TRANSITION_MS
+            scheduleShrinkIntoTile(grid, rootContainer, activeId) { toRect ->
+                TabTransitionSpec(transitionSnapshot, shrinkBitmap, fromContentRect, toRect, duration, radiusPx)
             }
         } else {
-            transitionSnapshot.animate().cancel()
-            transitionSnapshot.visibility = View.GONE
-            transitionSnapshot.setImageBitmap(null)
+            revealView(overview, tiles.style?.duration)
         }
         bindSwipe()
     }

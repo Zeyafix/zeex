@@ -145,10 +145,7 @@ internal class TabPreviewStore<T>(
 internal class TabPreviewCache(
     maxBytes: Int = DEFAULT_TAB_PREVIEW_MAX_BYTES,
 ) {
-    private val store =
-        TabPreviewStore<Bitmap>(maxBytes = maxBytes) { bitmap ->
-            if (!bitmap.isRecycled) bitmap.recycle()
-        }
+    private val store = TabPreviewStore<Bitmap>(maxBytes = maxBytes)
 
     val usedBytes: Int
         get() = store.usedBytes

@@ -96,7 +96,7 @@ internal fun scheduleShrinkIntoTile(
                     targetFrame?.let { frame ->
                         rectRelativeTo(frame, rootContainer)
                     }
-                if (toRect != null) {
+                if (grid.isShown && toRect != null) {
                     runTabRectTransition(specFactory(toRect))
                 }
                 return true
@@ -105,16 +105,21 @@ internal fun scheduleShrinkIntoTile(
     )
 }
 
+internal fun clearTabTransitionSnapshot(view: ImageView) {
+    view.animate().setListener(null).cancel()
+    view.visibility = View.GONE
+    view.setImageBitmap(null)
+}
+
 internal fun runTabRectTransition(spec: TabTransitionSpec) {
     val view = spec.snapshotView
     val animatable = ValueAnimator.areAnimatorsEnabled() && !spec.bitmap.isRecycled
     val rectsValid = spec.fromRect.hasArea() && spec.toRect.hasArea()
     if (!animatable || !rectsValid) {
-        view.visibility = View.GONE
-        view.setImageBitmap(null)
+        clearTabTransitionSnapshot(view)
         return
     }
-    view.animate().cancel()
+    view.animate().setListener(null).cancel()
     view.setImageBitmap(spec.bitmap)
     view.outlineProvider = roundedClipOutline(spec.cornerRadiusPx)
     view.clipToOutline = true
