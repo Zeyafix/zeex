@@ -94,6 +94,7 @@
     <string name="readonly_folder_banner">Read-only folder — view and copy only.</string>
     <string name="read_only_action_blocked">Read-only location — changes are not allowed here.</string>
     <string name="back_to_folder">Back to folder</string>
+    <string name="back_to_settings">Back to Settings</string>
     <string name="undo_text_action">Undo</string>
     <string name="redo_text_action">Redo</string>
     <string name="save_file_action">Save file</string>
@@ -223,6 +224,8 @@
     <string name="settings_file_associations">File associations</string>
     <string name="settings_file_associations_count">File associations (%1$d)</string>
     <string name="no_saved_file_associations">No remembered file-open defaults yet.</string>
+    <string name="settings_file_associations_summary_one">1 remembered file-open default</string>
+    <string name="settings_file_associations_summary_many">%1$d remembered file-open defaults</string>
     <string name="change_association_action">Change</string>
     <string name="change_association_for">Change handler for %1$s</string>
     <string name="change_association_title">Default app for %1$s files</string>
@@ -239,6 +242,7 @@
     <string name="thumbnail_cache_enabled_hint">Cached thumbnails speed up scrolling large folders.</string>
     <string name="thumbnail_cache_disabled_hint">Disk caching is off. In-memory previews keep working.</string>
     <string name="thumbnail_cache_usage_format">%1$s / %2$s · %3$s</string>
+    <string name="thumbnail_cache_summary_off">Off · %1$s / %2$s</string>
     <string name="thumbnail_cache_count_one">1 thumbnail</string>
     <string name="thumbnail_cache_count_many">%1$d thumbnails</string>
     <string name="thumbnail_cache_limit_button">Limit: %1$s</string>

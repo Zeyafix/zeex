@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use super::app_icons::AppIconBitmap;
 use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
+use super::drawing_panels::SettingsCategoryVisual;
 use super::drawing_tabs::TabTileVisualState;
 use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
@@ -373,6 +374,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_BACK
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
+        | editors::APPEARANCE_BACK
         | editors::PC_ACCESS_BACK
         | editors::THUMB_CACHE_BACK
         | editors::UPDATES_BACK
@@ -480,9 +482,6 @@ fn button_colors(
         .contains(&id);
     let outlined = id == PAIR_DISCOVER
         || id == PAIR_MANUAL
-        || id == editors::SETTINGS_ASSOCIATIONS
-        || id == editors::SETTINGS_THUMB_CACHE
-        || id == editors::SETTINGS_UPDATES
         || thumb_preset
         || id == editors::OPEN_WITH_ZEEX_ONCE
         || id == editors::OPEN_WITH_ZEEX_ALWAYS
@@ -500,6 +499,7 @@ fn button_colors(
         || (id == editors::TEXT_SEARCH && !search_open)
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
+        || id == editors::APPEARANCE_BACK
         || id == editors::PC_ACCESS_BACK
         || id == editors::THUMB_CACHE_BACK
         || id == editors::UPDATES_BACK
@@ -668,9 +668,41 @@ fn draw_special_control(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -
     false
 }
 
+fn draw_settings_category_button(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -> bool {
+    let icon = match id {
+        editors::SETTINGS_APPEARANCE => {
+            if chrome.palette == Palette::DARK {
+                ActionIcon::Sun
+            } else {
+                ActionIcon::Moon
+            }
+        }
+        editors::SETTINGS_ASSOCIATIONS => ActionIcon::FileText,
+        editors::SETTINGS_THUMB_CACHE => ActionIcon::Image,
+        editors::SETTINGS_UPDATES => ActionIcon::Download,
+        _ => return false,
+    };
+    let raw_text = read(item.hwndItem);
+    let visual = SettingsCategoryVisual {
+        dpi: chrome.dpi,
+        font_scale_pct: chrome.font_scale_pct,
+        palette: chrome.palette,
+        icon,
+        pressed: item.itemState.0 & ODS_SELECTED.0 != 0,
+        focused: item.itemState.0 & ODS_FOCUS.0 != 0,
+    };
+    with_renderer(|drawing| {
+        drawing.render_settings_category_button(item.hDC, &item.rcItem, visual, &raw_text)
+    });
+    true
+}
+
 fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     let id = item.CtlID as usize;
-    if draw_special_control(id, item, chrome) || draw_volume_button(id, item, chrome) {
+    if draw_special_control(id, item, chrome)
+        || draw_volume_button(id, item, chrome)
+        || draw_settings_category_button(id, item, chrome)
+    {
         return;
     }
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
@@ -723,21 +755,17 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
 fn static_control_color(ctrl_id: usize, chrome: ChromeState) -> u32 {
     match ctrl_id {
         editors::SETTINGS_HEADING
+        | editors::APPEARANCE_HEADING
         | editors::PC_ACCESS_HEADING
         | editors::THUMB_CACHE_HEADING
         | editors::THUMB_CACHE_SUMMARY
-        | editors::SETTINGS_POLICY_SUMMARY
-        | editors::SETTINGS_THUMB_CACHE_INFO
-        | editors::SETTINGS_UPDATES_INFO => chrome.palette.ink,
-        editors::SETTINGS_APPEARANCE_HEADING
-        | editors::SETTINGS_FILES_HEADING
-        | editors::SETTINGS_THUMB_CACHE_HEADING
+        | editors::SETTINGS_POLICY_SUMMARY => chrome.palette.ink,
+        editors::APPEARANCE_THEME_HEADING
+        | editors::APPEARANCE_DISPLAY_HEADING
         | editors::THUMB_CACHE_LIMIT_HEADING
-        | editors::SETTINGS_UPDATES_HEADING
         | editors::PC_ACCESS_CONNECTION_HEADING
         | editors::PC_ACCESS_POLICY_HEADING => chrome.palette.folder,
         editors::SETTINGS_DISPLAY_INFO
-        | editors::SETTINGS_FILES_DESC
         | editors::THUMB_CACHE_NOTE
         | editors::THUMB_CACHE_STATUS
         | editors::SETTINGS_POLICY_NOTE

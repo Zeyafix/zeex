@@ -399,6 +399,7 @@ private object UpdateHttp {
 
 private class UpdateCardRenderer(
     private val activity: Activity,
+    private val onRendered: () -> Unit,
 ) {
     private val statusView: TextView = activity.findViewById(R.id.settings_update_status)
     private val checkButton: Button = activity.findViewById(R.id.settings_check_updates)
@@ -422,6 +423,7 @@ private class UpdateCardRenderer(
         if (release != null) {
             renderReleaseCard(release, state)
         }
+        onRendered()
     }
 
     fun renderProgress(
@@ -546,11 +548,45 @@ private class UpdateCardRenderer(
     }
 }
 
+private fun downloadAndVerifyApk(
+    activity: Activity,
+    spec: ApkDownloadSpec,
+    finalFile: File,
+    onProgress: (Long, Long) -> Unit,
+): File {
+    val shaText =
+        UpdateHttp.fetchBoundedText(
+            url = spec.release.sha256Url,
+            accept = "text/plain",
+            userAgent = spec.userAgent,
+            allowLocalHttp = spec.allowLocalHttp,
+            maxBytes = MAX_CHECKSUM_BYTES,
+        )
+    val actualSha = UpdateHttp.streamApkWithSha256(spec, onProgress)
+    val verifyReq =
+        request("verify_update_checksum")
+            .put("sha256Text", shaText)
+            .put("expectedFilename", spec.release.assetName)
+            .put("actualSha256", actualSha)
+    val verifyRes = NativeBridge.call(verifyReq)
+    if (verifyRes.has("error")) {
+        val msg = verifyRes.optJSONObject("error")?.optString("message")
+        throw IOException(msg ?: "SHA-256 verification failed")
+    }
+    if (finalFile.exists()) finalFile.delete()
+    if (!spec.partFile.renameTo(finalFile)) {
+        throw IOException("Could not finalize verified APK")
+    }
+    UpdateFormatters.cleanupDownloads(activity, keepFile = finalFile)
+    return finalFile
+}
+
 internal class AppUpdaterSection(
     private val activity: Activity,
+    onSummaryChanged: () -> Unit = {},
 ) {
     private val currentVersion = BuildConfig.VERSION_NAME
-    private val renderer = UpdateCardRenderer(activity)
+    private val renderer = UpdateCardRenderer(activity, onSummaryChanged)
     private val executor = Executors.newSingleThreadExecutor()
     private val cancelled = AtomicBoolean(false)
     private var activeEndpoint: UpdateEndpointConfig? = UpdateEndpointConfig.from(activity)
@@ -558,6 +594,21 @@ internal class AppUpdaterSection(
         get() = if (activeEndpoint == null) UpdateUiState.DebugWithoutFeed else UpdateUiState.Idle
     private var state: UpdateUiState = idleState
     private var activeDialog: AlertDialog? = null
+
+    val summaryText: String
+        get() =
+            when (val current = state) {
+                is UpdateUiState.Available ->
+                    activity.getString(R.string.update_available_status, current.release.version)
+                is UpdateUiState.ReadyToInstall ->
+                    activity.getString(R.string.update_verified_ready_status, current.release.version)
+                else ->
+                    activity.getString(
+                        R.string.settings_version_value,
+                        activity.getString(R.string.app_name),
+                        currentVersion,
+                    )
+            }
 
     init {
         UpdateFormatters.cleanupDownloads(activity)
@@ -579,12 +630,16 @@ internal class AppUpdaterSection(
         renderer.render(state)
     }
 
+    fun dismissDialogs() {
+        activeDialog?.dismiss()
+        activeDialog = null
+    }
+
     fun sync() {
         val nextEndpoint = UpdateEndpointConfig.from(activity)
         if (nextEndpoint != activeEndpoint) {
             cancelled.set(true)
-            activeDialog?.dismiss()
-            activeDialog = null
+            dismissDialogs()
             UpdateFormatters.cleanupDownloads(activity)
             activeEndpoint = nextEndpoint
             state = idleState
@@ -599,8 +654,7 @@ internal class AppUpdaterSection(
 
     fun release() {
         cancelled.set(true)
-        activeDialog?.dismiss()
-        activeDialog = null
+        dismissDialogs()
         val keep = (state as? UpdateUiState.ReadyToInstall)?.apkFile
         UpdateFormatters.cleanupDownloads(activity, keepFile = keep)
         executor.shutdownNow()
@@ -707,48 +761,19 @@ internal class AppUpdaterSection(
                     allowLocalHttp = endpoint.allowLocalHttp,
                     cancelled = cancelled,
                 )
-            val result = runCatching { downloadAndVerifyApk(spec, finalFile) }
-            activity.runOnUiThread { applyDownloadResult(endpoint, release, partFile, result) }
-        }
-    }
-
-    private fun downloadAndVerifyApk(
-        spec: ApkDownloadSpec,
-        finalFile: File,
-    ): File {
-        val shaText =
-            UpdateHttp.fetchBoundedText(
-                url = spec.release.sha256Url,
-                accept = "text/plain",
-                userAgent = spec.userAgent,
-                allowLocalHttp = spec.allowLocalHttp,
-                maxBytes = MAX_CHECKSUM_BYTES,
-            )
-        val actualSha =
-            UpdateHttp.streamApkWithSha256(spec) { done, total ->
-                activity.runOnUiThread {
-                    if (state is UpdateUiState.Downloading) {
-                        state = UpdateUiState.Downloading(spec.release, done, total)
-                        renderer.renderProgress(done, total)
+            val result =
+                runCatching {
+                    downloadAndVerifyApk(activity, spec, finalFile) { done, total ->
+                        activity.runOnUiThread {
+                            if (state is UpdateUiState.Downloading) {
+                                state = UpdateUiState.Downloading(release, done, total)
+                                renderer.renderProgress(done, total)
+                            }
+                        }
                     }
                 }
-            }
-        val verifyReq =
-            request("verify_update_checksum")
-                .put("sha256Text", shaText)
-                .put("expectedFilename", spec.release.assetName)
-                .put("actualSha256", actualSha)
-        val verifyRes = NativeBridge.call(verifyReq)
-        if (verifyRes.has("error")) {
-            val msg = verifyRes.optJSONObject("error")?.optString("message")
-            throw IOException(msg ?: "SHA-256 verification failed")
+            activity.runOnUiThread { applyDownloadResult(endpoint, release, partFile, result) }
         }
-        if (finalFile.exists()) finalFile.delete()
-        if (!spec.partFile.renameTo(finalFile)) {
-            throw IOException("Could not finalize verified APK")
-        }
-        UpdateFormatters.cleanupDownloads(activity, keepFile = finalFile)
-        return finalFile
     }
 
     private fun applyDownloadResult(

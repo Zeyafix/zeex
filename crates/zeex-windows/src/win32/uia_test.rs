@@ -46,11 +46,12 @@ use zeex_server::server::PcAccessServer;
 use zeex_ui::Palette;
 
 use super::editors::{
-    IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW, PC_ACCESS_BACK,
-    SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISCONNECT, SETTINGS_OPEN, SETTINGS_POLICY_NOTE,
-    SETTINGS_POLICY_SUMMARY, SETTINGS_THEME_TOGGLE, SETTINGS_UPDATES, TEXT_BACK,
-    TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_PRIMARY, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL,
-    TEXT_INPUT, TEXT_NEXT_WINDOW, TEXT_REDO, TEXT_SAVE, TEXT_UNDO, TEXT_WINDOW_LABEL,
+    APPEARANCE_BACK, IMAGE_BACK, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_TITLE, IMAGE_VIEW,
+    PC_ACCESS_BACK, SETTINGS_APPEARANCE, SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISCONNECT,
+    SETTINGS_OPEN, SETTINGS_POLICY_NOTE, SETTINGS_POLICY_SUMMARY, SETTINGS_THEME_TOGGLE,
+    SETTINGS_THUMB_CACHE, SETTINGS_UPDATES, TEXT_BACK, TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_PRIMARY,
+    TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL, TEXT_INPUT, TEXT_NEXT_WINDOW, TEXT_REDO,
+    TEXT_SAVE, TEXT_UNDO, TEXT_WINDOW_LABEL, THUMB_CACHE_BACK, THUMB_CACHE_TOGGLE,
 };
 use super::operations::{
     CONFLICT_CANCEL, CONFLICT_OVERWRITE, PROMPT_INPUT, PROMPT_OK, TRASH_BACK, TRASH_OPEN,
@@ -1025,22 +1026,42 @@ fn verify_uia_image_and_settings(
             title.display().to_string().contains("6 × 4").then_some(())
         })?;
         invoke_dialog_button(uia, root, IMAGE_BACK)?;
+    }
+    verify_uia_settings_and_pc_access(uia, root)
+}
 
+fn verify_uia_settings_and_pc_access(uia: &IUIAutomation, root: HWND) -> TestResult {
+    unsafe {
         invoke_dialog_button(uia, root, SETTINGS_OPEN)?;
         let summary_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_POLICY_SUMMARY)?)?;
         let note_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_POLICY_NOTE)?)?;
         let disconnect_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_DISCONNECT)?)?;
+        let appearance_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_APPEARANCE)?)?;
         let theme_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_THEME_TOGGLE)?)?;
         let assoc_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_ASSOCIATIONS)?)?;
+        let thumb_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_THUMB_CACHE)?)?;
         let updates_hwnd = GetDlgItem(Some(root), i32::try_from(SETTINGS_UPDATES)?)?;
-        wait_until("settings_visible", Duration::from_secs(5), || {
-            IsWindowVisible(theme_hwnd).as_bool().then_some(())
+        wait_until("settings_hub_visible", Duration::from_secs(5), || {
+            IsWindowVisible(appearance_hwnd).as_bool().then_some(())
         })?;
         assert!(IsWindowVisible(assoc_hwnd).as_bool());
+        assert!(IsWindowVisible(thumb_hwnd).as_bool());
         assert!(IsWindowVisible(updates_hwnd).as_bool());
+        assert!(!IsWindowVisible(theme_hwnd).as_bool());
         assert!(!IsWindowVisible(summary_hwnd).as_bool());
         assert!(!IsWindowVisible(note_hwnd).as_bool());
         assert!(!IsWindowVisible(disconnect_hwnd).as_bool());
+
+        invoke_dialog_button(uia, root, SETTINGS_APPEARANCE)?;
+        wait_until(
+            "appearance_subscreen_visible",
+            Duration::from_secs(5),
+            || IsWindowVisible(theme_hwnd).as_bool().then_some(()),
+        )?;
+        assert!(!IsWindowVisible(appearance_hwnd).as_bool());
+        assert!(!IsWindowVisible(assoc_hwnd).as_bool());
+        assert!(!IsWindowVisible(thumb_hwnd).as_bool());
+        assert!(!IsWindowVisible(updates_hwnd).as_bool());
 
         invoke_dialog_button(uia, root, SETTINGS_THEME_TOGGLE)?;
         wait_until("dark_theme_enabled", Duration::from_secs(5), || {
@@ -1058,17 +1079,24 @@ fn verify_uia_image_and_settings(
                 .contains("Dark theme")
                 .then_some(())
         })?;
+        invoke_dialog_button(uia, root, APPEARANCE_BACK)?;
+        wait_until("returned_to_settings_hub", Duration::from_secs(5), || {
+            (IsWindowVisible(appearance_hwnd).as_bool() && !IsWindowVisible(theme_hwnd).as_bool())
+                .then_some(())
+        })?;
         invoke_dialog_button(uia, root, SETTINGS_BACK)?;
         wait_until("settings_closed_to_list", Duration::from_secs(5), || {
-            (!IsWindowVisible(theme_hwnd).as_bool()).then_some(())
+            (!IsWindowVisible(appearance_hwnd).as_bool()).then_some(())
         })?;
 
         invoke_dialog_button(uia, root, super::PC_STATUS)?;
         wait_until("pc_access_visible", Duration::from_secs(5), || {
             IsWindowVisible(summary_hwnd).as_bool().then_some(())
         })?;
+        assert!(!IsWindowVisible(appearance_hwnd).as_bool());
         assert!(!IsWindowVisible(theme_hwnd).as_bool());
         assert!(!IsWindowVisible(assoc_hwnd).as_bool());
+        assert!(!IsWindowVisible(thumb_hwnd).as_bool());
         assert!(!IsWindowVisible(updates_hwnd).as_bool());
         let summary = uia
             .ElementFromHandle(summary_hwnd)?
@@ -1268,6 +1296,43 @@ fn verify_connected_dark_screens_minimize_restore(
     invoke_dialog_button(uia, root_hwnd, IMAGE_BACK)
 }
 
+fn verify_disconnected_settings_and_dark_toggle(
+    uia: &IUIAutomation,
+    root_hwnd: HWND,
+) -> TestResult<HWND> {
+    unsafe {
+        invoke_dialog_button(uia, root_hwnd, SETTINGS_OPEN)?;
+        invoke_dialog_button(uia, root_hwnd, SETTINGS_THUMB_CACHE)?;
+        let thumb_toggle_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(THUMB_CACHE_TOGGLE)?)?;
+        wait_until(
+            "disconnected_thumb_cache_open",
+            Duration::from_secs(5),
+            || IsWindowVisible(thumb_toggle_hwnd).as_bool().then_some(()),
+        )?;
+        assert!(
+            !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(thumb_toggle_hwnd)
+                .as_bool()
+        );
+        invoke_dialog_button(uia, root_hwnd, THUMB_CACHE_BACK)?;
+
+        invoke_dialog_button(uia, root_hwnd, SETTINGS_APPEARANCE)?;
+        let theme_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(SETTINGS_THEME_TOGGLE)?)?;
+        invoke_dialog_button(uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+        wait_until("dark_theme_active", Duration::from_secs(5), || {
+            let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
+            name.display()
+                .to_string()
+                .contains("Light theme")
+                .then_some(())
+        })?;
+        verify_minimize_restore_preserves_surface(root_hwnd, theme_hwnd, Palette::DARK.surface)?;
+
+        invoke_dialog_button(uia, root_hwnd, APPEARANCE_BACK)?;
+        invoke_dialog_button(uia, root_hwnd, SETTINGS_BACK)?;
+        Ok(theme_hwnd)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks() -> TestResult {
     let _guard = UIA_TEST_LOCK.lock().await;
@@ -1294,23 +1359,7 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             assert_eq!(GetClassLongPtrW(root_hwnd, GCLP_HBRBACKGROUND), 0);
 
-            invoke_dialog_button(&uia, root_hwnd, SETTINGS_OPEN)?;
-            let theme_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(SETTINGS_THEME_TOGGLE)?)?;
-            invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
-            wait_until("dark_theme_active", Duration::from_secs(5), || {
-                let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
-                name.display()
-                    .to_string()
-                    .contains("Light theme")
-                    .then_some(())
-            })?;
-            verify_minimize_restore_preserves_surface(
-                root_hwnd,
-                theme_hwnd,
-                Palette::DARK.surface,
-            )?;
-
-            invoke_dialog_button(&uia, root_hwnd, SETTINGS_BACK)?;
+            let theme_hwnd = verify_disconnected_settings_and_dark_toggle(&uia, root_hwnd)?;
             let address_hwnd = GetDlgItem(Some(root_hwnd), i32::try_from(ADDRESS_INPUT)?)?;
             wait_until("pairing_visible_in_dark", Duration::from_secs(5), || {
                 IsWindowVisible(address_hwnd).as_bool().then_some(())
@@ -1348,6 +1397,7 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
             verify_connected_dark_screens_minimize_restore(&uia, root_hwnd, list_hwnd, &list)?;
 
             invoke_dialog_button(&uia, root_hwnd, SETTINGS_OPEN)?;
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_APPEARANCE)?;
             invoke_dialog_button(&uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
             wait_until("light_theme_active", Duration::from_secs(5), || {
                 let name = uia.ElementFromHandle(theme_hwnd).ok()?.CurrentName().ok()?;
@@ -1361,6 +1411,8 @@ async fn windows_dark_theme_preserves_surface_across_minimize_restore_and_clicks
                 theme_hwnd,
                 Palette::LIGHT.surface,
             )?;
+            invoke_dialog_button(&uia, root_hwnd, APPEARANCE_BACK)?;
+            invoke_dialog_button(&uia, root_hwnd, SETTINGS_BACK)?;
 
             CoUninitialize();
             Ok(())
