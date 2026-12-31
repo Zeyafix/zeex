@@ -17,16 +17,22 @@ jobs:
   build-portable-exe:
     name: Build and verify portable Windows x64 release EXE
     runs-on: windows-latest
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - name: Check Markdown policy, source comments, file size, Impact, and clippy
+        with:
+          shared-key: windows-static-crt-v2
+      - name: Check Markdown policy, source comments, file size, Impact, clippy, and tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -36,19 +42,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p zeex-windows -p xtask --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p xtask
+          cargo test --locked -p xtask -p zeex-windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test and build portable static-CRT release ZeEx.exe
+      - name: Build portable static-CRT release ZeEx.exe
         shell: pwsh
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $ErrorActionPreference = "Stop"
-          cargo test --locked -p zeex-windows --target x86_64-pc-windows-msvc
+          cargo build --locked --release -p zeex-windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked --release -p zeex-windows --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify PE32+ portability and write SHA-256 checksum
+      - name: Verify PE32+ portability, write SHA-256 checksum, and generate release notes
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -61,13 +63,14 @@ jobs:
           } else {
             $version = "manual-$($env:GITHUB_SHA.Substring(0, 7))"
           }
-          $outDir = "temp/reports/release"
-          if (Test-Path -LiteralPath $outDir) {
-            Remove-Item -LiteralPath $outDir -Recurse -Force
+          $outRoot = "temp/reports/release"
+          $assetsDir = Join-Path $outRoot "assets"
+          if (Test-Path -LiteralPath $outRoot) {
+            Remove-Item -LiteralPath $outRoot -Recurse -Force
           }
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
           $artifactName = "ZeEx-$version-windows-x64.exe"
-          $outExe = Join-Path $outDir $artifactName
+          $outExe = Join-Path $assetsDir $artifactName
           $outSha = "$outExe.sha256"
           Copy-Item -LiteralPath $exe -Destination $outExe -Force
           cargo xtask verify-windows-exe $outExe --write-sha256 $outSha
@@ -77,11 +80,16 @@ jobs:
           if ($expectedHash -ne $actualHash) {
             throw "SHA-256 verification mismatch: expected $expectedHash, got $actualHash"
           }
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF -like "refs/tags/v*") {
+            $notesPath = Join-Path $outRoot "release-notes.md"
+            cargo xtask release-notes $env:GITHUB_REF_NAME --output $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Upload portable EXE artifact
         uses: actions/upload-artifact@v7
         with:
           name: zeex-windows-release-exe
-          path: temp/reports/release/ZeEx-*
+          path: temp/reports/release
           retention-days: 7
           if-no-files-found: error
 
@@ -93,33 +101,22 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Download portable EXE artifact
         uses: actions/download-artifact@v8
         with:
           name: zeex-windows-release-exe
-          path: release-assets
-      - name: Generate structured release notes
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          cargo run --locked -p xtask -- release-notes "${TAG}" --output "${RUNNER_TEMP}/release-notes.md"
+          path: release-bundle
       - name: Publish GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          (cd release-assets && sha256sum -c ./*.sha256)
+          test -f release-bundle/release-notes.md
+          (cd release-bundle/assets && sha256sum -c ./*.sha256)
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
-          elif ! gh release create "${TAG}" release-assets/* --notes-file "${RUNNER_TEMP}/release-notes.md" --repo "${GITHUB_REPOSITORY}"; then
+            gh release upload "${TAG}" release-bundle/assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          elif ! gh release create "${TAG}" release-bundle/assets/* --notes-file release-bundle/release-notes.md --repo "${GITHUB_REPOSITORY}"; then
             gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
-            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release upload "${TAG}" release-bundle/assets/* --clobber --repo "${GITHUB_REPOSITORY}"
           fi

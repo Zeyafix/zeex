@@ -1,6 +1,7 @@
 package com.zeex.app
 
 import android.app.Activity
+import android.graphics.Rect
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -96,24 +97,50 @@ internal data class SavedImageViewport(
     val rotatedOnDisk: Boolean,
 )
 
+internal data class ScopedFolderScroll(
+    val volumeId: String,
+    val path: String,
+    val first: Int,
+    val top: Int,
+)
+
 internal class TabViewCache {
-    internal val folderScrolls = HashMap<String, Pair<Int, Int>>()
+    internal val folderScrolls = HashMap<String, ScopedFolderScroll>()
     internal val textViewports = HashMap<String, SavedTextViewport>()
     internal val imageViewports = HashMap<String, SavedImageViewport>()
 
     fun saveFolderScroll(
         tabId: String,
-        first: Int,
-        top: Int,
-    ) {
-        if (first <= 0 && top == 0) {
+        scroll: ScopedFolderScroll,
+    ): Boolean {
+        val normalized =
+            if (scroll.first <= 0 && scroll.top == 0) {
+                null
+            } else {
+                scroll.copy(first = scroll.first.coerceAtLeast(0))
+            }
+        val previous = folderScrolls[tabId]
+        if (previous == normalized) return false
+        if (normalized == null) {
             folderScrolls.remove(tabId)
         } else {
-            folderScrolls[tabId] = first.coerceAtLeast(0) to top
+            folderScrolls[tabId] = normalized
         }
+        return true
     }
 
-    fun getFolderScroll(tabId: String): Pair<Int, Int>? = folderScrolls[tabId]
+    fun getFolderScroll(
+        tabId: String,
+        volumeId: String,
+        path: String,
+    ): Pair<Int, Int>? {
+        val saved = folderScrolls[tabId] ?: return null
+        return if (saved.volumeId == volumeId && saved.path == path) {
+            saved.first to saved.top
+        } else {
+            null
+        }
+    }
 
     fun saveText(
         tabId: String,
@@ -190,6 +217,26 @@ private fun decodeImageViewport(raw: JSONObject): SavedImageViewport? {
     }
 }
 
+internal fun decodeScopedFolderScroll(
+    volumeId: String?,
+    path: String?,
+    first: Int,
+    top: Int,
+): ScopedFolderScroll? {
+    val cleanVolume = volumeId?.trim().orEmpty()
+    val hasOffset = first > 0 || top != 0
+    return if (cleanVolume.isNotEmpty() && path != null && hasOffset) {
+        ScopedFolderScroll(
+            volumeId = cleanVolume,
+            path = path,
+            first = first.coerceAtLeast(0),
+            top = top,
+        )
+    } else {
+        null
+    }
+}
+
 internal fun applyDecodedUiState(
     cache: TabViewCache,
     raw: JSONObject?,
@@ -200,9 +247,18 @@ internal fun applyDecodedUiState(
         val tabId = keys.next()
         val entry = tabsObj.optJSONObject(tabId)
         if (entry != null) {
-            val first = entry.optInt("folderFirstVisible", 0)
-            val top = entry.optInt("folderTopPx", 0)
-            if (first > 0 || top != 0) cache.saveFolderScroll(tabId, first, top)
+            val rawPath =
+                if (entry.has("folderPath") && !entry.isNull("folderPath")) {
+                    entry.optString("folderPath", "")
+                } else {
+                    null
+                }
+            decodeScopedFolderScroll(
+                volumeId = entry.optString("folderVolumeId", ""),
+                path = rawPath,
+                first = entry.optInt("folderFirstVisible", 0),
+                top = entry.optInt("folderTopPx", 0),
+            )?.let { cache.saveFolderScroll(tabId, it) }
             entry.optJSONObject("text")?.let { cache.saveText(tabId, decodeTextViewport(it)) }
             entry.optJSONObject("image")?.let(::decodeImageViewport)?.let { cache.saveImage(tabId, it) }
         }
@@ -219,8 +275,10 @@ internal fun encodeTabViewCache(cache: TabViewCache): JSONObject {
         val entry = JSONObject()
         val scroll = cache.folderScrolls[tabId]
         if (scroll != null) {
+            entry.put("folderVolumeId", scroll.volumeId)
+            entry.put("folderPath", scroll.path)
             entry.put("folderFirstVisible", scroll.first.coerceAtLeast(0))
-            entry.put("folderTopPx", scroll.second)
+            entry.put("folderTopPx", scroll.top)
         }
         val text = cache.textViewports[tabId]
         if (text != null) {
@@ -268,6 +326,38 @@ internal fun persistCacheToBridge(
     }
 }
 
+private fun resolveTargetContentRect(
+    activity: Activity,
+    overlayParent: View,
+    memory: TabContentRectMemory<Rect>,
+    targetViewKind: String,
+    activeView: View?,
+): Rect? {
+    val overlayW = overlayParent.width
+    val overlayH = overlayParent.height
+    val directViewId =
+        when (targetViewKind) {
+            "text" -> R.id.editor_stage
+            "image" -> R.id.viewer_stage
+            else -> R.id.list_area
+        }
+    val directRect =
+        activity.findViewById<View>(directViewId)?.takeIf { it.isShown }?.let { rectInOverlaySpace(it, overlayParent) }
+    val fallbackView =
+        if (targetViewKind == "text" || targetViewKind == "image") {
+            activity.findViewById<View>(R.id.surface)?.takeIf { it.isShown } ?: activeView
+        } else {
+            activeView
+        }
+    return if (directRect != null) {
+        memory.record(targetViewKind, directRect, overlayW, overlayH)
+        directRect
+    } else {
+        memory.get(targetViewKind, overlayW, overlayH)
+            ?: fallbackView?.takeIf { it.isShown }?.let { rectInOverlaySpace(it, overlayParent) }
+    }
+}
+
 private fun activePreviewSourceView(
     activity: Activity,
     textEditor: TextEditorPanel,
@@ -300,6 +390,12 @@ private fun captureActivePreview(
     }
 }
 
+internal fun shouldBypassActiveTabSwitch(
+    actionType: String,
+    targetTabId: String?,
+    activeTabId: String?,
+): Boolean = actionType == "switch" && activeTabId != null && targetTabId == activeTabId
+
 internal class TabViewCoordinator(
     private val activity: Activity,
     private val textEditor: TextEditorPanel,
@@ -308,16 +404,23 @@ internal class TabViewCoordinator(
 ) {
     internal val tabCache = TabViewCache()
     internal val previewCache = TabPreviewCache()
+    private val contentRectMemory = TabContentRectMemory<Rect>()
     private var location: FolderLocation? = null
     private var pendingDirtyCloseTabId: String? = null
     private var restoredInitialView = false
+    internal var currentFolderScrollProvider: (() -> ScopedFolderScroll?)? = null
 
     fun bind(target: FolderLocation) {
         location = target
         target.previewCache = previewCache
-        target.activeContentRectProvider = {
-            val root = activity.findViewById<View>(android.R.id.content)
-            activePreviewSourceView(activity, textEditor, imageViewer).first?.let { rectRelativeTo(it, root) }
+        target.contentRectProvider = { targetViewKind ->
+            resolveTargetContentRect(
+                activity = activity,
+                overlayParent = target.transitionOverlayParent,
+                memory = contentRectMemory,
+                targetViewKind = targetViewKind,
+                activeView = activePreviewSourceView(activity, textEditor, imageViewer).first,
+            )
         }
         textEditor.scrollSaver.onSettled = { viewport ->
             val activeId = target.activeTabId
@@ -332,6 +435,19 @@ internal class TabViewCoordinator(
         }
         target.onBeforeOpenOverview = { showOverview ->
             val source = activePreviewSourceView(activity, textEditor, imageViewer)
+            val activeKind =
+                when {
+                    textEditor.isOpen -> "text"
+                    imageViewer.isOpen -> "image"
+                    else -> "folder"
+                }
+            resolveTargetContentRect(
+                activity = activity,
+                overlayParent = target.transitionOverlayParent,
+                memory = contentRectMemory,
+                targetViewKind = activeKind,
+                activeView = source.first,
+            )
             captureActivePreview(activity, previewCache, target, source)
             textEditor.flushForTabAction {
                 activity.phone.submitRaw(request("folder").put("first", 0).put("visible", 1)) { window ->
@@ -371,7 +487,15 @@ internal class TabViewCoordinator(
     fun persistLifecycleSnapshot(folderPos: FolderPosition?) {
         val activeId = location?.activeTabId
         if (activeId != null && folderPos != null) {
-            tabCache.saveFolderScroll(activeId, folderPos.first, folderPos.top)
+            tabCache.saveFolderScroll(
+                activeId,
+                ScopedFolderScroll(
+                    volumeId = folderPos.volumeId,
+                    path = folderPos.path,
+                    first = folderPos.first,
+                    top = folderPos.top,
+                ),
+            )
         }
         if (textEditor.isOpen) {
             val viewport = textEditor.scrollSaver.captureNow()
@@ -412,12 +536,13 @@ internal class TabViewCoordinator(
     ): Boolean {
         val kind = action.optString("type")
         if (kind !in TAB_SWITCH_ACTIONS) return false
-        if (kind == "close") {
-            handleTabCloseAction(target, action.getString("id"))
-        } else {
-            detachActiveViewToCache(target.activeTabId) {
-                executeTabNavigation(target, action)
-            }
+        when {
+            kind == "close" -> handleTabCloseAction(target, action.getString("id"))
+            shouldBypassActiveTabSwitch(kind, action.optString("id", ""), target.activeTabId) -> target.dismiss()
+            else ->
+                detachActiveViewToCache(target.activeTabId) {
+                    executeTabNavigation(target, action)
+                }
         }
         return true
     }
@@ -489,7 +614,13 @@ internal class TabViewCoordinator(
                 }
                 onDone()
             }
-            else -> onDone()
+            else -> {
+                val departing = currentFolderScrollProvider?.invoke()
+                if (tabId != null && departing != null && tabCache.saveFolderScroll(tabId, departing)) {
+                    persistCacheToBridge(activity, tabCache)
+                }
+                onDone()
+            }
         }
     }
 
@@ -499,7 +630,17 @@ internal class TabViewCoordinator(
     ) {
         val kind = action.optString("type")
         val previousActive = target.activeTabId
-        val payload = request("navigate").put("action", action).put("first", 0)
+        val departing =
+            if (!textEditor.isOpen && !imageViewer.isOpen) {
+                currentFolderScrollProvider?.invoke()
+            } else {
+                null
+            }
+        val payload =
+            request("navigate")
+                .put("action", action)
+                .put("first", departing?.first ?: 0)
+                .put("top", departing?.top ?: 0)
         activity.phone.submitRaw(payload) { response ->
             val navigation = response?.optJSONObject("navigation")
             if (navigation == null) {

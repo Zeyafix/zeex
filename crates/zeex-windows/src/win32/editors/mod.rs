@@ -1,3 +1,4 @@
+mod appearance;
 mod image;
 mod image_feedback;
 mod open_with;
@@ -6,6 +7,7 @@ mod richedit;
 mod settings;
 mod tab_state;
 mod text;
+mod text_search;
 mod thumbnail_cache;
 mod updates;
 
@@ -13,9 +15,9 @@ use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::{
         Input::KeyboardAndMouse::{
-            SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-            VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
-            VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_Y, VK_Z,
+            SetFocus, VIRTUAL_KEY, VK_0, VK_ADD, VK_CONTROL, VK_END, VK_ESCAPE, VK_F, VK_F3,
+            VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_4, VK_OEM_6, VK_OEM_MINUS,
+            VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_Y, VK_Z,
         },
         WindowsAndMessaging::{DestroyWindow, MSG, WINDOW_STYLE, WM_KEYDOWN},
     },
@@ -28,6 +30,10 @@ use zeex_ui::{
 
 use super::{App, Input, control, create_owner_button};
 
+pub(super) use appearance::{
+    APPEARANCE_BACK, APPEARANCE_DISPLAY_HEADING, APPEARANCE_HEADING, APPEARANCE_THEME_HEADING,
+    SETTINGS_DISPLAY_INFO, SETTINGS_THEME_TOGGLE,
+};
 pub(super) use image::{
     IMAGE_BACK, IMAGE_NEXT, IMAGE_PREV, IMAGE_ROTATE_LEFT, IMAGE_ROTATE_RIGHT, IMAGE_ZOOM_IN,
     IMAGE_ZOOM_OUT, IMAGE_ZOOM_RESET, register_image_class,
@@ -46,12 +52,12 @@ pub(super) use pc_access::{
 };
 pub(super) use richedit::init_richedit;
 #[cfg(test)]
-pub(super) use richedit::{get_richedit_max_scroll_y, get_richedit_scroll_y};
+pub(super) use richedit::{
+    get_richedit_char_back_color, get_richedit_max_scroll_y, get_richedit_scroll_y,
+};
 pub(super) use settings::{
-    SETTINGS_APPEARANCE_HEADING, SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_DISPLAY_INFO,
-    SETTINGS_FILES_DESC, SETTINGS_FILES_HEADING, SETTINGS_HEADING, SETTINGS_OPEN,
-    SETTINGS_THEME_TOGGLE, SETTINGS_THUMB_CACHE, SETTINGS_THUMB_CACHE_HEADING,
-    SETTINGS_THUMB_CACHE_INFO, SETTINGS_UPDATES, SETTINGS_UPDATES_HEADING, SETTINGS_UPDATES_INFO,
+    SETTINGS_APPEARANCE, SETTINGS_ASSOCIATIONS, SETTINGS_BACK, SETTINGS_HEADING, SETTINGS_OPEN,
+    SETTINGS_THUMB_CACHE, SETTINGS_UPDATES,
 };
 pub(super) use text::{
     CloseTarget, TEXT_BACK, TEXT_CONFIRM_PRIMARY, TEXT_INPUT, TEXT_REDO, TEXT_SAVE, TEXT_UNDO,
@@ -60,6 +66,10 @@ pub(super) use text::{
 pub(super) use text::{
     TEXT_CONFIRM_CANCEL, TEXT_CONFIRM_SECONDARY, TEXT_DIRTY, TEXT_ERROR_BACK, TEXT_ERROR_LABEL,
     TEXT_NEXT_WINDOW, TEXT_WINDOW_LABEL,
+};
+pub(super) use text_search::{
+    TEXT_SEARCH, TEXT_SEARCH_CLEAR, TEXT_SEARCH_CLOSE, TEXT_SEARCH_COUNTER, TEXT_SEARCH_INPUT,
+    TEXT_SEARCH_NEXT, TEXT_SEARCH_PREV,
 };
 pub(super) use thumbnail_cache::{
     THUMB_CACHE_BACK, THUMB_CACHE_CLEAR, THUMB_CACHE_HEADING, THUMB_CACHE_LIMIT_HEADING,
@@ -145,6 +155,7 @@ pub(super) struct EditorsPanel {
     text: text::TextEditorState,
     image: image::ImageViewerState,
     settings: settings::SettingsState,
+    appearance: appearance::AppearanceState,
     pc_access: pc_access::PcAccessState,
     thumbnail_cache: thumbnail_cache::ThumbnailCacheState,
     updates: updates::UpdatesState,
@@ -158,6 +169,7 @@ impl EditorsPanel {
             text: text::TextEditorState::new(root)?,
             image: image::ImageViewerState::new(root)?,
             settings: settings::SettingsState::new(root)?,
+            appearance: appearance::AppearanceState::new(root)?,
             pc_access: pc_access::PcAccessState::new(root)?,
             thumbnail_cache: thumbnail_cache::ThumbnailCacheState::new(root)?,
             updates: updates::UpdatesState::new(root)?,
@@ -178,10 +190,15 @@ impl EditorsPanel {
         self.text.is_active()
             || self.image.is_active()
             || self.settings.is_open()
+            || self.appearance.is_open()
             || self.pc_access.is_open()
             || self.thumbnail_cache.is_open()
             || self.updates.is_open()
             || self.open_with.is_open()
+    }
+
+    pub(super) const fn appearance_open(&self) -> bool {
+        self.appearance.is_open()
     }
 
     pub(super) const fn thumbnail_cache_open(&self) -> bool {
@@ -222,6 +239,18 @@ impl EditorsPanel {
 
     pub(super) fn dismiss_text_confirm(&mut self) -> bool {
         self.text.dismiss_confirm()
+    }
+
+    pub(super) const fn text_search_open(&self) -> bool {
+        self.text.search_open()
+    }
+
+    pub(super) fn text_search_no_match(&self) -> bool {
+        self.text.search_no_match()
+    }
+
+    pub(super) const fn text_search_input_handle(&self) -> HWND {
+        self.text.search_input_handle()
     }
 
     pub(super) fn reset_connected_views(&mut self) {
@@ -279,7 +308,7 @@ impl EditorsPanel {
         }
     }
 
-    pub(super) fn apply_theme(&self, palette: Palette, font_scale_pct: u16) {
+    pub(super) fn apply_theme(&mut self, palette: Palette, font_scale_pct: u16) {
         self.text.apply_theme(palette, font_scale_pct);
     }
 
@@ -296,6 +325,7 @@ impl EditorsPanel {
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let obscured = self.settings.is_open()
+            || self.appearance.is_open()
             || self.pc_access.is_open()
             || self.thumbnail_cache.is_open()
             || self.updates.is_open()
@@ -308,20 +338,24 @@ impl EditorsPanel {
             area,
             dpi,
             font_scale_pct,
-            self.pc_access.is_open()
+            self.appearance.is_open()
+                || self.pc_access.is_open()
                 || self.thumbnail_cache.is_open()
                 || self.updates.is_open()
                 || self.open_with.is_managing()
                 || self.open_with.is_chooser_open(),
             place,
         );
+        self.appearance
+            .place(rect, area, dpi, font_scale_pct, place);
         self.pc_access.place(
             rect,
             area,
             dpi,
             font_scale_pct,
             connected,
-            self.thumbnail_cache.is_open()
+            self.appearance.is_open()
+                || self.thumbnail_cache.is_open()
                 || self.updates.is_open()
                 || self.open_with.is_managing()
                 || self.open_with.is_chooser_open(),
@@ -356,6 +390,7 @@ impl App {
         self.close_active_text_remote();
         self.editors.image.reset();
         self.editors.settings.set_open(false);
+        let _ = self.editors.appearance.close();
         self.editors.pc_access.set_open(false);
         self.editors.text.begin_loading(path);
         self.tabs.open = false;
@@ -369,6 +404,7 @@ impl App {
         self.close_active_text_remote();
         self.editors.text.reset();
         self.editors.settings.set_open(false);
+        let _ = self.editors.appearance.close();
         self.editors.pc_access.set_open(false);
         let request_id = self.editors.image.begin_loading(path);
         self.tabs.open = false;
@@ -393,19 +429,23 @@ impl App {
         self.editors.settings.set_open(open);
         if open {
             self.editors.pc_access.set_open(false);
+            let _ = self.editors.appearance.close();
             let _ = self.editors.thumbnail_cache.close();
+            let _ = self.editors.open_with.close_manager();
+            let _ = self.editors.updates.close();
             self.tabs.open = false;
             self.list_focused = false;
             self.refresh_settings_copy();
             self.request_thumbnail_cache_status();
         } else {
+            let _ = self.editors.appearance.close();
             let _ = self.editors.thumbnail_cache.close();
             let _ = self.editors.open_with.close_manager();
             let _ = self.editors.updates.close();
         }
         self.layout();
         if open {
-            focus_control(self.editors.settings.toggle_handle());
+            focus_control(self.editors.settings.appearance_handle());
         } else {
             self.restore_list_focus();
         }
@@ -419,6 +459,7 @@ impl App {
         self.editors.pc_access.set_open(open);
         if open {
             self.editors.settings.set_open(false);
+            let _ = self.editors.appearance.close();
             let _ = self.editors.thumbnail_cache.close();
             let _ = self.editors.open_with.close_manager();
             let _ = self.editors.updates.close();
@@ -505,6 +546,13 @@ impl App {
         if msg.message != WM_KEYDOWN {
             return None;
         }
+        if self.editors.appearance_open() {
+            if key == VK_ESCAPE {
+                let _ = self.close_appearance_panel();
+                return Some(true);
+            }
+            return Some(false);
+        }
         if self.editors.thumbnail_cache_open() {
             if key == VK_ESCAPE {
                 let _ = self.close_thumbnail_cache_panel();
@@ -555,9 +603,18 @@ impl App {
         if key == VK_ESCAPE {
             if self.editors.dismiss_text_confirm() {
                 self.layout();
-            } else {
+            } else if !self.close_text_search() {
                 self.request_close_text_editor(CloseTarget::BackToFiles);
             }
+            return true;
+        }
+        let in_search_input = msg.hwnd == self.editors.text_search_input_handle();
+        if key == VK_RETURN && in_search_input && !down(VK_CONTROL) && !down(VK_MENU) {
+            self.step_text_search(!down(VK_SHIFT));
+            return true;
+        }
+        if key == VK_F3 && self.editors.text_search_open() && !down(VK_CONTROL) && !down(VK_MENU) {
+            self.step_text_search(!down(VK_SHIFT));
             return true;
         }
         let delivered_to_input = msg.hwnd == self.editors.text_input_handle();
@@ -577,7 +634,11 @@ impl App {
             return false;
         }
         match key {
-            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) => {
+            VK_F if !down(VK_SHIFT) && !down(VK_MENU) => {
+                self.open_text_search();
+                true
+            }
+            VK_HOME | VK_END if !down(VK_SHIFT) && !down(VK_MENU) && !in_search_input => {
                 self.editors.cancel_text_scroll();
                 if !delivered_to_input {
                     self.editors.scroll_text_edge(key == VK_END);
@@ -589,15 +650,15 @@ impl App {
                 self.trigger_text_save(TextDocumentSaveMode::StrictRevision, false);
                 true
             }
-            VK_Z if down(VK_SHIFT) => {
+            VK_Z if !in_search_input && down(VK_SHIFT) => {
                 self.trigger_text_redo();
                 true
             }
-            VK_Z => {
+            VK_Z if !in_search_input => {
                 self.trigger_text_undo();
                 true
             }
-            VK_Y => {
+            VK_Y if !in_search_input => {
                 self.trigger_text_redo();
                 true
             }
@@ -644,6 +705,10 @@ impl App {
                 self.toggle_pc_access(false);
                 true
             }
+            SETTINGS_APPEARANCE => {
+                self.open_appearance_panel();
+                true
+            }
             SETTINGS_ASSOCIATIONS => {
                 self.open_associations_manager();
                 true
@@ -656,17 +721,14 @@ impl App {
                 self.open_updates_panel();
                 true
             }
-            SETTINGS_THEME_TOGGLE => {
-                self.toggle_palette();
-                true
-            }
             SETTINGS_DISCONNECT => {
                 self.editors.pc_access.set_open(false);
                 self.end("Disconnected. Pair again to reconnect.");
                 true
             }
             _ => {
-                self.thumbnail_cache_click(id)
+                self.appearance_click(id)
+                    || self.thumbnail_cache_click(id)
                     || self.updates_click(id)
                     || self.open_with_click(id)
                     || self.text_editor_click(id)

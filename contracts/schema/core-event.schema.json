@@ -230,6 +230,124 @@
     {
       "type": "object",
       "properties": {
+        "progress": {
+          "$ref": "#/$defs/TransferProgress"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "transfer_started"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "progress"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "progress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferProgress"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "transfer_progress_reported"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transferId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "transfer_cancel_requested"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "cancelled"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/ConflictOperation"
+        },
+        "restoredTrashEntries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rolledBackEntries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "transferId": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "transfer_cancelled"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "transferId",
+        "operation",
+        "rolledBackEntries",
+        "restoredTrashEntries"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "items": {
           "type": "array",
           "items": {
@@ -715,6 +833,26 @@
     {
       "type": "object",
       "properties": {
+        "result": {
+          "$ref": "#/$defs/TextSearchResult"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "type": {
+          "type": "string",
+          "const": "text_searched"
+        }
+      },
+      "required": [
+        "type",
+        "sessionId",
+        "result"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "sessionId": {
           "$ref": "#/$defs/SessionId"
         },
@@ -1150,18 +1288,6 @@
     },
     "BackActionOutcome": {
       "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "status": {
-              "type": "string",
-              "const": "selection_cleared"
-            }
-          },
-          "required": [
-            "status"
-          ]
-        },
         {
           "type": "object",
           "properties": {
@@ -2946,6 +3072,151 @@
         "revision"
       ]
     },
+    "TextSearchMatch": {
+      "type": "object",
+      "properties": {
+        "byteEnd": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "byteStart": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "column": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "utf16End": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "utf16Start": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "byteStart",
+        "byteEnd",
+        "line",
+        "column",
+        "utf16Start",
+        "utf16End"
+      ]
+    },
+    "TextSearchResult": {
+      "type": "object",
+      "properties": {
+        "matches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TextSearchMatch"
+          }
+        },
+        "maxMatches": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "query": {
+          "type": "string"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/TextSearchScope"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "relativePath",
+        "query",
+        "scope",
+        "matches",
+        "truncated",
+        "maxMatches"
+      ]
+    },
+    "TextSearchScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "documentId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "editable_document"
+            }
+          },
+          "required": [
+            "kind",
+            "documentId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "file_full"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "byteOffset": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "hasMore": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "file_window"
+            },
+            "nextByteOffset": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "totalBytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "byteOffset",
+            "nextByteOffset",
+            "totalBytes",
+            "hasMore"
+          ]
+        }
+      ]
+    },
     "TextWindow": {
       "type": "object",
       "properties": {
@@ -3151,6 +3422,67 @@
             "destinationRelativePath"
           ]
         }
+      ]
+    },
+    "TransferProgress": {
+      "type": "object",
+      "properties": {
+        "activeItemName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytesCopied": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "completedEntries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "operation": {
+          "$ref": "#/$defs/ConflictOperation"
+        },
+        "status": {
+          "$ref": "#/$defs/TransferStatus"
+        },
+        "totalBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "totalEntries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "transferId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "transferId",
+        "operation",
+        "status",
+        "bytesCopied",
+        "totalBytes",
+        "completedEntries",
+        "totalEntries"
+      ]
+    },
+    "TransferStatus": {
+      "type": "string",
+      "enum": [
+        "scanning",
+        "running",
+        "paused_for_conflict",
+        "cancelling",
+        "completed",
+        "cancelled",
+        "failed"
       ]
     },
     "TransportSecurityMode": {

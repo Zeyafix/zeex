@@ -31,6 +31,16 @@ pub(super) struct ImageEdgeFeedbackDraw {
     pub(super) tap_y_dip: Option<f32>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SettingsCategoryVisual {
+    pub(super) dpi: u16,
+    pub(super) font_scale_pct: u16,
+    pub(super) palette: Palette,
+    pub(super) icon: ActionIcon,
+    pub(super) pressed: bool,
+    pub(super) focused: bool,
+}
+
 fn color_with_alpha(rgb: u32, alpha_permille: u16) -> D2D1_COLOR_F {
     let mut c = color(rgb);
     c.a = f32::from(alpha_permille.min(1000)) / 1000.0;
@@ -323,8 +333,8 @@ impl Drawing {
             self.stroke_action_icon(
                 volume.icon,
                 Vector2 {
-                    X: view_w * 0.5,
-                    Y: view_h * 0.42,
+                    x: view_w * 0.5,
+                    y: view_h * 0.42,
                 },
                 icon_size,
                 accent,
@@ -361,8 +371,8 @@ impl Drawing {
             self.stroke_action_icon(
                 volume.icon,
                 Vector2 {
-                    X: pad_x + icon_size * 0.5,
-                    Y: view_h * 0.5,
+                    x: pad_x + icon_size * 0.5,
+                    y: view_h * 0.5,
                 },
                 icon_size,
                 accent,
@@ -437,8 +447,8 @@ impl Drawing {
             self.stroke_action_icon(
                 volume.icon,
                 Vector2 {
-                    X: pad_x + icon_size * 0.5,
-                    Y: view_h * 0.5,
+                    x: pad_x + icon_size * 0.5,
+                    y: view_h * 0.5,
                 },
                 icon_size,
                 icon_color,
@@ -490,6 +500,110 @@ impl Drawing {
             );
         }
         self.finish_volume_surface(visual, view_w, view_h, radius)
+    }
+
+    pub(super) fn render_settings_category_button(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        visual: SettingsCategoryVisual,
+        raw_text: &str,
+    ) -> Result<()> {
+        let surface = VolumeVisualState {
+            dpi: visual.dpi,
+            font_scale_pct: visual.font_scale_pct,
+            palette: visual.palette,
+            highlighted: visual.pressed,
+            focused: visual.focused,
+        };
+        let (view_w, view_h, radius) =
+            self.begin_volume_surface(hdc, bounds, surface, visual.pressed, 8.0)?;
+        let (title, subtitle) = raw_text
+            .split_once('\n')
+            .map_or((raw_text, ""), |(head, tail)| (head.trim(), tail.trim()));
+        let scale = f32::from(visual.font_scale_pct.max(100)) / 100.0;
+        let title_size = (15.5 * scale).clamp(13.0, 24.0);
+        let subtitle_size = (12.5 * scale).clamp(11.0, 20.0);
+        let title_fmt = self.create_left_format(w!("Segoe UI"), true, title_size)?;
+        let pad_x = 16.0_f32;
+        let icon_size = 20.0_f32.min((view_h - 10.0).max(14.0));
+        let chevron_size = 16.0_f32.min((view_h - 12.0).max(12.0));
+        let text_left = pad_x + icon_size + 14.0;
+        let text_right = (view_w - pad_x - chevron_size - 10.0).max(text_left + 1.0);
+        let title_wide: Vec<u16> = title.encode_utf16().collect();
+        let show_subtitle = !subtitle.is_empty() && view_h >= title_size + subtitle_size + 18.0;
+        unsafe {
+            self.stroke_action_icon(
+                visual.icon,
+                Vector2 {
+                    x: pad_x + icon_size * 0.5,
+                    y: view_h * 0.5,
+                },
+                icon_size,
+                visual.palette.folder,
+            );
+            self.stroke_action_icon(
+                ActionIcon::ChevronRight,
+                Vector2 {
+                    x: view_w - pad_x - chevron_size * 0.5,
+                    y: view_h * 0.5,
+                },
+                chevron_size,
+                visual.palette.muted,
+            );
+            if show_subtitle {
+                let subtitle_fmt = self.create_left_format(w!("Segoe UI"), false, subtitle_size)?;
+                let subtitle_wide: Vec<u16> = subtitle.encode_utf16().collect();
+                let split_y = view_h * 0.52;
+                let title_rect = D2D_RECT_F {
+                    left: text_left,
+                    top: 6.0,
+                    right: text_right,
+                    bottom: split_y.max(10.0),
+                };
+                let subtitle_rect = D2D_RECT_F {
+                    left: text_left,
+                    top: (split_y - 2.0).max(8.0),
+                    right: text_right,
+                    bottom: (view_h - 6.0).max(split_y + 2.0),
+                };
+                self.brush.SetColor(&color(visual.palette.ink));
+                self.dc.DrawText(
+                    &title_wide,
+                    &title_fmt,
+                    &raw const title_rect,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.brush.SetColor(&color(visual.palette.muted));
+                self.dc.DrawText(
+                    &subtitle_wide,
+                    &subtitle_fmt,
+                    &raw const subtitle_rect,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            } else {
+                let title_rect = D2D_RECT_F {
+                    left: text_left,
+                    top: 2.0,
+                    right: text_right,
+                    bottom: (view_h - 2.0).max(4.0),
+                };
+                self.brush.SetColor(&color(visual.palette.ink));
+                self.dc.DrawText(
+                    &title_wide,
+                    &title_fmt,
+                    &raw const title_rect,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        self.finish_volume_surface(surface, view_w, view_h, radius)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -647,8 +761,8 @@ impl Drawing {
                     .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             {
                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 { X: start_x, Y: 0.0 },
-                    endPoint: Vector2 { X: end_x, Y: 0.0 },
+                    startPoint: Vector2 { x: start_x, y: 0.0 },
+                    endPoint: Vector2 { x: end_x, y: 0.0 },
                 };
                 if let Ok(grad_brush) =
                     self.dc
@@ -688,8 +802,8 @@ impl Drawing {
         .unwrap_or(0);
         let ellipse = D2D1_ELLIPSE {
             point: Vector2 {
-                X: geometry.badge_center_x,
-                Y: geometry.badge_center_y,
+                x: geometry.badge_center_x,
+                y: geometry.badge_center_y,
             },
             radiusX: geometry.badge_radius,
             radiusY: geometry.badge_radius,
@@ -703,8 +817,8 @@ impl Drawing {
         let cx = geometry.badge_center_x + f32::from(frame.icon_offset_dp_tenths) / 10.0;
         let cy = geometry.badge_center_y;
         let map_point = |x: f32, y: f32| Vector2 {
-            X: cx + (x - half) * scale,
-            Y: cy + (y - half) * scale,
+            x: cx + (x - half) * scale,
+            y: cy + (y - half) * scale,
         };
         let stroke_w = 2.2 * scale.max(0.5);
         unsafe {
@@ -741,6 +855,89 @@ impl Drawing {
                     &self.round_stroke,
                 );
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_transfer_progress_bar(
+        &self,
+        hdc: HDC,
+        bounds: &RECT,
+        dpi: u16,
+        palette: Palette,
+        percent: Option<u8>,
+        indeterminate: bool,
+        pulse_phase_permille: u16,
+    ) -> Result<()> {
+        let dpi_f = f32::from(dpi.max(1));
+        let view_w =
+            f32::from(u16::try_from((bounds.right - bounds.left).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let view_h =
+            f32::from(u16::try_from((bounds.bottom - bounds.top).max(1)).unwrap_or(u16::MAX))
+                * 96.0
+                / dpi_f;
+        let track_h = 6.0_f32.min(view_h);
+        let top = ((view_h - track_h) / 2.0).max(0.0);
+        let bottom = top + track_h;
+        let radius = track_h / 2.0;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.0,
+                top,
+                right: view_w,
+                bottom,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.dc.BindDC(hdc, bounds)?;
+            self.dc.SetDpi(dpi_f, dpi_f);
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&color(palette.surface)));
+            self.brush.SetColor(&color(palette.divider));
+            self.dc.FillRoundedRectangle(&raw const track, &self.brush);
+            self.brush.SetColor(&color(palette.folder));
+            if indeterminate {
+                let seg_w = view_w * 0.34;
+                let frac = f32::from(pulse_phase_permille.min(1000)) / 1000.0;
+                let start = -seg_w + (view_w + seg_w) * frac;
+                let left = start.clamp(0.0, view_w);
+                let right = (start + seg_w).clamp(0.0, view_w);
+                if right > left {
+                    let fill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    self.dc.FillRoundedRectangle(&raw const fill, &self.brush);
+                }
+            } else if let Some(pct) = percent
+                && pct > 0
+            {
+                let fill_w = (view_w * f32::from(pct.min(100)) / 100.0)
+                    .max(track_h)
+                    .min(view_w);
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.0,
+                        top,
+                        right: fill_w,
+                        bottom,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.dc.FillRoundedRectangle(&raw const fill, &self.brush);
+            }
+            self.dc.EndDraw(None, None)
         }
     }
 }

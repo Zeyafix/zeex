@@ -50,11 +50,13 @@ fn wait_for<T>(
     mut check: impl FnMut() -> Option<T>,
 ) -> TestResult<T> {
     let start = Instant::now();
+    let mut step_ms = 5_u64;
     while start.elapsed() < timeout {
         if let Some(val) = check() {
             return Ok(val);
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(step_ms));
+        step_ms = (step_ms * 2).min(25);
     }
     Err(format!("timed out waiting for: {label}").into())
 }
@@ -193,6 +195,12 @@ fn verify_thumbnail_cache_panel(uia: &IUIAutomation, root: HWND) -> TestResult {
     })?;
 
     invoke_btn(uia, root, THUMB_CACHE_BACK)?;
+    let thumb_nav_hwnd = unsafe { GetDlgItem(Some(root), i32::try_from(SETTINGS_THUMB_CACHE)?)? };
+    wait_for(
+        "returned_to_settings_hub",
+        Duration::from_secs(5),
+        || unsafe { IsWindowVisible(thumb_nav_hwnd).as_bool().then_some(()) },
+    )?;
     Ok(())
 }
 

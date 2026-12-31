@@ -2,22 +2,28 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JLongArray, JValue, JValueOwned};
-use jni::{JNIEnv, JavaVM};
+use jni::objects::{Global, JByteArray, JClass, JLongArray, JValue, JValueOwned};
+use jni::signature::MethodSignature;
+use jni::strings::JNIStr;
+use jni::{Env, JavaVM, jni_sig, jni_str};
 use zeex_core::{
-    AudioDetails, DecodedVideoThumbnail, ImageDimensions, MAX_THUMBNAIL_RGBA_BYTES,
-    ThumbnailEncoderProvider, VideoDetails, VideoThumbnailProvider,
+    AudioDetails, DecodedVideoThumbnail, ElementaryVideoFrame, ImageDimensions,
+    MAX_THUMBNAIL_RGBA_BYTES, ThumbnailEncoderProvider, VideoDetails, VideoThumbnailProvider,
 };
 
-const EXTRACTOR_CLASS_NAME: &str = "com/zeex/app/AndroidVideoThumbnailExtractor";
-const EXTRACTOR_METHOD_NAME: &str = "extractPacked";
-const EXTRACTOR_METHOD_SIG: &str = "(Ljava/lang/String;I)[B";
-const METADATA_METHOD_NAME: &str = "extractMetadata";
-const METADATA_METHOD_SIG: &str = "(Ljava/lang/String;)[J";
-const AUDIO_BITRATE_METHOD_NAME: &str = "extractAudioBitrateKbps";
-const AUDIO_BITRATE_METHOD_SIG: &str = "(Ljava/lang/String;)J";
-const WEBP_ENCODE_METHOD_NAME: &str = "encodeWebpLossy";
-const WEBP_ENCODE_METHOD_SIG: &str = "(II[BI)[B";
+const EXTRACTOR_CLASS_NAME: &JNIStr = jni_str!("com/zeex/app/AndroidVideoThumbnailExtractor");
+const EXTRACTOR_METHOD_NAME: &JNIStr = jni_str!("extractPacked");
+const EXTRACTOR_METHOD_SIG: MethodSignature<'static, 'static> = jni_sig!("(Ljava/lang/String;I)[B");
+const ELEMENTARY_DECODE_METHOD_NAME: &JNIStr = jni_str!("decodeElementaryFramePacked");
+const ELEMENTARY_DECODE_METHOD_SIG: MethodSignature<'static, 'static> =
+    jni_sig!("(Ljava/lang/String;[I[B[B)[B");
+const METADATA_METHOD_NAME: &JNIStr = jni_str!("extractMetadata");
+const METADATA_METHOD_SIG: MethodSignature<'static, 'static> = jni_sig!("(Ljava/lang/String;)[J");
+const AUDIO_BITRATE_METHOD_NAME: &JNIStr = jni_str!("extractAudioBitrateKbps");
+const AUDIO_BITRATE_METHOD_SIG: MethodSignature<'static, 'static> =
+    jni_sig!("(Ljava/lang/String;)J");
+const WEBP_ENCODE_METHOD_NAME: &JNIStr = jni_str!("encodeWebpLossy");
+const WEBP_ENCODE_METHOD_SIG: MethodSignature<'static, 'static> = jni_sig!("(II[BI)[B");
 const PACKED_HEADER_BYTES: usize = 8;
 
 static VIDEO_PROVIDER: OnceLock<Arc<dyn VideoThumbnailProvider>> = OnceLock::new();
@@ -25,7 +31,7 @@ static THUMBNAIL_ENCODER: OnceLock<Arc<dyn ThumbnailEncoderProvider>> = OnceLock
 
 struct JniVideoThumbnailProvider {
     vm: JavaVM,
-    extractor_class: GlobalRef,
+    extractor_class: Global<JClass<'static>>,
 }
 
 impl fmt::Debug for JniVideoThumbnailProvider {
@@ -43,95 +49,217 @@ impl VideoThumbnailProvider for JniVideoThumbnailProvider {
     ) -> Option<DecodedVideoThumbnail> {
         let path_str = resolved_path.to_str()?;
         let max_dim = i32::try_from(max_dimension).ok()?;
-        let mut env = self.vm.attach_current_thread().ok()?;
-        let jpath = env.new_string(path_str).ok()?;
-        let class: &JClass<'_> = self.extractor_class.as_obj().into();
-        let result = env.call_static_method(
-            class,
-            EXTRACTOR_METHOD_NAME,
-            EXTRACTOR_METHOD_SIG,
-            &[JValue::Object(&jpath), JValue::Int(max_dim)],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return None;
-        }
-        let JValueOwned::Object(obj) = result.ok()? else {
-            return None;
-        };
-        if obj.is_null() {
-            return None;
-        }
-        let array = JByteArray::from(obj);
-        let raw = env.convert_byte_array(array).ok()?;
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return None;
-        }
+        let raw = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<Option<Vec<u8>>> {
+                let Ok(jpath) = env.new_string(path_str) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let result = env.call_static_method(
+                    &self.extractor_class,
+                    EXTRACTOR_METHOD_NAME,
+                    &EXTRACTOR_METHOD_SIG,
+                    &[JValue::Object(&jpath), JValue::Int(max_dim)],
+                );
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                let Ok(JValueOwned::Object(obj)) = result else {
+                    return Ok(None);
+                };
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let Ok(array) = env.cast_local::<JByteArray>(obj) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let converted = env.convert_byte_array(&array);
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                Ok(converted.ok())
+            })
+            .ok()
+            .flatten()?;
+        parse_packed_video_thumbnail(&raw, max_dimension)
+    }
+
+    fn decode_video_frame(
+        &self,
+        frame: &ElementaryVideoFrame,
+        max_dimension: u32,
+    ) -> Option<DecodedVideoThumbnail> {
+        let jw = i32::try_from(frame.width).ok()?;
+        let jh = i32::try_from(frame.height).ok()?;
+        let max_dim = i32::try_from(max_dimension).ok()?;
+        let mime = frame.codec.mime_type();
+        let dims = [jw, jh, max_dim];
+        let raw = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<Option<Vec<u8>>> {
+                let Ok(jmime) = env.new_string(mime) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let Ok(jdims) = env.new_int_array(3) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                if jdims.set_region(env, 0, &dims).is_err() {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                }
+                let Ok(jconfig) = env.byte_array_from_slice(&frame.codec_config) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let Ok(jframe) = env.byte_array_from_slice(&frame.frame_bytes) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let result = env.call_static_method(
+                    &self.extractor_class,
+                    ELEMENTARY_DECODE_METHOD_NAME,
+                    &ELEMENTARY_DECODE_METHOD_SIG,
+                    &[
+                        JValue::Object(&jmime),
+                        JValue::Object(&jdims),
+                        JValue::Object(&jconfig),
+                        JValue::Object(&jframe),
+                    ],
+                );
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                let Ok(JValueOwned::Object(obj)) = result else {
+                    return Ok(None);
+                };
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let Ok(array) = env.cast_local::<JByteArray>(obj) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let converted = env.convert_byte_array(&array);
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                Ok(converted.ok())
+            })
+            .ok()
+            .flatten()?;
         parse_packed_video_thumbnail(&raw, max_dimension)
     }
 
     fn extract_metadata(&self, resolved_path: &Path) -> Option<VideoDetails> {
         let path_str = resolved_path.to_str()?;
-        let mut env = self.vm.attach_current_thread().ok()?;
-        let jpath = env.new_string(path_str).ok()?;
-        let class: &JClass<'_> = self.extractor_class.as_obj().into();
-        let result = env.call_static_method(
-            class,
-            METADATA_METHOD_NAME,
-            METADATA_METHOD_SIG,
-            &[JValue::Object(&jpath)],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return None;
-        }
-        let JValueOwned::Object(obj) = result.ok()? else {
-            return None;
-        };
-        if obj.is_null() {
-            return None;
-        }
-        let array = JLongArray::from(obj);
-        let mut raw = [0_i64; 3];
-        if env.get_long_array_region(array, 0, &mut raw).is_err() {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            return None;
-        }
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return None;
-        }
+        let raw = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<Option<[i64; 3]>> {
+                let Ok(jpath) = env.new_string(path_str) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let result = env.call_static_method(
+                    &self.extractor_class,
+                    METADATA_METHOD_NAME,
+                    &METADATA_METHOD_SIG,
+                    &[JValue::Object(&jpath)],
+                );
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                let Ok(JValueOwned::Object(obj)) = result else {
+                    return Ok(None);
+                };
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let Ok(array) = env.cast_local::<JLongArray>(obj) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let mut values = [0_i64; 3];
+                if array.get_region(env, 0, &mut values).is_err() {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                }
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                Ok(Some(values))
+            })
+            .ok()
+            .flatten()?;
         parse_packed_video_metadata(&raw)
     }
 
     fn extract_audio_metadata(&self, resolved_path: &Path) -> Option<AudioDetails> {
         let path_str = resolved_path.to_str()?;
-        let mut env = self.vm.attach_current_thread().ok()?;
-        let jpath = env.new_string(path_str).ok()?;
-        let class: &JClass<'_> = self.extractor_class.as_obj().into();
-        let result = env.call_static_method(
-            class,
-            AUDIO_BITRATE_METHOD_NAME,
-            AUDIO_BITRATE_METHOD_SIG,
-            &[JValue::Object(&jpath)],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return None;
-        }
-        let JValueOwned::Long(raw_kbps) = result.ok()? else {
-            return None;
-        };
+        let raw_kbps = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<Option<i64>> {
+                let Ok(jpath) = env.new_string(path_str) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let result = env.call_static_method(
+                    &self.extractor_class,
+                    AUDIO_BITRATE_METHOD_NAME,
+                    &AUDIO_BITRATE_METHOD_SIG,
+                    &[JValue::Object(&jpath)],
+                );
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                let Ok(JValueOwned::Long(kbps)) = result else {
+                    return Ok(None);
+                };
+                Ok(Some(kbps))
+            })
+            .ok()
+            .flatten()?;
         parse_audio_bitrate_kbps(raw_kbps)
     }
 }
 
 struct JniThumbnailEncoderProvider {
     vm: JavaVM,
-    extractor_class: GlobalRef,
+    extractor_class: Global<JClass<'static>>,
 }
 
 impl fmt::Debug for JniThumbnailEncoderProvider {
@@ -152,41 +280,54 @@ impl ThumbnailEncoderProvider for JniThumbnailEncoderProvider {
         let jw = i32::try_from(width).ok()?;
         let jh = i32::try_from(height).ok()?;
         let jq = i32::from(quality);
-        let mut env = self.vm.attach_current_thread().ok()?;
-        let jrgba = env.byte_array_from_slice(rgba_bytes).ok()?;
-        let class: &JClass<'_> = self.extractor_class.as_obj().into();
-        let result = env.call_static_method(
-            class,
-            WEBP_ENCODE_METHOD_NAME,
-            WEBP_ENCODE_METHOD_SIG,
-            &[
-                JValue::Int(jw),
-                JValue::Int(jh),
-                JValue::Object(&jrgba),
-                JValue::Int(jq),
-            ],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return None;
-        }
-        let JValueOwned::Object(obj) = result.ok()? else {
-            return None;
-        };
-        if obj.is_null() {
-            return None;
-        }
-        let array = JByteArray::from(obj);
-        let encoded = env.convert_byte_array(array).ok()?;
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return None;
-        }
-        Some(encoded)
+        self.vm
+            .attach_current_thread(|env| -> jni::errors::Result<Option<Vec<u8>>> {
+                let Ok(jrgba) = env.byte_array_from_slice(rgba_bytes) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let result = env.call_static_method(
+                    &self.extractor_class,
+                    WEBP_ENCODE_METHOD_NAME,
+                    &WEBP_ENCODE_METHOD_SIG,
+                    &[
+                        JValue::Int(jw),
+                        JValue::Int(jh),
+                        JValue::Object(&jrgba),
+                        JValue::Int(jq),
+                    ],
+                );
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                let Ok(JValueOwned::Object(obj)) = result else {
+                    return Ok(None);
+                };
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let Ok(array) = env.cast_local::<JByteArray>(obj) else {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return Ok(None);
+                };
+                let encoded = env.convert_byte_array(&array);
+                if env.exception_check() {
+                    env.exception_clear();
+                    return Ok(None);
+                }
+                Ok(encoded.ok())
+            })
+            .ok()
+            .flatten()
     }
 }
 
-pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
+pub(crate) fn register_from_env(env: &mut Env<'_>) {
     if VIDEO_PROVIDER.get().is_some() && THUMBNAIL_ENCODER.get().is_some() {
         return;
     }
@@ -197,20 +338,20 @@ pub(crate) fn register_from_env(env: &mut JNIEnv<'_>) {
         return;
     };
     let Ok(class) = env.find_class(EXTRACTOR_CLASS_NAME) else {
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+        if env.exception_check() {
+            env.exception_clear();
         }
         return;
     };
     let Ok(extractor_class) = env.new_global_ref(&class) else {
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+        if env.exception_check() {
+            env.exception_clear();
         }
         return;
     };
     let Ok(encoder_class) = env.new_global_ref(class) else {
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+        if env.exception_check() {
+            env.exception_clear();
         }
         return;
     };
@@ -280,7 +421,7 @@ pub(crate) fn parse_packed_video_metadata(values: &[i64]) -> Option<VideoDetails
         }
         _ => None,
     };
-    let duration_ms = u64::try_from(raw_dur).ok();
+    let duration_ms = u64::try_from(raw_dur).ok().filter(|&ms| ms > 0);
     (dimensions.is_some() || duration_ms.is_some()).then_some(VideoDetails {
         dimensions,
         duration_ms,
@@ -335,6 +476,17 @@ mod tests {
                 duration_ms: None,
             })
         );
+        assert_eq!(
+            parse_packed_video_metadata(&[1920, 1080, 0]),
+            Some(VideoDetails {
+                dimensions: Some(ImageDimensions {
+                    width: 1920,
+                    height: 1080,
+                }),
+                duration_ms: None,
+            })
+        );
+        assert_eq!(parse_packed_video_metadata(&[0, 0, 0]), None);
         assert_eq!(parse_packed_video_metadata(&[0, 0, -1]), None);
         assert_eq!(parse_packed_video_metadata(&[1920]), None);
     }

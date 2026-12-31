@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TransferStatus",
+  "type": "string",
+  "enum": [
+    "scanning",
+    "running",
+    "paused_for_conflict",
+    "cancelling",
+    "completed",
+    "cancelled",
+    "failed"
+  ]
+}

@@ -2,17 +2,26 @@ use std::io::{Read, Seek, SeekFrom};
 
 use crate::fs::{ImageDimensions, VideoDetails};
 
-const MAX_BOX_STEPS: usize = 512;
-const MAX_SMALL_PAYLOAD_BYTES: usize = 256 * 1024;
+use super::isobmff_frag::{MvexInfo, TrackTiming, parse_fragmented_duration_ms, parse_mvex};
+
+pub(super) const MAX_BOX_STEPS: usize = 512;
+pub(super) const MAX_SMALL_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_ELST_ENTRIES: usize = 4_096;
+const INDETERMINATE_U32_SIGNED: u32 = 0x7FFF_FFFF;
+const INDETERMINATE_U64_SIGNED: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 
 #[derive(Debug, Clone, Copy)]
-struct BoxHeader {
-    fourcc: [u8; 4],
-    payload_start: u64,
-    box_end: u64,
+pub(super) struct BoxHeader {
+    pub(super) fourcc: [u8; 4],
+    pub(super) payload_start: u64,
+    pub(super) box_end: u64,
 }
 
-fn read_box_header<R: Read + Seek>(reader: &mut R, pos: u64, parent_end: u64) -> Option<BoxHeader> {
+pub(super) fn read_box_header<R: Read + Seek>(
+    reader: &mut R,
+    pos: u64,
+    parent_end: u64,
+) -> Option<BoxHeader> {
     if pos.checked_add(8)? > parent_end {
         return None;
     }
@@ -69,10 +78,13 @@ fn is_valid_isobmff_top_box(fourcc: [u8; 4]) -> bool {
             | b"uuid"
             | b"styp"
             | b"moof"
+            | b"sidx"
+            | b"mfra"
+            | b"junk"
     )
 }
 
-fn read_bounded_payload<R: Read + Seek>(
+pub(super) fn read_bounded_payload<R: Read + Seek>(
     reader: &mut R,
     start: u64,
     end: u64,
@@ -88,6 +100,33 @@ fn read_bounded_payload<R: Read + Seek>(
     Some(buf)
 }
 
+pub(super) fn sanitize_duration_u32(raw: u32) -> Option<u64> {
+    if raw == 0 || raw == u32::MAX || raw == INDETERMINATE_U32_SIGNED {
+        None
+    } else {
+        Some(u64::from(raw))
+    }
+}
+
+pub(super) fn sanitize_duration_u64(raw: u64) -> Option<u64> {
+    if raw == 0 || raw == u64::MAX || raw == INDETERMINATE_U64_SIGNED {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+pub(super) fn ticks_to_ms(ticks: u64, timescale: u32) -> Option<u64> {
+    if ticks == 0 || timescale == 0 {
+        return None;
+    }
+    let ms = u128::from(ticks)
+        .saturating_mul(1_000)
+        .saturating_add(u128::from(timescale) / 2)
+        / u128::from(timescale);
+    u64::try_from(ms.max(1)).ok()
+}
+
 pub(super) fn parse_isobmff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<VideoDetails> {
     let mut pos = 0_u64;
     let mut steps = 0_usize;
@@ -98,7 +137,7 @@ pub(super) fn parse_isobmff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Op
             return None;
         }
         if &header.fourcc == b"moov" {
-            return parse_moov(reader, header.payload_start, header.box_end);
+            return parse_moov_and_fragments(reader, header, file_len);
         }
         if header.box_end <= pos {
             break;
@@ -108,12 +147,107 @@ pub(super) fn parse_isobmff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Op
     None
 }
 
-fn parse_moov<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<VideoDetails> {
-    let mut pos = start;
+struct MvhdInfo {
+    timescale: u32,
+    duration_ticks: Option<u64>,
+}
+
+struct TkhdInfo {
+    track_id: u32,
+    enabled: bool,
+    duration_ticks: Option<u64>,
+    width: u32,
+    height: u32,
+    swapped: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ElstEntry {
+    segment_duration: u64,
+    indeterminate: bool,
+    media_time: i64,
+    rate_fixed: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SttsInfo {
+    sample_count: u64,
+    total_duration_ticks: Option<u64>,
+}
+
+struct MdiaInfo {
+    handler: Option<[u8; 4]>,
+    timescale: u32,
+    duration_ticks: Option<u64>,
+    stsd_dimensions: Option<(u32, u32)>,
+    stts: Option<SttsInfo>,
+}
+
+struct ParsedTrack {
+    track_id: u32,
+    enabled: bool,
+    handler: [u8; 4],
+    dimensions: Option<ImageDimensions>,
+    tkhd_duration_ticks: Option<u64>,
+    mdhd_timescale: u32,
+    mdhd_duration_ticks: Option<u64>,
+    stts: Option<SttsInfo>,
+    elst: Option<Vec<ElstEntry>>,
+}
+
+impl ParsedTrack {
+    fn is_video(&self) -> bool {
+        &self.handler == b"vide"
+    }
+
+    fn is_playable(&self) -> bool {
+        &self.handler == b"vide" || &self.handler == b"soun"
+    }
+
+    fn is_single_frame_still(&self) -> bool {
+        self.stts.is_some_and(|stts| stts.sample_count == 1)
+    }
+
+    fn media_duration_ticks(&self) -> Option<u64> {
+        self.mdhd_duration_ticks
+            .or_else(|| self.stts.and_then(|stts| stts.total_duration_ticks))
+    }
+
+    fn elst_duration_ms(&self, movie_timescale: u32) -> Option<u64> {
+        let entries = self.elst.as_deref()?;
+        compute_elst_duration_ms(
+            entries,
+            movie_timescale,
+            self.mdhd_timescale,
+            self.media_duration_ticks(),
+        )
+    }
+
+    fn effective_duration_ms(&self, movie_timescale: u32) -> Option<u64> {
+        if let Some(elst_ms) = self.elst_duration_ms(movie_timescale) {
+            return Some(elst_ms);
+        }
+        let media_ms = self
+            .media_duration_ticks()
+            .and_then(|ticks| ticks_to_ms(ticks, self.mdhd_timescale));
+        let tkhd_ms = self
+            .tkhd_duration_ticks
+            .and_then(|ticks| ticks_to_ms(ticks, movie_timescale));
+        media_ms.or(tkhd_ms)
+    }
+}
+
+fn parse_moov_and_fragments<R: Read + Seek>(
+    reader: &mut R,
+    moov_header: BoxHeader,
+    file_len: u64,
+) -> Option<VideoDetails> {
+    let mut pos = moov_header.payload_start;
+    let end = moov_header.box_end;
     let mut steps = 0_usize;
-    let mut mvhd_duration_ms: Option<u64> = None;
-    let mut video_dims: Option<ImageDimensions> = None;
-    let mut video_track_duration_ms: Option<u64> = None;
+    let mut mvhd: Option<MvhdInfo> = None;
+    let mut tracks: Vec<ParsedTrack> = Vec::new();
+    let mut mvex = MvexInfo::default();
 
     while pos < end && steps < MAX_BOX_STEPS {
         steps += 1;
@@ -121,27 +255,23 @@ fn parse_moov<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<Vi
             break;
         };
         match &header.fourcc {
-            b"mvhd" if mvhd_duration_ms.is_none() => {
+            b"mvhd" if mvhd.is_none() => {
                 if let Some(payload) = read_bounded_payload(
                     reader,
                     header.payload_start,
                     header.box_end,
                     MAX_SMALL_PAYLOAD_BYTES,
                 ) {
-                    mvhd_duration_ms = parse_mvhd_duration_ms(&payload);
+                    mvhd = parse_mvhd(&payload);
                 }
             }
-            b"trak" if video_dims.is_none() || video_track_duration_ms.is_none() => {
-                if let Some((dims, track_dur)) =
-                    parse_trak(reader, header.payload_start, header.box_end)
-                {
-                    if video_dims.is_none() {
-                        video_dims = dims;
-                    }
-                    if video_track_duration_ms.is_none() {
-                        video_track_duration_ms = track_dur;
-                    }
+            b"trak" => {
+                if let Some(track) = parse_trak(reader, header.payload_start, header.box_end) {
+                    tracks.push(track);
                 }
+            }
+            b"mvex" if !mvex.has_mvex => {
+                mvex = parse_mvex(reader, header.payload_start, header.box_end);
             }
             _ => {}
         }
@@ -151,7 +281,39 @@ fn parse_moov<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<Vi
         pos = header.box_end;
     }
 
-    let duration_ms = mvhd_duration_ms.or(video_track_duration_ms);
+    let movie_timescale = mvhd.as_ref().map_or(0, |info| info.timescale);
+    let mvhd_duration_ms = mvhd.as_ref().and_then(|info| {
+        info.duration_ticks
+            .and_then(|d| ticks_to_ms(d, info.timescale))
+    });
+    let video_dims =
+        select_primary_video_track(&tracks, movie_timescale).and_then(|track| track.dimensions);
+    let moov_duration_ms = resolve_moov_duration_ms(&tracks, movie_timescale, mvhd_duration_ms);
+
+    let fragment_header_ms = mvex
+        .mehd_duration_ticks
+        .and_then(|ticks| ticks_to_ms(ticks, movie_timescale));
+
+    let duration_ms = if let Some(mehd_ms) = fragment_header_ms {
+        Some(mehd_ms)
+    } else if mvex.has_mvex || moov_duration_ms.is_none() {
+        let track_timings = build_track_timings(&tracks);
+        let frag_ms = parse_fragmented_duration_ms(
+            reader,
+            file_len,
+            moov_header.box_end,
+            &track_timings,
+            &mvex.trex_default_durations,
+        );
+        match (frag_ms, moov_duration_ms) {
+            (Some(f), Some(m)) => Some(f.max(m)),
+            (Some(f), None) => Some(f),
+            (None, m) => m,
+        }
+    } else {
+        moov_duration_ms
+    };
+
     if video_dims.is_none() && duration_ms.is_none() {
         return None;
     }
@@ -161,48 +323,159 @@ fn parse_moov<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<Vi
     })
 }
 
-fn parse_mvhd_duration_ms(payload: &[u8]) -> Option<u64> {
+fn select_primary_video_track(
+    tracks: &[ParsedTrack],
+    movie_timescale: u32,
+) -> Option<&ParsedTrack> {
+    tracks.iter().filter(|t| t.is_video()).max_by_key(|track| {
+        (
+            track.enabled,
+            !track.is_single_frame_still(),
+            track.dimensions.is_some(),
+            track.effective_duration_ms(movie_timescale).unwrap_or(0),
+        )
+    })
+}
+
+fn resolve_moov_duration_ms(
+    tracks: &[ParsedTrack],
+    movie_timescale: u32,
+    mvhd_duration_ms: Option<u64>,
+) -> Option<u64> {
+    let any_enabled_playable = tracks.iter().any(|t| t.is_playable() && t.enabled);
+    let any_multi_frame_video = tracks.iter().any(|t| {
+        t.is_video() && (!any_enabled_playable || t.enabled) && !t.is_single_frame_still()
+    });
+
+    let mut max_playable_ms: Option<u64> = None;
+    for track in tracks {
+        if !track.is_playable() {
+            continue;
+        }
+        if any_enabled_playable && !track.enabled {
+            continue;
+        }
+        if any_multi_frame_video && track.is_video() && track.is_single_frame_still() {
+            continue;
+        }
+        if let Some(dur_ms) = track.effective_duration_ms(movie_timescale) {
+            max_playable_ms = Some(max_playable_ms.map_or(dur_ms, |prev| prev.max(dur_ms)));
+        }
+    }
+
+    max_playable_ms.or(mvhd_duration_ms)
+}
+
+fn build_track_timings(tracks: &[ParsedTrack]) -> Vec<TrackTiming> {
+    let any_enabled_playable = tracks.iter().any(|t| t.is_playable() && t.enabled);
+    tracks
+        .iter()
+        .filter(|t| t.mdhd_timescale > 0)
+        .map(|t| TrackTiming {
+            track_id: t.track_id,
+            timescale: t.mdhd_timescale,
+            base_media_ticks: t.media_duration_ticks().unwrap_or(0),
+            playable: t.is_playable() && (!any_enabled_playable || t.enabled),
+        })
+        .collect()
+}
+
+fn compute_elst_duration_ms(
+    entries: &[ElstEntry],
+    movie_timescale: u32,
+    mdhd_timescale: u32,
+    media_duration_ticks: Option<u64>,
+) -> Option<u64> {
+    if entries.is_empty() || movie_timescale == 0 {
+        return None;
+    }
+    let mut total_movie_ticks = 0_u128;
+    let mut extra_ns = 0_u128;
+    let mut has_media_entry = false;
+
+    for entry in entries {
+        if entry.indeterminate {
+            return None;
+        }
+        if entry.media_time >= 0 {
+            has_media_entry = true;
+        }
+        if entry.segment_duration > 0 {
+            total_movie_ticks =
+                total_movie_ticks.checked_add(u128::from(entry.segment_duration))?;
+        } else if entry.media_time >= 0 {
+            let total_media = media_duration_ticks?;
+            if mdhd_timescale == 0 || entry.rate_fixed <= 0 {
+                return None;
+            }
+            let start_tick = u64::try_from(entry.media_time).ok()?;
+            let rem_media = total_media.saturating_sub(start_tick);
+            if rem_media == 0 {
+                return None;
+            }
+            let rate = u128::from(u32::try_from(entry.rate_fixed).ok()?);
+            let denom = u128::from(mdhd_timescale).checked_mul(rate)?;
+            let numer = u128::from(rem_media)
+                .checked_mul(1_000_000_000)?
+                .checked_mul(65_536)?;
+            let seg_ns = numer.checked_add(denom / 2)? / denom;
+            extra_ns = extra_ns.checked_add(seg_ns)?;
+        }
+    }
+
+    if !has_media_entry || (total_movie_ticks == 0 && extra_ns == 0) {
+        return None;
+    }
+
+    let ts = u128::from(movie_timescale);
+    let movie_ns = total_movie_ticks
+        .checked_mul(1_000_000_000)?
+        .checked_add(ts / 2)?
+        / ts;
+    let total_ns = movie_ns.checked_add(extra_ns)?;
+    let ms = total_ns.checked_add(500_000)? / 1_000_000;
+    u64::try_from(ms.max(1)).ok()
+}
+
+fn parse_mvhd(payload: &[u8]) -> Option<MvhdInfo> {
     let version = *payload.first()?;
-    let (timescale, duration): (u32, u64) = match version {
+    let (timescale, duration_ticks) = match version {
         0 => {
             let ts = u32::from_be_bytes(payload.get(12..16)?.try_into().ok()?);
             let dur = u32::from_be_bytes(payload.get(16..20)?.try_into().ok()?);
-            if dur == u32::MAX {
-                return None;
-            }
-            (ts, u64::from(dur))
+            (ts, sanitize_duration_u32(dur))
         }
         1 => {
             let ts = u32::from_be_bytes(payload.get(20..24)?.try_into().ok()?);
             let dur = u64::from_be_bytes(payload.get(24..32)?.try_into().ok()?);
-            if dur == u64::MAX {
-                return None;
-            }
-            (ts, dur)
+            (ts, sanitize_duration_u64(dur))
         }
         _ => return None,
     };
     if timescale == 0 {
         return None;
     }
-    let ms = u128::from(duration)
-        .saturating_mul(1_000)
-        .saturating_add(u128::from(timescale) / 2)
-        / u128::from(timescale);
-    u64::try_from(ms).ok()
-}
-
-struct TkhdInfo {
-    width: u32,
-    height: u32,
-    swapped: bool,
+    Some(MvhdInfo {
+        timescale,
+        duration_ticks,
+    })
 }
 
 fn parse_tkhd(payload: &[u8]) -> Option<TkhdInfo> {
     let version = *payload.first()?;
-    let matrix_offset = match version {
-        0 => 40_usize,
-        1 => 52_usize,
+    let flags = u32::from_be_bytes([0, *payload.get(1)?, *payload.get(2)?, *payload.get(3)?]);
+    let enabled = (flags & 0x00_0001) != 0;
+    let (track_id, duration_ticks, matrix_offset) = match version {
+        0 => {
+            let tid = u32::from_be_bytes(payload.get(12..16)?.try_into().ok()?);
+            let dur = u32::from_be_bytes(payload.get(20..24)?.try_into().ok()?);
+            (tid, sanitize_duration_u32(dur), 40_usize)
+        }
+        1 => {
+            let tid = u32::from_be_bytes(payload.get(20..24)?.try_into().ok()?);
+            let dur = u64::from_be_bytes(payload.get(28..36)?.try_into().ok()?);
+            (tid, sanitize_duration_u64(dur), 52_usize)
+        }
         _ => return None,
     };
     let width_offset = matrix_offset + 36;
@@ -223,27 +496,21 @@ fn parse_tkhd(payload: &[u8]) -> Option<TkhdInfo> {
     let width = u32::try_from((u64::from(raw_w).saturating_add(0x8000)) >> 16).ok()?;
     let height = u32::try_from((u64::from(raw_h).saturating_add(0x8000)) >> 16).ok()?;
     Some(TkhdInfo {
+        track_id,
+        enabled,
+        duration_ticks,
         width,
         height,
         swapped,
     })
 }
 
-struct MdiaInfo {
-    is_video: bool,
-    duration_ms: Option<u64>,
-    stsd_dimensions: Option<(u32, u32)>,
-}
-
-fn parse_trak<R: Read + Seek>(
-    reader: &mut R,
-    start: u64,
-    end: u64,
-) -> Option<(Option<ImageDimensions>, Option<u64>)> {
+fn parse_trak<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<ParsedTrack> {
     let mut pos = start;
     let mut steps = 0_usize;
     let mut tkhd: Option<TkhdInfo> = None;
     let mut mdia: Option<MdiaInfo> = None;
+    let mut elst: Option<Vec<ElstEntry>> = None;
 
     while pos < end && steps < MAX_BOX_STEPS {
         steps += 1;
@@ -261,6 +528,9 @@ fn parse_trak<R: Read + Seek>(
                     tkhd = parse_tkhd(&payload);
                 }
             }
+            b"edts" => {
+                elst = parse_edts_elst(reader, header.payload_start, header.box_end);
+            }
             b"mdia" => {
                 mdia = Some(parse_mdia(reader, header.payload_start, header.box_end));
             }
@@ -273,11 +543,10 @@ fn parse_trak<R: Read + Seek>(
     }
 
     let mdia = mdia?;
-    if !mdia.is_video {
-        return None;
-    }
+    let handler = mdia.handler?;
     let swapped = tkhd.as_ref().is_some_and(|t| t.swapped);
     let raw_dims = tkhd
+        .as_ref()
         .filter(|t| t.width > 0 && t.height > 0)
         .map(|t| (t.width, t.height))
         .or(mdia.stsd_dimensions);
@@ -294,15 +563,103 @@ fn parse_trak<R: Read + Seek>(
             }
         }
     });
-    Some((dimensions, mdia.duration_ms))
+    Some(ParsedTrack {
+        track_id: tkhd.as_ref().map_or(0, |t| t.track_id),
+        enabled: tkhd.as_ref().is_some_and(|t| t.enabled),
+        handler,
+        dimensions,
+        tkhd_duration_ticks: tkhd.and_then(|t| t.duration_ticks),
+        mdhd_timescale: mdia.timescale,
+        mdhd_duration_ticks: mdia.duration_ticks,
+        stts: mdia.stts,
+        elst,
+    })
+}
+
+fn parse_edts_elst<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<Vec<ElstEntry>> {
+    let mut pos = start;
+    let mut steps = 0_usize;
+    while pos < end && steps < MAX_BOX_STEPS {
+        steps += 1;
+        let header = read_box_header(reader, pos, end)?;
+        if &header.fourcc == b"elst" {
+            let payload = read_bounded_payload(
+                reader,
+                header.payload_start,
+                header.box_end,
+                MAX_SMALL_PAYLOAD_BYTES,
+            )?;
+            return parse_elst_payload(&payload);
+        }
+        if header.box_end <= pos {
+            break;
+        }
+        pos = header.box_end;
+    }
+    None
+}
+
+fn parse_elst_payload(payload: &[u8]) -> Option<Vec<ElstEntry>> {
+    let version = *payload.first()?;
+    let count = usize::try_from(u32::from_be_bytes(payload.get(4..8)?.try_into().ok()?)).ok()?;
+    if count == 0 || count > MAX_ELST_ENTRIES {
+        return None;
+    }
+    let entry_size = match version {
+        0 => 12_usize,
+        1 => 20_usize,
+        _ => return None,
+    };
+    let needed = 8_usize.checked_add(count.checked_mul(entry_size)?)?;
+    if needed > payload.len() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut offset = 8_usize;
+    for _ in 0..count {
+        let entry = match version {
+            0 => {
+                let raw_dur = u32::from_be_bytes(payload.get(offset..offset + 4)?.try_into().ok()?);
+                let media_time =
+                    i32::from_be_bytes(payload.get(offset + 4..offset + 8)?.try_into().ok()?);
+                let rate_fixed =
+                    i32::from_be_bytes(payload.get(offset + 8..offset + 12)?.try_into().ok()?);
+                ElstEntry {
+                    segment_duration: u64::from(raw_dur),
+                    indeterminate: raw_dur == u32::MAX || raw_dur == INDETERMINATE_U32_SIGNED,
+                    media_time: i64::from(media_time),
+                    rate_fixed,
+                }
+            }
+            1 => {
+                let raw_dur = u64::from_be_bytes(payload.get(offset..offset + 8)?.try_into().ok()?);
+                let media_time =
+                    i64::from_be_bytes(payload.get(offset + 8..offset + 16)?.try_into().ok()?);
+                let rate_fixed =
+                    i32::from_be_bytes(payload.get(offset + 16..offset + 20)?.try_into().ok()?);
+                ElstEntry {
+                    segment_duration: raw_dur,
+                    indeterminate: raw_dur == u64::MAX || raw_dur == INDETERMINATE_U64_SIGNED,
+                    media_time,
+                    rate_fixed,
+                }
+            }
+            _ => return None,
+        };
+        entries.push(entry);
+        offset += entry_size;
+    }
+    Some(entries)
 }
 
 fn parse_mdia<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> MdiaInfo {
     let mut pos = start;
     let mut steps = 0_usize;
-    let mut is_video = false;
-    let mut duration_ms: Option<u64> = None;
+    let mut handler: Option<[u8; 4]> = None;
+    let mut timescale = 0_u32;
+    let mut duration_ticks: Option<u64> = None;
     let mut stsd_dimensions: Option<(u32, u32)> = None;
+    let mut stts: Option<SttsInfo> = None;
 
     while pos < end && steps < MAX_BOX_STEPS {
         steps += 1;
@@ -316,9 +673,10 @@ fn parse_mdia<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> MdiaInfo 
                     header.payload_start,
                     header.box_end,
                     MAX_SMALL_PAYLOAD_BYTES,
-                ) && payload.get(8..12) == Some(b"vide".as_slice())
+                ) && let Some(subtype) = payload.get(8..12)
+                    && let Ok(fourcc) = <[u8; 4]>::try_from(subtype)
                 {
-                    is_video = true;
+                    handler = Some(fourcc);
                 }
             }
             b"mdhd" => {
@@ -327,12 +685,17 @@ fn parse_mdia<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> MdiaInfo 
                     header.payload_start,
                     header.box_end,
                     MAX_SMALL_PAYLOAD_BYTES,
-                ) {
-                    duration_ms = parse_mvhd_duration_ms(&payload);
+                ) && let Some(parsed) = parse_mvhd(&payload)
+                {
+                    timescale = parsed.timescale;
+                    duration_ticks = parsed.duration_ticks;
                 }
             }
             b"minf" => {
-                stsd_dimensions = parse_minf_stsd(reader, header.payload_start, header.box_end);
+                let (dims, parsed_stts) =
+                    parse_minf_stbl(reader, header.payload_start, header.box_end);
+                stsd_dimensions = dims;
+                stts = parsed_stts;
             }
             _ => {}
         }
@@ -343,54 +706,123 @@ fn parse_mdia<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> MdiaInfo 
     }
 
     MdiaInfo {
-        is_video,
-        duration_ms,
+        handler,
+        timescale,
+        duration_ticks,
         stsd_dimensions,
+        stts,
     }
 }
 
-fn parse_minf_stsd<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<(u32, u32)> {
+fn parse_minf_stbl<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> (Option<(u32, u32)>, Option<SttsInfo>) {
     let mut pos = start;
     let mut steps = 0_usize;
     while pos < end && steps < MAX_BOX_STEPS {
         steps += 1;
-        let header = read_box_header(reader, pos, end)?;
+        let Some(header) = read_box_header(reader, pos, end) else {
+            break;
+        };
         if &header.fourcc == b"stbl" {
-            return parse_stbl_stsd(reader, header.payload_start, header.box_end);
+            return parse_stbl(reader, header.payload_start, header.box_end);
         }
         if header.box_end <= pos {
             break;
         }
         pos = header.box_end;
     }
-    None
+    (None, None)
 }
 
-fn parse_stbl_stsd<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<(u32, u32)> {
+fn parse_stbl<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> (Option<(u32, u32)>, Option<SttsInfo>) {
     let mut pos = start;
     let mut steps = 0_usize;
+    let mut stsd_dims: Option<(u32, u32)> = None;
+    let mut stts: Option<SttsInfo> = None;
+
     while pos < end && steps < MAX_BOX_STEPS {
         steps += 1;
-        let header = read_box_header(reader, pos, end)?;
-        if &header.fourcc == b"stsd" {
-            let payload = read_bounded_payload(
-                reader,
-                header.payload_start,
-                header.box_end,
-                MAX_SMALL_PAYLOAD_BYTES,
-            )?;
-            let count = u32::from_be_bytes(payload.get(4..8)?.try_into().ok()?);
-            if count == 0 {
-                return None;
+        let Some(header) = read_box_header(reader, pos, end) else {
+            break;
+        };
+        match &header.fourcc {
+            b"stsd" if stsd_dims.is_none() => {
+                if let Some(payload) = read_bounded_payload(
+                    reader,
+                    header.payload_start,
+                    header.box_end,
+                    MAX_SMALL_PAYLOAD_BYTES,
+                ) {
+                    stsd_dims = parse_stsd_dimensions(&payload);
+                }
             }
-            let width = u16::from_be_bytes(payload.get(40..42)?.try_into().ok()?);
-            let height = u16::from_be_bytes(payload.get(42..44)?.try_into().ok()?);
-            return (width > 0 && height > 0).then_some((u32::from(width), u32::from(height)));
+            b"stts" if stts.is_none() => {
+                stts = parse_stts(reader, header.payload_start, header.box_end);
+            }
+            _ => {}
         }
         if header.box_end <= pos {
             break;
         }
         pos = header.box_end;
     }
-    None
+
+    (stsd_dims, stts)
+}
+
+fn parse_stsd_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+    let count = u32::from_be_bytes(payload.get(4..8)?.try_into().ok()?);
+    if count == 0 {
+        return None;
+    }
+    let width = u16::from_be_bytes(payload.get(40..42)?.try_into().ok()?);
+    let height = u16::from_be_bytes(payload.get(42..44)?.try_into().ok()?);
+    (width > 0 && height > 0).then_some((u32::from(width), u32::from(height)))
+}
+
+fn parse_stts<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<SttsInfo> {
+    let len = end.checked_sub(start)?;
+    if len < 8 {
+        return None;
+    }
+    if usize::try_from(len).is_err_and(|_| true)
+        || usize::try_from(len).is_ok_and(|l| l > MAX_SMALL_PAYLOAD_BYTES)
+    {
+        reader.seek(SeekFrom::Start(start)).ok()?;
+        let mut head = [0_u8; 8];
+        reader.read_exact(&mut head).ok()?;
+        let entry_count = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        return (entry_count > 1).then_some(SttsInfo {
+            sample_count: u64::from(entry_count),
+            total_duration_ticks: None,
+        });
+    }
+    let payload = read_bounded_payload(reader, start, end, MAX_SMALL_PAYLOAD_BYTES)?;
+    let entry_count =
+        usize::try_from(u32::from_be_bytes(payload.get(4..8)?.try_into().ok()?)).ok()?;
+    let needed = 8_usize.checked_add(entry_count.checked_mul(8)?)?;
+    if needed > payload.len() {
+        return None;
+    }
+    let mut sample_count = 0_u64;
+    let mut total_ticks = 0_u64;
+    let mut offset = 8_usize;
+    for _ in 0..entry_count {
+        let count = u32::from_be_bytes(payload.get(offset..offset + 4)?.try_into().ok()?);
+        let delta = u32::from_be_bytes(payload.get(offset + 4..offset + 8)?.try_into().ok()?);
+        sample_count = sample_count.saturating_add(u64::from(count));
+        total_ticks = total_ticks.saturating_add(u64::from(count).saturating_mul(u64::from(delta)));
+        offset += 8;
+    }
+    Some(SttsInfo {
+        sample_count,
+        total_duration_ticks: (total_ticks > 0).then_some(total_ticks),
+    })
 }

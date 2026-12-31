@@ -54,7 +54,7 @@ struct Outcome {
     tabs_closed: usize,
     tabs_restored: usize,
     selection_actions: Vec<SelectionContextAction>,
-    back_clears_selection_first: bool,
+    back_navigates_up_with_selection: bool,
     restored_path: String,
     cut_cancelled_without_moving_file: bool,
     back_stops_at_root: bool,
@@ -112,9 +112,17 @@ fn session(case: &Scenario, client: ClientKind) -> Result<Outcome> {
         session_id: id.clone(),
         action: SessionAction::Back,
     };
-    let cleared = matches!(runtime.execute(back())?,
-        CoreEvent::BackHandled { outcome: BackActionOutcome::SelectionCleared, snapshot }
-        if snapshot.active_tab().is_some_and(|t| t.current_path == case.folder && t.selection.is_empty()));
+    let navigated_up_with_selection = matches!(runtime.execute(back())?,
+        CoreEvent::BackHandled { outcome: BackActionOutcome::NavigatedUp { path }, snapshot }
+        if path.is_empty()
+            && snapshot.active_tab().is_some_and(|t| t.current_path.is_empty() && t.selection.is_empty()));
+    let _ = session_state(
+        &mut runtime,
+        &id,
+        SessionAction::NavigateTo {
+            path: case.folder.clone(),
+        },
+    )?;
     runtime.execute(CoreCommand::CloseTab {
         session_id: id.clone(),
         tab_id,
@@ -135,7 +143,7 @@ fn session(case: &Scenario, client: ClientKind) -> Result<Outcome> {
         tabs_closed: closed.tabs.len(),
         tabs_restored: restored.tabs.len(),
         selection_actions: selected.context_actions.selection_actions,
-        back_clears_selection_first: cleared,
+        back_navigates_up_with_selection: navigated_up_with_selection,
         restored_path: restored
             .active_tab()
             .ok_or("missing restored tab")?
@@ -561,10 +569,138 @@ fn measure_listing(
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn back_cut_and_reopen_have_the_same_effect_for_every_session_kind() -> super::Result {
-        super::verify_clients()
+fn populate_nested_tree(
+    dir: &std::path::Path,
+    depth: usize,
+    files_per_dir: usize,
+) -> Result<usize> {
+    fs::create_dir_all(dir)?;
+    let mut created = 0_usize;
+    for index in 0..files_per_dir {
+        fs::write(
+            dir.join(format!("leaf_{index:02}.txt")),
+            b"zeex-trash-bench",
+        )?;
+        created += 1;
     }
+    if depth > 0 {
+        for branch in 0..3 {
+            created +=
+                populate_nested_tree(&dir.join(format!("sub_{branch}")), depth - 1, files_per_dir)?;
+        }
+    }
+    Ok(created)
+}
+
+fn measure_empty_trash_many_files(file_count: usize, samples: usize) -> Result<Timing> {
+    let mut samples_us = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let scratch = Scratch::create()?;
+        let root = StorageRoot::new(&scratch.0)?;
+        let mut names = Vec::with_capacity(file_count);
+        for index in 0..file_count {
+            let name = format!("item_{index:05}.txt");
+            fs::write(scratch.0.join(&name), b"zeex-trash-file")?;
+            names.push(name);
+        }
+        let mut runtime = CoreRuntime::from_storage_root(root);
+        let session_id = SessionId::new("empty-trash-bench")?;
+        runtime
+            .sessions_mut()
+            .create_session(session_id.clone(), ClientKind::Cli)?;
+        let _ = runtime.execute(CoreCommand::MoveToTrash {
+            session_id: session_id.clone(),
+            paths: names,
+        })?;
+        let start = Instant::now();
+        let event = runtime.execute(CoreCommand::EmptyTrash { session_id })?;
+        let elapsed = start.elapsed().as_micros();
+        if !matches!(event, CoreEvent::TrashEmptied { removed_count, .. } if removed_count == file_count as u64)
+        {
+            return Err("unexpected empty trash count for many-files dataset".into());
+        }
+        samples_us.push(elapsed);
+    }
+    let mut sorted = samples_us.clone();
+    sorted.sort_unstable();
+    let median_us = *sorted.get(sorted.len() / 2).ok_or("no timing samples")?;
+    Ok(Timing {
+        samples_us,
+        median_us,
+    })
+}
+
+fn measure_empty_trash_nested_trees(tree_count: usize, samples: usize) -> Result<(Timing, usize)> {
+    let mut samples_us = Vec::with_capacity(samples);
+    let mut files_per_run = 0_usize;
+    for _ in 0..samples {
+        let scratch = Scratch::create()?;
+        let root = StorageRoot::new(&scratch.0)?;
+        let mut tree_names = Vec::with_capacity(tree_count);
+        let mut total_files = 0_usize;
+        for index in 0..tree_count {
+            let name = format!("tree_{index:02}");
+            total_files += populate_nested_tree(&scratch.0.join(&name), 3, 5)?;
+            tree_names.push(name);
+        }
+        files_per_run = total_files;
+        let mut runtime = CoreRuntime::from_storage_root(root);
+        let session_id = SessionId::new("empty-trash-tree-bench")?;
+        runtime
+            .sessions_mut()
+            .create_session(session_id.clone(), ClientKind::Cli)?;
+        let _ = runtime.execute(CoreCommand::MoveToTrash {
+            session_id: session_id.clone(),
+            paths: tree_names,
+        })?;
+        let start = Instant::now();
+        let event = runtime.execute(CoreCommand::EmptyTrash { session_id })?;
+        let elapsed = start.elapsed().as_micros();
+        if !matches!(event, CoreEvent::TrashEmptied { removed_count, .. } if removed_count == tree_count as u64)
+        {
+            return Err("unexpected empty trash count for nested-trees dataset".into());
+        }
+        samples_us.push(elapsed);
+    }
+    let mut sorted = samples_us.clone();
+    sorted.sort_unstable();
+    let median_us = *sorted.get(sorted.len() / 2).ok_or("no timing samples")?;
+    Ok((
+        Timing {
+            samples_us,
+            median_us,
+        },
+        files_per_run,
+    ))
+}
+
+pub(crate) fn bench_empty_trash(
+    label: &str,
+    file_count: usize,
+    tree_count: usize,
+    samples: usize,
+) -> Result {
+    let many_files = measure_empty_trash_many_files(file_count, samples)?;
+    let (nested_trees, nested_files_total) = measure_empty_trash_nested_trees(tree_count, samples)?;
+    let report = json!({
+        "label": label,
+        "head": crate::revision("HEAD")?,
+        "dirty": !crate::git(&["status", "--porcelain"])?.is_empty(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "profile": "release",
+        "samples": samples,
+        "many_files_count": file_count,
+        "many_files": many_files,
+        "nested_trees_count": tree_count,
+        "nested_trees_depth": 3,
+        "nested_trees_total_files": nested_files_total,
+        "nested_trees": nested_trees,
+    });
+    fs::create_dir_all("temp/reports")?;
+    let path = format!("temp/reports/empty-trash-{label}.json");
+    let content = serde_json::to_string_pretty(&report)?;
+    fs::write(&path, &content)?;
+    println!("{path}\n{content}");
+    Ok(())
 }

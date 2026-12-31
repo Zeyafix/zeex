@@ -8,10 +8,13 @@ use axum::routing::{get, post};
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
-use zeex_core::{ContractVersion, CoreCommand, CoreEvent, CoreRuntime, SessionId, ZeexError};
 use zeex_core::{
-    DirectoryReadResult, EntryInspectionResult, MAX_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_RGBA_BYTES,
-    MIN_THUMBNAIL_DIMENSION,
+    ActiveTransferRegistry, ContractVersion, CoreCommand, CoreEvent, CoreRuntime, SessionId,
+    TransferJobOutcome, TransferSource, ZeexError,
+};
+use zeex_core::{
+    DirectoryReadResult, EmptyTrashCompletion, EntryInspectionResult, MAX_THUMBNAIL_DIMENSION,
+    MAX_THUMBNAIL_RGBA_BYTES, MIN_THUMBNAIL_DIMENSION,
 };
 use zeex_protocol::{
     CancelPairingChallengeRequest, ClaimPairingChallengeRequest, CreatePairingChallengeRequest,
@@ -40,6 +43,7 @@ const PREVIEW_ENVELOPE_OVERHEAD_BYTES: usize = 1024;
 pub(crate) struct AppState {
     pub(crate) coordinator: Arc<RwLock<PcAccessCoordinator>>,
     pub(crate) runtime: Arc<RwLock<CoreRuntime>>,
+    pub(crate) active_transfers: Arc<ActiveTransferRegistry>,
     pub(crate) ws_hub: Arc<WsSessionHub>,
     pub(crate) response_budget: ResponseMemoryBudget,
     pub(crate) listing_slot: Arc<Semaphore>,
@@ -549,10 +553,125 @@ enum OffloadedCommandResult {
     Inspection(Result<(EntryInspectionResult, OwnedSemaphorePermit), ZeexError>),
     Thumbnail(Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>),
     ThumbnailDiskCache(Result<CoreEvent, ZeexError>),
+    EmptyTrash(Result<EmptyTrashCompletion, ZeexError>),
+    Transfer(Result<TransferJobOutcome, ZeexError>),
+    Immediate(Result<CoreEvent, ZeexError>),
     ImagePreview(
         Result<(CoreEvent, OwnedSemaphorePermit), ZeexError>,
         Option<ResponseBudgetPermit>,
     ),
+}
+
+async fn run_immediate_transfer_command(
+    state: &AppState,
+    command: &CoreCommand,
+) -> Option<OffloadedCommandResult> {
+    match command {
+        CoreCommand::StartTransfer {
+            session_id,
+            source,
+            destination_dir,
+            conflict_resolution,
+        } => Some(OffloadedCommandResult::Immediate(
+            state
+                .start_background_transfer(
+                    session_id.clone(),
+                    source.clone(),
+                    destination_dir.clone(),
+                    *conflict_resolution,
+                )
+                .await,
+        )),
+        CoreCommand::GetTransferProgress {
+            session_id,
+            transfer_id,
+        } => Some(OffloadedCommandResult::Immediate(
+            state.get_transfer_progress(session_id.clone(), transfer_id.as_deref()),
+        )),
+        CoreCommand::CancelTransfer {
+            session_id,
+            transfer_id,
+        } => Some(OffloadedCommandResult::Immediate(
+            state.cancel_transfer(session_id.clone(), transfer_id.as_deref()),
+        )),
+        _ => None,
+    }
+}
+
+async fn run_offloaded_transfer_command(
+    state: &AppState,
+    command: &CoreCommand,
+) -> Option<OffloadedCommandResult> {
+    if let Some(immediate) = run_immediate_transfer_command(state, command).await {
+        return Some(immediate);
+    }
+    let (session_id, source, destination_dir, conflict_resolution) = match command {
+        CoreCommand::CopyEntries {
+            session_id,
+            sources,
+            destination_dir,
+            conflict_resolution,
+        } => (
+            session_id.clone(),
+            TransferSource::CopyEntries {
+                sources: sources.clone(),
+            },
+            destination_dir.clone(),
+            *conflict_resolution,
+        ),
+        CoreCommand::MoveEntries {
+            session_id,
+            sources,
+            destination_dir,
+            conflict_resolution,
+        } => (
+            session_id.clone(),
+            TransferSource::MoveEntries {
+                sources: sources.clone(),
+            },
+            destination_dir.clone(),
+            *conflict_resolution,
+        ),
+        CoreCommand::PasteClipboard {
+            session_id,
+            destination_dir,
+            conflict_resolution,
+        } => (
+            session_id.clone(),
+            TransferSource::Clipboard,
+            destination_dir.clone(),
+            *conflict_resolution,
+        ),
+        CoreCommand::ResolveConflict {
+            session_id,
+            conflict_id,
+            resolution,
+        } => {
+            if !state
+                .runtime
+                .read()
+                .await
+                .is_transfer_conflict(session_id, conflict_id)
+            {
+                return None;
+            }
+            (
+                session_id.clone(),
+                TransferSource::ResumeConflict {
+                    conflict_id: conflict_id.clone(),
+                    resolution: *resolution,
+                },
+                String::new(),
+                None,
+            )
+        }
+        _ => return None,
+    };
+    Some(OffloadedCommandResult::Transfer(
+        state
+            .run_blocking_transfer(session_id, source, destination_dir, conflict_resolution)
+            .await,
+    ))
 }
 
 async fn run_offloaded_command(
@@ -560,6 +679,9 @@ async fn run_offloaded_command(
     command: &CoreCommand,
     session_id: &SessionId,
 ) -> Result<Option<OffloadedCommandResult>, Box<Response>> {
+    if let Some(transfer) = run_offloaded_transfer_command(state, command).await {
+        return Ok(Some(transfer));
+    }
     match command {
         CoreCommand::ListDirectoryRange {
             session_id,
@@ -617,6 +739,9 @@ async fn run_offloaded_command(
                     .await,
             )))
         }
+        CoreCommand::EmptyTrash { session_id } => Ok(Some(OffloadedCommandResult::EmptyTrash(
+            state.run_empty_trash(session_id.clone()).await,
+        ))),
         CoreCommand::LoadImagePreview {
             session_id: cmd_session,
             path,
@@ -679,7 +804,27 @@ fn finish_command_dispatch(
                 Some(OffloadedCommandResult::Thumbnail(result)) => {
                     result.map(|(event, _permit)| event)
                 }
-                Some(OffloadedCommandResult::ThumbnailDiskCache(result)) => result,
+                Some(
+                    OffloadedCommandResult::ThumbnailDiskCache(result)
+                    | OffloadedCommandResult::Immediate(result),
+                ) => result,
+                Some(OffloadedCommandResult::EmptyTrash(result)) => {
+                    let event =
+                        result.and_then(|completion| runtime.finish_empty_trash(completion));
+                    if event.is_ok() && runtime.has_state_dir() {
+                        state.deferred_persist.schedule();
+                    }
+                    state.ws_hub.runtime_changed();
+                    event
+                }
+                Some(OffloadedCommandResult::Transfer(result)) => {
+                    let event = result.and_then(|outcome| runtime.finish_transfer_job(outcome));
+                    if event.is_ok() && runtime.has_state_dir() {
+                        state.deferred_persist.schedule();
+                    }
+                    state.ws_hub.runtime_changed();
+                    event
+                }
                 Some(OffloadedCommandResult::ImagePreview(..)) => Err(ZeexError::Internal {
                     detail: String::from("unexpected offloaded preview state"),
                 }),
@@ -755,6 +900,27 @@ async fn handle_commands(
         Ok(value) => value,
         Err(response) => return *response,
     };
+
+    if let Some(OffloadedCommandResult::Immediate(result)) = offloaded {
+        let coordinator = state.coordinator.read().await;
+        if let Err(error) = coordinator.authenticate_bound_session_for_transport(
+            token,
+            Some(ws_binding_token),
+            context.transport_mode,
+            current_unix_secs(),
+        ) {
+            return auth_error_response(&error);
+        }
+        return match result {
+            Ok(event) => {
+                budgeted_json_envelope_response(&state.response_budget, None, StatusCode::OK, event)
+            }
+            Err(error) => {
+                let status = status_for_zeex_error(&error);
+                budgeted_json_envelope_response(&state.response_budget, None, status, error)
+            }
+        };
+    }
 
     let (result, reserved_permit) = {
         let coordinator = state.coordinator.read().await;

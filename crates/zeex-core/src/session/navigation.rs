@@ -403,16 +403,6 @@ impl SessionManager {
         &mut self,
         session_id: &SessionId,
     ) -> Result<BackActionOutcome, ZeexError> {
-        let has_selection = !self
-            .session(session_id)?
-            .active_tab()?
-            .selected_paths
-            .is_empty();
-        if has_selection {
-            let _ = self.clear_selection(session_id)?;
-            return Ok(BackActionOutcome::SelectionCleared);
-        }
-
         match self.navigate_up(session_id)? {
             NavigateUpOutcome::Navigated { path } => Ok(BackActionOutcome::NavigatedUp { path }),
             NavigateUpOutcome::AtRoot => Ok(BackActionOutcome::AtRoot),

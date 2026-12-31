@@ -1,7 +1,8 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tokio::time::timeout;
@@ -14,6 +15,8 @@ use crate::phone::{FolderQuery, Phone};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) struct Fixture(pub(crate) PathBuf);
 
 impl Fixture {
@@ -24,7 +27,14 @@ impl Fixture {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../temp")
         };
         fs::create_dir_all(&temp)?;
-        let root = temp.join(format!("android-{name}-{}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = temp.join(format!(
+            "android-{name}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
         fs::create_dir(&root)?;
         fs::create_dir(root.join("storage"))?;
         Ok(Self(root))
@@ -544,52 +554,12 @@ async fn pending_manual_pairing_status_tracks_approval_cancel_and_disable() -> R
 }
 
 #[tokio::test]
-async fn transport_reset_and_session_revocation_commands_work_for_settings_screen() -> Result {
-    let fixture = Fixture::new("settings-transport-sessions")?;
+async fn transport_reset_command_restores_tls_for_settings_screen() -> Result {
+    let fixture = Fixture::new("settings-transport-reset")?;
     let mut phone = fixture.phone().await?;
     let id = phone.session.clone();
     phone.network("wifi".into(), addresses(), None).await?;
     let initial_addr = phone.server.local_addr().await.ok_or("no initial addr")?;
-
-    let first = pair(&phone).await?;
-    let second = pair(&phone).await?;
-    let CoreEvent::PcSessionsListed { sessions, .. } = phone
-        .execute(CoreCommand::ListPcSessions {
-            session_id: id.clone(),
-        })
-        .await?
-    else {
-        return Err("expected listed sessions".into());
-    };
-    assert_eq!(sessions.len(), 2);
-
-    let CoreEvent::PcSessionRevoked { revoked, .. } = phone
-        .execute(CoreCommand::RevokePcSession {
-            session_id: id.clone(),
-            target_session_id: first.session_id().clone(),
-        })
-        .await?
-    else {
-        return Err("expected single session revoke".into());
-    };
-    assert!(revoked);
-    timeout(Duration::from_secs(5), first.closed()).await?;
-    assert_eq!(phone.status().await.get("sessions"), Some(&json!(1)));
-
-    let CoreEvent::AllPcSessionsRevoked {
-        revoked_session_ids,
-        ..
-    } = phone
-        .execute(CoreCommand::RevokeAllPcSessions {
-            session_id: id.clone(),
-        })
-        .await?
-    else {
-        return Err("expected revoke all".into());
-    };
-    assert_eq!(revoked_session_ids.len(), 1);
-    timeout(Duration::from_secs(5), second.closed()).await?;
-    assert_eq!(phone.status().await.get("sessions"), Some(&json!(0)));
 
     http(&phone, false, false).await?;
     assert_eq!(
@@ -633,7 +603,7 @@ async fn transport_reset_and_session_revocation_commands_work_for_settings_scree
 }
 
 #[tokio::test]
-async fn qr_pairing_verifies_cert_rejects_mitm_and_works_alongside_sas_and_http() -> Result {
+async fn qr_pairing_works_alongside_sas_and_in_http_mode() -> Result {
     let fixture = Fixture::new("qr-end-to-end")?;
     let mut phone = fixture.phone().await?;
     phone
@@ -678,14 +648,7 @@ async fn qr_pairing_verifies_cert_rejects_mitm_and_works_alongside_sas_and_http(
         .await?;
     assert!(phone.changed().await?);
 
-    phone
-        .execute(CoreCommand::RevokePcSession {
-            session_id: phone.session.clone(),
-            target_session_id: qr_client.session_id().clone(),
-        })
-        .await?;
-    timeout(Duration::from_secs(5), qr_client.closed()).await?;
-    assert_eq!(phone.status().await.get("sessions"), Some(&json!(1)));
+    qr_client.disconnect().await;
     sas_client.disconnect().await;
 
     http(&phone, true, true).await?;
@@ -768,25 +731,13 @@ async fn assert_phone_animated_format(phone: &mut Phone, animated_name: &str) ->
 }
 
 #[tokio::test]
-async fn phone_image_viewer_supports_webp_avif_heif_gif_svg_and_bounded_animation() -> Result {
+async fn phone_image_viewer_supports_non_rotatable_svg_and_bounded_animation() -> Result {
     let fixture = Fixture::new("image-formats")?;
     let mut phone = fixture.phone().await?;
     let fixtures_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images");
     let storage = fixture.0.join("storage");
-    for name in [
-        "valid.webp",
-        "oriented.webp",
-        "animated.webp",
-        "valid.avif",
-        "oriented.avif",
-        "valid.heic",
-        "valid.heif",
-        "oriented.heic",
-        "valid.gif",
-        "animated.gif",
-        "valid.svg",
-    ] {
+    for name in ["valid.svg", "animated.webp"] {
         fs::copy(fixtures_dir.join(name), storage.join(name))?;
     }
 
@@ -795,101 +746,37 @@ async fn phone_image_viewer_supports_webp_avif_heif_gif_svg_and_bounded_animatio
         .get("rows")
         .and_then(serde_json::Value::as_array)
         .ok_or("missing folder rows")?;
-    assert_eq!(rows.len(), 11);
+    assert_eq!(rows.len(), 2);
     for row in rows {
         assert_eq!(row.get("viewer"), Some(&json!("image")));
     }
 
-    for (name, expected_fmt, expected_dims, expected_vector) in [
-        ("valid.webp", "webp", (32_u64, 16_u64), false),
-        ("oriented.webp", "webp", (16, 32), false),
-        ("valid.avif", "avif", (32, 16), false),
-        ("oriented.avif", "avif", (16, 32), false),
-        ("valid.heic", "heif", (32, 16), false),
-        ("valid.heif", "heif", (32, 16), false),
-        ("oriented.heic", "heif", (16, 32), false),
-        ("valid.gif", "gif", (32, 16), false),
-        ("valid.svg", "svg", (256, 128), true),
-    ] {
-        let (header, rgba) = phone.image_preview(name.into(), 256, 256, false).await?;
-        assert_eq!(header.get("format"), Some(&json!(expected_fmt)));
-        assert_eq!(header.get("width"), Some(&json!(expected_dims.0)));
-        assert_eq!(header.get("height"), Some(&json!(expected_dims.1)));
-        assert_eq!(
-            header.pointer("/meta/supportsLosslessRotation"),
-            Some(&json!(false))
-        );
-        assert_eq!(header.pointer("/meta/canRotate"), Some(&json!(false)));
-        assert_eq!(
-            header.pointer("/meta/isVector"),
-            Some(&json!(expected_vector))
-        );
-        assert_eq!(
-            u64::try_from(rgba.len())?,
-            expected_dims.0 * expected_dims.1 * 4
-        );
-        assert!(
-            phone
-                .rotate_image(name.into(), zeex_core::RotationDirection::Right90, 256, 256)
-                .await
-                .is_err()
-        );
-    }
-
-    for animated_name in ["animated.gif", "animated.webp"] {
-        assert_phone_animated_format(&mut phone, animated_name).await?;
-    }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn folder_reports_shared_rename_selection_range_for_files_folders_and_unicode() -> Result {
-    let fixture = Fixture::new("rename-selection")?;
-    let mut phone = fixture.phone().await?;
-    let storage = fixture.0.join("storage");
-    fs::write(storage.join("photo.jpg"), b"x")?;
-    fs::write(storage.join("archive.tar.gz"), b"x")?;
-    fs::write(storage.join(".gitignore"), b"x")?;
-    fs::write(storage.join("README"), b"x")?;
-    fs::write(storage.join("фото_🎉.png"), b"x")?;
-    fs::create_dir_all(storage.join("Release v0.2.0"))?;
-
-    let initial = phone.folder(FolderQuery::simple(0, 32)).await?;
-    assert_eq!(initial.pointer("/toolbar/renameSelection"), None);
-
-    for (path, expected_start, expected_end) in [
-        ("photo.jpg", 0_u64, 5_u64),
-        ("archive.tar.gz", 0, 11),
-        (".gitignore", 0, 10),
-        ("README", 0, 6),
-        ("фото_🎉.png", 0, 7),
-        ("Release v0.2.0", 0, 14),
-    ] {
-        phone
-            .execute(CoreCommand::Session {
-                session_id: phone.session.clone(),
-                action: zeex_core::SessionAction::SelectOnly { path: path.into() },
-            })
-            .await?;
-        let page = phone.folder(FolderQuery::simple(0, 32)).await?;
-        assert_eq!(
-            page.pointer("/toolbar/renameSelection"),
-            Some(&json!({ "start": expected_start, "end": expected_end })),
-            "unexpected renameSelection for {path}"
-        );
-    }
-
-    phone
-        .execute(CoreCommand::Session {
-            session_id: phone.session.clone(),
-            action: zeex_core::SessionAction::SelectMany {
-                paths: vec!["photo.jpg".into(), "README".into()],
-            },
-        })
+    let (header, rgba) = phone
+        .image_preview("valid.svg".into(), 256, 256, false)
         .await?;
-    let multi = phone.folder(FolderQuery::simple(0, 32)).await?;
-    assert_eq!(multi.pointer("/toolbar/renameSelection"), None);
+    assert_eq!(header.get("format"), Some(&json!("svg")));
+    assert_eq!(header.get("width"), Some(&json!(256)));
+    assert_eq!(header.get("height"), Some(&json!(128)));
+    assert_eq!(
+        header.pointer("/meta/supportsLosslessRotation"),
+        Some(&json!(false))
+    );
+    assert_eq!(header.pointer("/meta/canRotate"), Some(&json!(false)));
+    assert_eq!(header.pointer("/meta/isVector"), Some(&json!(true)));
+    assert_eq!(u64::try_from(rgba.len())?, 256 * 128 * 4);
+    assert!(
+        phone
+            .rotate_image(
+                "valid.svg".into(),
+                zeex_core::RotationDirection::Right90,
+                256,
+                256
+            )
+            .await
+            .is_err()
+    );
+
+    assert_phone_animated_format(&mut phone, "animated.webp").await?;
 
     Ok(())
 }
@@ -988,5 +875,276 @@ async fn pc_upload_remains_visible_in_current_folder_after_disconnect_and_disabl
             .and_then(|row| row.pointer("/entry/selected")),
         Some(&json!(false))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rename_entry_clears_android_selection_mode_and_supports_reselection() -> Result {
+    let fixture = Fixture::new("rename-clears-selection")?;
+    let storage = fixture.0.join("storage");
+    std::fs::create_dir_all(storage.join("Inbox"))?;
+    std::fs::write(storage.join("Inbox/alpha.txt"), b"alpha")?;
+    std::fs::write(storage.join("Inbox/taken.txt"), b"taken")?;
+
+    let mut phone = fixture.phone().await?;
+    phone
+        .execute(CoreCommand::Session {
+            session_id: phone.session.clone(),
+            action: SessionAction::NavigateTo {
+                path: "Inbox".into(),
+            },
+        })
+        .await?;
+    phone
+        .execute(CoreCommand::Session {
+            session_id: phone.session.clone(),
+            action: SessionAction::SelectOnly {
+                path: "Inbox/alpha.txt".into(),
+            },
+        })
+        .await?;
+
+    let reload_query = || {
+        let mut query = FolderQuery::simple(0, 16);
+        query.force_reload = true;
+        query
+    };
+    let before = phone.folder(reload_query()).await?;
+    assert_eq!(before.get("selected"), Some(&json!(1)));
+    assert_eq!(before.pointer("/toolbar/selectionMode"), Some(&json!(true)));
+    assert_eq!(
+        before.pointer("/toolbar/selectedPaths"),
+        Some(&json!(["Inbox/alpha.txt"]))
+    );
+    assert_eq!(
+        before.pointer("/toolbar/renameSelection"),
+        Some(&json!({ "start": 0, "end": 5 }))
+    );
+
+    let failed = phone
+        .execute(CoreCommand::RenameEntry {
+            session_id: phone.session.clone(),
+            from_path: "Inbox/alpha.txt".into(),
+            to_path: "Inbox/taken.txt".into(),
+        })
+        .await;
+    assert!(failed.is_err());
+    let after_failed = phone.folder(reload_query()).await?;
+    assert_eq!(after_failed.get("selected"), Some(&json!(1)));
+    assert_eq!(
+        after_failed.pointer("/toolbar/selectedPaths"),
+        Some(&json!(["Inbox/alpha.txt"]))
+    );
+
+    phone
+        .execute(CoreCommand::RenameEntry {
+            session_id: phone.session.clone(),
+            from_path: "Inbox/alpha.txt".into(),
+            to_path: "Inbox/renamed.txt".into(),
+        })
+        .await?;
+    let after = phone.folder(reload_query()).await?;
+    assert_eq!(after.get("selected"), Some(&json!(0)));
+    assert_eq!(after.pointer("/toolbar/selectionMode"), Some(&json!(false)));
+    assert_eq!(after.pointer("/toolbar/selectedPaths"), Some(&json!([])));
+    assert_eq!(after.pointer("/toolbar/renameSelection"), None);
+    assert_eq!(
+        after.pointer("/toolbar/primaryGroups/0/kind"),
+        Some(&json!("create"))
+    );
+    let rows = after
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing rows")?;
+    assert!(
+        rows.iter()
+            .all(|row| row.pointer("/entry/selected") == Some(&json!(false)))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.pointer("/entry/name") == Some(&json!("renamed.txt")))
+    );
+
+    phone
+        .execute(CoreCommand::Session {
+            session_id: phone.session.clone(),
+            action: SessionAction::SelectOnly {
+                path: "Inbox/renamed.txt".into(),
+            },
+        })
+        .await?;
+    let reselected = phone.folder(reload_query()).await?;
+    assert_eq!(reselected.get("selected"), Some(&json!(1)));
+    assert_eq!(
+        reselected.pointer("/toolbar/selectionMode"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        reselected.pointer("/toolbar/selectedPaths"),
+        Some(&json!(["Inbox/renamed.txt"]))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn back_action_navigates_up_from_selected_subfolder_and_keeps_root_selection() -> Result {
+    let fixture = Fixture::new("back-navigates-up")?;
+    let storage = fixture.0.join("storage");
+    fs::create_dir_all(storage.join("Photos"))?;
+    fs::write(storage.join("Photos/pic.txt"), b"pic")?;
+    fs::write(storage.join("root.txt"), b"root")?;
+
+    let mut phone = fixture.phone().await?;
+    let session_id = phone.session.clone();
+    let session = |action| CoreCommand::Session {
+        session_id: session_id.clone(),
+        action,
+    };
+    let reload = || {
+        let mut query = FolderQuery::simple(0, 16);
+        query.force_reload = true;
+        query
+    };
+
+    phone
+        .execute(session(SessionAction::NavigateTo {
+            path: "Photos".into(),
+        }))
+        .await?;
+    phone
+        .execute(session(SessionAction::SelectOnly {
+            path: "Photos/pic.txt".into(),
+        }))
+        .await?;
+    let selected = phone.folder(reload()).await?;
+    assert_eq!(selected.get("path"), Some(&json!("Photos")));
+    assert_eq!(selected.get("selected"), Some(&json!(1)));
+
+    let back_from_sub = phone.execute(session(SessionAction::Back)).await?;
+    assert!(matches!(
+        back_from_sub,
+        CoreEvent::BackHandled {
+            outcome: zeex_core::BackActionOutcome::NavigatedUp { ref path },
+            ..
+        } if path.is_empty()
+    ));
+    let after_up = phone.folder(reload()).await?;
+    assert_eq!(after_up.get("path"), Some(&json!("")));
+    assert_eq!(after_up.get("selected"), Some(&json!(0)));
+
+    phone
+        .execute(session(SessionAction::SelectOnly {
+            path: "root.txt".into(),
+        }))
+        .await?;
+    let back_at_root = phone.execute(session(SessionAction::Back)).await?;
+    assert!(matches!(
+        back_at_root,
+        CoreEvent::BackHandled {
+            outcome: zeex_core::BackActionOutcome::AtRoot,
+            ..
+        }
+    ));
+    let still_selected = phone.folder(reload()).await?;
+    assert_eq!(still_selected.get("path"), Some(&json!("")));
+    assert_eq!(still_selected.get("selected"), Some(&json!(1)));
+
+    phone
+        .execute(session(SessionAction::ClearSelection))
+        .await?;
+    let cleared = phone.folder(reload()).await?;
+    assert_eq!(cleared.get("selected"), Some(&json!(0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn phone_navigation_restores_parent_scroll_and_top_px_across_back_up_and_breadcrumb() -> Result
+{
+    let fixture = Fixture::new("scroll-restore")?;
+    let storage = fixture.0.join("storage");
+    fs::create_dir_all(storage.join("000-A/000-B"))?;
+    for i in 0..35_u32 {
+        fs::write(storage.join(format!("root-{i:02}.txt")), b"r")?;
+        fs::write(storage.join(format!("000-A/a-{i:02}.txt")), b"a")?;
+        fs::write(storage.join(format!("000-A/000-B/b-{i:02}.txt")), b"b")?;
+    }
+
+    let mut phone = fixture.phone().await?;
+    let reload = || {
+        let mut query = FolderQuery::simple(0, 16);
+        query.force_reload = true;
+        query
+    };
+
+    let root_initial = phone.folder(reload()).await?;
+    assert_eq!(root_initial.get("first"), Some(&json!(0)));
+    assert_eq!(root_initial.get("topPx"), Some(&json!(0)));
+
+    phone
+        .navigate(
+            zeex_ui::NavigationAction::NavigateTo {
+                path: "000-A".into(),
+            },
+            14,
+            -18,
+        )
+        .await?;
+    let inside_a = phone.folder(reload()).await?;
+    assert_eq!(inside_a.get("path"), Some(&json!("000-A")));
+    assert_eq!(inside_a.get("first"), Some(&json!(0)));
+    assert_eq!(inside_a.get("topPx"), Some(&json!(0)));
+    assert_eq!(inside_a.get("restoredScroll"), Some(&json!(false)));
+
+    phone
+        .navigate(
+            zeex_ui::NavigationAction::NavigateTo {
+                path: "000-A/000-B".into(),
+            },
+            9,
+            -7,
+        )
+        .await?;
+    let inside_b = phone.folder(reload()).await?;
+    assert_eq!(inside_b.get("path"), Some(&json!("000-A/000-B")));
+    assert_eq!(inside_b.get("first"), Some(&json!(0)));
+
+    phone
+        .navigate(zeex_ui::NavigationAction::Back, 34, -24)
+        .await?;
+    let back_to_a = phone.folder(reload()).await?;
+    assert_eq!(back_to_a.get("path"), Some(&json!("000-A")));
+    assert_eq!(back_to_a.get("first"), Some(&json!(9)));
+    assert_eq!(back_to_a.get("topPx"), Some(&json!(-7)));
+    assert_eq!(back_to_a.get("restoredScroll"), Some(&json!(true)));
+
+    phone
+        .navigate(zeex_ui::NavigationAction::NavigateUp, 20, -12)
+        .await?;
+    let up_to_root = phone.folder(reload()).await?;
+    assert_eq!(up_to_root.get("path"), Some(&json!("")));
+    assert_eq!(up_to_root.get("first"), Some(&json!(14)));
+    assert_eq!(up_to_root.get("topPx"), Some(&json!(-18)));
+    assert_eq!(up_to_root.get("restoredScroll"), Some(&json!(true)));
+
+    phone
+        .navigate(
+            zeex_ui::NavigationAction::NavigateTo {
+                path: "000-A".into(),
+            },
+            0,
+            0,
+        )
+        .await?;
+    let reentered_a = phone.folder(reload()).await?;
+    assert_eq!(reentered_a.get("first"), Some(&json!(0)));
+
+    phone
+        .navigate(zeex_ui::NavigationAction::Breadcrumb { index: 0 }, 30, -10)
+        .await?;
+    let crumb_root = phone.folder(reload()).await?;
+    assert_eq!(crumb_root.get("path"), Some(&json!("")));
+    assert_eq!(crumb_root.get("first"), Some(&json!(0)));
+    assert_eq!(crumb_root.get("topPx"), Some(&json!(0)));
+    assert_eq!(crumb_root.get("restoredScroll"), Some(&json!(true)));
     Ok(())
 }

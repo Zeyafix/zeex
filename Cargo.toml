@@ -14,36 +14,36 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "CC-BY-NC-SA-4.0"
 rust-version = "1.89"
 
 [workspace.dependencies]
-axum = { version = "0.8.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bytes = "1.12.2"
 cap-std = "4.0.3"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-getrandom = "0.4.3"
-http = "1.4.0"
+getrandom = "0.4.4"
+http = "1.6.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.9.0", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1.20", features = ["http1", "server", "service", "tokio"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.23", features = ["http1", "server", "service", "tokio"] }
 p256 = { version = "0.14.0", features = ["ecdsa", "getrandom", "pem", "pkcs8", "std"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["pem"] }
-rustls = { version = "0.23.47", default-features = false, features = ["std", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 rustls-rustcrypto = "0.1.0-pre.0"
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
-thiserror = "2.0.21"
+thiserror = "2.0.27"
 time = "0.3.55"
-tokio = { version = "1.50.0", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12"] }
-tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
+tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 webpki-roots = "1.0.12"
 zeex-core = { path = "crates/zeex-core" }
@@ -65,3 +65,19 @@ indexing_slicing = "deny"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 doc_markdown = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.windows]
+opt-level = 0
+
+[profile.dev.package.windows-sys]
+opt-level = 0
+
+[profile.dev.package.windows-core]
+opt-level = 0

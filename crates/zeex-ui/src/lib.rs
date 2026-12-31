@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod editor_scroll;
+mod editor_search;
 mod editors;
 mod file_open;
 mod icons;
@@ -15,12 +16,14 @@ mod semantics;
 mod text_measure;
 mod thumbnail_cache;
 mod thumbnail_fit;
+mod transfer;
 mod virtualization;
 mod volumes;
 mod workspace_state;
 
 pub use clipboard::*;
 pub use editor_scroll::*;
+pub use editor_search::*;
 pub use editors::*;
 pub use file_open::*;
 pub use icons::*;
@@ -34,6 +37,7 @@ pub use semantics::*;
 pub use text_measure::*;
 pub use thumbnail_cache::*;
 pub use thumbnail_fit::*;
+pub use transfer::*;
 pub use virtualization::*;
 pub use volumes::*;
 pub use workspace_state::*;

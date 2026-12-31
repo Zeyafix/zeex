@@ -311,12 +311,19 @@ impl Phone {
         &mut self,
         action: zeex_ui::NavigationAction,
         first: u32,
+        top_px: i32,
     ) -> Result<Value, ZeexError> {
         self.image_prefetch.cancel();
-        self.folder.remember_position(first);
-        self.execute(action.command(&self.session)).await?;
+        self.folder.remember_scroll(first, top_px);
+        let event = self.execute(action.command(&self.session)).await?;
         let navigation = self.navigation_snapshot().await?;
-        Ok(json!({ "navigation": navigation }))
+        let mut payload = json!({ "navigation": navigation });
+        if let CoreEvent::BackHandled { outcome, .. } = event
+            && let Some(map) = payload.as_object_mut()
+        {
+            map.insert("outcome".into(), json!(outcome));
+        }
+        Ok(payload)
     }
 
     pub(crate) async fn navigation_snapshot(&self) -> Result<zeex_ui::Navigation, ZeexError> {
@@ -377,6 +384,8 @@ impl Phone {
             "activeVolumeId": navigation.volume_id,
             "toolbar": toolbar_json,
             "first": self.folder.first_visible(),
+            "topPx": self.folder.top_px(),
+            "restoredScroll": self.folder.restored_scroll(),
             "path": window.path,
             "readonly": window.readonly,
             "revision": window.revision,

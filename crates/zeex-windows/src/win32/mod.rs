@@ -18,6 +18,7 @@ mod tab_previews;
 mod theme;
 mod thumbnails;
 mod toolbar;
+mod transfer;
 mod uia;
 #[cfg(test)]
 mod uia_clipboard_test;
@@ -32,11 +33,13 @@ mod uia_rename_test;
 #[cfg(test)]
 mod uia_tab_overview_test;
 #[cfg(test)]
-mod uia_tab_views_test;
-#[cfg(test)]
 mod uia_test;
 #[cfg(test)]
+mod uia_text_search_test;
+#[cfg(test)]
 mod uia_thumbnail_cache_test;
+#[cfg(test)]
+mod uia_transfer_test;
 #[cfg(test)]
 mod uia_updates_test;
 mod volumes;
@@ -339,13 +342,21 @@ impl App {
             tabs_count,
             tabs_open: self.tabs.open,
             pc_is_http,
+            text_search: if !self.editors.text_search_open() {
+                theme::TextSearchChrome::Closed
+            } else if self.editors.text_search_no_match() {
+                theme::TextSearchChrome::NoMatch
+            } else {
+                theme::TextSearchChrome::Open
+            },
         })
     }
 
     fn repaint_all_visible(&self) {
         let address_input = self.pairing.address_input();
+        let search_input = self.editors.text_search_input_handle();
         self.layout_state.repaint_visible(self.root, |hwnd| {
-            hwnd == address_input || self.ops.needs_theme_erase(hwnd)
+            hwnd == address_input || hwnd == search_input || self.ops.needs_theme_erase(hwnd)
         });
     }
 
@@ -390,8 +401,25 @@ impl App {
     }
 
     fn submit(&self, action: SessionAction) {
+        let input = match action {
+            SessionAction::NavigateTo { path } => Input::Navigate(
+                zeex_ui::NavigationAction::NavigateTo { path },
+                self.first_visible,
+            ),
+            SessionAction::Back => {
+                Input::Navigate(zeex_ui::NavigationAction::Back, self.first_visible)
+            }
+            SessionAction::NavigateUp => {
+                Input::Navigate(zeex_ui::NavigationAction::NavigateUp, self.first_visible)
+            }
+            SessionAction::NavigateToBreadcrumb { index } => Input::Navigate(
+                zeex_ui::NavigationAction::Breadcrumb { index },
+                self.first_visible,
+            ),
+            other => Input::Action(other),
+        };
         if let Some(c) = &self.connection
-            && c.input.try_send(Input::Action(action)).is_err()
+            && c.input.try_send(input).is_err()
         {
             text(self.status, "Waiting for the phone. Try again.");
         }
@@ -509,7 +537,6 @@ impl App {
                 path,
                 width,
                 height,
-                is_video,
                 rgba_bytes,
             } => self.apply_thumbnail_loaded(thumbnails::ThumbnailLoadedPayload {
                 generation,
@@ -517,7 +544,6 @@ impl App {
                 path: &path,
                 width,
                 height,
-                is_video,
                 rgba_bytes: &rgba_bytes,
             }),
             Update::ThumbnailFailed {
@@ -531,9 +557,10 @@ impl App {
                 }
             }
             Update::Trash(items) => self.show_trash(items),
+            Update::TrashEmptyFinished { ok, message } => self.finish_empty_trash(ok, &message),
             Update::Conflict(view) => self.show_conflict(view),
             Update::UndoAvailable { message, item_ids } => {
-                self.ops.undo = Some(operations::UndoBanner { message, item_ids });
+                self.ops.show_undo(message, item_ids, Instant::now());
                 self.layout();
             }
             Update::TransferProgress {
@@ -541,6 +568,8 @@ impl App {
                 done_bytes,
                 total_bytes,
             } => self.show_transfer_progress(&label, done_bytes, total_bytes),
+            Update::RemoteTransferProgress(view) => self.show_remote_transfer_progress(&view),
+            Update::RemoteTransferCleared => self.clear_remote_transfer_progress(),
             Update::TransferFinished(message) => self.finish_transfer(&message),
             Update::ExternalOpenReady {
                 local_path,
@@ -631,6 +660,8 @@ impl App {
             self.apply_update(update);
         }
         self.flush_pending_text_sync(false);
+        self.tick_undo_banner(Instant::now());
+        self.tick_transfer_progress_bar();
         self.pairing.update_countdown(self.status);
         self.animate_tabs();
         self.tick_image_animation();
@@ -724,6 +755,8 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         app.pairing.sync_transport_mode();
                     } else if id == editors::TEXT_INPUT {
                         app.on_text_input_changed();
+                    } else if id == editors::TEXT_SEARCH_INPUT {
+                        app.on_text_search_query_changed();
                     } else {
                         return None;
                     }

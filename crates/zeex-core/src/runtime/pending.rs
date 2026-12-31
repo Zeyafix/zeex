@@ -17,6 +17,8 @@ pub(crate) struct PendingTransferBatch {
     pub(crate) destination_volume_id: Option<VolumeId>,
     pub(crate) completed: Vec<TransferEntryOutcome>,
     pub(crate) remaining: Vec<TransferItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) deferred_source_removals: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

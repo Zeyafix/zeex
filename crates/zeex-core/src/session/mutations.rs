@@ -554,18 +554,12 @@ impl SessionManager {
             parent_directories,
         };
         for session in self.sessions.values_mut() {
-            if let (FsChangeKind::Renamed, [from, to]) =
-                (event.kind, event.affected_paths.as_slice())
-            {
-                for tab in &mut session.tabs {
-                    if tab.volume_id == *volume_id && tab.selected_paths.remove(from) {
-                        tab.selected_paths.insert(to.clone());
-                    }
-                }
-            }
             if matches!(
                 event.kind,
-                FsChangeKind::Copied | FsChangeKind::Moved | FsChangeKind::RestoredFromTrash
+                FsChangeKind::Renamed
+                    | FsChangeKind::Copied
+                    | FsChangeKind::Moved
+                    | FsChangeKind::RestoredFromTrash
             ) {
                 for tab in &mut session.tabs {
                     if tab.volume_id == *volume_id {

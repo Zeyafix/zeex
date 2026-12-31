@@ -1,5 +1,12 @@
 package com.zeex.app
 
+internal enum class SettingsCategory {
+    Appearance,
+    FilesAndAssociations,
+    ThumbnailCache,
+    UpdatesAndAbout,
+}
+
 internal enum class SettingsDestination {
     General,
     PcAccess,
@@ -7,18 +14,23 @@ internal enum class SettingsDestination {
 
 internal data class SettingsOverlaySnapshot(
     val settingsOpen: Boolean = false,
+    val settingsCategory: SettingsCategory? = null,
     val pcAccessOpen: Boolean = false,
     val qrScannerOpen: Boolean = false,
 )
 
 internal enum class SettingsBackResult {
     NotHandled,
+    ReturnedToSettingsHub,
     ReturnedToPcAccess,
     ClosedToPrevious,
 }
 
 internal class SettingsOverlayRouter {
     var settingsOpen: Boolean = false
+        private set
+
+    var settingsCategory: SettingsCategory? = null
         private set
 
     var pcAccessOpen: Boolean = false
@@ -37,26 +49,39 @@ internal class SettingsOverlayRouter {
         when (destination) {
             SettingsDestination.General -> {
                 settingsOpen = true
+                settingsCategory = null
                 pcAccessOpen = false
                 qrScannerOpen = false
             }
             SettingsDestination.PcAccess -> {
                 settingsOpen = false
+                settingsCategory = null
                 pcAccessOpen = true
                 qrScannerOpen = false
             }
         }
     }
 
+    fun openCategory(category: SettingsCategory?) {
+        settingsOpen = true
+        settingsCategory = category
+        pcAccessOpen = false
+        qrScannerOpen = false
+    }
+
     fun openQrScanner() {
         settingsOpen = false
+        settingsCategory = null
         pcAccessOpen = true
         qrScannerOpen = true
     }
 
     fun markClosed(screen: SettingsScreenKind): Boolean {
         when (screen) {
-            SettingsScreenKind.Settings -> settingsOpen = false
+            SettingsScreenKind.Settings -> {
+                settingsOpen = false
+                settingsCategory = null
+            }
             SettingsScreenKind.PcAccess -> {
                 pcAccessOpen = false
                 qrScannerOpen = false
@@ -76,6 +101,10 @@ internal class SettingsOverlayRouter {
                 pcAccessOpen = false
                 SettingsBackResult.ClosedToPrevious
             }
+            settingsOpen && settingsCategory != null -> {
+                settingsCategory = null
+                SettingsBackResult.ReturnedToSettingsHub
+            }
             settingsOpen -> {
                 settingsOpen = false
                 SettingsBackResult.ClosedToPrevious
@@ -87,11 +116,13 @@ internal class SettingsOverlayRouter {
         when {
             snapshot.pcAccessOpen || snapshot.qrScannerOpen -> {
                 settingsOpen = false
+                settingsCategory = null
                 pcAccessOpen = true
                 qrScannerOpen = snapshot.qrScannerOpen
             }
             snapshot.settingsOpen -> {
                 settingsOpen = true
+                settingsCategory = snapshot.settingsCategory
                 pcAccessOpen = false
                 qrScannerOpen = false
             }
@@ -101,6 +132,7 @@ internal class SettingsOverlayRouter {
 
     fun clear() {
         settingsOpen = false
+        settingsCategory = null
         pcAccessOpen = false
         qrScannerOpen = false
     }
@@ -108,6 +140,7 @@ internal class SettingsOverlayRouter {
     fun snapshot(): SettingsOverlaySnapshot =
         SettingsOverlaySnapshot(
             settingsOpen = settingsOpen,
+            settingsCategory = if (settingsOpen) settingsCategory else null,
             pcAccessOpen = pcAccessOpen,
             qrScannerOpen = qrScannerOpen,
         )

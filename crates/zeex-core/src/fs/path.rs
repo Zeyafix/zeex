@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use cap_std::fs::{Dir, File as CapFile, Metadata as CapMetadata};
 
@@ -27,11 +28,20 @@ const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+#[derive(Debug, Default)]
+pub(crate) struct StorageRootCaps {
+    pub(crate) temp_dir_synced: AtomicBool,
+    pub(crate) hard_link_unsupported: AtomicBool,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) rename_noreplace_unsupported: AtomicBool,
+}
+
 #[derive(Debug, Clone)]
 pub struct StorageRoot {
     canonical_root: PathBuf,
     root_dir: Arc<Dir>,
     trash_coordinator: Arc<TrashStoreCoordinator>,
+    caps: Arc<StorageRootCaps>,
 }
 
 impl PartialEq for StorageRoot {
@@ -334,6 +344,7 @@ impl StorageRoot {
             canonical_root,
             root_dir,
             trash_coordinator,
+            caps: Arc::new(StorageRootCaps::default()),
         };
         let _ = root.cleanup_stale_staging();
         Ok(root)
@@ -454,6 +465,10 @@ impl StorageRoot {
 
     pub(crate) fn trash_coordinator(&self) -> &Arc<TrashStoreCoordinator> {
         &self.trash_coordinator
+    }
+
+    pub(crate) fn caps(&self) -> &StorageRootCaps {
+        &self.caps
     }
 
     pub(crate) fn open_confined_dir_for_relative(

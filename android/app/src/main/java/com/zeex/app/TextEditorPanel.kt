@@ -4,15 +4,9 @@ import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
-import android.text.InputType
 import android.text.TextWatcher
+import android.view.KeyEvent
 import android.view.View
-import android.view.WindowInsets
-import android.view.inputmethod.InputMethodManager
-import android.widget.Button
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 
@@ -26,258 +20,12 @@ internal data class OpenTextState(
     val subtitle: String,
 )
 
-private data class ReadOnlyDisplay(
-    val fileName: String,
-    val metaSubtitle: String,
-    val banner: String,
-    val rangeLabel: String,
-    val hasPrev: Boolean,
-    val hasNext: Boolean,
-)
-
-private class TextEditorChrome(
-    private val activity: Activity,
-    private val onBack: () -> Unit,
-    private val onTabs: () -> Unit,
-    private val onUndo: () -> Unit,
-    private val onRedo: () -> Unit,
-    private val onSave: () -> Unit,
-) {
-    val panel: View = activity.findViewById(R.id.text_editor_panel)
-    val bar: View = activity.findViewById(R.id.editor_bar)
-    val title: TextView = activity.findViewById(R.id.editor_title)
-    val dirty: TextView = activity.findViewById(R.id.editor_dirty)
-    val subtitle: TextView = activity.findViewById(R.id.editor_subtitle)
-    val readonlyBanner: TextView = activity.findViewById(R.id.editor_readonly_banner)
-    val input: InertialEditText = activity.findViewById(R.id.editor_input)
-    val scrollbar: EditorScrollbarView = activity.findViewById(R.id.editor_scrollbar)
-    val errorContainer: View = activity.findViewById(R.id.editor_error_container)
-    val errorTitle: TextView = activity.findViewById(R.id.editor_error_title)
-    val errorMessage: TextView = activity.findViewById(R.id.editor_error_message)
-    val pagerDivider: View = activity.findViewById(R.id.editor_pager_divider)
-    val pager: View = activity.findViewById(R.id.editor_pager)
-    val prevWindow: Button = activity.findViewById(R.id.editor_prev_window)
-    val nextWindow: Button = activity.findViewById(R.id.editor_next_window)
-    val windowLabel: TextView = activity.findViewById(R.id.editor_window_label)
-
-    private val backSlot: FrameLayout = activity.findViewById(R.id.editor_back_slot)
-    private val tabsSlot: FrameLayout = activity.findViewById(R.id.editor_tabs_slot)
-    private val actions: LinearLayout = activity.findViewById(R.id.editor_actions)
-    private var tabsButton: TabsIconButton? = null
-    private var lastTabCount = 1
-    private var undoButton: ActionIconButton? = null
-    private var redoButton: ActionIconButton? = null
-    private var saveButton: ActionIconButton? = null
-
-    init {
-        activity.findViewById<Button>(R.id.editor_error_back).setOnClickListener { onBack() }
-        scrollbar.attach(input)
-        val baseInputPaddingEnd = input.paddingEnd
-        panel.setOnApplyWindowInsetsListener { view, insets ->
-            val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
-            val navBottom = insets.getInsets(WindowInsets.Type.systemBars()).bottom
-            val rightGesture = insets.getInsets(WindowInsets.Type.systemGestures()).right
-            val bottom = (imeBottom - navBottom).coerceAtLeast(0)
-            val desiredEnd = baseInputPaddingEnd + rightGesture
-            if (input.paddingEnd != desiredEnd) {
-                input.setPaddingRelative(
-                    input.paddingStart,
-                    input.paddingTop,
-                    desiredEnd,
-                    input.paddingBottom,
-                )
-            }
-            if (view.paddingBottom != bottom) {
-                view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, bottom)
-                input.post { scrollbar.sync() }
-            }
-            insets
-        }
-    }
-
-    fun updateTabCount(count: Int) {
-        lastTabCount = count
-        tabsButton?.updateCount(count)
-    }
-
-    fun applyStyle(style: RowStyle) {
-        scrollbar.applyStyle(style)
-        backSlot.removeAllViews()
-        backSlot.addView(
-            ActionIconButton(
-                context = activity,
-                style = style,
-                strokes = style.actionIcons["arrow_left"].orEmpty(),
-                tintColor = style.ink,
-                label = activity.getString(R.string.back_to_folder),
-                onPress = onBack,
-            ),
-        )
-        tabsSlot.removeAllViews()
-        val tabs =
-            TabsIconButton(
-                context = activity,
-                style = style,
-                strokes = style.actionIcons["tabs"].orEmpty(),
-                onPress = onTabs,
-            ).apply {
-                updateCount(lastTabCount)
-            }
-        tabsButton = tabs
-        tabsSlot.addView(tabs)
-        actions.removeAllViews()
-        val undo =
-            ActionIconButton(
-                context = activity,
-                style = style,
-                strokes = style.actionIcons["undo"].orEmpty(),
-                tintColor = style.action,
-                label = activity.getString(R.string.undo_text_action),
-                onPress = onUndo,
-            )
-        val redo =
-            ActionIconButton(
-                context = activity,
-                style = style,
-                strokes = style.actionIcons["redo"].orEmpty(),
-                tintColor = style.action,
-                label = activity.getString(R.string.redo_text_action),
-                onPress = onRedo,
-            )
-        val save =
-            ActionIconButton(
-                context = activity,
-                style = style,
-                strokes = style.actionIcons["save"].orEmpty(),
-                tintColor = style.action,
-                label = activity.getString(R.string.save_file_action),
-                onPress = onSave,
-            )
-        undoButton = undo
-        redoButton = redo
-        saveButton = save
-        actions.addView(undo)
-        actions.addView(redo)
-        actions.addView(save)
-    }
-
-    fun showEditable(
-        fileName: String,
-        metaSubtitle: String,
-        isDirty: Boolean,
-        canUndo: Boolean,
-        canRedo: Boolean,
-    ) {
-        title.text = fileName
-        subtitle.text = metaSubtitle
-        dirty.show(isDirty)
-        actions.show(true)
-        readonlyBanner.show(false)
-        pagerDivider.show(false)
-        pager.show(false)
-        errorContainer.show(false)
-        input.show(true)
-        input.isFocusable = true
-        input.isFocusableInTouchMode = true
-        input.isCursorVisible = true
-        input.inputType = EDITABLE_INPUT_TYPE
-        input.setTextIsSelectable(true)
-        updateActionState(isDirty, canUndo, canRedo)
-        input.post { scrollbar.sync() }
-    }
-
-    fun updateActionState(
-        isDirty: Boolean,
-        canUndo: Boolean,
-        canRedo: Boolean,
-    ) {
-        dirty.show(isDirty)
-        undoButton?.setActionEnabled(canUndo)
-        redoButton?.setActionEnabled(canRedo)
-        saveButton?.setActionEnabled(isDirty)
-    }
-
-    fun showReadOnly(display: ReadOnlyDisplay) {
-        title.text = display.fileName
-        subtitle.text = display.metaSubtitle
-        dirty.show(false)
-        actions.show(false)
-        readonlyBanner.text = display.banner
-        readonlyBanner.show(true)
-        errorContainer.show(false)
-        input.show(true)
-        input.isFocusable = false
-        input.isFocusableInTouchMode = false
-        input.isCursorVisible = false
-        input.inputType = READ_ONLY_INPUT_TYPE
-        input.setTextIsSelectable(true)
-        val showPager = display.hasPrev || display.hasNext
-        pagerDivider.show(showPager)
-        pager.show(showPager)
-        windowLabel.text = display.rangeLabel
-        prevWindow.isEnabled = display.hasPrev
-        prevWindow.alpha = if (display.hasPrev) 1f else DISABLED_ALPHA
-        nextWindow.isEnabled = display.hasNext
-        nextWindow.alpha = if (display.hasNext) 1f else DISABLED_ALPHA
-        input.post { scrollbar.sync() }
-    }
-
-    fun showError(
-        fileName: String,
-        detail: String,
-    ) {
-        title.text = fileName
-        subtitle.text = ""
-        dirty.show(false)
-        actions.show(false)
-        readonlyBanner.show(false)
-        pagerDivider.show(false)
-        pager.show(false)
-        input.abortFling()
-        input.show(false)
-        scrollbar.show(false)
-        errorTitle.text = activity.getString(R.string.cannot_open_text, fileName)
-        errorMessage.text = detail
-        errorContainer.show(true)
-    }
-
-    fun showLoading(fileName: String) {
-        title.text = fileName
-        subtitle.text = ""
-        dirty.show(false)
-        actions.show(false)
-        readonlyBanner.show(false)
-        pagerDivider.show(false)
-        pager.show(false)
-        input.abortFling()
-        input.show(false)
-        scrollbar.show(false)
-        errorContainer.show(false)
-    }
-
-    fun hideKeyboard() {
-        val imm = activity.getSystemService(InputMethodManager::class.java)
-        imm?.hideSoftInputFromWindow(input.windowToken, 0)
-    }
-
-    private companion object {
-        const val DISABLED_ALPHA = 0.35f
-        const val EDITABLE_INPUT_TYPE =
-            InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        const val READ_ONLY_INPUT_TYPE =
-            InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-    }
-}
-
 private class ReadOnlyPager(
     private val activity: Activity,
     private val chrome: TextEditorChrome,
     private val setText: (String) -> Unit,
     private val isActive: () -> Boolean,
+    private val onWindowRendered: (Boolean) -> Unit,
 ) {
     private var path: String? = null
     private var subtitle = ""
@@ -351,6 +99,7 @@ private class ReadOnlyPager(
         currentOffset = window.getLong("byteOffset")
         nextOffset = window.getLong("nextByteOffset")
         hasMore = window.getBoolean("hasMore")
+        val showPager = history.isNotEmpty() || hasMore || currentOffset > 0L
         chrome.showReadOnly(
             ReadOnlyDisplay(
                 fileName = fileName,
@@ -361,6 +110,7 @@ private class ReadOnlyPager(
                 hasNext = hasMore,
             ),
         )
+        onWindowRendered(showPager)
     }
 
     private fun loadNext() {
@@ -406,6 +156,7 @@ private class EditableDocumentSession(
     private val dialogs: TextEditorDialogs,
     private val onReload: () -> Unit,
     private val onClose: (Boolean) -> Unit,
+    private val onContentChanged: (Boolean) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var path: String? = null
@@ -419,6 +170,9 @@ private class EditableDocumentSession(
     private var modifiedOnDisk = false
     private var generation = 0
     private val syncRunnable = Runnable { flush {} }
+
+    val isEditableActive: Boolean
+        get() = documentId != null
 
     val hasUnsavedChanges: Boolean
         get() = documentId != null && (coreDirty || pendingSync)
@@ -447,6 +201,7 @@ private class EditableDocumentSession(
                     if (suppressWatch || documentId == null) return
                     pendingSync = true
                     chrome.updateActionState(isDirty = true, canUndo = true, canRedo = false)
+                    onContentChanged(false)
                     main.removeCallbacks(syncRunnable)
                     main.postDelayed(syncRunnable, EDIT_DEBOUNCE_MS)
                 }
@@ -657,6 +412,7 @@ private class EditableDocumentSession(
         canRedo = snapshot.getBoolean("canRedo")
         if (updateText) {
             setEditorText(snapshot.getString("content"), preserveCursor = true)
+            onContentChanged(false)
         }
         chrome.updateActionState(
             isDirty = coreDirty || pendingSync,
@@ -691,14 +447,20 @@ internal class TextEditorPanel(
     private val dialogs = TextEditorDialogs(activity)
     private lateinit var editable: EditableDocumentSession
     private lateinit var pager: ReadOnlyPager
+    private lateinit var search: TextEditorSearchController
     private val chrome =
         TextEditorChrome(
             activity = activity,
-            onBack = { handleBack() },
-            onTabs = onTabsRequested,
-            onUndo = { editable.undoOrRedo("undo_text_document") },
-            onRedo = { editable.undoOrRedo("redo_text_document") },
-            onSave = { editable.save(closeAfter = false) },
+            callbacks =
+                TextEditorChromeCallbacks(
+                    onBack = { handleBack() },
+                    onSearch = { search.toggle() },
+                    onTabs = onTabsRequested,
+                    onUndo = { editable.undoOrRedo("undo_text_document") },
+                    onRedo = { editable.undoOrRedo("redo_text_document") },
+                    onSave = { editable.save(closeAfter = false) },
+                    onImeInsetsChanged = { if (::search.isInitialized) search.onEditorViewportResized() },
+                ),
         )
 
     private var currentPath: String? = null
@@ -751,6 +513,14 @@ internal class TextEditorPanel(
                 dialogs = dialogs,
                 onReload = { currentPath?.let(::open) },
                 onClose = { refresh -> closeImmediately(refresh) },
+                onContentChanged = { scrollToActive -> search.refreshForEditorContent(scrollToActive) },
+            )
+        search =
+            TextEditorSearchController(
+                activity = activity,
+                editorInput = chrome.input,
+                isEditableMode = { editable.isEditableActive },
+                onToggleVisualChanged = { selected -> chrome.searchSelected = selected },
             )
         pager =
             ReadOnlyPager(
@@ -758,10 +528,17 @@ internal class TextEditorPanel(
                 chrome = chrome,
                 setText = { text -> editable.setEditorText(text, preserveCursor = false) },
                 isActive = { isOpen },
+                onWindowRendered = { paginated ->
+                    search.windowScoped = paginated
+                    search.refreshForEditorContent(scrollToActive = true)
+                },
             )
     }
 
-    fun applyStyle(style: RowStyle) = chrome.applyStyle(style)
+    fun applyStyle(style: RowStyle) {
+        chrome.applyStyle(style)
+        search.applyStyle(style)
+    }
 
     fun open(
         path: String,
@@ -772,6 +549,7 @@ internal class TextEditorPanel(
         scrollSaver.cancel()
         val current = ++generation
         dialogs.dismiss()
+        search.reset()
         editable.reset(closeRemote = false)
         pager.reset()
         currentPath = path
@@ -807,7 +585,7 @@ internal class TextEditorPanel(
         }
         editable.flush {
             val saved = currentViewport
-            dismissEditor(closeRemote = false)
+            release(closeNativeDocument = false, hideKeyboard = true)
             onDone(saved)
         }
     }
@@ -820,12 +598,12 @@ internal class TextEditorPanel(
             fileName = fileName,
             onSave = {
                 editable.save(closeAfter = false) {
-                    dismissEditor(closeRemote = false)
+                    release(closeNativeDocument = false, hideKeyboard = true)
                     onComplete()
                 }
             },
             onDiscard = {
-                dismissEditor(closeRemote = false)
+                release(closeNativeDocument = false, hideKeyboard = true)
                 onComplete()
             },
         )
@@ -835,6 +613,7 @@ internal class TextEditorPanel(
         scrollSaver.cancel()
         ++generation
         dialogs.dismiss()
+        search.reset()
         pager.reset()
         currentPath = state.path
         chrome.panel.show(true)
@@ -846,23 +625,53 @@ internal class TextEditorPanel(
         }
     }
 
-    fun handleBack(): Boolean {
-        if (!isOpen) return false
-        val path = currentPath
-        if (path != null && editable.hasUnsavedChanges) {
-            dialogs.confirmUnsaved(
-                fileName = path.substringAfterLast('/'),
-                onSave = { editable.save(closeAfter = true) },
-                onDiscard = { closeImmediately(editable.wasModifiedOnDisk) },
-            )
-        } else {
-            closeImmediately(editable.wasModifiedOnDisk)
+    fun handleKeyEvent(event: KeyEvent): Boolean {
+        if (!isOpen || event.action != KeyEvent.ACTION_DOWN || chrome.input.visibility != View.VISIBLE) {
+            return false
         }
-        return true
+        return when {
+            event.keyCode == KeyEvent.KEYCODE_F && event.isCtrlPressed && !event.isAltPressed -> {
+                search.open()
+                true
+            }
+            event.keyCode == KeyEvent.KEYCODE_F3 && search.isOpen -> {
+                search.step(forward = !event.isShiftPressed)
+                true
+            }
+            event.keyCode == KeyEvent.KEYCODE_ESCAPE && search.isOpen -> {
+                search.close(restoreEditorFocus = true)
+                true
+            }
+            else -> false
+        }
     }
 
-    fun release(closeNativeDocument: Boolean) {
+    fun handleBack(): Boolean =
+        when {
+            !isOpen -> false
+            search.close(restoreEditorFocus = true) -> true
+            else -> {
+                val path = currentPath
+                if (path != null && editable.hasUnsavedChanges) {
+                    dialogs.confirmUnsaved(
+                        fileName = path.substringAfterLast('/'),
+                        onSave = { editable.save(closeAfter = true) },
+                        onDiscard = { closeImmediately(editable.wasModifiedOnDisk) },
+                    )
+                } else {
+                    closeImmediately(editable.wasModifiedOnDisk)
+                }
+                true
+            }
+        }
+
+    fun release(
+        closeNativeDocument: Boolean,
+        hideKeyboard: Boolean = false,
+    ) {
+        if (hideKeyboard) chrome.hideKeyboard()
         scrollSaver.cancel()
+        search.reset()
         chrome.input.abortFling()
         chrome.panel.show(false)
         generation++
@@ -929,13 +738,8 @@ internal class TextEditorPanel(
         }
     }
 
-    private fun dismissEditor(closeRemote: Boolean) {
-        chrome.hideKeyboard()
-        release(closeNativeDocument = closeRemote)
-    }
-
     private fun closeImmediately(refreshFolder: Boolean): Boolean {
-        dismissEditor(closeRemote = true)
+        release(closeNativeDocument = true, hideKeyboard = true)
         val returnReq = request("navigate").put("action", JSONObject().put("type", "return_to_folder")).put("first", 0)
         activity.phone.submitRaw(returnReq) { response ->
             response?.optJSONObject("navigation")?.let(onNavigationUpdated)

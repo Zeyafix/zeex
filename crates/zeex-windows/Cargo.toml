@@ -16,9 +16,9 @@ zeex-ui = { path = "../zeex-ui" }
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62.2"
-windows-numerics = "0.3.1"
-windows = { version = "0.62.2", features = [
+windows-core = "0.101.0"
+windows-numerics = "0.101.0"
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct2D",

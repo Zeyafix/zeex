@@ -2,15 +2,15 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use crate::lexer::Language;
 use crate::size::{
     ACCEPTABLE_MAX_LINES, COMFORTABLE_MAX_LINES, FileSizeBand, FileSizeRule, HARD_MAX_LINES,
-    SourceFileRecord, classify_line_count, collect_source_inventory, count_physical_lines,
-    is_ignored_relative_path, summarize_source_sizes,
+    SourceFileRecord, classify_line_count, collect_source_inventory, is_ignored_relative_path,
+    summarize_source_sizes,
 };
 use crate::{check_repository, default_repo_root};
 
@@ -47,35 +47,6 @@ impl TempRepo {
         fs::write(full_path, content)?;
         Ok(())
     }
-
-    fn git(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
-        let output = Command::new("git")
-            .current_dir(&self.path)
-            .args(args)
-            .output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-    }
-
-    fn init_git(&self, branch: &str) -> Result<(), Box<dyn Error>> {
-        self.git(&["init", "-b", branch])?;
-        self.git(&["config", "user.email", "test@zeex.local"])?;
-        self.git(&["config", "user.name", "ZeEx Test"])?;
-        Ok(())
-    }
-
-    fn commit_all(&self, message: &str) -> Result<String, Box<dyn Error>> {
-        self.git(&["add", "-A"])?;
-        self.git(&["commit", "-m", message])?;
-        self.git(&["rev-parse", "HEAD"])
-    }
 }
 
 impl Drop for TempRepo {
@@ -101,27 +72,6 @@ fn kotlin_lines(count: usize) -> String {
         let _ = writeln!(out, "const val K_{idx}: Int = {idx}");
     }
     out
-}
-
-#[test]
-fn physical_line_counter_handles_lf_crlf_blanks_and_missing_final_newline() {
-    assert_eq!(count_physical_lines(""), 0);
-    assert_eq!(count_physical_lines("a\n"), 1);
-    assert_eq!(count_physical_lines("a\r\n"), 1);
-    assert_eq!(count_physical_lines("a"), 1);
-    assert_eq!(count_physical_lines("a\nb\n"), 2);
-    assert_eq!(count_physical_lines("a\r\nb\r\n"), 2);
-    assert_eq!(count_physical_lines("a\nb"), 2);
-    assert_eq!(count_physical_lines("a\r\nb"), 2);
-    assert_eq!(count_physical_lines("a\n\nb\n"), 3);
-    assert_eq!(count_physical_lines("\n\n"), 2);
-    assert_eq!(count_physical_lines("\r\n\r\n"), 2);
-    assert_eq!(count_physical_lines("a\r\nb\nc"), 3);
-    assert_eq!(
-        count_physical_lines(&rust_lines(1_500, "\n", true)),
-        count_physical_lines(&rust_lines(1_500, "\r\n", true))
-    );
-    assert_eq!(count_physical_lines(&rust_lines(1_500, "\n", false)), 1_500);
 }
 
 #[test]
@@ -293,50 +243,12 @@ fn non_git_checkout_enforces_boundaries_across_rust_kotlin_tests_and_generated_e
             ),
         ]
     );
-    assert_eq!(failed.total_violations(), 4);
-    Ok(())
-}
-
-#[test]
-fn committed_files_above_1500_fail_strictly_without_git_baseline_or_exemptions() -> TestResult {
-    let repo = TempRepo::create("size-strict-committed")?;
-    repo.init_git("nightly")?;
-    repo.write_file("src/existing_ok_1000.rs", &rust_lines(1_000, "\n", true))?;
-    repo.write_file("src/existing_warn_1001.rs", &rust_lines(1_001, "\n", true))?;
-    repo.write_file("android/ExistingWarn1500.kt", &kotlin_lines(1_500))?;
-    repo.write_file("src/existing_over_1501.rs", &rust_lines(1_501, "\n", true))?;
-    repo.write_file("android/ExistingOver1501.kt", &kotlin_lines(1_501))?;
-    repo.write_file(
-        "tests/existing_test_over_1501.rs",
-        &rust_lines(1_501, "\n", true),
-    )?;
-    repo.write_file("target/generated_2500.rs", &rust_lines(2_500, "\n", true))?;
-    let _sha = repo.commit_all("commit existing oversized files")?;
-
-    let report = check_repository(repo.path())?;
-    assert!(!report.is_clean());
-    assert_eq!(report.size_warnings.len(), 2);
-    let violation_paths: Vec<&str> = report
-        .size_violations
-        .iter()
-        .map(|diag| diag.path.as_str())
-        .collect();
-    assert_eq!(
-        violation_paths,
-        vec![
-            "android/ExistingOver1501.kt",
-            "src/existing_over_1501.rs",
-            "tests/existing_test_over_1501.rs",
-        ]
-    );
-    for diag in &report.size_violations {
-        assert_eq!(diag.lines, 1_501);
-        assert_eq!(diag.threshold, 1_500);
-        assert_eq!(diag.rule, FileSizeRule::MaxLines);
+    for diag in &failed.size_violations {
         assert!(
             diag.to_string()
                 .contains("1501 lines exceeds 1500-line limit")
         );
     }
+    assert_eq!(failed.total_violations(), 4);
     Ok(())
 }

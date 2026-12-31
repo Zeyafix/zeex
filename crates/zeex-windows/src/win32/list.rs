@@ -280,7 +280,8 @@ impl App {
                     |row| measure_row_title_height_dip(config, row),
                 )
             });
-        self.uia.update(self.dpi, self.list_focused, semantics);
+        self.uia
+            .update(self.dpi, self.list_focused, self.first_visible, semantics);
     }
 
     pub(super) fn raise_current_focus(&self) {
@@ -434,8 +435,10 @@ impl App {
         };
         let path_changed = switched || previous.as_ref().is_none_or(|old| old.path != folder.path);
         let total_rows = folder.total;
-        if path_changed {
+        if path_changed || folder.selected == 0 {
             self.selection_anchor = None;
+        }
+        if path_changed {
             self.selected_entry_kind = None;
         }
         self.sync_selected_entry_kind();
@@ -445,7 +448,12 @@ impl App {
         } else if let Some(target) = update.scroll_to {
             self.first_visible = target;
         }
-        self.sync_workspace_on_folder_display(initial, path_changed, update.first);
+        self.sync_workspace_on_folder_display(
+            initial,
+            path_changed,
+            update.first,
+            update.restored_scroll,
+        );
         let Some(folder) = self.folder.as_ref() else {
             return;
         };
@@ -455,8 +463,9 @@ impl App {
             let visible = self.layout_config().metrics().visible_rows.max(1);
             self.first_visible = total_rows.saturating_sub(visible);
         }
-        if let Some(target_index) =
-            reconcile_focus(&mut self.focus, folder, path_changed, self.first_visible)
+        if folder.covers(self.first_visible, 1)
+            && let Some(target_index) =
+                reconcile_focus(&mut self.focus, folder, path_changed, self.first_visible)
         {
             let visible = self.layout_config().metrics().visible_rows.max(1);
             let viewport_end = self.first_visible.saturating_add(visible);
@@ -613,7 +622,6 @@ impl App {
                         width: thumb.width,
                         height: thumb.height,
                         bgra_bytes: &thumb.bgra_bytes,
-                        is_video: thumb.is_video,
                         dimmed,
                         badge_icon: self.resolve_handler_icon(row),
                     });

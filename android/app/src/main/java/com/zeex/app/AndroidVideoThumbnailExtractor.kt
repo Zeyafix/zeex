@@ -20,7 +20,6 @@ object AndroidVideoThumbnailExtractor {
     private const val HALF_ALPHA = 127
     private const val BYTE_MASK = 0xFF
     private const val ALPHA_OFFSET = 3
-    private const val REPRESENTATIVE_TIME_US = -1L
     private const val RIGHT_ANGLE_DEG = 90
     private const val STRAIGHT_ANGLE_DEG = 180
     private const val BITS_PER_KILOBIT = 1000L
@@ -64,7 +63,7 @@ object AndroidVideoThumbnailExtractor {
         val rawHeight = retrieverLong(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
         val rotation = retrieverLong(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION).toInt()
         val rawDuration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        val durationMs = rawDuration?.takeIf { it >= 0L } ?: -1L
+        val durationMs = rawDuration?.takeIf { it > 0L } ?: -1L
         val normalizedRotation = ((rotation % STRAIGHT_ANGLE_DEG) + STRAIGHT_ANGLE_DEG) % STRAIGHT_ANGLE_DEG
         val rotated = normalizedRotation == RIGHT_ANGLE_DEG
         val width = if (rotated) rawHeight else rawWidth
@@ -145,6 +144,29 @@ object AndroidVideoThumbnailExtractor {
         return out
     }
 
+    private const val DIMS_ARRAY_LEN = 3
+
+    @JvmStatic
+    fun decodeElementaryFramePacked(
+        mimeType: String,
+        dims: IntArray,
+        codecConfig: ByteArray?,
+        frameData: ByteArray,
+    ): ByteArray? {
+        if (dims.size < DIMS_ARRAY_LEN) return null
+        val bound = dims[2].coerceIn(MIN_DIM_PX, MAX_DIM_PX)
+        return AndroidElementaryFrameDecoder.decodePacked(
+            ElementaryDecodeRequest(
+                mimeType = mimeType,
+                width = dims[0],
+                height = dims[1],
+                codecConfig = codecConfig,
+                frameData = frameData,
+                boundPx = bound,
+            ),
+        )
+    }
+
     @JvmStatic
     fun extractPacked(
         path: String,
@@ -178,18 +200,7 @@ object AndroidVideoThumbnailExtractor {
     ): Bitmap? =
         runCatching {
             MediaMetadataRetriever().use { retriever ->
-                retriever.setDataSource(path)
-                retriever.getScaledFrameAtTime(
-                    REPRESENTATIVE_TIME_US,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    bound,
-                    bound,
-                ) ?: retriever.getScaledFrameAtTime(
-                    0L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    bound,
-                    bound,
-                )
+                extractBestRetrieverFrame(retriever, path, bound)
             }
         }.getOrNull()
 
@@ -226,16 +237,59 @@ object AndroidVideoThumbnailExtractor {
             source.recycle()
         }
     }
+}
 
-    private fun scaleDownIfNeeded(
-        bitmap: Bitmap,
-        bound: Int,
-    ): Bitmap {
-        val maxSide = max(bitmap.width, bitmap.height)
-        if (maxSide <= bound || maxSide <= 0) return bitmap
-        val scale = bound.toFloat() / maxSide.toFloat()
-        val targetW = (bitmap.width * scale).roundToInt().coerceIn(1, bound)
-        val targetH = (bitmap.height * scale).roundToInt().coerceIn(1, bound)
-        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+private fun scaleDownIfNeeded(
+    bitmap: Bitmap,
+    bound: Int,
+): Bitmap {
+    val maxSide = max(bitmap.width, bitmap.height)
+    if (maxSide <= bound || maxSide <= 0) return bitmap
+    val scale = bound.toFloat() / maxSide.toFloat()
+    val targetW = (bitmap.width * scale).roundToInt().coerceIn(1, bound)
+    val targetH = (bitmap.height * scale).roundToInt().coerceIn(1, bound)
+    return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+}
+
+private const val RETRIEVER_REPRESENTATIVE_TIME_US = -1L
+
+private fun extractBestRetrieverFrame(
+    retriever: MediaMetadataRetriever,
+    path: String,
+    bound: Int,
+): Bitmap? {
+    retriever.setDataSource(path)
+    return tryRetrieverFrame {
+        retriever.getScaledFrameAtTime(
+            RETRIEVER_REPRESENTATIVE_TIME_US,
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            bound,
+            bound,
+        )
+    } ?: tryRetrieverFrame {
+        retriever.getScaledFrameAtTime(
+            0L,
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            bound,
+            bound,
+        )
+    } ?: tryRetrieverFrame {
+        retriever.getScaledFrameAtTime(
+            0L,
+            MediaMetadataRetriever.OPTION_NEXT_SYNC,
+            bound,
+            bound,
+        )
+    } ?: tryRetrieverFrame {
+        retriever.getFrameAtTime(
+            RETRIEVER_REPRESENTATIVE_TIME_US,
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+        )
+    } ?: tryRetrieverFrame {
+        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
+    } ?: tryRetrieverFrame {
+        retriever.getFrameAtIndex(0)
     }
 }
+
+private fun tryRetrieverFrame(block: () -> Bitmap?): Bitmap? = runCatching(block).getOrNull()

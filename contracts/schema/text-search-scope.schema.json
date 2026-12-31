@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TextSearchScope",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "documentId": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "const": "editable_document"
+        }
+      },
+      "required": [
+        "kind",
+        "documentId"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "file_full"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "byteOffset": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string",
+          "const": "file_window"
+        },
+        "nextByteOffset": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "totalBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "byteOffset",
+        "nextByteOffset",
+        "totalBytes",
+        "hasMore"
+      ]
+    }
+  ]
+}

@@ -468,9 +468,10 @@ fn probe_video_file(
         None
     };
     drop(file);
-    let needs_fallback = header
-        .as_ref()
-        .is_none_or(|v| v.dimensions.is_none() || v.duration_ms.is_none());
+    let needs_fallback = header.as_ref().is_none_or(|v| {
+        sanitize_video_dimensions(v.dimensions).is_none()
+            || sanitize_video_duration(v.duration_ms).is_none()
+    });
     let fallback = if needs_fallback
         && file_meta.len() > 0
         && let Some(provider) = video_provider
@@ -493,15 +494,18 @@ fn sanitize_video_dimensions(dims: Option<ImageDimensions>) -> Option<ImageDimen
     dims.filter(|d| d.width > 0 && d.height > 0)
 }
 
+fn sanitize_video_duration(duration_ms: Option<u64>) -> Option<u64> {
+    duration_ms.filter(|&ms| ms > 0)
+}
+
 fn merge_video_details(
     primary: Option<VideoDetails>,
     fallback: Option<VideoDetails>,
 ) -> Option<VideoDetails> {
     let dimensions = sanitize_video_dimensions(primary.and_then(|v| v.dimensions))
         .or_else(|| sanitize_video_dimensions(fallback.and_then(|v| v.dimensions)));
-    let duration_ms = primary
-        .and_then(|v| v.duration_ms)
-        .or_else(|| fallback.and_then(|v| v.duration_ms));
+    let duration_ms = sanitize_video_duration(primary.and_then(|v| v.duration_ms))
+        .or_else(|| sanitize_video_duration(fallback.and_then(|v| v.duration_ms)));
     (dimensions.is_some() || duration_ms.is_some()).then_some(VideoDetails {
         dimensions,
         duration_ms,

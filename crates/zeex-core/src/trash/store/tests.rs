@@ -388,7 +388,7 @@ fn empty_trash_leftover_sweep_preserves_concurrently_committed_item() -> TestRes
 
     let old_file = writer_root.resolve_non_root("old.txt")?;
     writer_root.atomic_write_bytes(&old_file, b"old-bytes")?;
-    let old_item = writer_root.move_to_trash("old.txt", TrashReason::Deleted)?;
+    let _old_item = writer_root.move_to_trash("old.txt", TrashReason::Deleted)?;
 
     let fresh_file = writer_root.resolve_non_root("fresh.txt")?;
     writer_root.atomic_write_bytes(&fresh_file, b"fresh-payload")?;
@@ -397,14 +397,13 @@ fn empty_trash_leftover_sweep_preserves_concurrently_committed_item() -> TestRes
     let writer_at_lock = Arc::new(Barrier::new(2));
     let writer_finished = Arc::new(AtomicBool::new(false));
 
-    let old_id = old_item.id.as_str().to_owned();
     let emp_reached = Arc::clone(&emptier_in_delete);
     let emp_wait_writer = Arc::clone(&writer_at_lock);
     let emp_writer_finished = Arc::clone(&writer_finished);
     let emptier_handle = thread::spawn(move || -> Result<u64, ZeexError> {
         let mut paused = false;
         let _guard = ScopedDirSyncFaultGuard::install(move |reported_path| {
-            if !paused && reported_path == old_id {
+            if !paused && reported_path == super::reconcile::TRASH_EMPTY_ITEMS_SYNC_PATH {
                 paused = true;
                 let _ = emp_reached.wait();
                 let _ = emp_wait_writer.wait();

@@ -90,7 +90,7 @@ impl ThumbnailCacheState {
         self.open = true;
         self.feedback.clear();
         self.sync_copy(connected);
-        self.toggle
+        if connected { self.toggle } else { self.back }
     }
 
     pub(super) fn close(&mut self) -> bool {
@@ -327,7 +327,7 @@ impl App {
         self.refresh_settings_copy();
         self.layout();
         self.repaint_all_visible();
-        focus_control(self.editors.settings.toggle_handle());
+        focus_control(self.editors.settings.thumb_cache_handle());
         true
     }
 

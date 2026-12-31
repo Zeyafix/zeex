@@ -23,7 +23,9 @@ use zeex_core::SessionAction;
 use super::clipboard::{
     CLIPBOARD_BACK, CLIPBOARD_INSPECT, CLIPBOARD_PANEL_CLEAR, CLIPBOARD_REMOVE,
 };
-use super::editors::{SETTINGS_BACK, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE};
+use super::editors::{
+    APPEARANCE_BACK, SETTINGS_APPEARANCE, SETTINGS_BACK, SETTINGS_OPEN, SETTINGS_THEME_TOGGLE,
+};
 use super::run_for_test;
 use super::uia_test::UIA_TEST_LOCK;
 use crate::connection::Input;
@@ -50,11 +52,13 @@ fn wait_for<T>(
     mut check: impl FnMut() -> Option<T>,
 ) -> TestResult<T> {
     let start = Instant::now();
+    let mut step_ms = 5_u64;
     while start.elapsed() < timeout {
         if let Some(value) = check() {
             return Ok(value);
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(step_ms));
+        step_ms = (step_ms * 2).min(25);
     }
     Err(format!("timed out waiting for: {label}").into())
 }
@@ -92,6 +96,7 @@ fn verify_clipboard_panel_and_clear(
                 .ok()?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             (IsWindowVisible(remove_notes).as_bool() && name.contains("notes.txt")).then_some(())
         })?;
@@ -103,6 +108,7 @@ fn verify_clipboard_panel_and_clear(
                 .ok()?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             name.contains("spec.md").then_some(())
         })?;
@@ -112,17 +118,21 @@ fn verify_clipboard_panel_and_clear(
             let notes_name = find_by_id(uia, list, "row:notes.txt")?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             let spec_name = find_by_id(uia, list, "row:spec.md")?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             (!notes_name.contains("cut to clipboard") && spec_name.contains("cut to clipboard"))
                 .then_some(())
         })?;
 
         invoke_btn(uia, root_hwnd, SETTINGS_OPEN)?;
+        invoke_btn(uia, root_hwnd, SETTINGS_APPEARANCE)?;
         invoke_btn(uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+        invoke_btn(uia, root_hwnd, APPEARANCE_BACK)?;
         invoke_btn(uia, root_hwnd, SETTINGS_BACK)?;
         wait_for("back_in_dark_list", Duration::from_secs(5), || {
             IsWindowVisible(list_hwnd).as_bool().then_some(())
@@ -134,13 +144,16 @@ fn verify_clipboard_panel_and_clear(
             let spec_name = find_by_id(uia, list, "row:spec.md")?
                 .CurrentName()
                 .ok()?
+                .display()
                 .to_string();
             (!spec_name.contains("cut to clipboard") && !IsWindowVisible(inspect_hwnd).as_bool())
                 .then_some(())
         })?;
 
         invoke_btn(uia, root_hwnd, SETTINGS_OPEN)?;
+        invoke_btn(uia, root_hwnd, SETTINGS_APPEARANCE)?;
         invoke_btn(uia, root_hwnd, SETTINGS_THEME_TOGGLE)?;
+        invoke_btn(uia, root_hwnd, APPEARANCE_BACK)?;
         invoke_btn(uia, root_hwnd, SETTINGS_BACK)?;
         Ok(())
     }
@@ -182,6 +195,7 @@ async fn clipboard_queue_panel_and_row_markers_work_end_to_end() -> TestResult {
                 let name = find_by_id(&uia, &list, "row:landscape_photo.png")?
                     .CurrentName()
                     .ok()?
+                    .display()
                     .to_string();
                 name.contains("128 by 86").then_some(())
             })?;
@@ -200,6 +214,7 @@ async fn clipboard_queue_panel_and_row_markers_work_end_to_end() -> TestResult {
                 let name = find_by_id(&uia, &list, "row:notes.txt")?
                     .CurrentName()
                     .ok()?
+                    .display()
                     .to_string();
                 name.contains("cut to clipboard").then_some(())
             })?;

@@ -31,7 +31,6 @@ impl WinThumbKey {
 pub(super) struct WinThumbnail {
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) is_video: bool,
     pub(super) bgra_bytes: Vec<u8>,
 }
 
@@ -97,14 +96,7 @@ impl WinThumbnailStore {
             && !self.failed.contains(key)
     }
 
-    fn insert_rgba(
-        &mut self,
-        key: WinThumbKey,
-        width: u32,
-        height: u32,
-        is_video: bool,
-        rgba: &[u8],
-    ) {
+    fn insert_rgba(&mut self, key: WinThumbKey, width: u32, height: u32, rgba: &[u8]) {
         self.in_flight.remove(&key.path);
         self.failed.remove(&key);
         let expected = usize::try_from(width)
@@ -147,7 +139,6 @@ impl WinThumbnailStore {
                 value: WinThumbnail {
                     width,
                     height,
-                    is_video,
                     bgra_bytes: bgra,
                 },
                 byte_size,
@@ -165,7 +156,6 @@ pub(super) struct ThumbnailLoadedPayload<'a> {
     pub(super) path: &'a str,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) is_video: bool,
     pub(super) rgba_bytes: &'a [u8],
 }
 
@@ -241,13 +231,8 @@ impl App {
             return;
         };
         let key = WinThumbKey::for_row(row, max_size);
-        self.thumbnails.insert_rgba(
-            key,
-            payload.width,
-            payload.height,
-            payload.is_video,
-            payload.rgba_bytes,
-        );
+        self.thumbnails
+            .insert_rgba(key, payload.width, payload.height, payload.rgba_bytes);
         invalidate(self.list);
     }
 
@@ -294,12 +279,12 @@ mod tests {
             max_size: 192,
         };
         let rgba = vec![255_u8; 32];
-        store.insert_rgba(key_128.clone(), 4, 2, false, &rgba);
-        store.insert_rgba(key_160.clone(), 4, 2, false, &rgba);
+        store.insert_rgba(key_128.clone(), 4, 2, &rgba);
+        store.insert_rgba(key_160.clone(), 4, 2, &rgba);
         assert!(store.get(&key_128).is_some());
         assert!(store.get(&key_160).is_some());
 
-        store.insert_rgba(key_192.clone(), 4, 2, true, &rgba);
+        store.insert_rgba(key_192.clone(), 4, 2, &rgba);
         assert!(store.get(&key_128).is_none());
         assert!(store.get(&key_160).is_some());
         assert!(store.get(&key_192).is_some());

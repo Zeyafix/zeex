@@ -7,6 +7,7 @@ mod listener;
 mod offload;
 mod persist;
 mod router;
+mod transfer;
 mod upload;
 mod ws;
 
@@ -25,8 +26,8 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use zeex_core::{
-    ClientKind, CoreCommand, CoreEvent, CoreRuntime, MountedVolumeSpec, PcAccessTransportSettings,
-    SessionId, TransportSecurityMode, VolumeSyncDiff, ZeexError,
+    ActiveTransferRegistry, ClientKind, CoreCommand, CoreEvent, CoreRuntime, MountedVolumeSpec,
+    PcAccessTransportSettings, SessionId, TransportSecurityMode, VolumeSyncDiff, ZeexError,
 };
 use zeex_protocol::discovery::{DiscoveryAdvertisement, sanitize_discovery_name};
 use zeex_protocol::{PairingChallengeCreated, PairingChallengeKind, PairingChallengeRevealed};
@@ -385,6 +386,7 @@ impl PcAccessCoordinator {
 pub struct PcAccessServer {
     coordinator: Arc<RwLock<PcAccessCoordinator>>,
     runtime: Arc<RwLock<CoreRuntime>>,
+    active_transfers: Arc<ActiveTransferRegistry>,
     ws_hub: Arc<WsSessionHub>,
     listener: Mutex<Option<RunningListener>>,
     discovery_config: Mutex<DiscoveryConfig>,
@@ -424,11 +426,13 @@ impl PcAccessServer {
                 .sessions_mut()
                 .ensure_session(&session_id, ClientKind::PcNative);
         }
+        let active_transfers = runtime.active_transfers();
         let runtime = Arc::new(RwLock::new(runtime));
         let deferred_persist = Arc::new(DeferredPersist::new(Arc::clone(&runtime)));
         Self {
             coordinator: Arc::new(RwLock::new(coordinator)),
             runtime,
+            active_transfers,
             ws_hub: Arc::new(WsSessionHub::default()),
             listener: Mutex::new(None),
             discovery_config: Mutex::new(DiscoveryConfig::Disabled),
@@ -442,6 +446,11 @@ impl PcAccessServer {
             preview_slots: Arc::new(Semaphore::new(2)),
             deferred_persist,
         }
+    }
+
+    #[must_use]
+    pub fn active_transfers(&self) -> Arc<ActiveTransferRegistry> {
+        Arc::clone(&self.active_transfers)
     }
 
     pub async fn set_discovery_config(&self, config: DiscoveryConfig) {
@@ -754,6 +763,14 @@ impl PcAccessServer {
             return Ok(event);
         }
 
+        let command = match self
+            .app_state()
+            .try_dispatch_phone_transfer(command)
+            .await?
+        {
+            Ok(event) => return Ok(event),
+            Err(remaining) => remaining,
+        };
         self.dispatch_phone_runtime_command(command).await
     }
 
@@ -841,6 +858,19 @@ impl PcAccessServer {
                     .run_thumbnail_disk_cache_clear(session_id)
                     .await
             }
+            CoreCommand::EmptyTrash { session_id } => {
+                let completion = self.app_state().run_empty_trash(session_id).await?;
+                let (event, should_persist) = self
+                    .with_runtime_mut(|runtime| {
+                        let event = runtime.finish_empty_trash(completion)?;
+                        Ok::<_, ZeexError>((event, runtime.has_state_dir()))
+                    })
+                    .await?;
+                if should_persist {
+                    self.schedule_deferred_persist();
+                }
+                Ok(event)
+            }
             other => self.dispatch_phone_image_or_other_command(other).await,
         }
     }
@@ -849,6 +879,14 @@ impl PcAccessServer {
         &self,
         command: CoreCommand,
     ) -> Result<CoreEvent, ZeexError> {
+        let command = match self
+            .app_state()
+            .try_dispatch_phone_transfer(command)
+            .await?
+        {
+            Ok(event) => return Ok(event),
+            Err(remaining) => remaining,
+        };
         match command {
             CoreCommand::LoadImagePreview {
                 session_id,
@@ -1284,6 +1322,7 @@ impl PcAccessServer {
         AppState {
             coordinator: Arc::clone(&self.coordinator),
             runtime: Arc::clone(&self.runtime),
+            active_transfers: Arc::clone(&self.active_transfers),
             ws_hub: Arc::clone(&self.ws_hub),
             response_budget: self.response_budget.clone(),
             listing_slot: self.listing_slot.clone(),

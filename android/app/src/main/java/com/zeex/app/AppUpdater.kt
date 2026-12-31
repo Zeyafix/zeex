@@ -22,6 +22,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
@@ -29,7 +30,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
+internal const val OFFICIAL_APPLICATION_ID = "com.zeex.app"
 private const val DEFAULT_RELEASES_URL = "https://api.github.com/repos/Zeyafix/zeex/releases/latest"
+private const val PUBLIC_GITHUB_API_HOST = "api.github.com"
+private const val PUBLIC_GITHUB_API_PATH_PREFIX = "/repos/zeyafix/zeex/releases"
+private const val PUBLIC_GITHUB_WEB_HOST = "github.com"
+private const val PUBLIC_GITHUB_WEB_PATH_PREFIX = "/zeyafix/zeex/releases"
 private const val EXTRA_UPDATES_URL = "zeex_updates_url"
 private const val EXTRA_UPDATES_ALLOW_LOCAL_HTTP = "zeex_updates_allow_local_http"
 private const val UPDATES_SUBDIR = "updates"
@@ -73,6 +79,8 @@ internal data class AndroidRelease(
 )
 
 private sealed interface UpdateUiState {
+    data object DebugWithoutFeed : UpdateUiState
+
     data object Idle : UpdateUiState
 
     data object Checking : UpdateUiState
@@ -101,10 +109,55 @@ private sealed interface UpdateUiState {
     ) : UpdateUiState
 }
 
-private data class UpdateEndpointConfig(
+internal data class UpdateEndpointConfig(
     val releasesUrl: String,
     val allowLocalHttp: Boolean,
-)
+) {
+    companion object {
+        fun from(activity: Activity): UpdateEndpointConfig? {
+            val debug =
+                BuildConfig.DEBUG ||
+                    (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            val intent = if (debug) activity.intent else null
+            return resolve(
+                debug = debug,
+                applicationId = activity.packageName,
+                overrideUrl = intent?.getStringExtra(EXTRA_UPDATES_URL),
+                allowLocalHttp = intent?.getBooleanExtra(EXTRA_UPDATES_ALLOW_LOCAL_HTTP, false) ?: false,
+            )
+        }
+
+        fun isPublicReleaseFeedUrl(rawUrl: String): Boolean {
+            val uri = runCatching { URI(rawUrl.trim()).normalize() }.getOrNull() ?: return false
+            val host = uri.host?.lowercase(Locale.US).orEmpty()
+            val path = uri.path?.lowercase(Locale.US).orEmpty()
+            val isApiFeed = host == PUBLIC_GITHUB_API_HOST && matchesPathPrefix(path, PUBLIC_GITHUB_API_PATH_PREFIX)
+            val isWebFeed = host == PUBLIC_GITHUB_WEB_HOST && matchesPathPrefix(path, PUBLIC_GITHUB_WEB_PATH_PREFIX)
+            return isApiFeed || isWebFeed
+        }
+
+        fun resolve(
+            debug: Boolean,
+            applicationId: String,
+            overrideUrl: String?,
+            allowLocalHttp: Boolean,
+        ): UpdateEndpointConfig? {
+            val url = overrideUrl?.trim().orEmpty()
+            return when {
+                !debug && applicationId == OFFICIAL_APPLICATION_ID ->
+                    UpdateEndpointConfig(DEFAULT_RELEASES_URL, allowLocalHttp = false)
+                !debug -> null
+                url.isEmpty() || isPublicReleaseFeedUrl(url) -> null
+                else -> UpdateEndpointConfig(url, allowLocalHttp)
+            }
+        }
+
+        private fun matchesPathPrefix(
+            path: String,
+            prefix: String,
+        ): Boolean = path == prefix || path.startsWith("$prefix/")
+    }
+}
 
 private data class ApkDownloadSpec(
     val release: AndroidRelease,
@@ -115,26 +168,6 @@ private data class ApkDownloadSpec(
 )
 
 private object UpdateFormatters {
-    fun resolveEndpoint(activity: Activity): UpdateEndpointConfig {
-        val debuggable = (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        val overrideUrl =
-            if (debuggable) {
-                activity.intent
-                    ?.getStringExtra(EXTRA_UPDATES_URL)
-                    ?.trim()
-                    .orEmpty()
-            } else {
-                ""
-            }
-        val allowLocal =
-            debuggable && (activity.intent?.getBooleanExtra(EXTRA_UPDATES_ALLOW_LOCAL_HTTP, false) ?: false)
-        return if (overrideUrl.isNotEmpty()) {
-            UpdateEndpointConfig(overrideUrl, allowLocal)
-        } else {
-            UpdateEndpointConfig(DEFAULT_RELEASES_URL, allowLocalHttp = false)
-        }
-    }
-
     fun formatBytes(bytes: Long): String =
         when {
             bytes >= MIB -> {
@@ -366,6 +399,7 @@ private object UpdateHttp {
 
 private class UpdateCardRenderer(
     private val activity: Activity,
+    private val onRendered: () -> Unit,
 ) {
     private val statusView: TextView = activity.findViewById(R.id.settings_update_status)
     private val checkButton: Button = activity.findViewById(R.id.settings_check_updates)
@@ -378,6 +412,7 @@ private class UpdateCardRenderer(
     private val secondaryButton: Button = activity.findViewById(R.id.settings_update_secondary)
 
     fun render(state: UpdateUiState) {
+        checkButton.show(state !is UpdateUiState.DebugWithoutFeed)
         checkButton.isEnabled = state !is UpdateUiState.Checking && state !is UpdateUiState.Downloading
         statusView.text = formatStatusMessage(state)
         statusView.setTextColor(
@@ -388,6 +423,7 @@ private class UpdateCardRenderer(
         if (release != null) {
             renderReleaseCard(release, state)
         }
+        onRendered()
     }
 
     fun renderProgress(
@@ -413,6 +449,7 @@ private class UpdateCardRenderer(
 
     private fun formatStatusMessage(state: UpdateUiState): String =
         when (state) {
+            UpdateUiState.DebugWithoutFeed -> activity.getString(R.string.update_debug_status)
             UpdateUiState.Idle -> activity.getString(R.string.update_idle_status)
             UpdateUiState.Checking -> activity.getString(R.string.update_checking_status)
             is UpdateUiState.UpToDate -> state.message
@@ -511,20 +548,76 @@ private class UpdateCardRenderer(
     }
 }
 
+private fun downloadAndVerifyApk(
+    activity: Activity,
+    spec: ApkDownloadSpec,
+    finalFile: File,
+    onProgress: (Long, Long) -> Unit,
+): File {
+    val shaText =
+        UpdateHttp.fetchBoundedText(
+            url = spec.release.sha256Url,
+            accept = "text/plain",
+            userAgent = spec.userAgent,
+            allowLocalHttp = spec.allowLocalHttp,
+            maxBytes = MAX_CHECKSUM_BYTES,
+        )
+    val actualSha = UpdateHttp.streamApkWithSha256(spec, onProgress)
+    val verifyReq =
+        request("verify_update_checksum")
+            .put("sha256Text", shaText)
+            .put("expectedFilename", spec.release.assetName)
+            .put("actualSha256", actualSha)
+    val verifyRes = NativeBridge.call(verifyReq)
+    if (verifyRes.has("error")) {
+        val msg = verifyRes.optJSONObject("error")?.optString("message")
+        throw IOException(msg ?: "SHA-256 verification failed")
+    }
+    if (finalFile.exists()) finalFile.delete()
+    if (!spec.partFile.renameTo(finalFile)) {
+        throw IOException("Could not finalize verified APK")
+    }
+    UpdateFormatters.cleanupDownloads(activity, keepFile = finalFile)
+    return finalFile
+}
+
 internal class AppUpdaterSection(
     private val activity: Activity,
+    onSummaryChanged: () -> Unit = {},
 ) {
     private val currentVersion = BuildConfig.VERSION_NAME
-    private val renderer = UpdateCardRenderer(activity)
+    private val renderer = UpdateCardRenderer(activity, onSummaryChanged)
     private val executor = Executors.newSingleThreadExecutor()
     private val cancelled = AtomicBoolean(false)
-    private var state: UpdateUiState = UpdateUiState.Idle
+    private var activeEndpoint: UpdateEndpointConfig? = UpdateEndpointConfig.from(activity)
+    private val idleState: UpdateUiState
+        get() = if (activeEndpoint == null) UpdateUiState.DebugWithoutFeed else UpdateUiState.Idle
+    private var state: UpdateUiState = idleState
     private var activeDialog: AlertDialog? = null
+
+    val summaryText: String
+        get() =
+            when (val current = state) {
+                is UpdateUiState.Available ->
+                    activity.getString(R.string.update_available_status, current.release.version)
+                is UpdateUiState.ReadyToInstall ->
+                    activity.getString(R.string.update_verified_ready_status, current.release.version)
+                else ->
+                    activity.getString(
+                        R.string.settings_version_value,
+                        activity.getString(R.string.app_name),
+                        currentVersion,
+                    )
+            }
 
     init {
         UpdateFormatters.cleanupDownloads(activity)
         activity.findViewById<TextView>(R.id.settings_version_label).text =
-            activity.getString(R.string.settings_version_value, currentVersion)
+            activity.getString(
+                R.string.settings_version_value,
+                activity.getString(R.string.app_name),
+                currentVersion,
+            )
         activity.findViewById<Button>(R.id.settings_check_updates).setOnClickListener {
             checkForUpdates()
         }
@@ -537,7 +630,22 @@ internal class AppUpdaterSection(
         renderer.render(state)
     }
 
-    fun onResume() {
+    fun dismissDialogs() {
+        activeDialog?.dismiss()
+        activeDialog = null
+    }
+
+    fun sync() {
+        val nextEndpoint = UpdateEndpointConfig.from(activity)
+        if (nextEndpoint != activeEndpoint) {
+            cancelled.set(true)
+            dismissDialogs()
+            UpdateFormatters.cleanupDownloads(activity)
+            activeEndpoint = nextEndpoint
+            state = idleState
+            renderer.render(state)
+            return
+        }
         val current = state
         if (current is UpdateUiState.ReadyToInstall && activity.packageManager.canRequestPackageInstalls()) {
             renderer.render(current)
@@ -546,16 +654,16 @@ internal class AppUpdaterSection(
 
     fun release() {
         cancelled.set(true)
-        activeDialog?.dismiss()
-        activeDialog = null
+        dismissDialogs()
         val keep = (state as? UpdateUiState.ReadyToInstall)?.apkFile
         UpdateFormatters.cleanupDownloads(activity, keepFile = keep)
         executor.shutdownNow()
     }
 
     private fun checkForUpdates() {
+        sync()
         if (state is UpdateUiState.Checking || state is UpdateUiState.Downloading) return
-        val endpoint = UpdateFormatters.resolveEndpoint(activity)
+        val endpoint = activeEndpoint ?: return
         state = UpdateUiState.Checking
         renderer.render(state)
         executor.execute {
@@ -582,11 +690,15 @@ internal class AppUpdaterSection(
                     }
                     evaluated
                 }
-            activity.runOnUiThread { applyCheckResult(result) }
+            activity.runOnUiThread { applyCheckResult(endpoint, result) }
         }
     }
 
-    private fun applyCheckResult(result: Result<JSONObject>) {
+    private fun applyCheckResult(
+        endpoint: UpdateEndpointConfig,
+        result: Result<JSONObject>,
+    ) {
+        if (endpoint != activeEndpoint) return
         result.fold(
             onSuccess = { report ->
                 val status = report.optString("status", "")
@@ -623,7 +735,7 @@ internal class AppUpdaterSection(
             is UpdateUiState.Downloading -> cancelled.set(true)
             is UpdateUiState.Available, is UpdateUiState.ReadyToInstall -> {
                 UpdateFormatters.cleanupDownloads(activity)
-                state = UpdateUiState.Idle
+                state = idleState
                 renderer.render(state)
             }
             else -> Unit
@@ -631,7 +743,8 @@ internal class AppUpdaterSection(
     }
 
     private fun startDownload(release: AndroidRelease) {
-        val endpoint = UpdateFormatters.resolveEndpoint(activity)
+        sync()
+        val endpoint = activeEndpoint ?: return
         cancelled.set(false)
         state = UpdateUiState.Downloading(release, 0L, release.sizeBytes)
         renderer.render(state)
@@ -648,55 +761,32 @@ internal class AppUpdaterSection(
                     allowLocalHttp = endpoint.allowLocalHttp,
                     cancelled = cancelled,
                 )
-            val result = runCatching { downloadAndVerifyApk(spec, finalFile) }
-            activity.runOnUiThread { applyDownloadResult(release, partFile, result) }
-        }
-    }
-
-    private fun downloadAndVerifyApk(
-        spec: ApkDownloadSpec,
-        finalFile: File,
-    ): File {
-        val shaText =
-            UpdateHttp.fetchBoundedText(
-                url = spec.release.sha256Url,
-                accept = "text/plain",
-                userAgent = spec.userAgent,
-                allowLocalHttp = spec.allowLocalHttp,
-                maxBytes = MAX_CHECKSUM_BYTES,
-            )
-        val actualSha =
-            UpdateHttp.streamApkWithSha256(spec) { done, total ->
-                activity.runOnUiThread {
-                    if (state is UpdateUiState.Downloading) {
-                        state = UpdateUiState.Downloading(spec.release, done, total)
-                        renderer.renderProgress(done, total)
+            val result =
+                runCatching {
+                    downloadAndVerifyApk(activity, spec, finalFile) { done, total ->
+                        activity.runOnUiThread {
+                            if (state is UpdateUiState.Downloading) {
+                                state = UpdateUiState.Downloading(release, done, total)
+                                renderer.renderProgress(done, total)
+                            }
+                        }
                     }
                 }
-            }
-        val verifyReq =
-            request("verify_update_checksum")
-                .put("sha256Text", shaText)
-                .put("expectedFilename", spec.release.assetName)
-                .put("actualSha256", actualSha)
-        val verifyRes = NativeBridge.call(verifyReq)
-        if (verifyRes.has("error")) {
-            val msg = verifyRes.optJSONObject("error")?.optString("message")
-            throw IOException(msg ?: "SHA-256 verification failed")
+            activity.runOnUiThread { applyDownloadResult(endpoint, release, partFile, result) }
         }
-        if (finalFile.exists()) finalFile.delete()
-        if (!spec.partFile.renameTo(finalFile)) {
-            throw IOException("Could not finalize verified APK")
-        }
-        UpdateFormatters.cleanupDownloads(activity, keepFile = finalFile)
-        return finalFile
     }
 
     private fun applyDownloadResult(
+        endpoint: UpdateEndpointConfig,
         release: AndroidRelease,
         partFile: File,
         result: Result<File>,
     ) {
+        if (endpoint != activeEndpoint) {
+            partFile.delete()
+            result.getOrNull()?.delete()
+            return
+        }
         result.fold(
             onSuccess = { apkFile ->
                 state = UpdateUiState.ReadyToInstall(release, apkFile)

@@ -1,6 +1,6 @@
 use super::*;
 
-static BRIDGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static BRIDGE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn incompatible_or_malformed_requests_never_initialize_the_runtime() {
@@ -171,6 +171,10 @@ fn bridge_exposes_toolbar_icons_trash_and_conflict_flow() -> Result<(), Box<dyn 
     assert!(style.pointer("/actionIcons/scissors").is_some());
     assert!(style.pointer("/light/danger").is_some());
     assert!(style.pointer("/dark/danger").is_some());
+    assert_eq!(
+        style.get("undoBannerTimeoutMs"),
+        Some(&json!(zeex_ui::UNDO_BANNER_TIMEOUT_MS))
+    );
 
     let page = br#"{"op":"folder","first":0,"visible":16,"forceReload":true}"#;
     let initial = dispatch(VERSION, page)?;
@@ -178,6 +182,7 @@ fn bridge_exposes_toolbar_icons_trash_and_conflict_flow() -> Result<(), Box<dyn 
         initial.pointer("/toolbar/selectionMode"),
         Some(&json!(false))
     );
+    assert_eq!(initial.pointer("/toolbar/renameSelection"), None);
     assert_eq!(initial.pointer("/toolbar/danger"), Some(&json!(null)));
     assert_eq!(
         initial.pointer("/toolbar/primaryGroups/0/kind"),
@@ -196,6 +201,10 @@ fn bridge_exposes_toolbar_icons_trash_and_conflict_flow() -> Result<(), Box<dyn 
     assert_eq!(
         sel_page.pointer("/toolbar/selectionMode"),
         Some(&json!(true))
+    );
+    assert_eq!(
+        sel_page.pointer("/toolbar/renameSelection"),
+        Some(&json!({ "start": 0, "end": 4 }))
     );
     assert_eq!(
         sel_page.pointer("/toolbar/danger/id"),
@@ -902,5 +911,69 @@ fn bridge_lists_switches_and_heals_storage_volumes() -> Result<(), Box<dyn std::
     assert_folder_volume_entry(&healed, "primary", "internal.txt");
 
     dispatch(VERSION, br#"{"op":"close"}"#)?;
+    Ok(())
+}
+
+#[test]
+fn bridge_style_and_search_text_expose_shared_icons_tokens_and_unicode_matches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = BRIDGE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let style = dispatch(VERSION, br#"{"op":"style"}"#)?;
+    assert!(
+        style
+            .pointer("/actionIcons/search")
+            .and_then(Value::as_array)
+            .is_some_and(|strokes| !strokes.is_empty())
+    );
+    assert!(
+        style
+            .pointer("/actionIcons/chevron_up")
+            .and_then(Value::as_array)
+            .is_some_and(|strokes| !strokes.is_empty())
+    );
+    assert!(
+        style
+            .pointer("/actionIcons/chevron_down")
+            .and_then(Value::as_array)
+            .is_some_and(|strokes| !strokes.is_empty())
+    );
+    assert!(style.pointer("/editorSearch/light/activeMatchBg").is_some());
+    assert!(style.pointer("/editorSearch/dark/activeMatchBg").is_some());
+
+    let search_req = serde_json::to_vec(&json!({
+        "op": "search_text",
+        "content": "Привет 🚀\nПРИВЕТ мир\nStraße",
+        "query": "привет",
+        "caretUtf16": 0,
+        "windowScoped": true,
+    }))?;
+    let search_response = dispatch(VERSION, &search_req)?;
+    assert_eq!(
+        search_response.get("counterLabel"),
+        Some(&json!("1 / 2 · Window"))
+    );
+    assert_eq!(
+        search_response.get("accessibleStatus"),
+        Some(&json!("Match 1 of 2 in current window"))
+    );
+    assert_eq!(search_response.get("noMatch"), Some(&json!(false)));
+    assert_eq!(
+        search_response
+            .pointer("/matches/1/utf16Start")
+            .and_then(Value::as_u64),
+        Some(10)
+    );
+
+    let miss_req = serde_json::to_vec(&json!({
+        "op": "search_text",
+        "content": "Привет",
+        "query": "missing",
+    }))?;
+    let miss_response = dispatch(VERSION, &miss_req)?;
+    assert_eq!(miss_response.get("counterLabel"), Some(&json!("0 / 0")));
+    assert_eq!(miss_response.get("noMatch"), Some(&json!(true)));
+    assert!(miss_response.get("activeIndex").is_some_and(Value::is_null));
     Ok(())
 }

@@ -6,8 +6,8 @@ use windows::Win32::Graphics::{
             D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
         },
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-        D2D1_ROUNDED_RECT, ID2D1Geometry,
+        D2D1_BITMAP_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_ROUNDED_RECT,
+        ID2D1Geometry,
     },
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
 };
@@ -22,7 +22,6 @@ use super::drawing::{Drawing, color};
 
 const CUT_OPACITY: f32 = 0.52;
 const BACKDROP_BLEND_DIVIDER: f32 = 0.45;
-const PLAY_BADGE_DIAMETER_RATIO: f32 = 0.36;
 const CORNER_BADGE_RADIUS_DP: f32 = 5.0;
 const CORNER_BADGE_INNER_PAD_DP: f32 = 2.5;
 
@@ -32,7 +31,6 @@ pub(super) struct RowThumbnailDraw<'a> {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) bgra_bytes: &'a [u8],
-    pub(super) is_video: bool,
     pub(super) dimmed: bool,
     pub(super) badge_icon: Option<&'a AppIconBitmap>,
 }
@@ -157,8 +155,6 @@ impl Drawing {
             dpiY: 96.0,
         };
         let opacity = if thumb.dimmed { CUT_OPACITY } else { 1.0 };
-        let cx = slot.x + slot.width * 0.5;
-        let cy = slot.y + slot.height * 0.5;
 
         unsafe {
             let Ok(bitmap) = self.dc.CreateBitmap(
@@ -202,9 +198,6 @@ impl Drawing {
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
-            if thumb.is_video {
-                self.draw_video_play_badge(cx, cy, slot.width, opacity);
-            }
             self.dc.PopLayer();
 
             let mut border = color(palette.divider);
@@ -279,20 +272,20 @@ impl Drawing {
             radiusY: 1.5,
         };
         let p_from = Vector2 {
-            X: rect.left + w * 0.44,
-            Y: rect.top + h * 0.56,
+            x: rect.left + w * 0.44,
+            y: rect.top + h * 0.56,
         };
         let p_tip = Vector2 {
-            X: rect.right - w * 0.12,
-            Y: rect.top + h * 0.12,
+            x: rect.right - w * 0.12,
+            y: rect.top + h * 0.12,
         };
         let p_h = Vector2 {
-            X: rect.right - w * 0.42,
-            Y: rect.top + h * 0.12,
+            x: rect.right - w * 0.42,
+            y: rect.top + h * 0.12,
         };
         let p_v = Vector2 {
-            X: rect.right - w * 0.12,
-            Y: rect.top + h * 0.42,
+            x: rect.right - w * 0.12,
+            y: rect.top + h * 0.42,
         };
         unsafe {
             self.brush.SetColor(&raw const glyph);
@@ -305,67 +298,5 @@ impl Drawing {
             self.dc
                 .DrawLine(p_v, p_tip, &self.brush, 1.4, &self.round_stroke);
         }
-    }
-
-    fn draw_video_play_badge(&self, cx: f32, cy: f32, side: f32, opacity: f32) {
-        let badge_r = side * PLAY_BADGE_DIAMETER_RATIO * 0.5;
-        unsafe {
-            self.brush.SetColor(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.67 * opacity,
-            });
-            self.dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx, Y: cy },
-                    radiusX: badge_r,
-                    radiusY: badge_r,
-                },
-                &self.brush,
-            );
-            self.brush.SetColor(&D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: opacity,
-            });
-            let p0 = Vector2 {
-                X: cx - badge_r * 0.28,
-                Y: cy - badge_r * 0.34,
-            };
-            let p1 = Vector2 {
-                X: cx + badge_r * 0.36,
-                Y: cy,
-            };
-            let p2 = Vector2 {
-                X: cx - badge_r * 0.28,
-                Y: cy + badge_r * 0.34,
-            };
-            self.dc
-                .DrawLine(p0, p1, &self.brush, 1.8, &self.round_stroke);
-            self.dc
-                .DrawLine(p1, p2, &self.brush, 1.8, &self.round_stroke);
-            self.dc
-                .DrawLine(p2, p0, &self.brush, 1.8, &self.round_stroke);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use zeex_ui::Palette;
-
-    use super::{CUT_OPACITY, thumbnail_backdrop_color};
-
-    #[test]
-    fn backdrop_blends_surface_and_divider_and_dims_for_cut_rows() {
-        let light = thumbnail_backdrop_color(Palette::LIGHT, false);
-        let dark = thumbnail_backdrop_color(Palette::DARK, false);
-        let dark_cut = thumbnail_backdrop_color(Palette::DARK, true);
-        assert!((light.a - 1.0).abs() < f32::EPSILON);
-        assert!(light.r > 0.9 && light.r < 1.0);
-        assert!(dark.r > 0.12 && dark.r < 0.22);
-        assert!((dark_cut.a - CUT_OPACITY).abs() < f32::EPSILON);
     }
 }

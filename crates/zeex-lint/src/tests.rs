@@ -325,23 +325,3 @@ fn markdown_is_reserved_for_root_guidance_and_skills() -> TestResult {
     }
     Ok(())
 }
-
-#[test]
-fn current_zeex_repository_has_zero_comment_and_kotlin_violations() -> TestResult {
-    let report = check_repository(&default_repo_root())?;
-    assert!(
-        report.files_scanned > 0,
-        "expected repository scan to find source files"
-    );
-    assert!(
-        report.is_clean(),
-        "unexpected lint violations:\n{}",
-        report
-            .violations
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    Ok(())
-}

@@ -2,31 +2,38 @@ use std::cell::RefCell;
 
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::InvalidateRect,
     System::LibraryLoader::LoadLibraryW,
     UI::{
         Controls::{
-            EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINESCROLL, EM_SCROLLCARET, EM_SETREADONLY,
-            EM_SETSEL,
+            EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINESCROLL, EM_POSFROMCHAR, EM_SCROLLCARET,
+            EM_SETREADONLY, EM_SETSEL,
             RichEdit::{
-                CFM_COLOR, CFM_FACE, CFM_SIZE, CHARFORMATW, EM_EXLIMITTEXT, EM_GETSCROLLPOS,
-                EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK, EM_SETSCROLLPOS, ENM_CHANGE,
-                MSFTEDIT_CLASS, SCF_ALL, SCF_DEFAULT,
+                CFE_EFFECTS, CFM_BACKCOLOR, CFM_COLOR, CFM_FACE, CFM_SIZE, CHARFORMAT2W,
+                CHARFORMATW, CHARRANGE, EM_EXLIMITTEXT, EM_EXSETSEL, EM_GETSCROLLPOS,
+                EM_HIDESELECTION, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK,
+                EM_SETSCROLLPOS, ENM_CHANGE, MSFTEDIT_CLASS, SCF_ALL, SCF_DEFAULT, SCF_SELECTION,
             },
         },
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
             CallWindowProcW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_WNDPROC,
-            GetScrollInfo, GetWindowTextLengthW, GetWindowTextW, KillTimer, SB_THUMBPOSITION,
-            SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
-            SIF_TRACKPOS, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer,
-            SetWindowLongPtrW, SystemParametersInfoW, WINDOW_STYLE, WM_DESTROY, WM_KEYDOWN,
-            WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDPROC, WS_BORDER,
+            GetClientRect, GetScrollInfo, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+            SB_THUMBPOSITION, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_PAGE,
+            SIF_POS, SIF_RANGE, SIF_TRACKPOS, SPI_GETWHEELSCROLLLINES,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW,
+            SystemParametersInfoW, WINDOW_STYLE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+            WM_MOUSEWHEEL, WM_SETREDRAW, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDPROC, WS_BORDER,
             WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
 use windows::core::{Result, w};
-use zeex_ui::{DEFAULT_FONT_SCALE_PCT, Palette, clamp_scroll_offset, step_inertial_scroll};
+use zeex_core::TextSearchMatch;
+use zeex_ui::{
+    DEFAULT_FONT_SCALE_PCT, Palette, SearchHighlightPalette, clamp_scroll_offset,
+    step_inertial_scroll,
+};
 
 use super::super::list::read_reduced_motion;
 use super::super::theme::bgr;
@@ -443,7 +450,168 @@ pub(super) fn apply_richedit_style(hwnd: HWND, palette: Palette, font_scale_pct:
     }
     let mask = usize::try_from(SCF_ALL | SCF_DEFAULT).unwrap_or(0);
     send(hwnd, EM_SETCHARFORMAT, mask, (&raw const fmt) as isize);
+    let clear_bg = color_format2(palette.ink, palette.surface);
+    send(hwnd, EM_SETCHARFORMAT, mask, (&raw const clear_bg) as isize);
     clamp_richedit_scroll(hwnd);
+}
+
+const MAX_RICHEDIT_PAINTED_MATCHES: usize = 300;
+
+fn color_format2(fg_rgb: u32, bg_rgb: u32) -> CHARFORMAT2W {
+    let mut fmt = CHARFORMAT2W::default();
+    fmt.Base.cbSize = u32::try_from(size_of::<CHARFORMAT2W>()).unwrap_or_default();
+    fmt.Base.dwMask = CFM_COLOR | CFM_BACKCOLOR;
+    fmt.Base.dwEffects = CFE_EFFECTS(0);
+    fmt.Base.crTextColor = bgr(fg_rgb);
+    fmt.crBackColor = bgr(bg_rgb);
+    fmt
+}
+
+fn select_richedit_charrange(hwnd: HWND, start: u32, end: u32) {
+    let range = CHARRANGE {
+        cpMin: i32::try_from(start).unwrap_or(i32::MAX),
+        cpMax: i32::try_from(end).unwrap_or(i32::MAX),
+    };
+    send(hwnd, EM_EXSETSEL, 0, (&raw const range) as isize);
+}
+
+fn scroll_richedit_match_into_view(hwnd: HWND, matched: TextSearchMatch) {
+    cancel_richedit_inertia(hwnd);
+    select_richedit_charrange(hwnd, matched.utf16_start, matched.utf16_start);
+    send(hwnd, EM_SCROLLCARET, 0, 0);
+    let mut pt = POINT::default();
+    send(
+        hwnd,
+        EM_POSFROMCHAR,
+        (&raw mut pt) as usize,
+        isize::try_from(matched.utf16_start).unwrap_or(0),
+    );
+    let mut client = windows::Win32::Foundation::RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &raw mut client) };
+    let view_h = (client.bottom - client.top).max(1);
+    let margin = (view_h / 5).max(24);
+    if pt.y < margin || pt.y > view_h.saturating_sub(margin) {
+        let current_y = get_richedit_scroll_pos(hwnd).y;
+        let desired_y = current_y.saturating_add(pt.y.saturating_sub(view_h / 2));
+        set_richedit_scroll_y(hwnd, desired_y);
+    }
+}
+
+pub(super) fn clear_richedit_search_highlights(hwnd: HWND, palette: Palette) {
+    let saved_scroll = get_richedit_scroll_pos(hwnd);
+    let (sel_start, sel_end) = get_richedit_selection(hwnd);
+    send(hwnd, WM_SETREDRAW, 0, 0);
+    send(hwnd, EM_HIDESELECTION, 1, 0);
+    let clear_fmt = color_format2(palette.ink, palette.surface);
+    let mask = usize::try_from(SCF_ALL | SCF_DEFAULT).unwrap_or(0);
+    send(
+        hwnd,
+        EM_SETCHARFORMAT,
+        mask,
+        (&raw const clear_fmt) as isize,
+    );
+    select_richedit_charrange(hwnd, sel_start, sel_end);
+    send(hwnd, EM_HIDESELECTION, 0, 0);
+    set_richedit_scroll_y(hwnd, saved_scroll.y);
+    send(hwnd, WM_SETREDRAW, 1, 0);
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+pub(super) fn apply_richedit_search_highlights(
+    hwnd: HWND,
+    matches: &[TextSearchMatch],
+    active_index: Option<usize>,
+    palette: Palette,
+    scroll_to_active: bool,
+) {
+    let saved_scroll = get_richedit_scroll_pos(hwnd);
+    let (sel_start, sel_end) = get_richedit_selection(hwnd);
+    let colors = SearchHighlightPalette::for_palette(palette);
+    let clear_fmt = color_format2(palette.ink, palette.surface);
+    let passive_fmt = color_format2(colors.match_fg, colors.match_bg);
+    let active_fmt = color_format2(colors.active_match_fg, colors.active_match_bg);
+
+    send(hwnd, WM_SETREDRAW, 0, 0);
+    send(hwnd, EM_HIDESELECTION, 1, 0);
+    let all_mask = usize::try_from(SCF_ALL | SCF_DEFAULT).unwrap_or(0);
+    send(
+        hwnd,
+        EM_SETCHARFORMAT,
+        all_mask,
+        (&raw const clear_fmt) as isize,
+    );
+
+    let sel_mask = usize::try_from(SCF_SELECTION).unwrap_or(1);
+    let (window_start, window_end) = if matches.len() <= MAX_RICHEDIT_PAINTED_MATCHES {
+        (0, matches.len())
+    } else {
+        let center = active_index.unwrap_or(0);
+        let half = MAX_RICHEDIT_PAINTED_MATCHES / 2;
+        let start = center
+            .saturating_sub(half)
+            .min(matches.len().saturating_sub(MAX_RICHEDIT_PAINTED_MATCHES));
+        (start, start.saturating_add(MAX_RICHEDIT_PAINTED_MATCHES))
+    };
+
+    for (idx, matched) in matches
+        .iter()
+        .enumerate()
+        .skip(window_start)
+        .take(window_end.saturating_sub(window_start))
+    {
+        if Some(idx) == active_index {
+            continue;
+        }
+        select_richedit_charrange(hwnd, matched.utf16_start, matched.utf16_end);
+        send(
+            hwnd,
+            EM_SETCHARFORMAT,
+            sel_mask,
+            (&raw const passive_fmt) as isize,
+        );
+    }
+
+    if let Some(active) = active_index.and_then(|idx| matches.get(idx).copied()) {
+        select_richedit_charrange(hwnd, active.utf16_start, active.utf16_end);
+        send(
+            hwnd,
+            EM_SETCHARFORMAT,
+            sel_mask,
+            (&raw const active_fmt) as isize,
+        );
+        if scroll_to_active {
+            send(hwnd, EM_HIDESELECTION, 0, 0);
+            scroll_richedit_match_into_view(hwnd, active);
+        } else {
+            select_richedit_charrange(hwnd, sel_start, sel_end);
+            send(hwnd, EM_HIDESELECTION, 0, 0);
+            set_richedit_scroll_y(hwnd, saved_scroll.y);
+        }
+    } else {
+        select_richedit_charrange(hwnd, sel_start, sel_end);
+        send(hwnd, EM_HIDESELECTION, 0, 0);
+        set_richedit_scroll_y(hwnd, saved_scroll.y);
+    }
+
+    send(hwnd, WM_SETREDRAW, 1, 0);
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::win32) fn get_richedit_char_back_color(hwnd: HWND, utf16_pos: u32) -> u32 {
+    use windows::Win32::UI::Controls::RichEdit::EM_GETCHARFORMAT;
+    let saved = get_richedit_selection(hwnd);
+    select_richedit_charrange(hwnd, utf16_pos, utf16_pos.saturating_add(1));
+    let mut fmt = CHARFORMAT2W::default();
+    fmt.Base.cbSize = u32::try_from(size_of::<CHARFORMAT2W>()).unwrap_or_default();
+    let sel_mask = usize::try_from(SCF_SELECTION).unwrap_or(1);
+    send(hwnd, EM_GETCHARFORMAT, sel_mask, (&raw mut fmt) as isize);
+    select_richedit_charrange(hwnd, saved.0, saved.1);
+    fmt.crBackColor.0
 }
 
 pub(super) fn set_richedit_content(

@@ -1,4 +1,5 @@
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Receiver;
@@ -6,15 +7,17 @@ use tokio::task::{AbortHandle, JoinSet};
 use zeex_client::{Client, RemoteFailure, SessionUpdate};
 use zeex_core::{
     CoreCommand, CoreEvent, DirectoryRange, MAX_DIRECTORY_ROWS, SessionAction, SessionSnapshot,
-    ThumbnailMediaKind, VolumeId,
+    TransferStatus, VolumeId,
 };
 use zeex_ui::{
     AcceptOutcome, FolderToolbar, Navigation, PendingRequest, RecoveryAction, StorageVolumeView,
-    TrashEntryView, VirtualFolder, clear_clipboard_command, clear_thumbnail_disk_cache_command,
+    TRANSFER_PROGRESS_POLL_INTERVAL_MS, TransferProgressView, TrashEntryView, VirtualFolder,
+    cancel_transfer_command, clear_clipboard_command, clear_thumbnail_disk_cache_command,
     create_directory_command, create_file_command, delete_trash_item_command, empty_trash_command,
-    get_thumbnail_disk_cache_status_command, inspect_entries_command, list_trash_command,
-    list_volumes_command, load_entry_thumbnail_command, move_to_trash_command, paste_command,
-    remove_clipboard_entry_command, rename_command, restore_from_trash_command,
+    get_thumbnail_disk_cache_status_command, get_transfer_progress_command,
+    inspect_entries_command, list_trash_command, list_volumes_command,
+    load_entry_thumbnail_command, move_to_trash_command, remove_clipboard_entry_command,
+    rename_command, restore_from_trash_command, start_clipboard_transfer_command,
     update_thumbnail_disk_cache_settings_command,
 };
 
@@ -106,6 +109,7 @@ async fn drive_request(
         toolbar,
         volumes,
         first: folder.first_visible(),
+        restored_scroll: folder.restored_scroll(),
         window,
         scroll_to: final_scroll,
         revision_changed: any_revision_change,
@@ -120,6 +124,7 @@ struct BrowseState<'a> {
     folder: VirtualFolder,
     visible: u32,
     transfers: TransferQueue,
+    active_remote_transfer_id: Option<String>,
     thumbnail_slots: Arc<Semaphore>,
     thumbnail_tasks: JoinSet<()>,
     thumbnail_revision: String,
@@ -338,26 +343,53 @@ impl BrowseState<'_> {
                 }
                 self.refresh_folder(false).await
             }
-            Input::Paste => {
-                self.image_cache.clear();
-                let cmd = paste_command(self.client.session_id(), &self.active_path(), None);
-                match self.client.execute(&cmd).await {
-                    Ok(event) => {
-                        let refresh =
-                            self.transfers
-                                .handle_core_transfer_event(self.output, event, false);
-                        self.apply_transfer_refresh(refresh).await
-                    }
-                    Err(error) => {
+            Input::Paste => self.start_remote_paste().await,
+            Input::CancelRemoteTransfer => {
+                if let Some(transfer_id) = self.active_remote_transfer_id.clone() {
+                    let cmd = cancel_transfer_command(
+                        self.client.session_id().clone(),
+                        Some(transfer_id),
+                    );
+                    if let Err(error) = self.client.execute(&cmd).await {
                         let _ = self
                             .output
                             .send(Update::Notice(describe_operation_error(&error)));
-                        self.refresh_folder(true).await
                     }
                 }
+                Ok(())
             }
             Input::DeleteSelected => self.delete_selected().await,
             _ => Ok(()),
+        }
+    }
+
+    async fn start_remote_paste(&mut self) -> Result<(), String> {
+        self.image_cache.clear();
+        let cmd = start_clipboard_transfer_command(
+            self.client.session_id().clone(),
+            self.active_path(),
+            None,
+        );
+        match self.client.execute(&cmd).await {
+            Ok(CoreEvent::TransferStarted { progress, .. }) => {
+                self.active_remote_transfer_id = Some(progress.transfer_id.clone());
+                let _ = self.output.send(Update::RemoteTransferProgress(
+                    TransferProgressView::from_progress(&progress),
+                ));
+                Ok(())
+            }
+            Ok(event) => {
+                let refresh = self
+                    .transfers
+                    .handle_core_transfer_event(self.output, event, false);
+                self.apply_transfer_refresh(refresh).await
+            }
+            Err(error) => {
+                let _ = self
+                    .output
+                    .send(Update::Notice(describe_operation_error(&error)));
+                self.refresh_folder(true).await
+            }
         }
     }
 
@@ -425,11 +457,11 @@ impl BrowseState<'_> {
             }
             Input::EmptyTrash => {
                 let cmd = empty_trash_command(self.client.session_id());
-                if let Err(error) = self.client.execute(&cmd).await {
-                    let _ = self.output.send(Update::Notice(error.to_string()));
-                } else {
-                    let _ = self.output.send(Update::Notice("Trash emptied.".into()));
-                }
+                let (ok, message) = match self.client.execute(&cmd).await {
+                    Ok(_) => (true, String::from("Trash emptied.")),
+                    Err(error) => (false, error.to_string()),
+                };
+                let _ = self.output.send(Update::TrashEmptyFinished { ok, message });
                 self.refresh_trash().await
             }
             Input::ResolveConflict(resolution) => {
@@ -438,7 +470,11 @@ impl BrowseState<'_> {
                     output: self.output,
                     cancel: self.cancel,
                 };
-                let refresh = self.transfers.resolve_conflict(&ctx, resolution).await;
+                let (refresh, resumed_transfer_id) =
+                    self.transfers.resolve_conflict(&ctx, resolution).await;
+                if let Some(id) = resumed_transfer_id {
+                    self.active_remote_transfer_id = Some(id);
+                }
                 self.apply_transfer_refresh(refresh).await
             }
             Input::CancelConflict => {
@@ -487,7 +523,11 @@ impl BrowseState<'_> {
                     .execute(&action.command(self.client.session_id()))
                     .await;
                 self.snapshot = match next {
-                    Ok(CoreEvent::SessionState { snapshot }) => snapshot,
+                    Ok(
+                        CoreEvent::SessionState { snapshot }
+                        | CoreEvent::BackHandled { snapshot, .. }
+                        | CoreEvent::NavigateUpHandled { snapshot, .. },
+                    ) => snapshot,
                     other => {
                         if other.is_err() {
                             let _ = self.output.send(Update::Rejected);
@@ -499,6 +539,15 @@ impl BrowseState<'_> {
                 self.send_pending(pending).await
             }
             Input::Action(action) => {
+                if matches!(
+                    action,
+                    SessionAction::NavigateTo { .. }
+                        | SessionAction::Back
+                        | SessionAction::NavigateUp
+                        | SessionAction::NavigateToBreadcrumb { .. }
+                ) {
+                    self.folder.remember_position(self.folder.first_visible());
+                }
                 let (next, force_reload) =
                     if let Ok(next) = session(self.client.as_ref(), action).await {
                         (next, false)
@@ -543,6 +592,7 @@ impl BrowseState<'_> {
             | Input::RemoveClipboardEntry(_)
             | Input::ClearClipboard
             | Input::Paste
+            | Input::CancelRemoteTransfer
             | Input::DeleteSelected => self.handle_mutation(value).await,
             Input::ListTrash
             | Input::RestoreTrash(_)
@@ -855,7 +905,6 @@ impl BrowseState<'_> {
                         path: thumbnail.relative_path,
                         width: thumbnail.width,
                         height: thumbnail.height,
-                        is_video: thumbnail.media_kind == ThumbnailMediaKind::Video,
                         rgba_bytes: thumbnail.rgba_bytes,
                     });
                 }
@@ -900,6 +949,53 @@ impl BrowseState<'_> {
         }
         Ok(())
     }
+    async fn poll_remote_transfer(&mut self) -> Result<(), String> {
+        let Some(transfer_id) = self.active_remote_transfer_id.clone() else {
+            return Ok(());
+        };
+        let cmd =
+            get_transfer_progress_command(self.client.session_id().clone(), Some(transfer_id));
+        match self.client.execute(&cmd).await {
+            Ok(CoreEvent::TransferProgressReported {
+                progress: Some(progress),
+                result,
+                ..
+            }) => {
+                if progress.status.is_active() {
+                    let _ = self.output.send(Update::RemoteTransferProgress(
+                        TransferProgressView::from_progress(&progress),
+                    ));
+                    return Ok(());
+                }
+                self.active_remote_transfer_id = None;
+                let _ = self.output.send(Update::RemoteTransferCleared);
+                if let Some(event) = result {
+                    let refresh =
+                        self.transfers
+                            .handle_core_transfer_event(self.output, *event, false);
+                    return self.apply_transfer_refresh(refresh).await;
+                }
+                if progress.status == TransferStatus::Completed {
+                    return self.refresh_folder(true).await;
+                }
+                Ok(())
+            }
+            Ok(CoreEvent::TransferProgressReported { progress: None, .. }) => {
+                self.active_remote_transfer_id = None;
+                let _ = self.output.send(Update::RemoteTransferCleared);
+                Ok(())
+            }
+            Err(error) => {
+                self.active_remote_transfer_id = None;
+                let _ = self.output.send(Update::RemoteTransferCleared);
+                let _ = self
+                    .output
+                    .send(Update::Notice(describe_operation_error(&error)));
+                self.refresh_folder(true).await
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 pub(super) async fn browse(
@@ -918,12 +1014,16 @@ pub(super) async fn browse(
         folder: VirtualFolder::new(),
         visible: 32,
         transfers: TransferQueue::new(),
+        active_remote_transfer_id: None,
         thumbnail_slots: Arc::new(Semaphore::new(2)),
         thumbnail_tasks: JoinSet::new(),
         thumbnail_revision: String::new(),
         image_task: None,
         image_cache: Arc::new(ClientImagePreviewCache::with_default_budget()),
     };
+    let mut transfer_poll =
+        tokio::time::interval(Duration::from_millis(TRANSFER_PROGRESS_POLL_INTERVAL_MS));
+    transfer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let initial = state
         .folder
         .sync_session(&state.snapshot, state.visible, false)
@@ -941,6 +1041,9 @@ pub(super) async fn browse(
     }
     loop {
         tokio::select! {
+            _ = transfer_poll.tick(), if state.active_remote_transfer_id.is_some() => {
+                state.poll_remote_transfer().await?;
+            }
             update = updates.recv() => {
                 let event = update.map_err(|_| "Session ended on the phone. Pair again to reconnect.")?;
                 match event {

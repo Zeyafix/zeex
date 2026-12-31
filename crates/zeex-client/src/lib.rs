@@ -603,6 +603,10 @@ fn validate_reply(
         | CoreEvent::EntryRenamed { session_id, .. }
         | CoreEvent::ClipboardUpdated { session_id, .. }
         | CoreEvent::TransferCompleted { session_id, .. }
+        | CoreEvent::TransferStarted { session_id, .. }
+        | CoreEvent::TransferProgressReported { session_id, .. }
+        | CoreEvent::TransferCancelRequested { session_id, .. }
+        | CoreEvent::TransferCancelled { session_id, .. }
         | CoreEvent::TrashItemsMoved { session_id, .. }
         | CoreEvent::TrashListed { session_id, .. }
         | CoreEvent::TrashRestored { session_id, .. }
@@ -621,7 +625,8 @@ fn validate_reply(
         | CoreEvent::TextDocumentUpdated { session_id, .. }
         | CoreEvent::TextDocumentSaved { session_id, .. }
         | CoreEvent::TextDocumentExternalConflict { session_id, .. }
-        | CoreEvent::TextDocumentClosed { session_id, .. } => session_id,
+        | CoreEvent::TextDocumentClosed { session_id, .. }
+        | CoreEvent::TextSearched { session_id, .. } => session_id,
         _ => {
             return Err(RemoteError::new(
                 "invalid_server_response",

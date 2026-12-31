@@ -1,11 +1,9 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use zeex_client::{Client, Endpoint, RemoteFailure};
 #[cfg(windows)]
-use zeex_client::discover_lan_phones;
-#[cfg(test)]
-use zeex_client::discover_lan_phones_at;
-use zeex_client::{Client, DiscoveredPhoneEndpoint, Endpoint, RemoteFailure};
+use zeex_client::{DiscoveredPhoneEndpoint, discover_lan_phones};
 
 use super::Update;
 
@@ -135,12 +133,13 @@ pub(crate) struct ManualPendingDisplay {
     pub expires_at_unix_secs: u64,
 }
 
+#[cfg(windows)]
 pub(crate) struct LanDiscovery {
     pub receiver: mpsc::Receiver<Vec<DiscoveredPhoneEndpoint>>,
 }
 
+#[cfg(windows)]
 impl LanDiscovery {
-    #[cfg(windows)]
     pub(crate) fn start(timeout: Duration) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -149,24 +148,6 @@ impl LanDiscovery {
         let _ = std::thread::Builder::new().spawn(move || {
             let phones = runtime
                 .block_on(discover_lan_phones(timeout))
-                .unwrap_or_default();
-            let _ = sender.send(phones);
-        })?;
-        Ok(Self { receiver })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_at(
-        targets: Vec<std::net::SocketAddr>,
-        timeout: Duration,
-    ) -> std::io::Result<Self> {
-        let (sender, receiver) = mpsc::channel();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let _ = std::thread::Builder::new().spawn(move || {
-            let phones = runtime
-                .block_on(discover_lan_phones_at(&targets, timeout))
                 .unwrap_or_default();
             let _ = sender.send(phones);
         })?;
@@ -244,6 +225,7 @@ pub(super) async fn connect(
                 let _ = tokio::time::timeout(Duration::from_millis(500), pending.cancel()).await;
                 return Ok(None);
             }
+            let mut poll_delay = Duration::from_millis(25);
             loop {
                 let claim = tokio::select! {
                     result = pending.claim() => {
@@ -258,12 +240,13 @@ pub(super) async fn connect(
                     return Ok(Some(client));
                 }
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_millis(350)) => {}
+                    () = tokio::time::sleep(poll_delay) => {}
                     _ = &mut *stopped => {
                         let _ = tokio::time::timeout(Duration::from_millis(500), pending.cancel()).await;
                         return Ok(None);
                     }
                 }
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(350));
             }
         }
         PairingMethod::Manual => {
@@ -287,6 +270,7 @@ pub(super) async fn connect(
                 let _ = tokio::time::timeout(Duration::from_millis(500), pending.cancel()).await;
                 return Ok(None);
             }
+            let mut poll_delay = Duration::from_millis(25);
             loop {
                 let claim = tokio::select! {
                     result = pending.claim() => {
@@ -301,12 +285,13 @@ pub(super) async fn connect(
                     return Ok(Some(client));
                 }
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_millis(350)) => {}
+                    () = tokio::time::sleep(poll_delay) => {}
                     _ = &mut *stopped => {
                         let _ = tokio::time::timeout(Duration::from_millis(500), pending.cancel()).await;
                         return Ok(None);
                     }
                 }
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(350));
             }
         }
     }

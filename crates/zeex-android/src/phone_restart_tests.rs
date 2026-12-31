@@ -59,7 +59,7 @@ async fn phone_persists_tabs_drafts_ui_state_and_surfaces_external_conflicts_acr
             })
             .await?;
         let mut ui = WorkspaceUiState::default();
-        ui.set_folder_scroll(&active_tab, 12, -4);
+        ui.set_folder_scroll_for(&active_tab, "primary", "Docs", 12, -4);
         ui.set_text_viewport(
             &active_tab,
             PersistedTextViewport {
@@ -85,6 +85,18 @@ async fn phone_persists_tabs_drafts_ui_state_and_surfaces_external_conflicts_acr
         .get("tabs")
         .and_then(|tabs| tabs.get(&active_tab_id))
         .ok_or("missing saved tab UI state")?;
+    assert_eq!(
+        saved_tab
+            .get("folderVolumeId")
+            .and_then(serde_json::Value::as_str),
+        Some("primary")
+    );
+    assert_eq!(
+        saved_tab
+            .get("folderPath")
+            .and_then(serde_json::Value::as_str),
+        Some("Docs")
+    );
     assert_eq!(
         saved_tab
             .get("folderFirstVisible")
@@ -170,111 +182,6 @@ async fn phone_recovers_cleanly_from_corrupt_persisted_state() -> TestResult {
             .get("tabs")
             .and_then(serde_json::Value::as_object)
             .is_none_or(serde_json::Map::is_empty)
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn restored_session_exposes_disambiguated_tab_captions_without_persisting_previews()
--> TestResult {
-    let temp = TempDir::create("overview-captions")?;
-    let state = temp.0.join("state");
-    let storage = temp.0.join("storage");
-    fs::create_dir_all(&state)?;
-    fs::create_dir_all(storage.join("Work/Materials"))?;
-    fs::create_dir_all(storage.join("Trip/Materials"))?;
-    fs::create_dir_all(storage.join("Work/Archive"))?;
-    fs::write(storage.join("Work/Materials/budget.txt"), b"budget")?;
-    fs::write(storage.join("Trip/Materials/notes.txt"), b"trip plan")?;
-
-    {
-        let phone = Phone::open_volumes(&state, vec![MountedVolumeSpec::primary(&storage)])?;
-        let _ = phone
-            .execute(zeex_core::CoreCommand::Session {
-                session_id: phone.session.clone(),
-                action: zeex_core::SessionAction::NavigateTo {
-                    path: "Work/Materials".into(),
-                },
-            })
-            .await?;
-        let _ = phone
-            .execute(zeex_core::CoreCommand::OpenTab {
-                session_id: phone.session.clone(),
-                path: "Trip/Materials".into(),
-            })
-            .await?;
-        let opened = phone
-            .open_text(String::from("Trip/Materials/notes.txt"))
-            .await?;
-        let doc_id = opened
-            .get("documentId")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("missing documentId")?
-            .to_owned();
-        let _ = phone
-            .execute(zeex_core::CoreCommand::UpdateTextDocument {
-                session_id: phone.session.clone(),
-                document_id: doc_id,
-                content: String::from("trip plan updated"),
-            })
-            .await?;
-        let _ = phone
-            .execute(zeex_core::CoreCommand::OpenTab {
-                session_id: phone.session.clone(),
-                path: "Work/Archive".into(),
-            })
-            .await?;
-        let _ = phone.persist_state().await?;
-    }
-
-    let persisted_raw = fs::read_to_string(state.join(LOCAL_RUNTIME_STATE_FILE_NAME))?;
-    assert!(!persisted_raw.contains("previewImage"));
-    assert!(!persisted_raw.contains("previewBgra"));
-
-    let mut reopened = Phone::open_volumes(&state, vec![MountedVolumeSpec::primary(&storage)])?;
-    let nav = reopened
-        .folder(crate::phone::FolderQuery::simple(0, 12))
-        .await?;
-    let tabs = nav
-        .pointer("/navigation/tabs")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("missing restored navigation tabs")?;
-    assert_eq!(tabs.len(), 3);
-    assert_eq!(
-        tabs.first().and_then(|t| t.get("folderName")),
-        Some(&serde_json::json!("Materials"))
-    );
-    assert_eq!(
-        tabs.first().and_then(|t| t.get("parentContext")),
-        Some(&serde_json::json!("Work"))
-    );
-    assert_eq!(
-        tabs.get(1).and_then(|t| t.get("folderName")),
-        Some(&serde_json::json!("Materials"))
-    );
-    assert_eq!(
-        tabs.get(1).and_then(|t| t.get("parentContext")),
-        Some(&serde_json::json!("Trip"))
-    );
-    assert_eq!(
-        tabs.get(1).and_then(|t| t.get("fileName")),
-        Some(&serde_json::json!("notes.txt"))
-    );
-    assert_eq!(
-        tabs.get(1).and_then(|t| t.get("dirty")),
-        Some(&serde_json::json!(true))
-    );
-    assert_eq!(
-        tabs.get(2).and_then(|t| t.get("folderName")),
-        Some(&serde_json::json!("Archive"))
-    );
-    assert_eq!(
-        tabs.get(2).and_then(|t| t.get("parentContext")),
-        Some(&serde_json::json!("Work"))
-    );
-    assert_eq!(
-        tabs.get(2).and_then(|t| t.get("active")),
-        Some(&serde_json::json!(true))
     );
     Ok(())
 }

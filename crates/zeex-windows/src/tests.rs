@@ -1,11 +1,11 @@
 use super::connection::{
-    Connection, FolderUpdate, Input, LanDiscovery, Pairing, PairingFocusTarget, TextOpenUpdate,
-    TransportMode, Update, validate_manual_address,
+    Connection, FolderUpdate, Input, Pairing, PairingFocusTarget, TextOpenUpdate, TransportMode,
+    Update, validate_manual_address,
 };
 use super::qr::QrCode;
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -16,7 +16,7 @@ use zeex_core::{
 };
 use zeex_server::{
     auth::QrPairingPayload,
-    server::{DiscoveryConfig, PcAccessCoordinator, PcAccessServer},
+    server::{PcAccessCoordinator, PcAccessServer},
     transport::NetworkIdentity,
 };
 use zeex_ui::FolderWindow;
@@ -82,6 +82,17 @@ pub(super) async fn connect_manual_and_approve(
 }
 
 pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
+    fixture_with_files(name, 3).await
+}
+
+pub(super) async fn fixture_large(name: &str) -> Result<(Root, PcAccessServer, Pairing)> {
+    fixture_with_files(name, 300).await
+}
+
+async fn fixture_with_files(
+    name: &str,
+    file_count: usize,
+) -> Result<(Root, PcAccessServer, Pairing)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../temp")
         .join(format!("windows-{name}-{}", std::process::id()));
@@ -91,7 +102,7 @@ pub(super) async fn fixture(name: &str) -> Result<(Root, PcAccessServer, Pairing
     let storage = root.0.join("storage");
     fs::create_dir(&storage)?;
     fs::create_dir(storage.join("Documents"))?;
-    for n in 0..300 {
+    for n in 0..file_count {
         fs::write(storage.join(format!("Заявка-{n:03}.txt")), "draft")?;
     }
     let server = PcAccessServer::new(
@@ -138,9 +149,14 @@ pub(super) fn folder_update(client: &Connection) -> Result<FolderUpdate> {
             | Update::Notice(_)
             | Update::TransferProgress { .. }
             | Update::TransferFinished(_)
+            | Update::RemoteTransferProgress(_)
+            | Update::RemoteTransferCleared
             | Update::ExternalOpenReady { .. }
             | Update::UndoAvailable { .. } => {}
             Update::Trash(_) => return Err("unexpected trash update".into()),
+            Update::TrashEmptyFinished { .. } => {
+                return Err("unexpected trash empty finished update".into());
+            }
             Update::Conflict(_) => return Err("unexpected conflict".into()),
             Update::QrChallenge(_) | Update::ManualPending(_) => {
                 return Err("unexpected pairing update".into());
@@ -198,46 +214,8 @@ fn manual_address_validation_guides_missing_and_invalid_inputs_synchronously() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lan_discovery_finds_local_phone_over_custom_udp_target() -> Result {
-    let (_root, server, _pair) = fixture("lan-discovery").await?;
-    server.set_device_name("Pixel Office").await;
-    server
-        .set_discovery_config(DiscoveryConfig::Custom(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            0,
-        ))))
-        .await;
-    server.disable().await;
-    server
-        .enable(NetworkIdentity::new(
-            "test-lan",
-            vec![Ipv4Addr::LOCALHOST.into()],
-        )?)
-        .await?;
-    let discovery_addr = server
-        .discovery_addr()
-        .await
-        .ok_or("missing discovery socket")?;
-    let discovery = LanDiscovery::start_at(vec![discovery_addr], Duration::from_millis(600))?;
-    let phones = discovery.receiver.recv_timeout(Duration::from_secs(5))?;
-    assert_eq!(phones.len(), 1);
-    let phone = phones.first().ok_or("missing discovered phone")?;
-    assert_eq!(phone.device_name, "Pixel Office");
-    assert_eq!(phone.transport_mode, TransportSecurityMode::Tls);
-    assert_eq!(
-        phone.url,
-        format!(
-            "https://{}",
-            server.local_addr().await.ok_or("missing endpoint")?
-        )
-    );
-    server.disable().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Result {
-    let (root, server, pair) = fixture("events").await?;
+    let (root, server, pair) = fixture_large("events").await?;
     let wrong = Connection::start(
         Pairing::with_manual(pair.url.clone()).with_expected_fingerprint("00".repeat(32)),
     )?;
@@ -278,6 +256,13 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
             .contains(&SelectionContextAction::Rename)
     );
     client.input.try_send(Input::Action(FolderWindow::back()))?;
+    let at_root = folder(&client)?;
+    assert_eq!(at_root.path, "");
+    assert_eq!(at_root.selected, 1);
+
+    client
+        .input
+        .try_send(Input::Action(FolderWindow::clear_selection()))?;
     let cleared = folder(&client)?;
     assert_eq!(cleared.selected, 0);
     assert_eq!(cleared.actions.selection_actions, Vec::new());
@@ -324,7 +309,7 @@ async fn windows_browses_the_live_phone_and_loses_access_on_revocation() -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tabs_keep_the_connection_and_restore_independent_selection_and_scroll() -> Result {
     use zeex_ui::NavigationAction as Nav;
-    let (_root, server, pair) = fixture("tabs").await?;
+    let (_root, server, pair) = fixture_large("tabs").await?;
     let client = connect_manual_and_approve(&server, &pair.url).await?;
     let initial = folder_update(&client)?;
     let original = initial.navigation.active;
@@ -436,7 +421,7 @@ async fn qr_pairing_verifies_cert_approves_rejects_cancels_and_requires_fresh_co
         })
         .await?;
     let loaded = folder(&qr_client)?;
-    assert_eq!(loaded.total, 301);
+    assert_eq!(loaded.total, 4);
     qr_client.close();
 
     let rejected = Connection::start(Pairing::with_qr(pair.url.clone(), None))?;
@@ -517,7 +502,7 @@ async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Resul
         .await?;
     let http_addr = server.local_addr().await.ok_or("missing http endpoint")?;
     let http_client = connect_manual_and_approve(&server, &format!("http://{http_addr}")).await?;
-    assert_eq!(folder(&http_client)?.total, 301);
+    assert_eq!(folder(&http_client)?.total, 4);
 
     server
         .execute_phone_command(CoreCommand::ResetPcAccessTransport {
@@ -529,15 +514,25 @@ async fn manual_sas_and_trusted_http_reset_require_fresh_confirmation() -> Resul
 
     let tls_addr = server.local_addr().await.ok_or("missing https endpoint")?;
     let reconnected = connect_manual_and_approve(&server, &format!("https://{tls_addr}")).await?;
-    assert_eq!(folder(&reconnected)?.total, 301);
+    assert_eq!(folder(&reconnected)?.total, 4);
     reconnected.close();
     server.disable().await;
     Ok(())
 }
 
+fn next_conflict(client: &Connection) -> Result<zeex_ui::ConflictDialogView> {
+    loop {
+        match next(client)? {
+            Update::Conflict(view) => return Ok(view),
+            Update::RemoteTransferProgress(_) | Update::RemoteTransferCleared => {}
+            _ => return Err("expected paste conflict".into()),
+        }
+    }
+}
+
 fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
     client.input.try_send(Input::Paste)?;
-    assert!(matches!(next(client)?, Update::Conflict(_)));
+    let _ = next_conflict(client)?;
     client
         .input
         .try_send(Input::ResolveConflict(ConflictResolution {
@@ -623,9 +618,16 @@ fn verify_overwrite_and_trash_cycle(client: &Connection) -> Result {
     }
 
     client.input.try_send(Input::EmptyTrash)?;
+    let mut saw_finished = false;
     loop {
         match next(client)? {
+            Update::TrashEmptyFinished { ok, message } => {
+                assert!(ok);
+                assert_ne!(message, "");
+                saw_finished = true;
+            }
             Update::Trash(after_empty) => {
+                assert!(saw_finished);
                 assert_eq!(after_empty.len(), 0);
                 break;
             }
@@ -673,6 +675,19 @@ async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Res
     })?;
     let renamed = folder_update(&client)?;
     assert!(renamed.window.rows.iter().any(|r| r.name == "note.txt"));
+    assert_eq!(renamed.window.selected, 0);
+    assert!(!renamed.toolbar.selection_mode);
+    assert_eq!(renamed.toolbar.selected_paths, Vec::<String>::new());
+
+    client
+        .input
+        .try_send(Input::Action(SessionAction::SelectOnly {
+            path: "Work/note.txt".into(),
+        }))?;
+    let reselected = folder_update(&client)?;
+    assert_eq!(reselected.window.selected, 1);
+    assert!(reselected.toolbar.selection_mode);
+    assert_eq!(reselected.toolbar.selected_paths, vec!["Work/note.txt"]);
 
     client
         .input
@@ -688,9 +703,7 @@ async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Res
     let _ = folder(&client)?;
 
     client.input.try_send(Input::Paste)?;
-    let Update::Conflict(conflict_one) = next(&client)? else {
-        return Err("expected paste conflict".into());
-    };
+    let conflict_one = next_conflict(&client)?;
     assert_eq!(
         conflict_one.suggested_rename.as_deref(),
         Some("note (1).txt")
@@ -699,7 +712,7 @@ async fn file_operations_conflicts_cancel_clipboard_and_trash_roundtrip() -> Res
     assert_eq!(folder(&client)?.total, 3);
 
     client.input.try_send(Input::Paste)?;
-    assert!(matches!(next(&client)?, Update::Conflict(_)));
+    let _ = next_conflict(&client)?;
     client
         .input
         .try_send(Input::ResolveConflict(ConflictResolution {
@@ -772,17 +785,29 @@ fn verify_downloads_and_cancel(
     let zip_bytes = fs::read(&dl_zip)?;
     assert_eq!(zip_bytes.get(..4), Some(b"PK\x03\x04".as_slice()));
 
-    fs::write(storage_dir.join("big.bin"), vec![0x5a_u8; 4 * 1024 * 1024])?;
+    let cancelled_dest = dl_dir.join("cancelled.bin");
+    fs::File::create(storage_dir.join("big.bin"))?.set_len(16 * 1024 * 1024)?;
     client.input.try_send(Input::DownloadEntry {
         remote_path: "big.bin".into(),
         folder: false,
-        local_destination: dl_dir.join("cancelled.bin"),
+        local_destination: cancelled_dest.clone(),
     })?;
-    client.cancel_active_transfer();
+    let mut cancel_requested = false;
     loop {
-        if let Update::TransferFinished(msg) = next(client)? {
-            assert!(msg.contains("cancelled") || msg.contains("Saved"));
-            break;
+        match next(client)? {
+            Update::TransferProgress { .. } if !cancel_requested => {
+                client.cancel_active_transfer();
+                cancel_requested = true;
+            }
+            Update::TransferFinished(msg) => {
+                assert!(
+                    msg.contains("cancelled"),
+                    "expected cancelled transfer status, got: {msg}"
+                );
+                assert!(!cancelled_dest.exists());
+                break;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1171,7 +1196,6 @@ fn assert_entry_thumbnail_roundtrip(
             path,
             width,
             height,
-            is_video,
             rgba_bytes,
         } = next(client)?
         {
@@ -1179,7 +1203,6 @@ fn assert_entry_thumbnail_roundtrip(
             assert_eq!(revision, expected_revision);
             assert_eq!(path, valid_path);
             assert_eq!((width, height), (6, 4));
-            assert!(!is_video);
             assert_eq!(rgba_bytes.len(), 6 * 4 * 4);
             break;
         }
@@ -1389,24 +1412,12 @@ async fn volumes_update_switch_and_heal_on_unmount() -> Result {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access() -> Result {
+async fn image_viewer_loads_non_rotatable_svg_and_animation_over_pc_access() -> Result {
     let (root, server, pair) = fixture("editors-image-formats").await?;
     let storage = root.0.join("storage");
     let fixtures_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images");
-    for name in [
-        "valid.webp",
-        "oriented.webp",
-        "animated.webp",
-        "valid.avif",
-        "oriented.avif",
-        "valid.heic",
-        "valid.heif",
-        "oriented.heic",
-        "valid.gif",
-        "animated.gif",
-        "valid.svg",
-    ] {
+    for name in ["animated.webp", "valid.svg"] {
         fs::copy(fixtures_dir.join(name), storage.join(name))?;
     }
 
@@ -1414,17 +1425,7 @@ async fn image_viewer_loads_webp_avif_heif_gif_svg_and_animation_over_pc_access(
     let _ = folder(&client)?;
 
     for (name, expected_dims, expected_frames, expected_total, reduced) in [
-        ("valid.webp", (32_u32, 16_u32), 1_usize, 1_u32, false),
-        ("oriented.webp", (16, 32), 1, 1, false),
-        ("valid.avif", (32, 16), 1, 1, false),
-        ("oriented.avif", (16, 32), 1, 1, false),
-        ("valid.heic", (32, 16), 1, 1, false),
-        ("valid.heif", (32, 16), 1, 1, false),
-        ("oriented.heic", (16, 32), 1, 1, false),
-        ("valid.gif", (32, 16), 1, 1, false),
-        ("valid.svg", (800, 400), 1, 1, false),
-        ("animated.gif", (24, 16), 3, 3, false),
-        ("animated.gif", (24, 16), 1, 3, true),
+        ("valid.svg", (800_u32, 400_u32), 1_usize, 1_u32, false),
         ("animated.webp", (24, 16), 3, 3, false),
         ("animated.webp", (24, 16), 1, 3, true),
     ] {

@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use zeex_core::{
     CoreCommand, ImageFormat, ImageMetadata, LineEndingStyle, MAX_PREVIEW_DIMENSION,
     PathProtection, PreviewRequest, ReadOnlyTextDocument, RotationDirection, SessionAction,
-    SessionId, TextDocumentSaveMode, TextEditorSnapshot, TextWindow, ZeexError, is_txt_file_name,
+    SessionId, TextDocumentSaveMode, TextEditorSnapshot, TextSearchTarget, TextWindow, ZeexError,
+    is_txt_file_name,
 };
 
 use crate::{entry_name, format_byte_size};
@@ -420,6 +421,44 @@ pub fn close_text_command(session_id: &SessionId, document_id: &str) -> CoreComm
     CoreCommand::CloseTextDocument {
         session_id: session_id.clone(),
         document_id: document_id.to_owned(),
+    }
+}
+
+#[must_use]
+pub fn search_text_document_command(
+    session_id: &SessionId,
+    document_id: &str,
+    query: String,
+    max_matches: Option<u32>,
+) -> CoreCommand {
+    CoreCommand::SearchText {
+        session_id: session_id.clone(),
+        target: TextSearchTarget::Document {
+            document_id: document_id.to_owned(),
+        },
+        query,
+        max_matches,
+    }
+}
+
+#[must_use]
+pub fn search_text_path_command(
+    session_id: &SessionId,
+    path: &str,
+    query: String,
+    offset_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    max_matches: Option<u32>,
+) -> CoreCommand {
+    CoreCommand::SearchText {
+        session_id: session_id.clone(),
+        target: TextSearchTarget::Path {
+            path: path.to_owned(),
+            offset_bytes,
+            max_bytes,
+        },
+        query,
+        max_matches,
     }
 }
 

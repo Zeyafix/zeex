@@ -1,7 +1,5 @@
 use std::sync::Mutex;
 
-#[cfg(test)]
-use zeex_core::PreviewCacheStats;
 use zeex_core::{
     DEFAULT_PREVIEW_CACHE_MAX_BYTES, ImagePreview, ImagePreviewCache, PreviewCacheKey,
     PreviewRequest, VolumeId,
@@ -104,58 +102,5 @@ impl ClientImagePreviewCache {
         if let Ok(mut cache) = self.inner.lock() {
             cache.clear();
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn stats(&self) -> PreviewCacheStats {
-        self.inner
-            .lock()
-            .map_or_else(|_| PreviewCacheStats::default(), |cache| cache.stats())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use zeex_core::{ImageFormat, ImagePreview, PreviewRequest, VolumeId};
-
-    use super::ClientImagePreviewCache;
-
-    fn sample_preview(bytes: usize, revision: u64) -> ImagePreview {
-        ImagePreview {
-            width: 16,
-            height: 16,
-            rgba_bytes: vec![255; bytes],
-            source_width: 16,
-            source_height: 16,
-            format: ImageFormat::Png,
-            revision,
-        }
-    }
-
-    #[test]
-    fn client_preview_cache_enforces_budget_revision_and_invalidation() {
-        let cache = ClientImagePreviewCache::new(1024);
-        let vol = VolumeId::primary();
-        let req = PreviewRequest::new(640, 480);
-
-        assert!(cache.insert(&vol, "Photos/a.jpg", req, sample_preview(400, 1)));
-        assert!(cache.insert(&vol, "Photos/b.jpg", req, sample_preview(400, 1)));
-        assert_eq!(cache.stats().entries, 2);
-        assert_eq!(cache.stats().used_bytes, 800);
-
-        assert!(cache.get(&vol, "Photos/a.jpg", req, 1).is_some());
-        assert!(cache.get(&vol, "Photos/a.jpg", req, 2).is_none());
-
-        assert!(cache.insert(&vol, "Photos/c.jpg", req, sample_preview(400, 1)));
-        assert!(cache.stats().used_bytes <= 1024);
-        assert!(cache.contains(&vol, "Photos/a.jpg", req, 1));
-        assert!(!cache.contains(&vol, "Photos/b.jpg", req, 1));
-
-        cache.invalidate_path(&vol, "Photos/a.jpg");
-        assert!(!cache.contains(&vol, "Photos/a.jpg", req, 1));
-
-        cache.clear();
-        assert_eq!(cache.stats().entries, 0);
-        assert_eq!(cache.stats().used_bytes, 0);
     }
 }

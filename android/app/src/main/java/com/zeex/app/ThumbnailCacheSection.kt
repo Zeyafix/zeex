@@ -85,6 +85,7 @@ internal val THUMBNAIL_CACHE_PRESETS_BYTES: LongArray =
 
 internal class ThumbnailCacheSection(
     private val activity: Activity,
+    private val onSummaryChanged: () -> Unit = {},
 ) {
     private val enabledSwitch: Switch = activity.findViewById(R.id.settings_thumb_cache_enabled)
     private val usageView: TextView = activity.findViewById(R.id.settings_thumb_cache_usage)
@@ -135,6 +136,25 @@ internal class ThumbnailCacheSection(
         limitDialog?.dismiss()
         limitDialog = null
     }
+
+    fun summaryText(): String =
+        if (!Environment.isExternalStorageManager()) {
+            activity.getString(R.string.thumbnail_cache_storage_required)
+        } else {
+            val usedText = formatCacheBytes(current.usedBytes)
+            val limitText = formatCacheLimit(current.maxBytes)
+            if (!current.enabled) {
+                activity.getString(R.string.thumbnail_cache_summary_off, usedText, limitText)
+            } else {
+                val countLabel =
+                    if (current.entryCount == 1L) {
+                        activity.getString(R.string.thumbnail_cache_count_one)
+                    } else {
+                        activity.getString(R.string.thumbnail_cache_count_many, current.entryCount)
+                    }
+                activity.getString(R.string.thumbnail_cache_usage_format, usedText, limitText, countLabel)
+            }
+        }
 
     private fun updateSettings(
         enabled: Boolean,
@@ -208,6 +228,7 @@ internal class ThumbnailCacheSection(
         clearButton.isEnabled = false
         usageView.text = activity.getString(R.string.thumbnail_cache_storage_required)
         hintView.text = activity.getString(R.string.thumbnail_cache_enabled_hint)
+        onSummaryChanged()
     }
 
     private fun render() {
@@ -241,5 +262,6 @@ internal class ThumbnailCacheSection(
                 },
             )
         limitButton.text = activity.getString(R.string.thumbnail_cache_limit_button, limitText)
+        onSummaryChanged()
     }
 }

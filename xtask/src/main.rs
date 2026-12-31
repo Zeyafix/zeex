@@ -2,6 +2,7 @@
 
 mod compare;
 mod compare_source_size;
+mod copy_bench;
 mod memory;
 mod metrics;
 mod presentation;
@@ -82,6 +83,40 @@ enum Action {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    #[command(about = "Measure Empty Trash on many files and nested directories in release")]
+    BenchEmptyTrash {
+        #[arg(long, default_value = "run")]
+        label: String,
+        #[arg(long, default_value_t = 500, value_parser=clap::value_parser!(u32).range(10..=10_000))]
+        files: u32,
+        #[arg(long, default_value_t = 5, value_parser=clap::value_parser!(u32).range(1..=20))]
+        trees: u32,
+        #[arg(long, default_value_t = 5, value_parser=clap::value_parser!(u32).range(1..=15))]
+        samples: u32,
+    },
+    #[command(
+        about = "Measure cross-volume copying in release across large files, trees, and batches"
+    )]
+    BenchCopy {
+        #[arg(long, default_value = "run")]
+        label: String,
+        #[arg(long)]
+        source_root: Option<PathBuf>,
+        #[arg(long)]
+        dest_root: Option<PathBuf>,
+        #[arg(long, default_value_t = 128, value_parser=clap::value_parser!(u64).range(1..=2048))]
+        large_file_mib: u64,
+        #[arg(long, default_value_t = 16, value_parser=clap::value_parser!(u32).range(1..=128))]
+        small_dirs: u32,
+        #[arg(long, default_value_t = 20, value_parser=clap::value_parser!(u32).range(1..=200))]
+        small_files_per_dir: u32,
+        #[arg(long, default_value_t = 50, value_parser=clap::value_parser!(u32).range(1..=500))]
+        batch_files: u32,
+        #[arg(long, default_value_t = 3, value_parser=clap::value_parser!(u32).range(1..=15))]
+        samples: u32,
+        #[arg(long)]
+        report_path: Option<PathBuf>,
+    },
     #[command(about = "Check Impact and run all repository checks")]
     Check,
 }
@@ -102,7 +137,11 @@ fn main() -> Result {
             head,
             markdown,
         } => compare::run(&base, &head, markdown),
-        Action::Bench | Action::BenchListing { .. } | Action::BenchVirtualization { .. }
+        Action::Bench
+        | Action::BenchListing { .. }
+        | Action::BenchVirtualization { .. }
+        | Action::BenchEmptyTrash { .. }
+        | Action::BenchCopy { .. }
             if cfg!(debug_assertions) =>
         {
             let status = Command::new("cargo")
@@ -126,6 +165,33 @@ fn main() -> Result {
             visible,
             width,
         } => presentation::bench_virtualization(entries as usize, visible, width),
+        Action::BenchEmptyTrash {
+            label,
+            files,
+            trees,
+            samples,
+        } => scenarios::bench_empty_trash(&label, files as usize, trees as usize, samples as usize),
+        Action::BenchCopy {
+            label,
+            source_root,
+            dest_root,
+            large_file_mib,
+            small_dirs,
+            small_files_per_dir,
+            batch_files,
+            samples,
+            report_path,
+        } => copy_bench::run(&copy_bench::CopyBenchConfig {
+            label,
+            source_root,
+            dest_root,
+            large_file_mib,
+            small_dirs: small_dirs as usize,
+            small_files_per_dir: small_files_per_dir as usize,
+            batch_files: batch_files as usize,
+            samples: samples as usize,
+            report_path,
+        }),
         Action::VerifyWindowsExe { path, write_sha256 } => {
             windows_release::verify_windows_exe(&path, write_sha256.as_deref())
         }

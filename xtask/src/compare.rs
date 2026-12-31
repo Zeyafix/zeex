@@ -65,22 +65,10 @@ struct DependenciesSnapshot {
     platforms: PlatformDependencies,
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 struct PlatformDependencies {
     #[serde(default)]
     android_library_catalog: BTreeSet<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    web_dependencies: BTreeMap<String, String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    web_dev_dependencies: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -598,30 +586,6 @@ fn render_dependencies_markdown(
             &prev.platforms.android_library_catalog,
             &curr.platforms.android_library_catalog,
         )?;
-    }
-
-    let prev_web: BTreeSet<String> = prev.platforms.web_dependencies.keys().cloned().collect();
-    let curr_web: BTreeSet<String> = curr.platforms.web_dependencies.keys().cloned().collect();
-    if prev_web != curr_web {
-        any_line = true;
-        write_set_diff(out, "Web dependencies", &prev_web, &curr_web)?;
-    }
-
-    let prev_web_dev: BTreeSet<String> = prev
-        .platforms
-        .web_dev_dependencies
-        .keys()
-        .cloned()
-        .collect();
-    let curr_web_dev: BTreeSet<String> = curr
-        .platforms
-        .web_dev_dependencies
-        .keys()
-        .cloned()
-        .collect();
-    if prev_web_dev != curr_web_dev {
-        any_line = true;
-        write_set_diff(out, "Web dev dependencies", &prev_web_dev, &curr_web_dev)?;
     }
 
     if !any_line {

@@ -23,23 +23,52 @@ use super::{bounds, theme};
 
 pub(super) const TAB_TRANSITION_CLASS: &str = "ZeExTabTransition";
 pub(super) const TAB_TRANSITION_MS: u128 = 190;
+pub(super) const TAB_TRANSITION_CORNER_RADIUS_DIP: f32 = 10.0;
+
+#[derive(Debug, Clone)]
+pub(super) struct TabTransitionPreviewState {
+    pub(super) image: TabPreviewImage,
+    pub(super) center_aligned: bool,
+    pub(super) corner_radius_dip: f32,
+}
 
 pub(super) struct TabOverviewTransition {
     pub(super) started_at: Instant,
     pub(super) from_rect: RECT,
     pub(super) to_rect: RECT,
+    pub(super) expanding: bool,
 }
 
 impl TabOverviewTransition {
-    pub(super) fn interpolated_rect(&self) -> RECT {
-        let permille =
-            ease_out_cubic_permille(self.started_at.elapsed().as_millis(), TAB_TRANSITION_MS);
+    pub(super) fn progress_permille(&self) -> i32 {
+        ease_out_cubic_permille(self.started_at.elapsed().as_millis(), TAB_TRANSITION_MS)
+    }
+
+    pub(super) fn interpolated_rect_at(&self, permille: i32) -> RECT {
+        let clamped = permille.clamp(0, 1000);
         RECT {
-            left: lerp_i32(self.from_rect.left, self.to_rect.left, permille),
-            top: lerp_i32(self.from_rect.top, self.to_rect.top, permille),
-            right: lerp_i32(self.from_rect.right, self.to_rect.right, permille),
-            bottom: lerp_i32(self.from_rect.bottom, self.to_rect.bottom, permille),
+            left: lerp_i32(self.from_rect.left, self.to_rect.left, clamped),
+            top: lerp_i32(self.from_rect.top, self.to_rect.top, clamped),
+            right: lerp_i32(self.from_rect.right, self.to_rect.right, clamped),
+            bottom: lerp_i32(self.from_rect.bottom, self.to_rect.bottom, clamped),
         }
+    }
+
+    pub(super) fn interpolated_rect(&self) -> RECT {
+        self.interpolated_rect_at(self.progress_permille())
+    }
+
+    pub(super) fn corner_radius_dip_at(&self, permille: i32) -> f32 {
+        let t = f32::from(u16::try_from(permille.clamp(0, 1000)).unwrap_or(1000)) / 1000.0;
+        if self.expanding {
+            TAB_TRANSITION_CORNER_RADIUS_DIP * (1.0 - t)
+        } else {
+            TAB_TRANSITION_CORNER_RADIUS_DIP * t
+        }
+    }
+
+    pub(super) fn corner_radius_dip(&self) -> f32 {
+        self.corner_radius_dip_at(self.progress_permille())
     }
 }
 
@@ -579,5 +608,44 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert_eq!(image_preview.width, MAX_TAB_PREVIEW_WIDTH);
         assert_eq!(image_preview.height, MAX_TAB_PREVIEW_HEIGHT);
+    }
+
+    #[test]
+    fn transition_interpolates_bounds_and_corner_radius_for_expand_and_shrink() {
+        let tile = RECT {
+            left: 20,
+            top: 100,
+            right: 200,
+            bottom: 340,
+        };
+        let viewport = RECT {
+            left: 0,
+            top: 64,
+            right: 1200,
+            bottom: 764,
+        };
+        let expand = TabOverviewTransition {
+            started_at: Instant::now(),
+            from_rect: tile,
+            to_rect: viewport,
+            expanding: true,
+        };
+        assert_eq!(expand.interpolated_rect_at(0), tile);
+        assert_eq!(expand.interpolated_rect_at(1000), viewport);
+        assert!((expand.corner_radius_dip_at(0) - TAB_TRANSITION_CORNER_RADIUS_DIP).abs() < 0.01);
+        assert!(expand.corner_radius_dip_at(1000).abs() < 0.01);
+
+        let shrink = TabOverviewTransition {
+            started_at: Instant::now(),
+            from_rect: viewport,
+            to_rect: tile,
+            expanding: false,
+        };
+        assert_eq!(shrink.interpolated_rect_at(0), viewport);
+        assert_eq!(shrink.interpolated_rect_at(1000), tile);
+        assert!(shrink.corner_radius_dip_at(0).abs() < 0.01);
+        assert!(
+            (shrink.corner_radius_dip_at(1000) - TAB_TRANSITION_CORNER_RADIUS_DIP).abs() < 0.01
+        );
     }
 }

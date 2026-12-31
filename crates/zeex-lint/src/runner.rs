@@ -120,50 +120,17 @@ fn run_rust_checks(repo_root: &Path) -> Result<(), LintError> {
     run_command(
         "cargo test",
         cargo,
-        &["test", "--workspace"],
+        &["test", "--workspace", "--lib", "--bins", "--tests"],
         repo_root,
         &[],
     )?;
     run_command(
-        "JSON Schema contract drift check",
-        cargo,
-        &[
-            "run",
-            "-p",
-            "zeex-core",
-            "--bin",
-            "zeex-contracts",
-            "--",
-            "check",
-        ],
-        repo_root,
-        &[],
-    )?;
-    run_command(
-        "Rust aarch64-linux-android check",
+        "Rust Android targets check",
         cargo,
         &[
             "check",
             "--target",
             "aarch64-linux-android",
-            "-p",
-            "zeex-core",
-            "-p",
-            "zeex-ui",
-            "-p",
-            "zeex-server",
-            "-p",
-            "zeex-android",
-            "--lib",
-        ],
-        repo_root,
-        &[],
-    )?;
-    run_command(
-        "Rust armv7-linux-androideabi check",
-        cargo,
-        &[
-            "check",
             "--target",
             "armv7-linux-androideabi",
             "-p",

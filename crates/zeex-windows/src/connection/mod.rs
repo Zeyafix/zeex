@@ -18,15 +18,15 @@ use zeex_core::{
 };
 use zeex_ui::{
     ConflictDialogView, FolderToolbar, FolderWindow, ImageViewerMetaView, Navigation,
-    NavigationAction, StorageVolumeView, TextEditorMetaView, TrashEntryView,
+    NavigationAction, StorageVolumeView, TextEditorMetaView, TransferProgressView, TrashEntryView,
 };
 
-#[cfg(windows)]
-pub(super) use pairing::PairingMethod;
 #[allow(unused_imports)]
 pub(super) use pairing::PairingValidationError;
+#[cfg(windows)]
+pub(super) use pairing::{LanDiscovery, PairingMethod};
 pub(super) use pairing::{
-    LanDiscovery, ManualPendingDisplay, Pairing, PairingFocusTarget, QrDisplay, TransportMode,
+    ManualPendingDisplay, Pairing, PairingFocusTarget, QrDisplay, TransportMode,
     validate_manual_address,
 };
 
@@ -85,6 +85,7 @@ pub(super) enum Input {
     RemoveClipboardEntry(String),
     ClearClipboard,
     Paste,
+    CancelRemoteTransfer,
     DeleteSelected,
     ListTrash,
     RestoreTrash(Vec<TrashItemId>),
@@ -166,6 +167,7 @@ pub(super) struct FolderUpdate {
     pub toolbar: FolderToolbar,
     pub volumes: Vec<StorageVolumeView>,
     pub first: u32,
+    pub restored_scroll: bool,
     pub scroll_to: Option<u32>,
     pub revision_changed: bool,
 }
@@ -187,7 +189,6 @@ pub(super) enum Update {
         path: String,
         width: u32,
         height: u32,
-        is_video: bool,
         rgba_bytes: Vec<u8>,
     },
     ThumbnailFailed {
@@ -204,6 +205,10 @@ pub(super) enum Update {
     ThumbnailDiskCacheError(String),
     Volumes(Vec<StorageVolumeView>),
     Trash(Vec<TrashEntryView>),
+    TrashEmptyFinished {
+        ok: bool,
+        message: String,
+    },
     Conflict(ConflictDialogView),
     UndoAvailable {
         message: String,
@@ -214,6 +219,8 @@ pub(super) enum Update {
         done_bytes: u64,
         total_bytes: u64,
     },
+    RemoteTransferProgress(TransferProgressView),
+    RemoteTransferCleared,
     TransferFinished(String),
     ExternalOpenReady {
         local_path: PathBuf,

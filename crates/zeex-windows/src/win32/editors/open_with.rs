@@ -115,7 +115,7 @@ impl OpenWithState {
                 w!("Always use Windows default app"),
             )?,
             assoc_back: editor_button(root, ASSOC_BACK, w!("Back"))?,
-            assoc_heading: editor_header_label(root, ASSOC_HEADING, w!("File associations"))?,
+            assoc_heading: editor_header_label(root, ASSOC_HEADING, w!("Files & associations"))?,
             assoc_reset_all: editor_button(root, ASSOC_RESET_ALL, w!("Reset all"))?,
             assoc_empty: editor_label(
                 root,
@@ -244,9 +244,9 @@ impl OpenWithState {
         let max_page = items.len().saturating_sub(1) / ASSOC_PAGE;
         self.page = self.page.min(max_page);
         let heading = if items.is_empty() {
-            "File associations".to_owned()
+            "Files & associations".to_owned()
         } else {
-            format!("File associations ({})", items.len())
+            format!("Files & associations ({})", items.len())
         };
         text(self.assoc_heading, &heading);
         for (slot, &(label_hwnd, change_hwnd, reset_hwnd)) in self.assoc_rows.iter().enumerate() {
@@ -493,7 +493,7 @@ impl App {
         if self.editors.open_with.close_manager() {
             self.refresh_settings_copy();
             self.layout();
-            focus_control(self.editors.settings.toggle_handle());
+            focus_control(self.editors.settings.associations_handle());
             return true;
         }
         if self.editors.open_with.close_chooser() {
@@ -523,7 +523,7 @@ impl App {
         file_name: &str,
         choose_app: bool,
     ) {
-        self.ops.transfer_text = None;
+        self.ops.transfer = None;
         let launched = shell::open_external_file(self.root, local_path, choose_app);
         let notice = if launched {
             format!(

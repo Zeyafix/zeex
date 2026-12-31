@@ -41,8 +41,8 @@ use windows::core::{BOOL, Error, IUnknown, Interface, Result, implement};
 use windows_core::IUnknownImpl;
 use zeex_core::SessionAction;
 use zeex_ui::{
-    FOLDER_LIST_CONTAINER_ID, FOLDER_LIST_CONTAINER_NAME, FolderSemantics, Rect, RowFocusPart,
-    SemanticNode, runtime_id_parts, stable_node_id,
+    FOLDER_LIST_CONTAINER_ID, FOLDER_LIST_CONTAINER_NAME, FolderSemantics, NavigationAction, Rect,
+    RowFocusPart, SemanticNode, runtime_id_parts, stable_node_id,
 };
 
 use crate::connection::Input;
@@ -55,6 +55,7 @@ pub(super) struct UiaSnapshot {
     pub hwnd: isize,
     pub dpi: u16,
     pub has_window_focus: bool,
+    pub first_visible: u32,
     pub semantics: Option<FolderSemantics>,
     pub pending_focus: Option<(String, RowFocusPart)>,
     pub pending_open: Option<String>,
@@ -73,6 +74,7 @@ impl UiaBridge {
                 hwnd: hwnd.0 as isize,
                 dpi: dpi.max(1),
                 has_window_focus: false,
+                first_visible: 0,
                 semantics: None,
                 pending_focus: None,
                 pending_open: None,
@@ -91,11 +93,13 @@ impl UiaBridge {
         &self,
         dpi: u16,
         has_window_focus: bool,
+        first_visible: u32,
         semantics: Option<FolderSemantics>,
     ) {
         if let Ok(mut guard) = self.state.lock() {
             guard.dpi = dpi.max(1);
             guard.has_window_focus = has_window_focus;
+            guard.first_visible = first_visible;
             guard.semantics = semantics;
         }
     }
@@ -133,10 +137,24 @@ impl UiaBridge {
     }
 
     fn dispatch(&self, action: SessionAction) {
+        let first_visible = self.state.lock().map_or(0, |guard| guard.first_visible);
+        let input = match action {
+            SessionAction::NavigateTo { path } => {
+                Input::Navigate(NavigationAction::NavigateTo { path }, first_visible)
+            }
+            SessionAction::Back => Input::Navigate(NavigationAction::Back, first_visible),
+            SessionAction::NavigateUp => {
+                Input::Navigate(NavigationAction::NavigateUp, first_visible)
+            }
+            SessionAction::NavigateToBreadcrumb { index } => {
+                Input::Navigate(NavigationAction::Breadcrumb { index }, first_visible)
+            }
+            other => Input::Action(other),
+        };
         if let Ok(guard) = self.actions.lock()
             && let Some(sender) = guard.as_ref()
         {
-            let _ = sender.try_send(Input::Action(action));
+            let _ = sender.try_send(input);
         }
     }
 

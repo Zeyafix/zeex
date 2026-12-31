@@ -13,6 +13,7 @@ mod transfer;
 pub(crate) mod volumes;
 
 pub const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+pub const TRANSFER_COPY_BUFFER_BYTES: usize = 256 * 1024;
 pub const INTERNAL_TEMP_DIR_NAME: &str = ".zeex-temp";
 pub const INTERNAL_TRASH_DIR_NAME: &str = ".zeex-trash";
 pub const STAGING_COORD_LOCK_FILE_NAME: &str = "staging-coord.lock";

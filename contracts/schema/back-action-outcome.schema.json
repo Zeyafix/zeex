@@ -5,18 +5,6 @@
     {
       "type": "object",
       "properties": {
-        "status": {
-          "type": "string",
-          "const": "selection_cleared"
-        }
-      },
-      "required": [
-        "status"
-      ]
-    },
-    {
-      "type": "object",
-      "properties": {
         "path": {
           "type": "string"
         },

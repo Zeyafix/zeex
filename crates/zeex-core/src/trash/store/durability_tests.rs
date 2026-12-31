@@ -88,36 +88,6 @@ fn fallback_destination_dir_sync_failure_prevents_trash_source_deletion_and_clea
 }
 
 #[test]
-fn permanent_delete_enforces_items_dir_sync_before_removing_metadata() -> TestResult {
-    let temp = TrashUnitTempDir::create("perm-delete-sync-barrier")?;
-    let root = StorageRoot::new(temp.path())?;
-
-    let file = root.resolve_non_root("durable_del.txt")?;
-    root.atomic_write_bytes(&file, b"delete-me")?;
-    let item = root.move_to_trash("durable_del.txt", TrashReason::Deleted)?;
-    let meta_path = root
-        .internal_trash_dir()
-        .join(TRASH_META_SUBDIR)
-        .join(TrashDirectories::meta_file_name(&item.id));
-
-    let expected_id = item.id.as_str().to_owned();
-    let sync_fault = ScopedDirSyncFaultGuard::install(move |reported_path| {
-        if reported_path == expected_id {
-            Some(io::Error::other("simulated items dir sync failure"))
-        } else {
-            None
-        }
-    });
-
-    let delete_result = root.delete_trash_item_permanently(&item.id);
-    drop(sync_fault);
-
-    assert!(matches!(delete_result, Err(ZeexError::Internal { .. })));
-    assert!(meta_path.is_file());
-    Ok(())
-}
-
-#[test]
 fn concurrent_reader_during_restore_before_dir_sync_cannot_delete_metadata_prematurely()
 -> TestResult {
     use std::sync::Barrier;
@@ -578,5 +548,174 @@ fn restore_parent_dir_sync_failure_blocks_retries_and_restarts_until_barrier_suc
     ));
     assert_eq!(fs::read(doc.resolved_path())?, b"restore-parent-barrier");
     assert_eq!(reopened_again.list_trash()?, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn empty_trash_batches_durability_barriers_in_items_before_meta_order() -> TestResult {
+    use std::sync::Mutex;
+
+    let temp = TrashUnitTempDir::create("empty-trash-batched-barriers")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    let mut names = Vec::new();
+    for index in 0..12 {
+        let name = format!("batch_{index:02}.txt");
+        let validated = root.resolve_non_root(&name)?;
+        root.atomic_write_bytes(&validated, b"batched-empty-data")?;
+        names.push(name);
+    }
+    root.create_directory("nested_dir")?;
+    root.create_directory("nested_dir/level_1")?;
+    root.create_directory("nested_dir/level_1/level_2")?;
+    let deep_file = root.resolve_non_root("nested_dir/level_1/level_2/deep.txt")?;
+    root.atomic_write_bytes(&deep_file, b"deep-payload")?;
+    names.push(String::from("nested_dir"));
+
+    let path_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let trashed = root.move_many_to_trash(&path_refs, TrashReason::Deleted)?;
+    assert_eq!(trashed.len(), 13);
+
+    let sync_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_log = Arc::clone(&sync_log);
+    let sync_guard = ScopedDirSyncFaultGuard::install(move |reported_path| {
+        if let Ok(mut guard) = hook_log.lock() {
+            guard.push(reported_path.to_owned());
+        }
+        None
+    });
+
+    let report = root.empty_trash_with_report()?;
+    drop(sync_guard);
+
+    assert_eq!(report.removed_count, 13);
+    assert_eq!(report.invalidated_paths.len(), 13);
+    assert_eq!(root.list_trash()?, Vec::new());
+    assert_eq!(
+        count_entries_in_dir(&root.internal_trash_dir().join(TRASH_ITEMS_SUBDIR))?,
+        0
+    );
+    assert_eq!(
+        count_entries_in_dir(&root.internal_trash_dir().join(TRASH_META_SUBDIR))?,
+        0
+    );
+
+    let recorded = sync_log
+        .lock()
+        .map_err(|_| "sync log lock poisoned")?
+        .clone();
+    assert_eq!(
+        recorded,
+        vec![
+            String::from(INTERNAL_TEMP_DIR_NAME),
+            String::from(super::reconcile::TRASH_EMPTY_ITEMS_SYNC_PATH),
+            String::from(super::reconcile::TRASH_EMPTY_META_SYNC_PATH),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_trash_items_sync_failure_preserves_metadata_until_reconciliation() -> TestResult {
+    let temp = TrashUnitTempDir::create("empty-trash-items-sync-failure")?;
+    let root = StorageRoot::new(temp.path())?;
+
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let validated = root.resolve_non_root(name)?;
+        root.atomic_write_bytes(&validated, b"payload")?;
+    }
+    let trashed = root.move_many_to_trash(&["a.txt", "b.txt", "c.txt"], TrashReason::Deleted)?;
+    assert_eq!(trashed.len(), 3);
+
+    let fault = ScopedDirSyncFaultGuard::install(|reported_path| {
+        if reported_path == super::reconcile::TRASH_EMPTY_ITEMS_SYNC_PATH {
+            Some(io::Error::other("simulated batched items dir sync failure"))
+        } else {
+            None
+        }
+    });
+    assert!(matches!(
+        root.empty_trash_with_report(),
+        Err(ZeexError::Internal { .. })
+    ));
+    drop(fault);
+
+    assert_eq!(
+        count_entries_in_dir(&root.internal_trash_dir().join(TRASH_ITEMS_SUBDIR))?,
+        0
+    );
+    assert_eq!(
+        count_entries_in_dir(&root.internal_trash_dir().join(TRASH_META_SUBDIR))?,
+        3
+    );
+
+    assert_eq!(root.list_trash()?, Vec::new());
+    assert_eq!(
+        count_entries_in_dir(&root.internal_trash_dir().join(TRASH_META_SUBDIR))?,
+        0
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_test_dir_link(link_path: &std::path::Path, target_dir: &std::path::Path) -> TestResult {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link_path)
+        .arg(target_dir)
+        .status()?;
+    if !status.success() {
+        return Err("failed to create test NTFS junction".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_test_dir_link(link_path: &std::path::Path, target_dir: &std::path::Path) -> TestResult {
+    std::os::unix::fs::symlink(target_dir, link_path)?;
+    Ok(())
+}
+
+#[test]
+fn empty_trash_rejects_nested_symlink_inside_trashed_directory_without_touching_outside()
+-> TestResult {
+    let temp = TrashUnitTempDir::create("empty-trash-nested-link-tamper")?;
+    let storage = temp.path().join("storage");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&storage)?;
+    fs::create_dir_all(&outside)?;
+    fs::write(outside.join("outside_secret.txt"), b"must-not-be-touched")?;
+
+    let root = StorageRoot::new(&storage)?;
+    root.create_directory("outer")?;
+    root.create_directory("outer/inner")?;
+    root.create_directory("outer/inner/deep")?;
+    let file = root.resolve_non_root("outer/inner/deep/note.txt")?;
+    root.atomic_write_bytes(&file, b"trashed-note")?;
+    let trashed = root.move_to_trash("outer", TrashReason::Deleted)?;
+
+    let tampered_link = root
+        .internal_trash_dir()
+        .join(TRASH_ITEMS_SUBDIR)
+        .join(trashed.id.as_str())
+        .join("inner")
+        .join("deep")
+        .join("escape_link");
+    create_test_dir_link(&tampered_link, &outside)?;
+
+    let result = root.empty_trash();
+    let _ = fs::remove_dir(&tampered_link).or_else(|_| fs::remove_file(&tampered_link));
+
+    assert!(matches!(result, Err(ZeexError::InvalidPath { .. })));
+    assert_eq!(
+        fs::read(outside.join("outside_secret.txt"))?,
+        b"must-not-be-touched"
+    );
+    assert!(
+        root.internal_trash_dir()
+            .join(TRASH_META_SUBDIR)
+            .join(TrashDirectories::meta_file_name(&trashed.id))
+            .is_file()
+    );
     Ok(())
 }

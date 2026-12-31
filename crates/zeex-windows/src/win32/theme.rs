@@ -2,11 +2,13 @@ use std::cell::{Cell, RefCell};
 
 use super::app_icons::AppIconBitmap;
 use super::drawing::{ButtonVisual, Drawing, VolumeVisualState};
+use super::drawing_panels::SettingsCategoryVisual;
 use super::drawing_tabs::TabTileVisualState;
 use super::pairing::{
     DISCOVERED_DEVICE, MAX_DISCOVERED_SLOTS, PAIR, PAIR_DISCOVER, PAIR_MANUAL, PAIR_QR,
 };
-use super::tab_previews::{TabPreviewImage, TabTileRenderSlot};
+use super::tab_previews::{TabTileRenderSlot, TabTransitionPreviewState};
+use super::transfer::{TRANSFER_PROGRESS_BAR, TransferBarVisual};
 use super::{
     EXIT, PC_STATUS, bounds, clipboard, editors, invalidate, navigation, operations, read, toolbar,
     volumes,
@@ -29,6 +31,13 @@ use windows::core::Result;
 use zeex_ui::{ActionIcon, DEFAULT_FONT_SCALE_PCT, Palette, ROW_STYLE, StorageVolumeView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextSearchChrome {
+    Closed,
+    Open,
+    NoMatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ChromeState {
     pub(super) palette: Palette,
     pub(super) dpi: u16,
@@ -39,6 +48,7 @@ pub(super) struct ChromeState {
     pub(super) tabs_count: usize,
     pub(super) tabs_open: bool,
     pub(super) pc_is_http: bool,
+    pub(super) text_search: TextSearchChrome,
 }
 
 impl ChromeState {
@@ -52,6 +62,7 @@ impl ChromeState {
         tabs_count: 0,
         tabs_open: false,
         pc_is_http: false,
+        text_search: TextSearchChrome::Closed,
     };
 
     pub(super) fn scale(self, value: i32) -> i32 {
@@ -150,7 +161,12 @@ thread_local! {
     static TOOLBAR_CHROME: RefCell<(Vec<ActionIcon>, Option<ActionIcon>)> = const { RefCell::new((Vec::new(), None)) };
     static OPEN_WITH_ICONS: RefCell<OpenWithChromeIcons> = RefCell::new(OpenWithChromeIcons::default());
     static TAB_TILES_CHROME: RefCell<Vec<Option<TabTileRenderSlot>>> = const { RefCell::new(Vec::new()) };
-    static TAB_TRANSITION_PREVIEW: RefCell<Option<TabPreviewImage>> = const { RefCell::new(None) };
+    static TAB_TRANSITION_PREVIEW: RefCell<Option<TabTransitionPreviewState>> = const { RefCell::new(None) };
+    static TRANSFER_BAR_CHROME: Cell<TransferBarVisual> = const { Cell::new(TransferBarVisual { percent: None, indeterminate: true, pulse_phase_permille: 0 }) };
+}
+
+pub(super) fn sync_transfer_bar_chrome(visual: TransferBarVisual) {
+    TRANSFER_BAR_CHROME.with(|cell| cell.set(visual));
 }
 
 pub(super) fn sync_tab_tiles_chrome(slots: Vec<Option<TabTileRenderSlot>>) {
@@ -161,7 +177,7 @@ pub(super) fn sync_tab_tiles_chrome(slots: Vec<Option<TabTileRenderSlot>>) {
     });
 }
 
-pub(super) fn set_tab_transition_preview(preview: Option<TabPreviewImage>) {
+pub(super) fn set_tab_transition_preview(preview: Option<TabTransitionPreviewState>) {
     TAB_TRANSITION_PREVIEW.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = preview;
@@ -169,7 +185,17 @@ pub(super) fn set_tab_transition_preview(preview: Option<TabPreviewImage>) {
     });
 }
 
-pub(super) fn current_tab_transition_preview() -> Option<TabPreviewImage> {
+pub(super) fn update_tab_transition_corner_radius(radius_dip: f32) {
+    TAB_TRANSITION_PREVIEW.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut()
+            && let Some(state) = guard.as_mut()
+        {
+            state.corner_radius_dip = radius_dip;
+        }
+    });
+}
+
+pub(super) fn current_tab_transition_preview() -> Option<TabTransitionPreviewState> {
     TAB_TRANSITION_PREVIEW.with(|slot| slot.try_borrow().ok().and_then(|guard| guard.clone()))
 }
 
@@ -354,6 +380,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_BACK
         | editors::IMAGE_BACK
         | editors::SETTINGS_BACK
+        | editors::APPEARANCE_BACK
         | editors::PC_ACCESS_BACK
         | editors::THUMB_CACHE_BACK
         | editors::UPDATES_BACK
@@ -365,6 +392,10 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         editors::TEXT_UNDO => (Some(ActionIcon::Undo), true),
         editors::TEXT_REDO => (Some(ActionIcon::Redo), true),
         editors::TEXT_SAVE => (Some(ActionIcon::Save), true),
+        editors::TEXT_SEARCH => (Some(ActionIcon::Search), true),
+        editors::TEXT_SEARCH_CLEAR | editors::TEXT_SEARCH_CLOSE => (Some(ActionIcon::Clear), true),
+        editors::TEXT_SEARCH_PREV => (Some(ActionIcon::ChevronUp), true),
+        editors::TEXT_SEARCH_NEXT => (Some(ActionIcon::ChevronDown), true),
         editors::IMAGE_PREV | navigation::EARLIER => (Some(ActionIcon::ChevronLeft), true),
         editors::IMAGE_NEXT | navigation::LATER => (Some(ActionIcon::ChevronRight), true),
         editors::IMAGE_ROTATE_LEFT => (Some(ActionIcon::RotateCcw), true),
@@ -400,7 +431,7 @@ fn button_icon_spec(id: usize, raw_text: &str, dark: bool) -> (Option<ActionIcon
         operations::UNDO_BTN => {
             let icon = match raw_text {
                 "Paste" => ActionIcon::ClipboardPaste,
-                "Cancel transfer" => ActionIcon::Clear,
+                "Cancel" => ActionIcon::Clear,
                 _ => ActionIcon::Undo,
             };
             (Some(icon), false)
@@ -457,9 +488,6 @@ fn button_colors(
         .contains(&id);
     let outlined = id == PAIR_DISCOVER
         || id == PAIR_MANUAL
-        || id == editors::SETTINGS_ASSOCIATIONS
-        || id == editors::SETTINGS_THUMB_CACHE
-        || id == editors::SETTINGS_UPDATES
         || thumb_preset
         || id == editors::OPEN_WITH_ZEEX_ONCE
         || id == editors::OPEN_WITH_ZEEX_ALWAYS
@@ -470,10 +498,14 @@ fn button_colors(
     if assoc_label {
         return (theme.surface, theme.ink, None);
     }
+    let search_open = chrome.text_search != TextSearchChrome::Closed;
     let neutral_icon = id == editors::SETTINGS_OPEN
         || id == editors::TEXT_BACK
+        || id == editors::TEXT_SEARCH_CLOSE
+        || (id == editors::TEXT_SEARCH && !search_open)
         || id == editors::IMAGE_BACK
         || id == editors::SETTINGS_BACK
+        || id == editors::APPEARANCE_BACK
         || id == editors::PC_ACCESS_BACK
         || id == editors::THUMB_CACHE_BACK
         || id == editors::UPDATES_BACK
@@ -484,6 +516,10 @@ fn button_colors(
     if item_state & ODS_SELECTED.0 != 0 {
         (theme.folder, theme.surface, None)
     } else if disabled {
+        (theme.surface, theme.muted, None)
+    } else if id == editors::TEXT_SEARCH && search_open {
+        (theme.selected, theme.action, Some(theme.divider))
+    } else if id == editors::TEXT_SEARCH_CLEAR {
         (theme.surface, theme.muted, None)
     } else if primary_btn {
         (theme.action, theme.surface, None)
@@ -635,12 +671,59 @@ fn draw_special_control(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -
         });
         return true;
     }
+    if id == TRANSFER_PROGRESS_BAR {
+        let visual = TRANSFER_BAR_CHROME.with(Cell::get);
+        with_renderer(|drawing| {
+            drawing.render_transfer_progress_bar(
+                item.hDC,
+                &item.rcItem,
+                chrome.dpi,
+                chrome.palette,
+                visual.percent,
+                visual.indeterminate,
+                visual.pulse_phase_permille,
+            )
+        });
+        return true;
+    }
     false
+}
+
+fn draw_settings_category_button(id: usize, item: &DRAWITEMSTRUCT, chrome: ChromeState) -> bool {
+    let icon = match id {
+        editors::SETTINGS_APPEARANCE => {
+            if chrome.palette == Palette::DARK {
+                ActionIcon::Sun
+            } else {
+                ActionIcon::Moon
+            }
+        }
+        editors::SETTINGS_ASSOCIATIONS => ActionIcon::FileText,
+        editors::SETTINGS_THUMB_CACHE => ActionIcon::Image,
+        editors::SETTINGS_UPDATES => ActionIcon::Download,
+        _ => return false,
+    };
+    let raw_text = read(item.hwndItem);
+    let visual = SettingsCategoryVisual {
+        dpi: chrome.dpi,
+        font_scale_pct: chrome.font_scale_pct,
+        palette: chrome.palette,
+        icon,
+        pressed: item.itemState.0 & ODS_SELECTED.0 != 0,
+        focused: item.itemState.0 & ODS_FOCUS.0 != 0,
+    };
+    with_renderer(|drawing| {
+        drawing.render_settings_category_button(item.hDC, &item.rcItem, visual, &raw_text)
+    });
+    true
 }
 
 fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
     let id = item.CtlID as usize;
-    if draw_special_control(id, item, chrome) || draw_volume_button(id, item, chrome) {
+    if draw_special_control(id, item, chrome)
+        || draw_volume_button(id, item, chrome)
+        || draw_settings_category_button(id, item, chrome)
+    {
         return;
     }
     let crumb = (navigation::CRUMB..navigation::TILE).contains(&id);
@@ -693,24 +776,28 @@ fn draw_button(item: &DRAWITEMSTRUCT, chrome: ChromeState) {
 fn static_control_color(ctrl_id: usize, chrome: ChromeState) -> u32 {
     match ctrl_id {
         editors::SETTINGS_HEADING
+        | editors::APPEARANCE_HEADING
         | editors::PC_ACCESS_HEADING
         | editors::THUMB_CACHE_HEADING
         | editors::THUMB_CACHE_SUMMARY
-        | editors::SETTINGS_POLICY_SUMMARY
-        | editors::SETTINGS_THUMB_CACHE_INFO
-        | editors::SETTINGS_UPDATES_INFO => chrome.palette.ink,
-        editors::SETTINGS_APPEARANCE_HEADING
-        | editors::SETTINGS_FILES_HEADING
-        | editors::SETTINGS_THUMB_CACHE_HEADING
+        | editors::SETTINGS_POLICY_SUMMARY => chrome.palette.ink,
+        editors::APPEARANCE_THEME_HEADING
+        | editors::APPEARANCE_DISPLAY_HEADING
         | editors::THUMB_CACHE_LIMIT_HEADING
-        | editors::SETTINGS_UPDATES_HEADING
         | editors::PC_ACCESS_CONNECTION_HEADING
         | editors::PC_ACCESS_POLICY_HEADING => chrome.palette.folder,
         editors::SETTINGS_DISPLAY_INFO
-        | editors::SETTINGS_FILES_DESC
         | editors::THUMB_CACHE_NOTE
         | editors::THUMB_CACHE_STATUS
-        | editors::SETTINGS_POLICY_NOTE => chrome.palette.muted,
+        | editors::SETTINGS_POLICY_NOTE
+        | operations::TRASH_PLACEHOLDER => chrome.palette.muted,
+        editors::TEXT_SEARCH_COUNTER => {
+            if chrome.text_search == TextSearchChrome::NoMatch {
+                chrome.palette.danger
+            } else {
+                chrome.palette.muted
+            }
+        }
         _ => chrome.static_text_color(),
     }
 }
@@ -821,6 +908,7 @@ mod tests {
                 tabs_count: 1,
                 tabs_open: false,
                 pc_is_http: false,
+                text_search: TextSearchChrome::Closed,
             });
             let _ = procedure(
                 hwnd,
@@ -895,6 +983,7 @@ mod tests {
                 tabs_count: 0,
                 tabs_open: false,
                 pc_is_http: false,
+                text_search: TextSearchChrome::Closed,
             });
 
             APP.with(|state| {

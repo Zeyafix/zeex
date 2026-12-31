@@ -145,10 +145,7 @@ internal class TabPreviewStore<T>(
 internal class TabPreviewCache(
     maxBytes: Int = DEFAULT_TAB_PREVIEW_MAX_BYTES,
 ) {
-    private val store =
-        TabPreviewStore<Bitmap>(maxBytes = maxBytes) { bitmap ->
-            if (!bitmap.isRecycled) bitmap.recycle()
-        }
+    private val store = TabPreviewStore<Bitmap>(maxBytes = maxBytes)
 
     val usedBytes: Int
         get() = store.usedBytes
@@ -204,15 +201,10 @@ internal fun capturePortraitPreview(
         val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         canvas.drawColor(surfaceColor)
-        val scale =
-            if (centerCrop) {
-                maxOf(targetW.toFloat() / srcW.toFloat(), targetH.toFloat() / srcH.toFloat())
-            } else {
-                targetW.toFloat() / srcW.toFloat()
-            }
+        val scale = maxOf(targetW.toFloat() / srcW.toFloat(), targetH.toFloat() / srcH.toFloat())
         val drawnW = srcW * scale
         val drawnH = srcH * scale
-        val dx = (targetW - drawnW) * HALF
+        val dx = if (centerCrop) (targetW - drawnW) * HALF else 0f
         val dy = if (centerCrop) (targetH - drawnH) * HALF else 0f
         canvas.save()
         canvas.translate(dx, dy)

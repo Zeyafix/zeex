@@ -1,9 +1,11 @@
+use std::time::Instant;
+
 use windows::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::ClientToScreen,
     UI::{
         Controls::{EM_SETLIMITTEXT, EM_SETSEL},
-        Input::KeyboardAndMouse::SetFocus,
+        Input::KeyboardAndMouse::{GetFocus, SetFocus},
         WindowsAndMessaging::{
             BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOHSCROLL, ES_NOHIDESEL,
             WINDOW_STYLE, WS_BORDER, WS_TABSTOP,
@@ -17,14 +19,15 @@ use zeex_core::{
 };
 use zeex_ui::{
     ConflictDialogView, FileViewerKind, FolderToolbar, TrashEntryView, entry_name,
-    file_viewer_kind, format_byte_size, rename_selection_range,
+    file_viewer_kind, is_undo_banner_expired, rename_selection_range,
 };
 
 use super::shell::{
     MenuEntry, confirm_destructive, pick_download_destination, pick_upload_files,
     pick_upload_folder, show_context_menu,
 };
-use super::{App, Input, bounds, control, read, send, set_enabled, text};
+use super::transfer::{TRANSFER_PROGRESS_BAR, TransferBarState};
+use super::{App, Input, bounds, control, invalidate, read, send, set_enabled, text, theme};
 
 pub(super) const TRASH_OPEN: usize = 200;
 pub(super) const TRASH_BACK: usize = 201;
@@ -44,6 +47,7 @@ pub(super) const CONFLICT_SKIP: usize = 214;
 pub(super) const CONFLICT_RENAME: usize = 215;
 pub(super) const CONFLICT_CANCEL: usize = 216;
 pub(super) const CONFLICT_APPLY_ALL: usize = 217;
+pub(super) const TRASH_PLACEHOLDER: usize = 218;
 pub(super) const TRASH_RESTORE: usize = 220;
 pub(super) const TRASH_DELETE: usize = 230;
 const TRASH_PAGE: usize = 6;
@@ -72,24 +76,110 @@ pub(super) enum PromptKind {
 pub(super) struct UndoBanner {
     pub message: String,
     pub item_ids: Vec<TrashItemId>,
+    pub shown_at: Instant,
+}
+
+impl UndoBanner {
+    pub(super) fn new(message: String, item_ids: Vec<TrashItemId>, shown_at: Instant) -> Self {
+        Self {
+            message,
+            item_ids,
+            shown_at,
+        }
+    }
+
+    pub(super) fn is_expired_at(&self, now: Instant) -> bool {
+        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.shown_at).as_millis())
+            .unwrap_or(u64::MAX);
+        is_undo_banner_expired(elapsed_ms)
+    }
+}
+
+pub(super) fn show_undo_banner(
+    slot: &mut Option<UndoBanner>,
+    message: String,
+    item_ids: Vec<TrashItemId>,
+    now: Instant,
+) {
+    if item_ids.is_empty() {
+        *slot = None;
+    } else {
+        *slot = Some(UndoBanner::new(message, item_ids, now));
+    }
+}
+
+pub(super) fn expire_undo_banner(slot: &mut Option<UndoBanner>, now: Instant) -> bool {
+    if slot
+        .as_ref()
+        .is_some_and(|banner| banner.is_expired_at(now))
+    {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TrashEmptyUiState {
+    emptying: bool,
+}
+
+impl TrashEmptyUiState {
+    pub(super) const fn is_emptying(self) -> bool {
+        self.emptying
+    }
+
+    pub(super) const fn can_trigger_empty(self, item_count: usize) -> bool {
+        !self.emptying && item_count > 0
+    }
+
+    pub(super) fn begin_empty(&mut self, item_count: usize) -> bool {
+        if !self.can_trigger_empty(item_count) {
+            return false;
+        }
+        self.emptying = true;
+        true
+    }
+
+    pub(super) fn finish_empty(&mut self) -> bool {
+        let was_emptying = self.emptying;
+        self.emptying = false;
+        was_emptying
+    }
+
+    pub(super) const fn should_fetch_on_open(self) -> bool {
+        !self.emptying
+    }
+
+    pub(super) const fn accepts_list_update(self) -> bool {
+        !self.emptying
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.emptying = false;
+    }
 }
 
 pub(super) struct OpsPanel {
     pub trash_btn: HWND,
     pub trash_open: bool,
+    pub trash_empty_state: TrashEmptyUiState,
     pub trash_items: Vec<TrashEntryView>,
     trash_page: usize,
     trash_back: HWND,
     trash_title: HWND,
     pub trash_empty: HWND,
+    trash_placeholder: HWND,
     trash_prev: HWND,
     trash_next: HWND,
     trash_rows: Vec<(HWND, HWND, HWND)>,
-    banner_text: HWND,
+    pub banner_text: HWND,
+    pub transfer_bar: HWND,
     pub banner_primary: HWND,
     pub banner_secondary: HWND,
     pub undo: Option<UndoBanner>,
-    pub transfer_text: Option<String>,
+    pub transfer: Option<TransferBarState>,
     pub prompt: Option<PromptKind>,
     prompt_title: HWND,
     pub prompt_input: HWND,
@@ -145,19 +235,34 @@ impl OpsPanel {
         Ok(Self {
             trash_btn: button(TRASH_OPEN, w!("Trash"))?,
             trash_open: false,
+            trash_empty_state: TrashEmptyUiState::default(),
             trash_items: Vec::new(),
             trash_page: 0,
             trash_back: button(TRASH_BACK, w!("Back to files"))?,
             trash_title: label(w!("Trash"))?,
             trash_empty: button(TRASH_EMPTY, w!("Empty Trash"))?,
+            trash_placeholder: control(
+                root,
+                w!("STATIC"),
+                w!("Emptying Trash…"),
+                TRASH_PLACEHOLDER,
+                WINDOW_STYLE::default(),
+            )?,
             trash_prev: button(TRASH_PREV, w!("Previous"))?,
             trash_next: button(TRASH_NEXT, w!("Next"))?,
             trash_rows,
             banner_text: label(w!(""))?,
+            transfer_bar: control(
+                root,
+                w!("BUTTON"),
+                w!("Transfer progress"),
+                TRANSFER_PROGRESS_BAR,
+                WINDOW_STYLE(BS_OWNERDRAW.unsigned_abs()),
+            )?,
             banner_primary: button(UNDO_BTN, w!("Undo"))?,
             banner_secondary: button(UNDO_DISMISS, w!("Dismiss"))?,
             undo: None,
-            transfer_text: None,
+            transfer: None,
             prompt: None,
             prompt_title: label(w!(""))?,
             prompt_input,
@@ -176,12 +281,21 @@ impl OpsPanel {
 
     pub(super) fn reset(&mut self) {
         self.trash_open = false;
+        self.trash_empty_state.reset();
         self.trash_items.clear();
         self.trash_page = 0;
         self.undo = None;
-        self.transfer_text = None;
+        self.transfer = None;
         self.prompt = None;
         self.conflict = None;
+    }
+
+    pub(super) fn show_undo(&mut self, message: String, item_ids: Vec<TrashItemId>, now: Instant) {
+        show_undo_banner(&mut self.undo, message, item_ids, now);
+    }
+
+    pub(super) fn expire_undo_at(&mut self, now: Instant) -> bool {
+        expire_undo_banner(&mut self.undo, now)
     }
 
     pub(super) fn overlay_active(&self) -> bool {
@@ -189,9 +303,17 @@ impl OpsPanel {
     }
 
     pub(super) fn banner_visible(&self, toolbar: Option<&FolderToolbar>) -> bool {
-        self.transfer_text.is_some()
+        self.transfer.is_some()
             || self.undo.is_some()
             || toolbar.is_some_and(|bar| bar.clipboard_count > 0)
+    }
+
+    pub(super) const fn banner_height(&self, h: i32, bar_h: i32, gap: i32) -> i32 {
+        if self.transfer.is_some() {
+            h + bar_h + gap
+        } else {
+            h + gap
+        }
     }
 
     pub(super) fn place(
@@ -220,6 +342,7 @@ impl OpsPanel {
             );
         } else {
             place(self.banner_text, 0, 0, 1, 1, false);
+            place(self.transfer_bar, 0, 0, 1, 1, false);
             place(inspect_btn, 0, 0, 1, 1, false);
             place(self.banner_primary, 0, 0, 1, 1, false);
             place(self.banner_secondary, 0, 0, 1, 1, false);
@@ -271,15 +394,27 @@ impl OpsPanel {
         place: &impl Fn(HWND, i32, i32, i32, i32, bool),
     ) {
         let btn_w = button;
-        if let Some(progress) = &self.transfer_text {
-            text(self.banner_text, progress);
-            text(self.banner_primary, "Cancel transfer");
-            set_enabled(self.banner_primary, true);
+        if let Some(state) = &self.transfer {
+            text(self.banner_text, &state.label);
+            text(self.transfer_bar, &state.accessible_name);
+            text(self.banner_primary, "Cancel");
+            set_enabled(self.banner_primary, state.can_cancel);
+            let bar_h = (h / 3).max(8);
+            let text_w = (width - btn_w - pad).max(40);
             place(inspect_btn, 0, 0, 1, 1, false);
-            place(self.banner_text, pad, y, width - btn_w - pad, h, true);
-            place(self.banner_primary, pad + width - btn_w, y, btn_w, h, true);
+            place(self.banner_text, pad, y, text_w, h, true);
+            place(self.transfer_bar, pad, y + h, text_w, bar_h, true);
+            place(
+                self.banner_primary,
+                pad + width - btn_w,
+                y + bar_h / 2,
+                btn_w,
+                h,
+                true,
+            );
             place(self.banner_secondary, 0, 0, 1, 1, false);
         } else if let Some(undo) = &self.undo {
+            place(self.transfer_bar, 0, 0, 1, 1, false);
             let dismiss_w = (h + 4).max(36);
             text(self.banner_text, &undo.message);
             text(self.banner_primary, "Undo");
@@ -311,6 +446,7 @@ impl OpsPanel {
                 true,
             );
         } else if let Some(bar) = toolbar.filter(|b| b.clipboard_count > 0) {
+            place(self.transfer_bar, 0, 0, 1, 1, false);
             let summary = bar.clipboard.as_ref().map_or_else(
                 || {
                     let verb = match bar.clipboard_mode {
@@ -452,10 +588,16 @@ impl OpsPanel {
             h,
             visible,
         );
-        set_enabled(self.trash_empty, !self.trash_items.is_empty());
+        let emptying = self.trash_empty_state.is_emptying();
+        set_enabled(
+            self.trash_empty,
+            self.trash_empty_state
+                .can_trigger_empty(self.trash_items.len()),
+        );
         let pager_y = y + h + pad / 2;
-        let has_prev = visible && self.trash_page > 0;
-        let has_next = visible && (self.trash_page + 1) * TRASH_PAGE < self.trash_items.len();
+        let has_prev = visible && !emptying && self.trash_page > 0;
+        let has_next =
+            visible && !emptying && (self.trash_page + 1) * TRASH_PAGE < self.trash_items.len();
         place(self.trash_prev, pad, pager_y, button, h, has_prev);
         place(
             self.trash_next,
@@ -471,10 +613,21 @@ impl OpsPanel {
         } else {
             y + h + pad
         };
+        place(
+            self.trash_placeholder,
+            pad,
+            list_y,
+            width,
+            h,
+            visible && emptying,
+        );
         let del_w = h;
         let res_w = button;
         let label_w = (width - res_w - del_w - pad).max(40);
-        if visible && self.trash_items.is_empty() {
+        if visible && emptying {
+            text(self.trash_title, "Trash");
+            text(self.trash_placeholder, "Emptying Trash…");
+        } else if visible && self.trash_items.is_empty() {
             text(self.trash_title, "Trash · empty");
         } else if visible {
             text(
@@ -483,7 +636,7 @@ impl OpsPanel {
             );
         }
         for (slot, &(label_hwnd, restore_hwnd, delete_hwnd)) in self.trash_rows.iter().enumerate() {
-            let item = visible
+            let item = (visible && !emptying)
                 .then(|| self.trash_items.get(self.trash_page * TRASH_PAGE + slot))
                 .flatten();
             let row_y = list_y + i32::try_from(slot).unwrap_or(0) * (h + pad / 2);
@@ -708,7 +861,9 @@ impl App {
             self.volumes.open = false;
             self.clipboard.open = false;
             self.list_focused = false;
-            self.send_input(Input::ListTrash);
+            if self.ops.trash_empty_state.should_fetch_on_open() {
+                self.send_input(Input::ListTrash);
+            }
         }
         self.layout();
         if open {
@@ -721,6 +876,9 @@ impl App {
     }
 
     pub(super) fn show_trash(&mut self, items: Vec<TrashEntryView>) {
+        if !self.ops.trash_empty_state.accepts_list_update() {
+            return;
+        }
         self.ops.trash_items = items;
         self.ops.trash_page = self
             .ops
@@ -729,27 +887,38 @@ impl App {
         self.layout();
     }
 
+    pub(super) fn finish_empty_trash(&mut self, ok: bool, message: &str) {
+        let _ = self.ops.trash_empty_state.finish_empty();
+        if ok {
+            self.ops.trash_items.clear();
+            self.ops.trash_page = 0;
+        }
+        text(self.status, message);
+        self.layout();
+    }
+
     pub(super) fn show_transfer_progress(&mut self, label: &str, done: u64, total: u64) {
-        let detail = if total > 0 {
-            format!(
-                "{label} · {} / {}",
-                format_byte_size(done),
-                format_byte_size(total)
-            )
-        } else {
-            label.to_owned()
-        };
-        let needs_layout = self.ops.transfer_text.is_none();
-        self.ops.transfer_text = Some(detail);
+        let prev_phase = self
+            .ops
+            .transfer
+            .as_ref()
+            .map_or(0, |existing| existing.pulse_phase_permille);
+        let mut next = TransferBarState::from_local_stream(label, done, total);
+        next.pulse_phase_permille = prev_phase;
+        let needs_layout = self.ops.transfer.is_none();
+        theme::sync_transfer_bar_chrome(next.visual());
+        self.ops.transfer = Some(next);
         if needs_layout {
             self.layout();
-        } else if let Some(msg) = &self.ops.transfer_text {
-            text(self.ops.banner_text, msg);
+        } else if let Some(state) = &self.ops.transfer {
+            text(self.ops.banner_text, &state.label);
+            text(self.ops.transfer_bar, &state.accessible_name);
+            invalidate(self.ops.transfer_bar);
         }
     }
 
     pub(super) fn finish_transfer(&mut self, message: &str) {
-        self.ops.transfer_text = None;
+        self.ops.transfer = None;
         text(self.status, message);
         self.layout();
     }
@@ -1008,37 +1177,106 @@ impl App {
         }
     }
 
-    pub(super) fn ops_click(&mut self, id: usize) -> bool {
+    pub(super) fn tick_undo_banner(&mut self, now: Instant) {
+        let banner_showing_undo = self.ops.transfer.is_none();
+        if !self.ops.expire_undo_at(now) {
+            return;
+        }
+        let had_banner_focus = banner_showing_undo
+            && unsafe {
+                let focused = GetFocus();
+                focused == self.ops.banner_primary || focused == self.ops.banner_secondary
+            };
+        self.layout();
+        if had_banner_focus {
+            self.restore_list_focus();
+        }
+    }
+
+    fn handle_trash_click(&mut self, id: usize) -> bool {
         match id {
             TRASH_OPEN => self.toggle_trash(!self.ops.trash_open),
             TRASH_BACK => self.toggle_trash(false),
             TRASH_EMPTY => {
-                if !self.ops.trash_items.is_empty()
+                if self
+                    .ops
+                    .trash_empty_state
+                    .can_trigger_empty(self.ops.trash_items.len())
                     && confirm_destructive(
                         self.root,
                         "Empty Trash",
                         "Permanently delete all items in Trash? This cannot be undone.",
                     )
+                    && self
+                        .ops
+                        .trash_empty_state
+                        .begin_empty(self.ops.trash_items.len())
                 {
                     self.ops.undo = None;
+                    text(self.status, "Emptying Trash…");
+                    self.layout();
                     self.send_input(Input::EmptyTrash);
                 }
             }
             TRASH_PREV => {
-                self.ops.trash_page = self.ops.trash_page.saturating_sub(1);
-                self.layout();
+                if !self.ops.trash_empty_state.is_emptying() {
+                    self.ops.trash_page = self.ops.trash_page.saturating_sub(1);
+                    self.layout();
+                }
             }
             TRASH_NEXT => {
-                if (self.ops.trash_page + 1) * TRASH_PAGE < self.ops.trash_items.len() {
+                if !self.ops.trash_empty_state.is_emptying()
+                    && (self.ops.trash_page + 1) * TRASH_PAGE < self.ops.trash_items.len()
+                {
                     self.ops.trash_page += 1;
                     self.layout();
                 }
             }
+            TRASH_RESTORE..TRASH_DELETE => {
+                let slot = id - TRASH_RESTORE;
+                if !self.ops.trash_empty_state.is_emptying()
+                    && let Some(item) = self
+                        .ops
+                        .trash_items
+                        .get(self.ops.trash_page * TRASH_PAGE + slot)
+                        .cloned()
+                {
+                    self.send_input(Input::RestoreTrash(vec![item.id]));
+                }
+            }
+            TRASH_DELETE.. => {
+                let slot = id - TRASH_DELETE;
+                if !self.ops.trash_empty_state.is_emptying()
+                    && let Some(item) = self
+                        .ops
+                        .trash_items
+                        .get(self.ops.trash_page * TRASH_PAGE + slot)
+                        .cloned()
+                    && confirm_destructive(
+                        self.root,
+                        "Delete permanently",
+                        &format!(
+                            "Permanently delete \"{}\"? This cannot be undone.",
+                            item.name
+                        ),
+                    )
+                {
+                    self.send_input(Input::DeleteTrashPermanent(item.id));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn ops_click(&mut self, id: usize) -> bool {
+        if self.handle_trash_click(id) {
+            return true;
+        }
+        match id {
             UNDO_BTN => {
-                if self.ops.transfer_text.is_some() {
-                    if let Some(conn) = &self.connection {
-                        conn.cancel_active_transfer();
-                    }
+                if self.ops.transfer.is_some() {
+                    self.trigger_transfer_cancel();
                 } else if self.ops.undo.is_some() {
                     self.trigger_undo();
                 } else {
@@ -1055,49 +1293,137 @@ impl App {
             }
             CLIPBOARD_PASTE => self.send_input(Input::Paste),
             CLIPBOARD_CANCEL => self.send_input(Input::ClearClipboard),
-            TRANSFER_CANCEL => {
-                if let Some(conn) = &self.connection {
-                    conn.cancel_active_transfer();
-                }
-            }
+            TRANSFER_CANCEL => self.trigger_transfer_cancel(),
             PROMPT_OK => self.submit_prompt(),
             PROMPT_CANCEL => self.cancel_prompt(),
             CONFLICT_OVERWRITE => self.resolve_conflict_click(ConflictPolicy::Overwrite),
             CONFLICT_SKIP => self.resolve_conflict_click(ConflictPolicy::Skip),
             CONFLICT_RENAME => self.resolve_conflict_click(ConflictPolicy::Rename),
             CONFLICT_CANCEL => self.cancel_conflict_panel(),
-            TRASH_RESTORE..TRASH_DELETE => {
-                let slot = id - TRASH_RESTORE;
-                if let Some(item) = self
-                    .ops
-                    .trash_items
-                    .get(self.ops.trash_page * TRASH_PAGE + slot)
-                    .cloned()
-                {
-                    self.send_input(Input::RestoreTrash(vec![item.id]));
-                }
-            }
-            TRASH_DELETE.. => {
-                let slot = id - TRASH_DELETE;
-                if let Some(item) = self
-                    .ops
-                    .trash_items
-                    .get(self.ops.trash_page * TRASH_PAGE + slot)
-                    .cloned()
-                    && confirm_destructive(
-                        self.root,
-                        "Delete permanently",
-                        &format!(
-                            "Permanently delete \"{}\"? This cannot be undone.",
-                            item.name
-                        ),
-                    )
-                {
-                    self.send_input(Input::DeleteTrashPermanent(item.id));
-                }
-            }
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use zeex_core::TrashItemId;
+    use zeex_ui::UNDO_BANNER_TIMEOUT_MS;
+
+    use super::{TrashEmptyUiState, UndoBanner, expire_undo_banner, show_undo_banner};
+
+    fn trash_id(raw: &str) -> Result<TrashItemId, zeex_core::ZeexError> {
+        TrashItemId::new(raw)
+    }
+
+    #[test]
+    fn undo_banner_expires_at_five_second_boundary_and_clears_item_ids()
+    -> Result<(), zeex_core::ZeexError> {
+        let start = Instant::now();
+        let mut slot: Option<UndoBanner> = None;
+        show_undo_banner(
+            &mut slot,
+            "Moved \"a.txt\" to Trash".into(),
+            vec![trash_id("item-1")?],
+            start,
+        );
+
+        assert!(!expire_undo_banner(&mut slot, start));
+        assert!(!expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS - 1),
+        ));
+        assert!(slot.is_some());
+
+        assert!(expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS),
+        ));
+        assert!(slot.is_none());
+        assert!(!expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS + 1_000),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_undo_banner_updates_reset_deadline_and_manual_clear_prevents_expiry()
+    -> Result<(), zeex_core::ZeexError> {
+        let start = Instant::now();
+        let mut slot: Option<UndoBanner> = None;
+        show_undo_banner(
+            &mut slot,
+            "Moved \"first.txt\" to Trash".into(),
+            vec![trash_id("item-1")?],
+            start,
+        );
+
+        let second_start = start + Duration::from_millis(3_000);
+        show_undo_banner(
+            &mut slot,
+            "Moved 2 items to Trash".into(),
+            vec![trash_id("item-2")?, trash_id("item-3")?],
+            second_start,
+        );
+
+        assert!(!expire_undo_banner(
+            &mut slot,
+            start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS),
+        ));
+        assert!(!expire_undo_banner(
+            &mut slot,
+            second_start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS - 1),
+        ));
+        let active = slot
+            .as_ref()
+            .ok_or_else(|| zeex_core::ZeexError::Internal {
+                detail: "expected active undo banner".into(),
+            })?;
+        assert_eq!(active.message, "Moved 2 items to Trash");
+        assert_eq!(active.item_ids.len(), 2);
+
+        let taken = slot.take();
+        assert!(taken.is_some());
+        assert!(!expire_undo_banner(
+            &mut slot,
+            second_start + Duration::from_millis(UNDO_BANNER_TIMEOUT_MS),
+        ));
+
+        show_undo_banner(&mut slot, "Empty".into(), Vec::new(), second_start);
+        assert!(slot.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn trash_empty_ui_state_blocks_duplicates_preserves_reopen_and_recovers_on_error() {
+        let mut state = TrashEmptyUiState::default();
+        assert!(!state.is_emptying());
+        assert!(!state.can_trigger_empty(0));
+        assert!(!state.begin_empty(0));
+        assert!(state.should_fetch_on_open());
+        assert!(state.accepts_list_update());
+
+        assert!(state.can_trigger_empty(12));
+        assert!(state.begin_empty(12));
+        assert!(state.is_emptying());
+        assert!(!state.can_trigger_empty(12));
+        assert!(!state.begin_empty(12));
+        assert!(!state.should_fetch_on_open());
+        assert!(!state.accepts_list_update());
+
+        assert!(state.finish_empty());
+        assert!(!state.is_emptying());
+        assert!(state.should_fetch_on_open());
+        assert!(state.accepts_list_update());
+        assert!(state.can_trigger_empty(3));
+
+        assert!(state.begin_empty(3));
+        state.reset();
+        assert!(!state.is_emptying());
+        assert!(state.should_fetch_on_open());
     }
 }

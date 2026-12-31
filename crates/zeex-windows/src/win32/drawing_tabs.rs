@@ -27,7 +27,9 @@ use zeex_ui::{
 };
 
 use super::drawing::{Drawing, color};
-use super::tab_previews::TabPreviewImage;
+use super::tab_previews::{
+    TAB_TRANSITION_CORNER_RADIUS_DIP, TabPreviewImage, TabTransitionPreviewState,
+};
 
 pub(super) struct TabTileVisualState {
     pub(super) dpi: u16,
@@ -156,6 +158,37 @@ pub(super) fn tile_preview_rect_dip(view_w: f32, view_h: f32, font_scale_pct: u1
     }
 }
 
+pub(super) fn fit_preview_bitmap_rect(
+    container: D2D_RECT_F,
+    bitmap_w: u32,
+    bitmap_h: u32,
+    center_aligned: bool,
+) -> D2D_RECT_F {
+    let container_w = (container.right - container.left).max(1.0);
+    let container_h = (container.bottom - container.top).max(1.0);
+    let bmp_w = f32::from(u16::try_from(bitmap_w.max(1)).unwrap_or(u16::MAX));
+    let bmp_h = f32::from(u16::try_from(bitmap_h.max(1)).unwrap_or(u16::MAX));
+    let scale = (container_w / bmp_w).min(container_h / bmp_h);
+    let draw_w = (bmp_w * scale).min(container_w);
+    let draw_h = (bmp_h * scale).min(container_h);
+    let left = if center_aligned {
+        container.left + (container_w - draw_w) * 0.5
+    } else {
+        container.left
+    };
+    let top = if center_aligned {
+        container.top + (container_h - draw_h) * 0.5
+    } else {
+        container.top
+    };
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + draw_w,
+        bottom: top + draw_h,
+    }
+}
+
 fn format_tile_file_line(file_name: &str, kind_label: &str, dirty: bool) -> String {
     let chars: Vec<char> = file_name.chars().collect();
     let display_name = if chars.len() > 26 {
@@ -192,12 +225,12 @@ impl Drawing {
                     if let [a, b] = *pair {
                         self.dc.DrawLine(
                             Vector2 {
-                                X: ox + a.0 * scale,
-                                Y: oy + a.1 * scale,
+                                x: ox + a.0 * scale,
+                                y: oy + a.1 * scale,
                             },
                             Vector2 {
-                                X: ox + b.0 * scale,
-                                Y: oy + b.1 * scale,
+                                x: ox + b.0 * scale,
+                                y: oy + b.1 * scale,
                             },
                             &self.brush,
                             stroke_w,
@@ -246,8 +279,8 @@ impl Drawing {
                     self.dc.DrawEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2 {
-                                X: ox + 9.0 * scale,
-                                Y: oy + 10.0 * scale,
+                                x: ox + 9.0 * scale,
+                                y: oy + 10.0 * scale,
                             },
                             radiusX: 1.5 * scale,
                             radiusY: 1.5 * scale,
@@ -268,10 +301,17 @@ impl Drawing {
         }
     }
 
-    fn draw_preview_bitmap(&self, rounded: D2D1_ROUNDED_RECT, preview: &TabPreviewImage) {
+    fn draw_preview_bitmap(
+        &self,
+        rounded: D2D1_ROUNDED_RECT,
+        preview: &TabPreviewImage,
+        center_aligned: bool,
+    ) {
         let Some(stride) = preview.width.checked_mul(4) else {
             return;
         };
+        let dst =
+            fit_preview_bitmap_rect(rounded.rect, preview.width, preview.height, center_aligned);
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -293,9 +333,10 @@ impl Drawing {
             ) else {
                 return;
             };
-            if let Ok(geom) = self
-                .factory
-                .CreateRoundedRectangleGeometry(&raw const rounded)
+            if rounded.radiusX > 0.5
+                && let Ok(geom) = self
+                    .factory
+                    .CreateRoundedRectangleGeometry(&raw const rounded)
                 && let Ok(layer) = self.dc.CreateLayer(None)
             {
                 let params = D2D1_LAYER_PARAMETERS {
@@ -312,7 +353,7 @@ impl Drawing {
                 self.dc.PushLayer(&raw const params, &layer);
                 self.dc.DrawBitmap(
                     &bitmap,
-                    Some(&raw const rounded.rect),
+                    Some(&raw const dst),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
@@ -326,7 +367,7 @@ impl Drawing {
                 .PushAxisAlignedClip(&raw const rounded.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.dc.DrawBitmap(
                 &bitmap,
-                Some(&raw const rounded.rect),
+                Some(&raw const dst),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
@@ -607,7 +648,11 @@ impl Drawing {
                 .FillRoundedRectangle(&raw const preview_rounded, &self.brush);
 
             if let Some(img) = preview {
-                self.draw_preview_bitmap(preview_rounded, img);
+                self.draw_preview_bitmap(
+                    preview_rounded,
+                    img,
+                    tile.view_kind == TabViewKind::Image,
+                );
             } else {
                 self.draw_placeholder_glyph(preview_rect, visual.palette, tile.view_kind);
                 let label_rect = D2D_RECT_F {
@@ -717,8 +762,8 @@ impl Drawing {
             self.stroke_action_icon(
                 ActionIcon::Clear,
                 Vector2 {
-                    X: view_w * 0.5,
-                    Y: view_h * 0.5,
+                    x: view_w * 0.5,
+                    y: view_h * 0.5,
                 },
                 icon_size,
                 fg,
@@ -733,7 +778,7 @@ impl Drawing {
         bounds: &RECT,
         dpi: u16,
         palette: Palette,
-        preview: Option<&TabPreviewImage>,
+        preview: Option<&TabTransitionPreviewState>,
     ) -> Result<()> {
         let dpi_f = f32::from(dpi.max(1));
         let view_w =
@@ -744,29 +789,91 @@ impl Drawing {
             f32::from(u16::try_from((bounds.bottom - bounds.top).max(1)).unwrap_or(u16::MAX))
                 * 96.0
                 / dpi_f;
+        let radius = preview.map_or(TAB_TRANSITION_CORNER_RADIUS_DIP, |state| {
+            state.corner_radius_dip.max(0.0)
+        });
         let rect = D2D_RECT_F {
-            left: 1.0,
-            top: 1.0,
-            right: (view_w - 1.0).max(2.0),
-            bottom: (view_h - 1.0).max(2.0),
+            left: 0.0,
+            top: 0.0,
+            right: view_w.max(1.0),
+            bottom: view_h.max(1.0),
         };
         let rounded = D2D1_ROUNDED_RECT {
             rect,
-            radiusX: 10.0,
-            radiusY: 10.0,
+            radiusX: radius,
+            radiusY: radius,
         };
         unsafe {
             self.dc.BindDC(hdc, bounds)?;
             self.dc.SetDpi(dpi_f, dpi_f);
             self.dc.BeginDraw();
             self.dc.Clear(Some(&color(palette.surface)));
-            if let Some(img) = preview {
-                self.draw_preview_bitmap(rounded, img);
+            if let Some(state) = preview {
+                self.draw_preview_bitmap(rounded, &state.image, state.center_aligned);
             }
-            self.brush.SetColor(&color(palette.action));
-            self.dc
-                .DrawRoundedRectangle(&raw const rounded, &self.brush, 2.0, None);
+            if radius > 0.5 {
+                self.brush.SetColor(&color(palette.divider));
+                self.dc
+                    .DrawRoundedRectangle(&raw const rounded, &self.brush, 1.0, None);
+            }
             self.dc.EndDraw(None, None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_preview_bitmap_rect;
+    use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+
+    #[test]
+    fn fit_preview_bitmap_rect_preserves_aspect_ratio_and_anchoring_in_landscape_and_portrait() {
+        let landscape = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: 1200.0,
+            bottom: 700.0,
+        };
+        let folder_land = fit_preview_bitmap_rect(landscape, 288, 384, false);
+        assert!((folder_land.left - 0.0).abs() < 0.01);
+        assert!((folder_land.top - 0.0).abs() < 0.01);
+        assert!(((folder_land.right - folder_land.left) - 525.0).abs() < 0.1);
+        assert!(((folder_land.bottom - folder_land.top) - 700.0).abs() < 0.1);
+
+        let image_land = fit_preview_bitmap_rect(landscape, 288, 384, true);
+        assert!((image_land.left - 337.5).abs() < 0.1);
+        assert!((image_land.top - 0.0).abs() < 0.01);
+        assert!(((image_land.right - image_land.left) - 525.0).abs() < 0.1);
+        assert!(((image_land.bottom - image_land.top) - 700.0).abs() < 0.1);
+
+        let portrait = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: 360.0,
+            bottom: 800.0,
+        };
+        let folder_port = fit_preview_bitmap_rect(portrait, 288, 384, false);
+        assert!((folder_port.left - 0.0).abs() < 0.01);
+        assert!((folder_port.top - 0.0).abs() < 0.01);
+        assert!(((folder_port.right - folder_port.left) - 360.0).abs() < 0.1);
+        assert!(((folder_port.bottom - folder_port.top) - 480.0).abs() < 0.1);
+
+        let image_port = fit_preview_bitmap_rect(portrait, 288, 384, true);
+        assert!((image_port.left - 0.0).abs() < 0.01);
+        assert!((image_port.top - 160.0).abs() < 0.1);
+        assert!(((image_port.right - image_port.left) - 360.0).abs() < 0.1);
+        assert!(((image_port.bottom - image_port.top) - 480.0).abs() < 0.1);
+
+        let tile = D2D_RECT_F {
+            left: 4.0,
+            top: 4.0,
+            right: 244.0,
+            bottom: 324.0,
+        };
+        let tile_fit = fit_preview_bitmap_rect(tile, 288, 384, false);
+        assert!((tile_fit.left - 4.0).abs() < 0.01);
+        assert!((tile_fit.top - 4.0).abs() < 0.01);
+        assert!((tile_fit.right - 244.0).abs() < 0.01);
+        assert!((tile_fit.bottom - 324.0).abs() < 0.01);
     }
 }

@@ -223,7 +223,10 @@ private fun isStatelessOperation(operation: String): Boolean =
 
 class PhoneApplication : Application() {
     private val worker = Executors.newSingleThreadExecutor()
+    private val transferWorker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+
+    @Volatile
     private var opened = false
 
     internal var access: Access? = null
@@ -307,6 +310,23 @@ class PhoneApplication : Application() {
         }
     }
 
+    internal fun submitTransferControl(
+        input: JSONObject,
+        complete: (JSONObject?) -> Unit = {},
+    ) {
+        transferWorker.execute {
+            val result =
+                runCatching {
+                    if (!opened || !Environment.isExternalStorageManager()) {
+                        null
+                    } else {
+                        NativeBridge.call(input)
+                    }
+                }
+            main.post { complete(result.getOrNull()) }
+        }
+    }
+
     internal fun submitBinary(
         input: JSONObject,
         latestSeq: AtomicLong? = null,
@@ -317,7 +337,20 @@ class PhoneApplication : Application() {
             if (latestSeq != null && latestSeq.get() != expectedSeq) {
                 return@execute
             }
-            val result = runCatching { executeBinary(input) }
+            val result =
+                runCatching {
+                    if (!Environment.isExternalStorageManager()) {
+                        if (opened) NativeBridge.call(request("close"))
+                        opened = false
+                        null
+                    } else {
+                        if (!opened) {
+                            NativeBridge.open(this, noBackupFilesDir.absolutePath)
+                            opened = true
+                        }
+                        NativeBridge.callBinary(input)
+                    }
+                }
             if (latestSeq == null || latestSeq.get() == expectedSeq) {
                 main.post { complete(result.getOrNull()) }
             }
@@ -345,19 +378,6 @@ class PhoneApplication : Application() {
                 }
             main.post { complete(result.getOrNull()) }
         }
-    }
-
-    private fun executeBinary(input: JSONObject): NativeBinaryResponse? {
-        if (!Environment.isExternalStorageManager()) {
-            if (opened) NativeBridge.call(request("close"))
-            opened = false
-            return null
-        }
-        if (!opened) {
-            NativeBridge.open(this, noBackupFilesDir.absolutePath)
-            opened = true
-        }
-        return NativeBridge.callBinary(input)
     }
 
     private fun execute(
