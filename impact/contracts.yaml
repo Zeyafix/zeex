@@ -123,7 +123,7 @@ protocol:
 - session-update.schema.json
 - ws-client-message.schema.json
 - ws-server-message.schema.json
-schema_sha256: fe1a1634abd59e2a1ae400733bb2ac326cb93712c04f17e948dada9de17cfc51
+schema_sha256: dbb20d27f08b68aab48504a85880b9f8b10af4056df187989c5e0a996359714a
 schemas: 106
 version:
   major: 0

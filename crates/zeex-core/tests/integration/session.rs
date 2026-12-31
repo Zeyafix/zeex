@@ -691,7 +691,7 @@ fn tabs_support_open_switch_breadcrumbs_close_last_tab_and_reversible_reopen() -
 }
 
 #[test]
-fn back_action_clears_selection_first_then_navigates_up_and_stops_at_root() -> TestResult {
+fn back_action_navigates_up_with_selection_and_stops_at_root() -> TestResult {
     let temp = TempTestDir::create("back-action-ux")?;
     let root = StorageRoot::new(temp.path())?;
     root.create_directory("a")?;
@@ -709,18 +709,35 @@ fn back_action_clears_selection_first_then_navigates_up_and_stops_at_root() -> T
     assert!(selection.contains("a/b/doc.txt"));
 
     let step_1 = manager.handle_back_action(&session_id)?;
-    assert_eq!(step_1, BackActionOutcome::SelectionCleared);
-    let snap_after_clear = manager.session_snapshot(&session_id)?;
     assert_eq!(
-        snap_after_clear
+        step_1,
+        BackActionOutcome::NavigatedUp {
+            path: String::from("a"),
+        }
+    );
+    let snap_after_first = manager.session_snapshot(&session_id)?;
+    assert_eq!(
+        snap_after_first
+            .active_tab()
+            .map(|tab| tab.current_path.as_str()),
+        Some("a")
+    );
+    assert!(
+        snap_after_first
+            .active_tab()
+            .is_some_and(|tab| tab.selection.is_empty())
+    );
+
+    let _ = manager.navigate_to(&session_id, "a/b")?;
+    let _ = manager.select_only(&session_id, "a/b/doc.txt")?;
+    let cleared = manager.clear_selection(&session_id)?;
+    assert!(cleared.is_empty());
+    assert_eq!(
+        manager
+            .session_snapshot(&session_id)?
             .active_tab()
             .map(|tab| tab.current_path.as_str()),
         Some("a/b")
-    );
-    assert!(
-        snap_after_clear
-            .active_tab()
-            .is_some_and(|tab| tab.selection.is_empty())
     );
 
     let step_2 = manager.handle_back_action(&session_id)?;
@@ -746,12 +763,16 @@ fn back_action_clears_selection_first_then_navigates_up_and_stops_at_root() -> T
     let _ = manager.select_only(&session_id, "root.txt")?;
     assert_eq!(
         manager.handle_back_action(&session_id)?,
-        BackActionOutcome::SelectionCleared
-    );
-    assert_eq!(
-        manager.handle_back_action(&session_id)?,
         BackActionOutcome::AtRoot
     );
+    assert_eq!(
+        manager
+            .session_snapshot(&session_id)?
+            .active_tab()
+            .map(|tab| tab.selection.selected_paths.clone()),
+        Some(vec![String::from("root.txt")])
+    );
+    assert!(manager.clear_selection(&session_id)?.is_empty());
 
     Ok(())
 }

@@ -174,20 +174,31 @@ fn navigation_and_selection(session: &mut Session, tab: &Value) -> TestResult {
     let back = action(json!({"type":"back"}))?;
     let active = back.active_tab().ok_or("no active tab")?;
     assert!(active.selection.is_empty());
-    assert_eq!(active.current_path, "docs");
+    assert_eq!(active.current_path, "");
+    let docs = json!({"type":"navigate_to","path":"docs"});
+    action(docs.clone())?;
     let many = action(json!({"type":"select_many","paths":["docs/b.txt","docs/a.txt"]}))?;
     assert_eq!(many.active_tab().ok_or("no active tab")?.selection.len(), 2);
     let cleared = action(json!({"type":"clear_selection"}))?;
-    assert_eq!(cleared, back);
+    assert_eq!(
+        cleared.active_tab().ok_or("no active tab")?.current_path,
+        "docs"
+    );
+    assert!(
+        cleared
+            .active_tab()
+            .ok_or("no active tab")?
+            .selection
+            .is_empty()
+    );
     let parent = action(json!({"type":"navigate_to_breadcrumb","index":0}))?;
-    assert_eq!(parent.active_tab().ok_or("no active tab")?.current_path, "");
-    let docs = json!({"type":"navigate_to","path":"docs"});
+    assert_eq!(parent, back);
     action(docs.clone())?;
     assert_eq!(action(json!({"type":"navigate_up"}))?, parent);
     action(docs)?;
     action(json!({"type":"switch_next_tab"}))?;
     let switched = action(json!({"type":"switch_tab","tabId":tab}))?;
-    assert_eq!(switched, back);
+    assert_eq!(switched, cleared);
     Ok(())
 }
 

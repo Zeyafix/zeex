@@ -371,8 +371,7 @@ internal class FolderLocation(
         }
         val current = window.getString("path")
         val volumeId = navigation.optString("volumeId", "primary")
-        val selected = window.getInt("selected")
-        canBack = current.isNotEmpty() || selected > 0
+        canBack = current.isNotEmpty()
         val active = navigation.getString("active")
         if (previous != null && previous != active && !isOverviewOpen) revealView(surface, tiles.style?.duration)
         if (current != currentPath || previous != active || volumeId != currentVolumeId) {

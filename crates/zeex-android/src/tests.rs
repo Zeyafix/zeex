@@ -985,3 +985,74 @@ async fn rename_entry_clears_android_selection_mode_and_supports_reselection() -
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn back_action_navigates_up_from_selected_subfolder_and_keeps_root_selection() -> Result {
+    let fixture = Fixture::new("back-navigates-up")?;
+    let storage = fixture.0.join("storage");
+    fs::create_dir_all(storage.join("Photos"))?;
+    fs::write(storage.join("Photos/pic.txt"), b"pic")?;
+    fs::write(storage.join("root.txt"), b"root")?;
+
+    let mut phone = fixture.phone().await?;
+    let session_id = phone.session.clone();
+    let session = |action| CoreCommand::Session {
+        session_id: session_id.clone(),
+        action,
+    };
+    let reload = || {
+        let mut query = FolderQuery::simple(0, 16);
+        query.force_reload = true;
+        query
+    };
+
+    phone
+        .execute(session(SessionAction::NavigateTo {
+            path: "Photos".into(),
+        }))
+        .await?;
+    phone
+        .execute(session(SessionAction::SelectOnly {
+            path: "Photos/pic.txt".into(),
+        }))
+        .await?;
+    let selected = phone.folder(reload()).await?;
+    assert_eq!(selected.get("path"), Some(&json!("Photos")));
+    assert_eq!(selected.get("selected"), Some(&json!(1)));
+
+    let back_from_sub = phone.execute(session(SessionAction::Back)).await?;
+    assert!(matches!(
+        back_from_sub,
+        CoreEvent::BackHandled {
+            outcome: zeex_core::BackActionOutcome::NavigatedUp { ref path },
+            ..
+        } if path.is_empty()
+    ));
+    let after_up = phone.folder(reload()).await?;
+    assert_eq!(after_up.get("path"), Some(&json!("")));
+    assert_eq!(after_up.get("selected"), Some(&json!(0)));
+
+    phone
+        .execute(session(SessionAction::SelectOnly {
+            path: "root.txt".into(),
+        }))
+        .await?;
+    let back_at_root = phone.execute(session(SessionAction::Back)).await?;
+    assert!(matches!(
+        back_at_root,
+        CoreEvent::BackHandled {
+            outcome: zeex_core::BackActionOutcome::AtRoot,
+            ..
+        }
+    ));
+    let still_selected = phone.folder(reload()).await?;
+    assert_eq!(still_selected.get("path"), Some(&json!("")));
+    assert_eq!(still_selected.get("selected"), Some(&json!(1)));
+
+    phone
+        .execute(session(SessionAction::ClearSelection))
+        .await?;
+    let cleared = phone.folder(reload()).await?;
+    assert_eq!(cleared.get("selected"), Some(&json!(0)));
+    Ok(())
+}

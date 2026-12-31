@@ -395,9 +395,7 @@ internal class FolderBrowser(
                 } else if (response == null) {
                     Toast.makeText(activity, R.string.action_failed, Toast.LENGTH_SHORT).show()
                     fetch(files.firstVisiblePosition.coerceAtLeast(0), null, forceReload = true)
-                } else if (kind in SELECTION_ACTIONS ||
-                    response.optJSONObject("outcome")?.optString("status") == "selection_cleared"
-                ) {
+                } else if (kind in SELECTION_ACTIONS) {
                     fetch(files.firstVisiblePosition.coerceAtLeast(0), revision, forceReload = false)
                 } else {
                     fetch(if (kind == "close") first else 0, null, forceReload = true)
@@ -510,8 +508,7 @@ internal class FolderBrowser(
         val nav = window.getJSONObject("navigation")
         val tab = nav.getString("active")
         val volumeId = nav.optString("volumeId", "primary")
-        val selected = window.getInt("selected")
-        val locationSig = "$volumeId|$current|$selected|$nav"
+        val locationSig = "$volumeId|$current|$nav"
         if (locationSig != lastLocationSignature) {
             lastLocationSignature = locationSig
             location.render(window)

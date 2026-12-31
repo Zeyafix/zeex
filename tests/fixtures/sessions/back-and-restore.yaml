@@ -5,7 +5,7 @@ expected:
   tabs_closed: 1
   tabs_restored: 2
   selection_actions: [open, edit_text, copy, cut, rename, delete]
-  back_clears_selection_first: true
+  back_navigates_up_with_selection: true
   restored_path: notes
   cut_cancelled_without_moving_file: true
   back_stops_at_root: true

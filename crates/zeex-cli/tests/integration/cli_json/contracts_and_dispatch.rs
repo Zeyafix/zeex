@@ -117,7 +117,40 @@ fn session_dispatch_keeps_selection_and_tabs_across_cli_processes() -> TestResul
     let back = dispatch(r#"{"type":"session","sessionId":"agent","action":{"type":"back"}}"#)?;
     assert_eq!(
         back.pointer("/data/outcome/status").and_then(Value::as_str),
-        Some("selection_cleared")
+        Some("navigated_up")
+    );
+    assert_eq!(
+        back.pointer("/data/outcome/path").and_then(Value::as_str),
+        Some("")
+    );
+    assert_eq!(
+        back.pointer("/data/snapshot/tabs/1/currentPath")
+            .and_then(Value::as_str),
+        Some("")
+    );
+    assert_eq!(
+        back.pointer("/data/snapshot/tabs/1/selection/selectedPaths"),
+        Some(&serde_json::json!([]))
+    );
+    dispatch(
+        r#"{"type":"session","sessionId":"agent","action":{"type":"select_only","path":"notes"}}"#,
+    )?;
+    let at_root = dispatch(r#"{"type":"session","sessionId":"agent","action":{"type":"back"}}"#)?;
+    assert_eq!(
+        at_root
+            .pointer("/data/outcome/status")
+            .and_then(Value::as_str),
+        Some("at_root")
+    );
+    assert_eq!(
+        at_root.pointer("/data/snapshot/tabs/1/selection/selectedPaths"),
+        Some(&serde_json::json!(["notes"]))
+    );
+    let cleared =
+        dispatch(r#"{"type":"session","sessionId":"agent","action":{"type":"clear_selection"}}"#)?;
+    assert_eq!(
+        cleared.pointer("/data/snapshot/tabs/1/selection/selectedPaths"),
+        Some(&serde_json::json!([]))
     );
     Ok(())
 }

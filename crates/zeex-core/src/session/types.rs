@@ -203,7 +203,6 @@ pub enum NavigateUpOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BackActionOutcome {
-    SelectionCleared,
     #[serde(rename_all = "camelCase")]
     NavigatedUp {
         path: String,

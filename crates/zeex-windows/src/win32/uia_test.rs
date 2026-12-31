@@ -29,7 +29,8 @@ use windows::Win32::{
             UIA_TogglePatternId,
         },
         Input::KeyboardAndMouse::{
-            VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT, VK_SPACE,
+            VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_RIGHT,
+            VK_SPACE,
         },
         WindowsAndMessaging::{
             GCLP_HBRBACKGROUND, GetClassLongPtrW, GetClientRect, GetDlgItem, IsIconic,
@@ -374,13 +375,22 @@ fn verify_pc_status_toolbar_and_backspace(
             "Delete"
         );
 
-        send_key(list_hwnd, VK_BACK.0);
-        wait_until("backspace_clears_selection", Duration::from_secs(5), || {
+        send_key(list_hwnd, VK_ESCAPE.0);
+        wait_until("escape_clears_selection", Duration::from_secs(5), || {
             (!IsWindowVisible(danger_hwnd).as_bool()).then_some(())
+        })?;
+        assert!(find_by_automation_id(uia, list, "row:Documents/inside.txt").is_some());
+
+        inside_toggle_pat.Toggle()?;
+        wait_until("reselected_before_back", Duration::from_secs(5), || {
+            IsWindowVisible(danger_hwnd).as_bool().then_some(())
         })?;
         send_key(list_hwnd, VK_BACK.0);
         wait_until("backspace_navigates_up", Duration::from_secs(5), || {
             find_by_automation_id(uia, list, "row:Documents")
+        })?;
+        wait_until("backspace_exits_selection", Duration::from_secs(5), || {
+            (!IsWindowVisible(danger_hwnd).as_bool()).then_some(())
         })?;
         let docs_again = wait_until("docs_again", Duration::from_secs(5), || {
             find_by_automation_id(uia, list, "row:Documents")
