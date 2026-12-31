@@ -1176,7 +1176,6 @@ fn assert_entry_thumbnail_roundtrip(
             path,
             width,
             height,
-            is_video,
             rgba_bytes,
         } = next(client)?
         {
@@ -1184,7 +1183,6 @@ fn assert_entry_thumbnail_roundtrip(
             assert_eq!(revision, expected_revision);
             assert_eq!(path, valid_path);
             assert_eq!((width, height), (6, 4));
-            assert!(!is_video);
             assert_eq!(rgba_bytes.len(), 6 * 4 * 4);
             break;
         }

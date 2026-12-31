@@ -622,7 +622,6 @@ impl App {
                         width: thumb.width,
                         height: thumb.height,
                         bgra_bytes: &thumb.bgra_bytes,
-                        is_video: thumb.is_video,
                         dimmed,
                         badge_icon: self.resolve_handler_icon(row),
                     });

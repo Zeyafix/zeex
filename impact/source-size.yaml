@@ -4,15 +4,15 @@ hard_max_lines: 1500
 total_files: 411
 rust_files: 359
 kotlin_files: 52
-total_lines: 163561
-rust_lines: 145246
-kotlin_lines: 18315
-mean_lines: 397.96
-median_lines: 335.0
+total_lines: 163452
+rust_lines: 145171
+kotlin_lines: 18281
+mean_lines: 397.69
+median_lines: 334.0
 max_lines: 1493
 bands:
-  up_to_500: 288
-  lines_501_to_1000: 107
+  up_to_500: 289
+  lines_501_to_1000: 106
   lines_1001_to_1500: 16
   over_1500: 0
 warning_files: 16

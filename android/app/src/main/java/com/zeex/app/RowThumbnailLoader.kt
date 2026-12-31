@@ -41,7 +41,6 @@ internal data class ThumbnailKey(
 
 internal data class LoadedRowThumbnail(
     val bitmap: Bitmap,
-    val isVideo: Boolean,
 )
 
 internal class RowThumbnailLoader(
@@ -172,8 +171,7 @@ internal class RowThumbnailLoader(
             failedKeys.add(req.key)
             return
         }
-        val isVideo = response?.json?.optString("mediaKind", "image") == "video"
-        memCache.put(req.key, LoadedRowThumbnail(bitmap, isVideo))
+        memCache.put(req.key, LoadedRowThumbnail(bitmap))
         onUpdated?.invoke()
     }
 
@@ -233,7 +231,6 @@ internal object ThumbnailSlotRenderer {
     private const val CORNER_RADIUS_DP = 8f
     private const val SLOT_MARGIN_DP = 6f
     private const val BORDER_STROKE_DP = 1f
-    private const val BADGE_SIZE_RATIO = 0.36f
     private const val CORNER_BADGE_RATIO = 0.36f
     private const val CORNER_BADGE_MIN_DP = 18f
     private const val CORNER_BADGE_MAX_DP = 28f
@@ -251,13 +248,9 @@ internal object ThumbnailSlotRenderer {
     private const val FALLBACK_ARROW_WING = 0.42f
     private const val FALLBACK_STROKE_DP = 1.4f
     private const val FALLBACK_BOX_RADIUS_DP = 1.5f
-    private const val BADGE_BG_ALPHA = 170
     private const val BACKDROP_DIVIDER_BLEND = 0.45f
     private const val CUT_ALPHA = 132
     private const val HALF = 2f
-    private const val TRI_LEFT_RATIO = 0.28f
-    private const val TRI_RIGHT_RATIO = 0.34f
-    private const val TRI_VERT_RATIO = 0.32f
     private const val RGBA_BYTES = 4
     private const val OPAQUE_ALPHA = 255
     private const val CHANNEL_MASK = 0xFF
@@ -396,9 +389,6 @@ internal object ThumbnailSlotRenderer {
         scratch.bitmapPaint.alpha = alpha
         canvas.drawBitmap(thumb.bitmap, scratch.srcRect, scratch.dstRect, scratch.bitmapPaint)
         scratch.bitmapPaint.alpha = OPAQUE_ALPHA
-        if (thumb.isVideo) {
-            drawVideoPlayBadge(canvas, scratch.slotRect, target.isCut, scratch)
-        }
         canvas.restore()
 
         scratch.overlayPaint.style = Paint.Style.STROKE
@@ -495,31 +485,5 @@ internal object ThumbnailSlotRenderer {
         canvas.drawLine(il + w * FALLBACK_ARROW_START, itop + h * FALLBACK_ARROW_END, tipX, tipY, scratch.overlayPaint)
         canvas.drawLine(ir - w * FALLBACK_ARROW_WING, tipY, tipX, tipY, scratch.overlayPaint)
         canvas.drawLine(tipX, itop + h * FALLBACK_ARROW_WING, tipX, tipY, scratch.overlayPaint)
-    }
-
-    private fun drawVideoPlayBadge(
-        canvas: Canvas,
-        slotRect: RectF,
-        isCut: Boolean,
-        scratch: ThumbnailDrawScratch,
-    ) {
-        val cx = slotRect.centerX()
-        val cy = slotRect.centerY()
-        val badgeRadius = (slotRect.width() * BADGE_SIZE_RATIO) / HALF
-        val bgAlpha = if (isCut) (BADGE_BG_ALPHA * CUT_ALPHA) / OPAQUE_ALPHA else BADGE_BG_ALPHA
-        val fgAlpha = if (isCut) CUT_ALPHA else OPAQUE_ALPHA
-        scratch.overlayPaint.style = Paint.Style.FILL
-        scratch.overlayPaint.color = Color.BLACK
-        scratch.overlayPaint.alpha = bgAlpha
-        canvas.drawCircle(cx, cy, badgeRadius, scratch.overlayPaint)
-
-        scratch.clipPath.reset()
-        scratch.clipPath.moveTo(cx - badgeRadius * TRI_LEFT_RATIO, cy - badgeRadius * TRI_VERT_RATIO)
-        scratch.clipPath.lineTo(cx + badgeRadius * TRI_RIGHT_RATIO, cy)
-        scratch.clipPath.lineTo(cx - badgeRadius * TRI_LEFT_RATIO, cy + badgeRadius * TRI_VERT_RATIO)
-        scratch.clipPath.close()
-        scratch.overlayPaint.color = Color.WHITE
-        scratch.overlayPaint.alpha = fgAlpha
-        canvas.drawPath(scratch.clipPath, scratch.overlayPaint)
     }
 }

@@ -188,7 +188,6 @@ pub(super) enum Update {
         path: String,
         width: u32,
         height: u32,
-        is_video: bool,
         rgba_bytes: Vec<u8>,
     },
     ThumbnailFailed {

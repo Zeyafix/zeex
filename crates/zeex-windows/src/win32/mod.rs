@@ -534,7 +534,6 @@ impl App {
                 path,
                 width,
                 height,
-                is_video,
                 rgba_bytes,
             } => self.apply_thumbnail_loaded(thumbnails::ThumbnailLoadedPayload {
                 generation,
@@ -542,7 +541,6 @@ impl App {
                 path: &path,
                 width,
                 height,
-                is_video,
                 rgba_bytes: &rgba_bytes,
             }),
             Update::ThumbnailFailed {
