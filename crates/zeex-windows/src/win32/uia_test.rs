@@ -732,6 +732,35 @@ fn verify_uia_trash_restore(
     Ok(())
 }
 
+fn verify_rename_clears_and_reselect_row(
+    uia: &IUIAutomation,
+    list: &IUIAutomationElement,
+    row_id: &str,
+) -> TestResult {
+    let renamed = wait_until("renamed_in_list", Duration::from_secs(5), || {
+        find_by_automation_id(uia, list, row_id)
+    })?;
+    unsafe {
+        let select_renamed: IUIAutomationSelectionItemPattern = renamed
+            .GetCurrentPattern(UIA_SelectionItemPatternId)?
+            .cast()?;
+        let _ = wait_until("renamed_unselected", Duration::from_secs(5), || {
+            select_renamed
+                .CurrentIsSelected()
+                .ok()
+                .filter(|b| !b.as_bool())
+        })?;
+        select_renamed.Select()?;
+        let _ = wait_until("renamed_reselected", Duration::from_secs(5), || {
+            select_renamed
+                .CurrentIsSelected()
+                .ok()
+                .filter(|b| b.as_bool())
+        })?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_uia_file_operations_trash_undo_and_focus_restoration() -> TestResult {
     let _guard = UIA_TEST_LOCK.lock().await;
@@ -784,9 +813,7 @@ async fn windows_uia_file_operations_trash_undo_and_focus_restoration() -> TestR
             let invoke_ok: IUIAutomationInvokePattern =
                 ok_btn.GetCurrentPattern(UIA_InvokePatternId)?.cast()?;
             invoke_ok.Invoke()?;
-            wait_until("renamed_in_list", Duration::from_secs(5), || {
-                find_by_automation_id(&uia, &list, "row:000-renamed.txt")
-            })?;
+            verify_rename_clears_and_reselect_row(&uia, &list, "row:000-renamed.txt")?;
 
             if let Ok(guard) = handle.uia.actions.lock()
                 && let Some(sender) = guard.as_ref()

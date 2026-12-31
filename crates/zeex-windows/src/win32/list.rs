@@ -434,8 +434,10 @@ impl App {
         };
         let path_changed = switched || previous.as_ref().is_none_or(|old| old.path != folder.path);
         let total_rows = folder.total;
-        if path_changed {
+        if path_changed || folder.selected == 0 {
             self.selection_anchor = None;
+        }
+        if path_changed {
             self.selected_entry_kind = None;
         }
         self.sync_selected_entry_kind();

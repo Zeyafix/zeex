@@ -28,6 +28,7 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+use super::STATUS_LABEL;
 use super::operations::{PROMPT_CANCEL, PROMPT_INPUT, PROMPT_OK};
 use super::run_for_test;
 use super::uia_test::UIA_TEST_LOCK;
@@ -132,15 +133,38 @@ fn close_prompt_with_button(uia: &IUIAutomation, btn_hwnd: HWND, prompt_input: H
     Ok(())
 }
 
+fn selection_pattern(
+    uia: &IUIAutomation,
+    list: &IUIAutomationElement,
+    name: &str,
+) -> TestResult<IUIAutomationSelectionItemPattern> {
+    let row_id = format!("row:{name}");
+    let row = wait_for(&row_id, Duration::from_secs(5), || {
+        find_by_id(uia, list, &row_id)
+    })?;
+    let pattern: IUIAutomationSelectionItemPattern =
+        unsafe { row.GetCurrentPattern(UIA_SelectionItemPatternId)?.cast()? };
+    Ok(pattern)
+}
+
 fn verify_rename_selections_and_typing(
     uia: &IUIAutomation,
     root_hwnd: HWND,
     list_hwnd: HWND,
     list: &IUIAutomationElement,
 ) -> TestResult {
-    let prompt_input = unsafe { GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_INPUT)?)? };
-    let prompt_ok = unsafe { GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_OK)?)? };
-    let prompt_cancel = unsafe { GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_CANCEL)?)? };
+    let (prompt_input, prompt_ok, prompt_cancel, status_hwnd) = unsafe {
+        (
+            GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_INPUT)?)?,
+            GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_OK)?)?,
+            GetDlgItem(Some(root_hwnd), i32::try_from(PROMPT_CANCEL)?)?,
+            GetDlgItem(Some(root_hwnd), i32::try_from(STATUS_LABEL)?)?,
+        )
+    };
+    let expected_folder_status = wait_for("initial_folder_status", Duration::from_secs(5), || {
+        let value = read_text(status_hwnd);
+        value.ends_with(" items").then_some(value)
+    })?;
 
     for (name, expected_sel) in [
         ("zelda.jpg", (0_u32, 5_u32)),
@@ -158,7 +182,17 @@ fn verify_rename_selections_and_typing(
             "unexpected EM_GETSEL for {name}"
         );
         close_prompt_with_button(uia, prompt_cancel, prompt_input)?;
+        let select = selection_pattern(uia, list, name)?;
+        assert!(
+            unsafe { select.CurrentIsSelected()?.as_bool() },
+            "cancelling rename must preserve selection for {name}"
+        );
     }
+
+    select_row_and_open_rename(uia, list, list_hwnd, prompt_input, "zelda.jpg")?;
+    close_prompt_with_button(uia, prompt_ok, prompt_input)?;
+    let unchanged_select = selection_pattern(uia, list, "zelda.jpg")?;
+    assert!(unsafe { unchanged_select.CurrentIsSelected()?.as_bool() });
 
     select_row_and_open_rename(uia, list, list_hwnd, prompt_input, "zelda.jpg")?;
     for ch in "link".encode_utf16() {
@@ -173,9 +207,26 @@ fn verify_rename_selections_and_typing(
     }
     assert_eq!(read_text(prompt_input), "link.jpg");
     close_prompt_with_button(uia, prompt_ok, prompt_input)?;
-    let _ = wait_for("renamed_stem_only", Duration::from_secs(5), || {
-        find_by_id(uia, list, "row:link.jpg")
-    })?;
+    let renamed_select = selection_pattern(uia, list, "link.jpg")?;
+    unsafe {
+        let _ = wait_for("renamed_row_unselected", Duration::from_secs(5), || {
+            renamed_select
+                .CurrentIsSelected()
+                .ok()
+                .filter(|b| !b.as_bool())
+        })?;
+        let _ = wait_for("status_exited_selection", Duration::from_secs(5), || {
+            let text = read_text(status_hwnd);
+            (text == expected_folder_status).then_some(text)
+        })?;
+        renamed_select.Select()?;
+        let _ = wait_for("renamed_row_reselected", Duration::from_secs(5), || {
+            renamed_select
+                .CurrentIsSelected()
+                .ok()
+                .filter(|b| b.as_bool())
+        })?;
+    }
     Ok(())
 }
 

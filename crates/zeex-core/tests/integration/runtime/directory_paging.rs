@@ -198,7 +198,7 @@ fn remote_rename_trash_and_restore_expire_pages_without_retargeting_selection() 
             .ok_or("tab")?
             .selection
             .selected_paths,
-        ["work/after"]
+        Vec::<String>::new()
     );
     let page = read_page(&mut runtime, first())?;
     let CoreEvent::TrashItemsMoved { items, .. } = runtime.execute(CoreCommand::MoveToTrash {

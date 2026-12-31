@@ -877,3 +877,111 @@ async fn pc_upload_remains_visible_in_current_folder_after_disconnect_and_disabl
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn rename_entry_clears_android_selection_mode_and_supports_reselection() -> Result {
+    let fixture = Fixture::new("rename-clears-selection")?;
+    let storage = fixture.0.join("storage");
+    std::fs::create_dir_all(storage.join("Inbox"))?;
+    std::fs::write(storage.join("Inbox/alpha.txt"), b"alpha")?;
+    std::fs::write(storage.join("Inbox/taken.txt"), b"taken")?;
+
+    let mut phone = fixture.phone().await?;
+    phone
+        .execute(CoreCommand::Session {
+            session_id: phone.session.clone(),
+            action: SessionAction::NavigateTo {
+                path: "Inbox".into(),
+            },
+        })
+        .await?;
+    phone
+        .execute(CoreCommand::Session {
+            session_id: phone.session.clone(),
+            action: SessionAction::SelectOnly {
+                path: "Inbox/alpha.txt".into(),
+            },
+        })
+        .await?;
+
+    let reload_query = || {
+        let mut query = FolderQuery::simple(0, 16);
+        query.force_reload = true;
+        query
+    };
+    let before = phone.folder(reload_query()).await?;
+    assert_eq!(before.get("selected"), Some(&json!(1)));
+    assert_eq!(before.pointer("/toolbar/selectionMode"), Some(&json!(true)));
+    assert_eq!(
+        before.pointer("/toolbar/selectedPaths"),
+        Some(&json!(["Inbox/alpha.txt"]))
+    );
+    assert_eq!(
+        before.pointer("/toolbar/renameSelection"),
+        Some(&json!({ "start": 0, "end": 5 }))
+    );
+
+    let failed = phone
+        .execute(CoreCommand::RenameEntry {
+            session_id: phone.session.clone(),
+            from_path: "Inbox/alpha.txt".into(),
+            to_path: "Inbox/taken.txt".into(),
+        })
+        .await;
+    assert!(failed.is_err());
+    let after_failed = phone.folder(reload_query()).await?;
+    assert_eq!(after_failed.get("selected"), Some(&json!(1)));
+    assert_eq!(
+        after_failed.pointer("/toolbar/selectedPaths"),
+        Some(&json!(["Inbox/alpha.txt"]))
+    );
+
+    phone
+        .execute(CoreCommand::RenameEntry {
+            session_id: phone.session.clone(),
+            from_path: "Inbox/alpha.txt".into(),
+            to_path: "Inbox/renamed.txt".into(),
+        })
+        .await?;
+    let after = phone.folder(reload_query()).await?;
+    assert_eq!(after.get("selected"), Some(&json!(0)));
+    assert_eq!(after.pointer("/toolbar/selectionMode"), Some(&json!(false)));
+    assert_eq!(after.pointer("/toolbar/selectedPaths"), Some(&json!([])));
+    assert_eq!(after.pointer("/toolbar/renameSelection"), None);
+    assert_eq!(
+        after.pointer("/toolbar/primaryGroups/0/kind"),
+        Some(&json!("create"))
+    );
+    let rows = after
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing rows")?;
+    assert!(
+        rows.iter()
+            .all(|row| row.pointer("/entry/selected") == Some(&json!(false)))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.pointer("/entry/name") == Some(&json!("renamed.txt")))
+    );
+
+    phone
+        .execute(CoreCommand::Session {
+            session_id: phone.session.clone(),
+            action: SessionAction::SelectOnly {
+                path: "Inbox/renamed.txt".into(),
+            },
+        })
+        .await?;
+    let reselected = phone.folder(reload_query()).await?;
+    assert_eq!(reselected.get("selected"), Some(&json!(1)));
+    assert_eq!(
+        reselected.pointer("/toolbar/selectionMode"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        reselected.pointer("/toolbar/selectedPaths"),
+        Some(&json!(["Inbox/renamed.txt"]))
+    );
+    Ok(())
+}
